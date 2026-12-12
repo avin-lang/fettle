@@ -7,8 +7,9 @@ module tests
 // up and runs only these with `FETTLE_INTEGRATION=required`, under which a skip is a failure.
 import avin.fs
 import avin.process
+import avin.regex.{Regex}
 import avin.threads.{Mutex}
-import avin.time.{Duration, seconds}
+import avin.time.{Duration, now, seconds}
 
 import dev.avinlang.fettle.cli.{
   RunArgs,
@@ -91,6 +92,34 @@ direct(alias: string, knownHosts: string) -> Option[SshTarget]
 
 // An empty configuration, so that a `direct` target takes nothing from `~/.ssh/config`.
 emptyConfig() -> ssh.SshConfig = ssh.SshConfig.parse("").ok.get
+
+// The targets are shared by every test run on the machine, several at a time, so every name a test
+// creates on a target (a user, a group, a file, a directory, a cron job) carries the token of its
+// run: from the process and the time, lower-case letters and digits starting with a letter, so it is
+// valid in a user name (`account`) and in a path or a cron job's name (`named`). Only what a run
+// cannot make its own stays as it is: the packages and services it installs, the doas rule for the
+// login user, and fettle's own pending-trigger record (`/var/lib/fettle/pending`).
+tokenOf(pid: long, millis: long) -> string = s"r${pid}m${millis % 100000}"
+
+// A numeric id of a user or group made from the same process and time as the token, from 20000 up to
+// 49999 (above the ids a distribution hands out), so that two runs rarely share one.
+idOf(pid: long, millis: long) -> int = 20000 + int((pid * 31 + millis % 100000) % 30000)
+
+private val runPid: long = process.pid()
+private val runMillis: long = now().epochMillis
+private val runToken: string = tokenOf(runPid, runMillis)
+
+// The token of this run.
+token() -> string = runToken
+
+// This run's numeric id for the user or group a test makes, `offset` apart from the run's others.
+runId(offset: int = 0) -> int = idOf(runPid, runMillis) + offset
+
+// `base` made this run's (or `of`'s) own for a file, a directory or a cron job: `base-<token>`.
+named(base: string, of: string = runToken) -> string = s"$base-$of"
+
+// `base` made this run's (or `of`'s) own for a user or a group: `base<token>`, at most 32 characters.
+account(base: string, of: string = runToken) -> string = s"$base$of"
 
 // A fresh scratch directory and an empty known-hosts file in it.
 scratchKnownHosts() -> (string, string)
@@ -302,13 +331,14 @@ private wrongSudoPasswordOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
-  BecomeTransport(t, SudoPassword("not-it")).run("touch /tmp/fettle-should-not-exist", Array.empty[byte]()) match
+  val marker = named("/tmp/fettle-should-not-exist")
+  BecomeTransport(t, SudoPassword("not-it")).run(s"touch $marker", Array.empty[byte]()) match
     Err(e) ->
       assertEq(e.failure, BecomeRefused)
       assertEq(e.reason.contains("refused the password"), true)
       assertEq(e.reason.contains("not-it"), false)
     Ok(_) -> assertEq("ran", "refused")
-  assertEq(outOf(t, "test -e /tmp/fettle-should-not-exist && echo there || echo absent"), "absent\n")
+  assertEq(outOf(t, s"test -e $marker && echo there || echo absent"), "absent\n")
   _ = t.close()
 
 @test("ssh target: a wrong sudo password is refused before the script runs")
@@ -366,29 +396,46 @@ onTerminal()
   assertEq(outOf(t, "echo after"), "after\n")
   _ = t.close()
 
-// Makes the users `fettletty` (requiretty, no password) and `fettlettypw` (requiretty, a password)
-// on ubuntu2404, and answers its configuration, or `None` where the targets are not up.
-private requirettyUsers() -> Option[ssh.SshConfig]
+// Removes the user `name`, its home and its sudoers file from the target `t` reaches as root.
+private dropUser(t: Transport, name: string)
+  _ = BecomeTransport(t, Sudo).run(
+    s"rm -f /etc/sudoers.d/$name; id $name >/dev/null 2>&1 && { userdel -r $name 2>/dev/null || deluser --remove-home $name; }; true",
+    Array.empty[byte]()
+  )
+
+// The users of a requiretty test, `test` naming it: this run's own and the test's own, as the
+// targets are shared.
+private ttyUser(test: string) -> string = account(s"fettletty$test")
+private ttyPwUser(test: string) -> string = account(s"fettlettypw$test")
+
+// Makes the users `ttyUser(test)` (requiretty, no password) and `ttyPwUser(test)` (requiretty, a
+// password) on ubuntu2404, and answers its configuration, or `None` where the targets are not up.
+// The caller removes them with `dropRequirettyUsers`.
+private requirettyUsers(test: string) -> Option[ssh.SshConfig]
   val admin = onTarget("fettle-ubuntu2404") match
     Some(x) -> x
     None -> return None
-  assertEq(
-    makeUser(admin, "fettletty", "Defaults:fettletty requiretty\nfettletty ALL=(ALL) NOPASSWD:ALL", "fettletty"),
-    true
-  )
-  assertEq(
-    makeUser(admin, "fettlettypw", "Defaults:fettlettypw requiretty\nfettlettypw ALL=(ALL) ALL", "fettlettypw"),
-    true
-  )
+  val (plain, pw) = (ttyUser(test), ttyPwUser(test))
+  assertEq(makeUser(admin, plain, s"Defaults:$plain requiretty\n$plain ALL=(ALL) NOPASSWD:ALL", plain), true)
+  assertEq(makeUser(admin, pw, s"Defaults:$pw requiretty\n$pw ALL=(ALL) ALL", pw), true)
   _ = admin.close()
   targetConfig()
 
+// Removes the users `requirettyUsers(test)` made.
+private dropRequirettyUsers(test: string)
+  onTarget("fettle-ubuntu2404") match
+    Some(admin) ->
+      dropUser(admin, ttyUser(test))
+      dropUser(admin, ttyPwUser(test))
+      _ = admin.close()
+    None -> ()
+
 @test("ssh target: sudo with requiretty is refused without a terminal, saying so")
 requirettyRefused()
-  val config = requirettyUsers() match
+  val config = requirettyUsers("a") match
     Some(c) -> c
     None -> return
-  for (user, how) in [("fettletty", Sudo), ("fettlettypw", SudoPassword("fettlettypw"))]
+  for (user, how) in [(ttyUser("a"), Sudo), (ttyPwUser("a"), SudoPassword(ttyPwUser("a")))]
     val t = connectSsh(SshTarget("fettle-ubuntu2404", user = Some(user)), config).ok.get
     BecomeTransport(t, how).run("true", Array.empty[byte]()) match
       Err(e) ->
@@ -396,6 +443,7 @@ requirettyRefused()
         assertEq(e.reason.contains("requiretty"), true)
       Ok(_) -> assertEq("ran", "refused")
     _ = t.close()
+  dropRequirettyUsers("a")
 
 // On a terminal, output ends as soon as nothing holds the terminal open; the command must still be
 // waited for, not hung up with `HUP` by an early close.
@@ -412,11 +460,11 @@ terminalClosesOutputEarly()
 
 @test("ssh target: sudo with requiretty runs through a terminal, input and output through files")
 requirettyOverSsh()
-  val config = requirettyUsers() match
+  val config = requirettyUsers("b") match
     Some(c) -> c
     None -> return
   val h = config.host("fettle-ubuntu2404").ok.get
-  for (user, how) in [("fettletty", Sudo), ("fettlettypw", SudoPassword("fettlettypw"))]
+  for (user, how) in [(ttyUser("b"), Sudo), (ttyPwUser("b"), SudoPassword(ttyPwUser("b")))]
     val t = connectSsh(SshTarget("fettle-ubuntu2404", user = Some(user)), config).ok.get
     val root = BecomeTransport(t, how, "root", Some((s, i) -> t.runOnTerminal(s, i)))
     assertEq(outOf(root, "id -un"), "root\n")
@@ -426,10 +474,14 @@ requirettyOverSsh()
     assertEq(r.ending, ExitCode(3))
     val big = mebibyte()
     assertEq(root.run("cat", big).map(x -> x.stdout.toVector == big.toVector), Ok(true))
-    // The scratch directories are gone.
-    assertEq(outOf(t, "ls -d \"${TMPDIR:-/tmp}\"/fettle.* 2>/dev/null | wc -l").trim, "0")
+    // The scratch directories are gone (this user's own: another run's are not ours to count).
+    assertEq(
+      outOf(t, s"find \"$${TMPDIR:-/tmp}\" -maxdepth 1 -name 'fettle.*' -user $user 2>/dev/null | wc -l").trim,
+      "0"
+    )
     _ = t.close()
   assertEq(h.port > 0, true)
+  dropRequirettyUsers("b")
 
 @test("ssh target: become Doas on alpine3")
 becomeDoas()
@@ -692,22 +744,24 @@ private noVaults() -> Sources = Sources(
 
 // A web server's role: a package, a directory, two files in it, the package's service restarted when
 // the first file changes, and a command both files trigger, which appends a line to
-// `/opt/fettle-it/log` and fails while `/opt/fettle-it/fail` exists.
+// `$webDir/log` and fails while `$webDir/fail` exists.
+private val webDir: string = named("/opt/fettle-it")
+
 private webBody(version: string) -> Vector[string] = [
   "package \"nginx\"",
-  "directory \"/opt/fettle-it\"",
+  s"directory \"$webDir\"",
   "  mode = 0o750",
-  "val conf = file \"/opt/fettle-it/app.conf\"",
+  s"val conf = file \"$webDir/app.conf\"",
   s"  content = \"$version\\n\"",
   "  mode = 0o640",
-  "val extra = file \"/opt/fettle-it/extra.conf\"",
+  s"val extra = file \"$webDir/extra.conf\"",
   s"  content = \"extra $version\\n\"",
   "service \"nginx\"",
   "  running = true",
   "  enabled = true",
   "  on conf -> restart",
   "command \"note\"",
-  "  run = sh\"test ! -e /opt/fettle-it/fail && echo ran >>/opt/fettle-it/log\"",
+  s"  run = sh\"test ! -e $webDir/fail && echo ran >>$webDir/log\"",
   "  on conf, extra -> run"
 ]
 
@@ -723,7 +777,7 @@ private appliesTo(alias: string)
   val args = boxArgs(dir, kh)
   // A host with none of it, and a package index to install from.
   val fresh = [
-    "rm -rf /opt/fettle-it /var/lib/fettle/pending",
+    s"rm -rf $webDir /var/lib/fettle/pending",
     "if command -v apk >/dev/null; then apk del nginx >/dev/null 2>&1; apk update >/dev/null 2>&1",
     "else apt-get purge -y nginx nginx-common >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
   ].mkString("\n")
@@ -732,17 +786,17 @@ private appliesTo(alias: string)
     _ = fs.removeDirAll(dir)
     skipping(s"$alias has no package index (no network?)")
     return
-  val logLines = () -> outOf(root, "cat /opt/fettle-it/log 2>/dev/null | wc -l").trim
+  val logLines = () -> outOf(root, s"cat $webDir/log 2>/dev/null | wc -l").trim
   val pending = () -> outOf(root, "cat /var/lib/fettle/pending 2>/dev/null")
   val serving = "{ systemctl is-active nginx || rc-service nginx status; } >/dev/null 2>&1 && echo up || echo down"
 
   // The first apply makes everything; both files change, and the command they trigger runs once.
   writeProject(dir, target, "Sudo", webBody("v1"))
   assertEq(planCommand(args), 2)
-  assertEq(outOf(root, "test -e /opt/fettle-it && echo there || echo absent"), "absent\n")
+  assertEq(outOf(root, s"test -e $webDir && echo there || echo absent"), "absent\n")
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "cat /opt/fettle-it/app.conf /opt/fettle-it/extra.conf"), "v1\nextra v1\n")
-  assertEq(outOf(root, "stat -c '%a %U' /opt/fettle-it /opt/fettle-it/app.conf"), "750 root\n640 root\n")
+  assertEq(outOf(root, s"cat $webDir/app.conf $webDir/extra.conf"), "v1\nextra v1\n")
+  assertEq(outOf(root, s"stat -c '%a %U' $webDir $webDir/app.conf"), "750 root\n640 root\n")
   assertEq(outOf(root, "command -v nginx >/dev/null && echo installed || echo missing"), "installed\n")
   assertEq(outOf(root, serving), "up\n")
   assertEq(logLines(), "1")
@@ -754,29 +808,30 @@ private appliesTo(alias: string)
   assertEq(logLines(), "1")
 
   // One file changes: its trigger fires, once.
-  _ = root.run("printf 'drift\\n' >/opt/fettle-it/extra.conf", Array.empty[byte]())
+  _ = root.run(s"printf 'drift\\n' >$webDir/extra.conf", Array.empty[byte]())
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "cat /opt/fettle-it/extra.conf"), "extra v1\n")
+  assertEq(outOf(root, s"cat $webDir/extra.conf"), "extra v1\n")
   assertEq(logLines(), "2")
 
   // The triggered command fails: the files are changed, the apply fails, and the action stays in the
   // host's pending record, which the next plan shows as work.
-  _ = root.run("touch /opt/fettle-it/fail", Array.empty[byte]())
+  _ = root.run(s"touch $webDir/fail", Array.empty[byte]())
   writeProject(dir, target, "Sudo", webBody("v2"))
   assertEq(applyCommand(args ++ ["--yes"]), 1)
-  assertEq(outOf(root, "cat /opt/fettle-it/app.conf"), "v2\n")
+  assertEq(outOf(root, s"cat $webDir/app.conf"), "v2\n")
   assertEq(logLines(), "2")
   assertEq(pending().contains("note"), true)
   assertEq(planCommand(args), 2)
 
   // Once it can succeed, the next apply runs it though no file changes, and the record is cleared.
-  _ = root.run("rm /opt/fettle-it/fail", Array.empty[byte]())
+  _ = root.run(s"rm $webDir/fail", Array.empty[byte]())
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(logLines(), "3")
   assertEq(pending(), "")
   assertEq(planCommand(args), 0)
   assertEq(outOf(root, serving), "up\n")
+  _ = root.run(s"rm -rf $webDir", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -791,29 +846,36 @@ applyUbuntu2604() = appliesTo("fettle-ubuntu2604")
 
 // Two cron jobs, one root's on `schedule` and one the login user's, each present or not; `first`
 // lines come before them (the package that brings cron).
+private val cronJob: string = named("fettle-it")
+private val cronJob2: string = cronJob + "-2"
+
 private cronBody(first: Vector[string], schedule: string, present: bool) -> Vector[string] = first ++ [
-  "cron \"fettle-it\"",
+  s"cron \"$cronJob\"",
   s"  schedule = \"$schedule\"",
   "  command = sh\"echo 'it''s 50%' \\\"a  b\\\" >/dev/null\"",
   s"  present = $present",
-  "cron \"fettle-it-2\"",
+  s"cron \"$cronJob2\"",
   "  schedule = \"@daily\"",
   "  user = \"fettle\"",
   "  command = cmd(\"true\")",
   s"  present = $present"
 ]
 
-// The command of the job `fettle-it`, as `cronBody` writes it.
+// The command of the job `cronJob`, as `cronBody` writes it.
 private val cronItCommand: string = "echo 'it''s 50%' \"a  b\" >/dev/null"
 
 // What the host holds of both jobs once applied with `schedule`: the two files and the first's mode
-// and owner, or the two lines of each crontab.
+// and owner, or the two lines of each of their crontab blocks.
 private cronWanted(files: bool, schedule: string) -> string =
-  if files then "# Managed by fettle (cron fettle-it): changes made here are overwritten.\n"
+  if files then s"# Managed by fettle (cron $cronJob): changes made here are overwritten.\n"
     + s"$schedule root ${cronItCommand.replace("%", "\\%")}\n"
-    + "# Managed by fettle (cron fettle-it-2): changes made here are overwritten.\n"
+    + s"# Managed by fettle (cron $cronJob2): changes made here are overwritten.\n"
     + "@daily fettle true\n644 root\n"
-  else s"# fettle: cron fettle-it\n$schedule $cronItCommand\n# fettle: cron fettle-it-2\n@daily true\n"
+  else s"# fettle: cron $cronJob\n$schedule $cronItCommand\n# fettle: cron $cronJob2\n@daily true\n"
+
+// What a crontab holds apart from the jobs fettle manages in it (each a marker line and its command
+// line), which other runs of these tests have in the same crontabs.
+private val crontabOthers: string = "sed '/^# fettle: cron /{N;d;}'"
 
 // Cron jobs through the commands on the target `alias`: applied, applied again with nothing to do,
 // changed, and removed, with everything else the host's cron reads left as it was. `files` says the
@@ -829,27 +891,26 @@ private cronOn(alias: string, files: bool)
   val args = boxArgs(dir, kh)
   // A host with neither job, and for the package a package index to install from.
   val fresh =
-    if files then "rm -f /etc/cron.d/fettle-it /etc/cron.d/fettle-it-2; apt-get update >/dev/null 2>&1"
-    else "for u in root fettle; do f=/etc/crontabs/$u; [ -f \"$f\" ] && sed -i '/^# fettle: cron fettle-it/,+1d' \"$f\"; done; [ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle"
+    if files then s"rm -f /etc/cron.d/$cronJob /etc/cron.d/$cronJob2; apt-get update >/dev/null 2>&1"
+    else s"for u in root fettle; do f=/etc/crontabs/$$u; [ -f \"$$f\" ] && sed -i '/^# fettle: cron $cronJob/,+1d' \"$$f\"; done; [ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle"
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
     _ = fs.removeDirAll(dir)
     skipping(s"$alias has no package index (no network?)")
     return
   val first: Vector[string] = if files then ["package \"cron\""] else []
-  val others = if files then "ls /etc/cron.d | grep -v '^fettle-it'" else "cat /etc/crontabs/root"
+  val others = if files then "ls /etc/cron.d | grep -v '^fettle'" else s"cat /etc/crontabs/root | $crontabOthers"
   val before = outOf(root, others)
   val show =
-    if files then "cat /etc/cron.d/fettle-it /etc/cron.d/fettle-it-2; stat -c '%a %U' /etc/cron.d/fettle-it"
-    else "crontab -u root -l | tail -n 2; crontab -u fettle -l"
+    if files then s"cat /etc/cron.d/$cronJob /etc/cron.d/$cronJob2; stat -c '%a %U' /etc/cron.d/$cronJob"
+    else s"crontab -u root -l | grep -A1 '^# fettle: cron $cronJob$$'; crontab -u fettle -l | grep -A1 '^# fettle: cron $cronJob2$$'"
 
   // The first apply makes both jobs; root's goes under the lines its crontab had.
   writeProject(dir, target, "Sudo", cronBody(first, "*/5 * * * *", true))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, show), cronWanted(files, "*/5 * * * *"))
-  val withJob = if files then before else before + s"# fettle: cron fettle-it\n*/5 * * * * $cronItCommand\n"
-  assertEq(outOf(root, others), withJob)
+  assertEq(outOf(root, others), before)
 
   // Nothing is left to do: the plan is empty and a second apply changes nothing.
   assertEq(planCommand(args), 0)
@@ -869,7 +930,7 @@ private cronOn(alias: string, files: bool)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, others), before)
   assertEq(
-    outOf(root, if files then "ls /etc/cron.d | grep -c '^fettle-it'" else "grep -c 'fettle-it' /etc/crontabs/fettle"),
+    outOf(root, if files then s"ls /etc/cron.d | grep -c '^$cronJob'" else s"grep -c '$cronJob' /etc/crontabs/fettle"),
     "0\n"
   )
   assertEq(planCommand(args), 0)
@@ -890,11 +951,14 @@ private greeting(hash: bool) -> string = if hash then "  say \"hi\" # 50% a=b" e
 // A job run every minute with variables a job file must quote (`GREETING`) and a crontab line must
 // not expand (`'`, a backquote), which writes what it sees of them to `/tmp/fettleenv`; `first`
 // lines come before it (the package and service of cron).
+private val envJob: string = named("fettleenv")
+private val envFile: string = named("/tmp/fettleenv")
+
 private cronEnvBody(first: Vector[string], present: bool, hash: bool) -> Vector[string] = first ++ [
-  "cron \"fettleenv\"",
+  s"cron \"$envJob\"",
   "  schedule = \"* * * * *\"",
   s"  environment = {\"GREETING\": \"${greeting(hash).replace("\"", "\\\"")}\", \"OTHER\": \"it's `date`\", \"PATH\": \"/usr/bin:/bin:/fettle-it\"}",
-  "  command = sh\"printf '[%s][%s][%s]' \\\"$GREETING\\\" \\\"$OTHER\\\" \\\"$PATH\\\" >/tmp/fettleenv.new && mv /tmp/fettleenv.new /tmp/fettleenv\"",
+  s"  command = sh\"printf '[%s][%s][%s]' \\\"$$GREETING\\\" \\\"$$OTHER\\\" \\\"$$PATH\\\" >${envFile}.new && mv ${envFile}.new $envFile\"",
   s"  present = $present"
 ]
 
@@ -911,8 +975,8 @@ private cronEnvOn(alias: string, files: bool)
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   val fresh =
-    if files then "rm -f /etc/cron.d/fettleenv /tmp/fettleenv; apt-get update >/dev/null 2>&1"
-    else "sed -i '/^# fettle: cron fettleenv/,+1d' /etc/crontabs/root; rm -f /tmp/fettleenv; apk update >/dev/null 2>&1"
+    if files then s"rm -f /etc/cron.d/$envJob $envFile; apt-get update >/dev/null 2>&1"
+    else s"sed -i '/^# fettle: cron $envJob/,+1d' /etc/crontabs/root; rm -f $envFile; apk update >/dev/null 2>&1"
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
     _ = fs.removeDirAll(dir)
@@ -926,17 +990,17 @@ private cronEnvOn(alias: string, files: bool)
   assertEq(planCommand(args), 0)
   val seen = outOf(
     root,
-    "i=0; while [ ! -s /tmp/fettleenv ] && [ $i -lt 150 ]; do sleep 2; i=$((i+2)); done; cat /tmp/fettleenv"
+    s"i=0; while [ ! -s $envFile ] && [ $$i -lt 150 ]; do sleep 2; i=$$((i+2)); done; cat $envFile"
   )
   assertEq(seen, s"[${greeting(files)}][it's `date`][/usr/bin:/bin:/fettle-it]")
   writeProject(dir, target, "Sudo", cronEnvBody(first, false, files))
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(planCommand(args), 0)
-  _ = root.run("rm -f /tmp/fettleenv", Array.empty[byte]())
+  _ = root.run(s"rm -f $envFile ${envFile}.new", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-// The job's name does not begin `fettle-it`, so the tests of `cronOn`, which may run beside these,
+// The job's name does not begin `cronJob`'s, so the tests of `cronOn`, which may run beside these,
 // neither count nor clear it. A test waits for cron's next minute, so it may take two.
 @test("ssh target: a cron job's variables reach it from its file in /etc/cron.d on debian12", timeout: 240)
 cronEnvDebian() = cronEnvOn("fettle-debian12", true)
@@ -960,8 +1024,9 @@ applySudoPassword()
     val (dir, kh) = scratchKnownHosts()
     val target = direct(alias, kh).get
     val args = boxArgs(dir, kh)
-    val body = ["file \"/root/fettle-it-pw\"", "  content = \"by sudo\\n\"", "  mode = 0o600"]
-    _ = root.run("rm -f /root/fettle-it-pw", Array.empty[byte]())
+    val pwFile = named("/root/fettle-it-pw")
+    val body = [s"file \"$pwFile\"", "  content = \"by sudo\\n\"", "  mode = 0o600"]
+    _ = root.run(s"rm -f $pwFile", Array.empty[byte]())
     // No password, and a wrong one: refused before anything runs, the password never shown.
     writeProject(dir, target, "Sudo", body)
     assertEq(
@@ -979,15 +1044,15 @@ applySudoPassword()
     )
     assertEq(wrong.contains("not-it"), false)
     assertEq(planCommand(args), 1)
-    assertEq(outOf(root, "test -e /root/fettle-it-pw && echo there || echo absent"), "absent\n")
+    assertEq(outOf(root, s"test -e $pwFile && echo there || echo absent"), "absent\n")
     // The password: root's file is made, and a second run has nothing to do.
     writeProject(dir, target, "SudoPassword(secret.literal(\"fettlepw\"))", body)
     assertEq(planCommand(args), 2)
     assertEq(applyCommand(args ++ ["--yes"]), 0)
-    assertEq(outOf(root, "cat /root/fettle-it-pw; stat -c '%a %U' /root/fettle-it-pw"), "by sudo\n600 root\n")
+    assertEq(outOf(root, s"cat $pwFile; stat -c '%a %U' $pwFile"), "by sudo\n600 root\n")
     assertEq(planCommand(args), 0)
     assertEq(applyCommand(args ++ ["--yes"]), 0)
-    _ = root.run("rm -f /root/fettle-it-pw", Array.empty[byte]())
+    _ = root.run(s"rm -f $pwFile", Array.empty[byte]())
     _ = t.close()
     _ = fs.removeDirAll(dir)
 
@@ -1000,34 +1065,36 @@ applyAsLoginUser()
   val target = direct("fettle-alpine3", kh).get
   val args = boxArgs(dir, kh)
   val home = outOf(t, "printf '%s' \"$HOME\"")
-  _ = t.run("rm -rf ~/fettle-it ~/.local/state/fettle", Array.empty[byte]())
+  val mine = named("fettle-it")
+  val denied = named("/etc/fettle-it-denied")
+  _ = t.run(s"rm -rf ~/$mine ~/.local/state/fettle", Array.empty[byte]())
   val body = (text: string) -> [
-    s"val f = file \"$home/fettle-it/note\"",
+    s"val f = file \"$home/$mine/note\"",
     s"  content = \"$text\\n\"",
     "command \"stamp\"",
-    s"  run = sh\"test ! -e $home/fettle-it/fail && echo ran >>$home/fettle-it/log\"",
+    s"  run = sh\"test ! -e $home/$mine/fail && echo ran >>$home/$mine/log\"",
     "  on f -> run"
   ]
-  writeProject(dir, target, "NoBecome", [s"directory \"$home/fettle-it\""] ++ body("one"))
+  writeProject(dir, target, "NoBecome", [s"directory \"$home/$mine\""] ++ body("one"))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(t, "cat ~/fettle-it/note; stat -c %U ~/fettle-it/note; cat ~/fettle-it/log"), "one\nfettle\nran\n")
+  assertEq(outOf(t, s"cat ~/$mine/note; stat -c %U ~/$mine/note; cat ~/$mine/log"), "one\nfettle\nran\n")
   assertEq(planCommand(args), 0)
   // A failed action is recorded under the login user's home, and run by the next apply.
-  _ = t.run("touch ~/fettle-it/fail", Array.empty[byte]())
-  writeProject(dir, target, "NoBecome", [s"directory \"$home/fettle-it\""] ++ body("two"))
+  _ = t.run(s"touch ~/$mine/fail", Array.empty[byte]())
+  writeProject(dir, target, "NoBecome", [s"directory \"$home/$mine\""] ++ body("two"))
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   assertEq(outOf(t, "cat ~/.local/state/fettle/pending").contains("stamp"), true)
   assertEq(outOf(t, "sudo -n test -e /var/lib/fettle/pending && echo there || echo absent"), "absent\n")
-  _ = t.run("rm ~/fettle-it/fail", Array.empty[byte]())
+  _ = t.run(s"rm ~/$mine/fail", Array.empty[byte]())
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(t, "cat ~/fettle-it/log"), "ran\nran\n")
+  assertEq(outOf(t, s"cat ~/$mine/log"), "ran\nran\n")
   assertEq(planCommand(args), 0)
   // What the login user may not write fails the resource, not the connection.
-  writeProject(dir, target, "NoBecome", ["file \"/etc/fettle-it-denied\"", "  content = \"x\""])
+  writeProject(dir, target, "NoBecome", [s"file \"$denied\"", "  content = \"x\""])
   assertEq(applyCommand(args ++ ["--yes"]), 1)
-  assertEq(outOf(t, "test -e /etc/fettle-it-denied && echo there || echo absent"), "absent\n")
-  _ = t.run("rm -rf ~/fettle-it ~/.local/state/fettle", Array.empty[byte]())
+  assertEq(outOf(t, s"test -e $denied && echo there || echo absent"), "absent\n")
+  _ = t.run(s"rm -rf ~/$mine ~/.local/state/fettle", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -1039,7 +1106,8 @@ applyHostKeyAndLogin()
   _ = t.close()
   val (dir, kh) = scratchKnownHosts()
   val target = direct("fettle-debian12", kh).get
-  writeProject(dir, target, "Sudo", ["file \"/root/fettle-it-key\"", "  content = \"x\"", "  present = false"])
+  val keyFile = named("/root/fettle-it-key")
+  writeProject(dir, target, "Sudo", [s"file \"$keyFile\"", "  content = \"x\"", "  present = false"])
   val strict = ["box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
   // Strict by default: nothing is run, and nothing recorded.
   val unknown = runRefusal(dir, kh, false)
@@ -1064,7 +1132,7 @@ applyHostKeyAndLogin()
     dir,
     target with {user = Some("no-such-user")},
     "Sudo",
-    ["file \"/root/fettle-it-key\"", "  content = \"x\""]
+    [s"file \"$keyFile\"", "  content = \"x\""]
   )
   assertEq(
     runRefusal(dir, kh, false).startsWith(
@@ -1077,7 +1145,7 @@ applyHostKeyAndLogin()
     dir,
     target with {keys = [dir + "/missing"]},
     "Sudo",
-    ["file \"/root/fettle-it-key\"", "  content = \"x\""]
+    [s"file \"$keyFile\"", "  content = \"x\""]
   )
   val missing = runRefusal(dir, kh, false)
   assertEq(missing.startsWith("fettle: box: the login was refused: "), true)
@@ -1086,7 +1154,9 @@ applyHostKeyAndLogin()
 
 // Writes into `dir` a project whose group `it` holds `one` and `two` (the targets `first` and
 // `second`, each with its own address, port, user and key) and whose group `gone` holds `dead`, at
-// 127.0.0.1's port 1, where nothing listens; every host writes `/root/fettle-it-multi`.
+// 127.0.0.1's port 1, where nothing listens; every host writes `multiFile`.
+private val multiFile: string = named("/root/fettle-it-multi")
+
 private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
   val host = (name: string, t: SshTarget) -> [
     s"  host $name at \"${t.host}\"",
@@ -1094,7 +1164,17 @@ private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
     s"    user = \"${t.user.get}\"",
     s"    key = \"${t.keys(0)}\""
   ]
-  val lines = ["role r()", "  file \"/root/fettle-it-multi\"", "    content = \"multi\\n\"", "", "connect all", "  become = Sudo", "", "group it"] ++ host("one", first) ++ host("two", second) ++ [
+  val head = [
+    "role r()",
+    s"  file \"$multiFile\"",
+    "    content = \"multi\\n\"",
+    "",
+    "connect all",
+    "  become = Sudo",
+    "",
+    "group it"
+  ]
+  val lines = head ++ host("one", first) ++ host("two", second) ++ [
     "",
     "group gone",
     "  host dead at \"127.0.0.1\"",
@@ -1119,8 +1199,10 @@ private multiOutcomes(dir: string, kh: string, words: Vector[string]) -> Vector[
 private val allTargets: Vector[string] = ["fettle-debian12", "fettle-ubuntu2404", "fettle-ubuntu2604", "fettle-alpine3"]
 
 // Writes into `dir` a project whose group `four` holds a host for each of `targets` (`h0` …), each
-// with its address, port, user and key: a file `/root/fettle-it-par` whose change runs a command that
+// with its address, port, user and key: a file `parFile` whose change runs a command that
 // writes the second it starts, sleeps three seconds, and writes the second it ends.
+private val parFile: string = named("/root/fettle-it-par")
+
 private writeFourProject(dir: string, targets: Vector[SshTarget])
   val hosts = Buffer[string]()
   for (t, i) in targets.zipWithIndex
@@ -1132,10 +1214,10 @@ private writeFourProject(dir: string, targets: Vector[SshTarget])
     ]
   val lines = [
     "role r()",
-    "  val f = file \"/root/fettle-it-par\"",
+    s"  val f = file \"$parFile\"",
     "    content = \"par\\n\"",
     "  command \"slow\"",
-    "    run = sh\"date +%s >/root/fettle-it-par.start; sleep 3; date +%s >/root/fettle-it-par.end\"",
+    s"    run = sh\"date +%s >${parFile}.start; sleep 3; date +%s >${parFile}.end\"",
     "    on f -> run",
     "",
     "connect all",
@@ -1162,19 +1244,19 @@ applyFourAtOnce()
   val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
   val clear = () ->
     for r in roots
-      _ = r.run("rm -f /root/fettle-it-par /root/fettle-it-par.start /root/fettle-it-par.end", Array.empty[byte]())
+      _ = r.run(s"rm -f $parFile ${parFile}.start ${parFile}.end", Array.empty[byte]())
   // Each host's start and end second, in the inventory's order.
   val times = () -> roots.toVector.map(
     r -> (
-      outOf(r, "cat /root/fettle-it-par.start").trim.toLongOption().getOrElse(-1),
-      outOf(r, "cat /root/fettle-it-par.end").trim.toLongOption().getOrElse(-1)
+      outOf(r, s"cat ${parFile}.start").trim.toLongOption().getOrElse(-1),
+      outOf(r, s"cat ${parFile}.end").trim.toLongOption().getOrElse(-1)
     )
   )
   clear()
   assertEq(multiOutcomes(dir, kh, ["four"]), ["h0: planned", "h1: planned", "h2: planned", "h3: planned"])
   assertEq(planCommand(["four", "--parallel", "4"] ++ options), 2)
   assertEq(applyCommand(["four", "--yes", "--parallel", "4"] ++ options), 0)
-  assertEq(roots.toVector.map(r -> outOf(r, "cat /root/fettle-it-par")), ["par\n", "par\n", "par\n", "par\n"])
+  assertEq(roots.toVector.map(r -> outOf(r, s"cat $parFile")), ["par\n", "par\n", "par\n", "par\n"])
   val together = times()
   assertEq(together.forall((s, e) -> s > 0 && e >= s + 3), true)
   // Every host started before any ended: the four ran at once.
@@ -1192,9 +1274,11 @@ applyFourAtOnce()
   _ = fs.removeDirAll(dir)
 
 // Writes into `dir` a project whose group `four` holds a host for each of `targets` (`h0` …) and
-// is rolled out two at a time, no failure allowed: a file `/root/fettle-it-roll` whose change runs a
+// is rolled out two at a time, no failure allowed: a file `rollFile` whose change runs a
 // command that writes the second it starts, sleeps two seconds, writes the second it ends, and fails
-// where `/root/fettle-it-roll.fail` exists.
+// where `rollFile.fail` exists.
+private val rollFile: string = named("/root/fettle-it-roll")
+
 private writeRolloutProject(dir: string, targets: Vector[SshTarget])
   val hosts = Buffer[string]()
   for (t, i) in targets.zipWithIndex
@@ -1206,10 +1290,10 @@ private writeRolloutProject(dir: string, targets: Vector[SshTarget])
     ]
   val lines = [
     "role r()",
-    "  val f = file \"/root/fettle-it-roll\"",
+    s"  val f = file \"$rollFile\"",
     "    content = \"roll\\n\"",
     "  command \"slow\"",
-    "    run = sh\"date +%s >/root/fettle-it-roll.start; sleep 2; date +%s >/root/fettle-it-roll.end; test ! -e /root/fettle-it-roll.fail\"",
+    s"    run = sh\"date +%s >${rollFile}.start; sleep 2; date +%s >${rollFile}.end; test ! -e ${rollFile}.fail\"",
     "    on f -> run",
     "",
     "connect all",
@@ -1238,22 +1322,22 @@ applyFourInBatches()
   val clear = () ->
     for r in roots
       _ = r.run(
-        "rm -f /root/fettle-it-roll /root/fettle-it-roll.start /root/fettle-it-roll.end /root/fettle-it-roll.fail /var/lib/fettle/pending",
+        s"rm -f $rollFile ${rollFile}.start ${rollFile}.end ${rollFile}.fail /var/lib/fettle/pending",
         Array.empty[byte]()
       )
-  val made = () -> roots.toVector.map(r -> outOf(r, "cat /root/fettle-it-roll 2>/dev/null || echo none"))
+  val made = () -> roots.toVector.map(r -> outOf(r, s"cat $rollFile 2>/dev/null || echo none"))
   // A failure on h1, in the first batch: h0 and h1 are applied, h2 and h3 are not run.
   clear()
-  _ = roots(1).run("touch /root/fettle-it-roll.fail", Array.empty[byte]())
+  _ = roots(1).run(s"touch ${rollFile}.fail", Array.empty[byte]())
   assertEq(applyCommand(["four", "--yes"] ++ options), 1)
   assertEq(made(), ["roll\n", "roll\n", "none\n", "none\n"])
   assertEq(
-    roots.toVector.map(r -> outOf(r, "test -e /root/fettle-it-roll.start && echo ran || echo none")),
+    roots.toVector.map(r -> outOf(r, s"test -e ${rollFile}.start && echo ran || echo none")),
     ["ran\n", "ran\n", "none\n", "none\n"]
   )
   // `--max-failures 1` beside the rollout's 0 still stops at the first failure: the stricter wins.
   clear()
-  _ = roots(1).run("touch /root/fettle-it-roll.fail", Array.empty[byte]())
+  _ = roots(1).run(s"touch ${rollFile}.fail", Array.empty[byte]())
   assertEq(applyCommand(["four", "--yes", "--max-failures", "1"] ++ options), 1)
   assertEq(made(), ["roll\n", "roll\n", "none\n", "none\n"])
   // With no failure every host is applied, a batch of two at a time, each batch overlapping inside.
@@ -1262,8 +1346,8 @@ applyFourInBatches()
   assertEq(made(), ["roll\n", "roll\n", "roll\n", "roll\n"])
   val times = roots.toVector.map(
     r -> (
-      outOf(r, "cat /root/fettle-it-roll.start").trim.toLongOption().getOrElse(-1),
-      outOf(r, "cat /root/fettle-it-roll.end").trim.toLongOption().getOrElse(-1)
+      outOf(r, s"cat ${rollFile}.start").trim.toLongOption().getOrElse(-1),
+      outOf(r, s"cat ${rollFile}.end").trim.toLongOption().getOrElse(-1)
     )
   )
   assertEq(times(0).0 < times(1).1 && times(1).0 < times(0).1, true)
@@ -1290,8 +1374,8 @@ applySeveralHosts()
   val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
   val clear = () ->
     for r in roots
-      _ = r.run("rm -f /root/fettle-it-multi", Array.empty[byte]())
-  val made = () -> roots.map(r -> outOf(r, "cat /root/fettle-it-multi 2>/dev/null || echo absent"))
+      _ = r.run(s"rm -f $multiFile", Array.empty[byte]())
+  val made = () -> roots.map(r -> outOf(r, s"cat $multiFile 2>/dev/null || echo absent"))
   clear()
   // Both targets of a group, in the inventory's order whatever the words' order.
   assertEq(multiOutcomes(dir, kh, ["two", "one"]), ["one: planned", "two: planned"])
@@ -1318,20 +1402,22 @@ applySeveralHosts()
   _ = t2.close()
   _ = fs.removeDirAll(dir)
 
-// A role of `lineInFile`s under `/opt/fettle-line`: `line` added to `app.conf` under a `validate`
+// A role of `lineInFile`s under `lineDir`: `line` added to `app.conf` under a `validate`
 // that `check` is, a line added to a CRLF file, a line removed from a third, and a command the first
-// triggers, which appends a line to `/opt/fettle-line/log`.
+// triggers, which appends a line to `lineDir/log`.
+private val lineDir: string = named("/opt/fettle-line")
+
 private linesBody(line: string, check: string) -> Vector[string] = [
-  "val app = lineInFile \"/opt/fettle-line/app.conf\"",
+  s"val app = lineInFile \"$lineDir/app.conf\"",
   s"  line = \"$line\"",
   s"  validate = sh\"$check\"",
-  "lineInFile \"/opt/fettle-line/crlf.conf\"",
+  s"lineInFile \"$lineDir/crlf.conf\"",
   "  line = \"c\"",
-  "lineInFile \"/opt/fettle-line/drop.conf\"",
+  s"lineInFile \"$lineDir/drop.conf\"",
   "  line = \"old\"",
   "  present = false",
   "command \"note\"",
-  "  run = sh\"echo ran >>/opt/fettle-line/log\"",
+  s"  run = sh\"echo ran >>$lineDir/log\"",
   "  on app -> run"
 ]
 
@@ -1347,30 +1433,30 @@ private linesOn(alias: string)
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   val fresh = [
-    "rm -rf /opt/fettle-line /var/lib/fettle/pending",
-    "mkdir -p /opt/fettle-line",
-    "printf '# app\\nlisten 80\\n' >/opt/fettle-line/app.conf",
-    "chown 12345:54321 /opt/fettle-line/app.conf",
-    "chmod 640 /opt/fettle-line/app.conf",
-    "printf 'a\\r\\nb\\r\\n' >/opt/fettle-line/crlf.conf",
-    "printf 'keep\\nold\\nolder\\nold\\nlast' >/opt/fettle-line/drop.conf",
-    "chmod 604 /opt/fettle-line/drop.conf"
+    s"rm -rf $lineDir",
+    s"mkdir -p $lineDir",
+    s"printf '# app\\nlisten 80\\n' >$lineDir/app.conf",
+    s"chown 12345:54321 $lineDir/app.conf",
+    s"chmod 640 $lineDir/app.conf",
+    s"printf 'a\\r\\nb\\r\\n' >$lineDir/crlf.conf",
+    s"printf 'keep\\nold\\nolder\\nold\\nlast' >$lineDir/drop.conf",
+    s"chmod 604 $lineDir/drop.conf"
   ].mkString("\n")
   assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
-  val logLines = () -> outOf(root, "cat /opt/fettle-line/log 2>/dev/null | wc -l").trim
-  val attrs = "stat -c '%a %u:%g' /opt/fettle-line/app.conf /opt/fettle-line/drop.conf"
-  val entries = "ls -A /opt/fettle-line | sort | tr '\\n' ' '"
+  val logLines = () -> outOf(root, s"cat $lineDir/log 2>/dev/null | wc -l").trim
+  val attrs = s"stat -c '%a %u:%g' $lineDir/app.conf $lineDir/drop.conf"
+  val entries = s"ls -A $lineDir | sort | tr '\\n' ' '"
   // A line of quotes, `&`, `/`, `*`, `|` and a backslash, as the language writes it and as it is.
   val written = "allow 'x' & /y/ *.z | a\\\\b  = 1.0"
   val line = "allow 'x' & /y/ *.z | a\\b  = 1.0"
 
   writeProject(dir, target, "Sudo", linesBody(written, "grep -q '^listen' %s"))
   assertEq(planCommand(args), 2)
-  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), "# app\nlisten 80\n")
+  assertEq(outOf(root, s"cat $lineDir/app.conf"), "# app\nlisten 80\n")
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
-  assertEq(outOf(root, "cat /opt/fettle-line/crlf.conf"), "a\r\nb\r\nc\r\n")
-  assertEq(outOf(root, "cat /opt/fettle-line/drop.conf"), "keep\nolder\nlast\n")
+  assertEq(outOf(root, s"cat $lineDir/app.conf"), s"# app\nlisten 80\n$line\n")
+  assertEq(outOf(root, s"cat $lineDir/crlf.conf"), "a\r\nb\r\nc\r\n")
+  assertEq(outOf(root, s"cat $lineDir/drop.conf"), "keep\nolder\nlast\n")
   assertEq(outOf(root, attrs), "640 12345:54321\n604 0:0\n")
   assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log ")
   assertEq(logLines(), "1")
@@ -1379,13 +1465,13 @@ private linesOn(alias: string)
   assertEq(planCommand(args), 0)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(logLines(), "1")
-  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
+  assertEq(outOf(root, s"cat $lineDir/app.conf"), s"# app\nlisten 80\n$line\n")
 
   // A line whose staged file does not validate: the apply fails and nothing on the host changes.
   writeProject(dir, target, "Sudo", linesBody("second", "grep -q '^nothing' %s"))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 1)
-  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
+  assertEq(outOf(root, s"cat $lineDir/app.conf"), s"# app\nlisten 80\n$line\n")
   assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log ")
   assertEq(outOf(root, attrs), "640 12345:54321\n604 0:0\n")
   assertEq(logLines(), "1")
@@ -1393,10 +1479,10 @@ private linesOn(alias: string)
   // With a `validate` it passes, the line is added after the first, and the trigger fires.
   writeProject(dir, target, "Sudo", linesBody("second", "grep -q '^listen' %s"))
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\nsecond\n")
+  assertEq(outOf(root, s"cat $lineDir/app.conf"), s"# app\nlisten 80\n$line\nsecond\n")
   assertEq(logLines(), "2")
   assertEq(planCommand(args), 0)
-  _ = root.run("rm -rf /opt/fettle-line /var/lib/fettle/pending", Array.empty[byte]())
+  _ = root.run(s"rm -rf $lineDir", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -1406,23 +1492,25 @@ linesDebian() = linesOn("fettle-debian12")
 @test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on alpine3")
 linesAlpine() = linesOn("fettle-alpine3")
 
-// Four `lineInFile`s of `/opt/fettle-rep/sshd.conf` with `replaces`, and one of another file whose
+// Four `lineInFile`s of `repDir/sshd.conf` with `replaces`, and one of another file whose
 // pattern is `pattern`.
+private val repDir: string = named("/opt/fettle-rep")
+
 private replacesBody(pattern: string) -> Vector[string] = [
-  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  s"lineInFile \"$repDir/sshd.conf\"",
   "  line = \"PermitRootLogin no\"",
   "  replaces = \"#?PermitRootLogin .*\"",
-  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  s"lineInFile \"$repDir/sshd.conf\"",
   "  line = \"Port 2222\"",
   "  replaces = \"#?Port [0-9]+\"",
-  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  s"lineInFile \"$repDir/sshd.conf\"",
   "  line = \"path=/n&x\\\\y 'q'\"",
   "  replaces = \"path=/a/b&c\\\\\\\\d 'q'\"",
-  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  s"lineInFile \"$repDir/sshd.conf\"",
   "  line = \"UsePAM yes\"",
   "  replaces = \"UsePAM .*\"",
   "  present = false",
-  "lineInFile \"/opt/fettle-rep/other.conf\"",
+  s"lineInFile \"$repDir/other.conf\"",
   "  line = \"x\"",
   s"  replaces = \"$pattern\""
 ]
@@ -1440,13 +1528,13 @@ private replacesOn(alias: string)
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   val fresh = [
-    "rm -rf /opt/fettle-rep",
-    "mkdir -p /opt/fettle-rep",
-    "printf '#Port 22\\nPermitRootLogin yes\\nUsePAM yes\\n#PermitRootLogin prohibit-password\\npath=/a/b&c\\\\d %sq%s\\nPort 2200\\r\\nUsePAM no\\nPermitRootLogin no' \"'\" \"'\" >/opt/fettle-rep/sshd.conf",
-    "printf 'x\\n' >/opt/fettle-rep/other.conf"
+    s"rm -rf $repDir",
+    s"mkdir -p $repDir",
+    s"printf '#Port 22\\nPermitRootLogin yes\\nUsePAM yes\\n#PermitRootLogin prohibit-password\\npath=/a/b&c\\\\d %sq%s\\nPort 2200\\r\\nUsePAM no\\nPermitRootLogin no' \"'\" \"'\" >$repDir/sshd.conf",
+    s"printf 'x\\n' >$repDir/other.conf"
   ].mkString("\n")
   assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
-  val conf = "cat /opt/fettle-rep/sshd.conf"
+  val conf = s"cat $repDir/sshd.conf"
   assertEq(
     outOf(root, conf),
     "#Port 22\nPermitRootLogin yes\nUsePAM yes\n#PermitRootLogin prohibit-password\npath=/a/b&c\\d 'q'\nPort 2200\r\nUsePAM no\nPermitRootLogin no"
@@ -1456,8 +1544,8 @@ private replacesOn(alias: string)
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, conf), "Port 2222\nPermitRootLogin no\npath=/n&x\\y 'q'\n")
-  assertEq(outOf(root, "cat /opt/fettle-rep/other.conf"), "x\n")
-  assertEq(outOf(root, "ls -A /opt/fettle-rep | tr '\\n' ' '"), "other.conf sshd.conf ")
+  assertEq(outOf(root, s"cat $repDir/other.conf"), "x\n")
+  assertEq(outOf(root, s"ls -A $repDir | tr '\\n' ' '"), "other.conf sshd.conf ")
 
   // Nothing is left to do.
   assertEq(planCommand(args), 0)
@@ -1468,9 +1556,9 @@ private replacesOn(alias: string)
   writeProject(dir, target, "Sudo", replacesBody("[[:nope:]]"))
   assertEq(planCommand(args), 1)
   assertEq(applyCommand(args ++ ["--yes"]), 1)
-  assertEq(outOf(root, "cat /opt/fettle-rep/other.conf"), "x\n")
+  assertEq(outOf(root, s"cat $repDir/other.conf"), "x\n")
   assertEq(outOf(root, conf), "Port 2222\nPermitRootLogin no\npath=/n&x\\y 'q'\n")
-  _ = root.run("rm -rf /opt/fettle-rep", Array.empty[byte]())
+  _ = root.run(s"rm -rf $repDir", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -1480,14 +1568,18 @@ replacesDebian() = replacesOn("fettle-debian12")
 @test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on alpine3 (BusyBox awk)")
 replacesAlpine() = replacesOn("fettle-alpine3")
 
-// An archive kept at `/opt/fettle-archive/<name>`, uploaded from the local file `source` (so no
-// test needs the network), pinned to its SHA-256 and unpacked into `/opt/fettle-archive/tree`.
+// The directories of the archive tests, each test's own.
+private val archDir: string = named("/opt/fettle-archive")
+private val archFieldsDir: string = named("/opt/fettle-archive-fields")
+
+// An archive kept at `archDir/<name>`, uploaded from the local file `source` (so no
+// test needs the network), pinned to its SHA-256 and unpacked into `archDir/tree`.
 private archiveBody(name: string, source: string) -> Vector[string] = [
-  s"archive \"/opt/fettle-archive/$name\"",
+  s"archive \"$archDir/$name\"",
   s"  source = \"$source\"",
   s"  sha256 = \"${fileSha(source)}\"",
-  "  into = \"/opt/fettle-archive/tree\"",
-  "  creates = \"/opt/fettle-archive/tree/app/bin/run\""
+  s"  into = \"$archDir/tree\"",
+  s"  creates = \"$archDir/tree/app/bin/run\""
 ]
 
 // An archive's life on the target `alias`: unpacked, left alone, unpacked again when its tree goes,
@@ -1501,11 +1593,11 @@ private archiveOn(alias: string, formats: Vector[string], untooled: Vector[strin
   val (dir, kh) = scratchKnownHosts()
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
-  _ = root.run("rm -rf /opt/fettle-archive /var/lib/fettle/pending; mkdir /opt/fettle-archive", Array.empty[byte]())
+  _ = root.run(s"rm -rf $archDir; mkdir $archDir", Array.empty[byte]())
   val v1 = packed(dir, "v1.tar.gz", [("app/bin/run", "#!/bin/sh\necho v1\n"), ("app/old", "only in v1\n")])
   val v2 = packed(dir, "v2.tar.gz", [("app/bin/run", "#!/bin/sh\necho v2\n"), ("app/new", "only in v2\n")])
-  val tree = "cat /opt/fettle-archive/tree/app/bin/run; ls /opt/fettle-archive/tree/app | sort"
-  val kept = "sha256sum /opt/fettle-archive/app.tar.gz | cut -d' ' -f1; ls -A /opt/fettle-archive"
+  val tree = s"cat $archDir/tree/app/bin/run; ls $archDir/tree/app | sort"
+  val kept = s"sha256sum $archDir/app.tar.gz | cut -d' ' -f1; ls -A $archDir"
 
   // The first apply makes `into`, unpacks the archive and keeps it, leaving no temporary file.
   writeProject(dir, target, "Sudo", archiveBody("app.tar.gz", v1))
@@ -1519,7 +1611,7 @@ private archiveOn(alias: string, formats: Vector[string], untooled: Vector[strin
   assertEq(applyCommand(args ++ ["--yes"]), 0)
 
   // The tree gone, the kept archive is unpacked again.
-  _ = root.run("rm -rf /opt/fettle-archive/tree/app", Array.empty[byte]())
+  _ = root.run(s"rm -rf $archDir/tree/app", Array.empty[byte]())
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, tree), "#!/bin/sh\necho v1\nbin\nold\n")
@@ -1535,22 +1627,22 @@ private archiveOn(alias: string, formats: Vector[string], untooled: Vector[strin
 
   // Each format the host unpacks, from a fresh tree.
   for format in formats
-    _ = root.run("rm -rf /opt/fettle-archive/tree /opt/fettle-archive/app.*", Array.empty[byte]())
+    _ = root.run(s"rm -rf $archDir/tree $archDir/app.*", Array.empty[byte]())
     val a = packed(dir, s"a.$format", [("app/bin/run", s"$format\n")])
     writeProject(dir, target, "Sudo", archiveBody(s"app.$format", a))
     assertEq(applyCommand(args ++ ["--yes"]), 0)
-    assertEq(outOf(root, "cat /opt/fettle-archive/tree/app/bin/run"), s"$format\n")
+    assertEq(outOf(root, s"cat $archDir/tree/app/bin/run"), s"$format\n")
     assertEq(planCommand(args), 0)
 
   // A format whose tool the host lacks plans saying so and fails before anything is kept.
   for format in untooled
-    _ = root.run("rm -rf /opt/fettle-archive/tree /opt/fettle-archive/app.*", Array.empty[byte]())
+    _ = root.run(s"rm -rf $archDir/tree $archDir/app.*", Array.empty[byte]())
     val a = packed(dir, s"a.$format", [("app/bin/run", s"$format\n")])
     writeProject(dir, target, "Sudo", archiveBody(s"app.$format", a))
     assertEq(planCommand(args), 2)
     assertEq(applyCommand(args ++ ["--yes"]), 1)
-    assertEq(outOf(root, "ls -A /opt/fettle-archive"), "")
-  _ = root.run("rm -rf /opt/fettle-archive", Array.empty[byte]())
+    assertEq(outOf(root, s"ls -A $archDir"), "")
+  _ = root.run(s"rm -rf $archDir", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -1563,27 +1655,30 @@ archiveAlpine() = archiveOn("fettle-alpine3", ["tar", "tgz", "tar.bz2", "tar.xz"
 @test("ssh target: archives on ubuntu2604: unpacked, unchanged, unpacked again, replaced; no unzip refused")
 archiveUbuntu2604() = archiveOn("fettle-ubuntu2604", ["tar", "tgz"], ["zip", "tar.xz"])
 
-// The script that removes the user `fettlearch` and its group where they are.
-private val archiveAccountsGone: string =
-  "id fettlearch >/dev/null 2>&1 && { userdel fettlearch 2>/dev/null || deluser fettlearch; }; "
-    + "grep -q '^fettlearch:' /etc/group && { groupdel fettlearch 2>/dev/null || delgroup fettlearch; }; true"
+// The user and group of the archive ownership tests: this run's own, as the targets are shared.
+private val archAccount: string = account("fettlearch")
 
-// An archive kept at `/opt/fettle-archive/<name>`, uploaded from `source`, stripped of `strip` leading
-// path components and owned by `fettlearch` and `group`, declared before the user and the group its
+// The script that removes the user `archAccount` and its group where they are.
+private val archiveAccountsGone: string =
+  s"id $archAccount >/dev/null 2>&1 && { userdel $archAccount 2>/dev/null || deluser $archAccount; }; "
+    + s"grep -q '^$archAccount:' /etc/group && { groupdel $archAccount 2>/dev/null || delgroup $archAccount; }; true"
+
+// An archive kept at `archFieldsDir/<name>`, uploaded from `source`, stripped of `strip` leading
+// path components and owned by `archAccount` and `group`, declared before the user and the group its
 // owner names, which the plan orders first.
 private archiveFieldsBody(name: string, source: string, strip: int, group: string) -> Vector[string] = [
-  s"archive \"/opt/fettle-archive/$name\"",
+  s"archive \"$archFieldsDir/$name\"",
   s"  source = \"$source\"",
   s"  sha256 = \"${fileSha(source)}\"",
-  "  into = \"/opt/fettle-archive/tree\"",
-  "  owner = \"fettlearch\"",
+  s"  into = \"$archFieldsDir/tree\"",
+  s"  owner = \"$archAccount\"",
   s"  group = \"$group\"",
   s"  stripComponents = $strip",
-  "group \"fettlearch\"",
-  "  gid = 2611",
-  "user \"fettlearch\"",
-  "  uid = 2611",
-  "  group = \"fettlearch\""
+  s"group \"$archAccount\"",
+  s"  gid = ${runId(11)}",
+  s"user \"$archAccount\"",
+  s"  uid = ${runId(11)}",
+  s"  group = \"$archAccount\""
 ]
 
 // An archive's `owner`, `group` and `stripComponents` on the target `alias`, for each of `formats`:
@@ -1599,26 +1694,26 @@ private archiveFieldsOn(alias: string, formats: Vector[string])
   val args = boxArgs(dir, kh)
   _ = root.run(archiveAccountsGone, Array.empty[byte]())
   for format in formats
-    _ = root.run("rm -rf /opt/fettle-archive; mkdir /opt/fettle-archive", Array.empty[byte]())
+    _ = root.run(s"rm -rf $archFieldsDir; mkdir $archFieldsDir", Array.empty[byte]())
     val a = packed(dir, s"a.$format", [("app-1.0/bin/run", s"$format\n"), ("app-1.0/README", "v1\n")])
     val name = s"app.$format"
     // `into` itself (`tree`) is fettle's own and stays root's; the archive's entries and the kept
     // archive are given the owner.
-    val owners = s"cd /opt/fettle-archive && stat -c '%U:%G' tree tree/bin tree/bin/run tree/README $name"
+    val owners = s"cd $archFieldsDir && stat -c '%U:%G' tree tree/bin tree/bin/run tree/README $name"
     val body = (strip: int, group: string) -> archiveFieldsBody(name, a, strip, group)
 
     // The first apply makes the group and the user, then unpacks the archive without its top
     // directory, owned by them, and records the strip beside the kept archive.
-    writeProject(dir, target, "Sudo", body(1, "fettlearch"))
+    writeProject(dir, target, "Sudo", body(1, archAccount))
     assertEq(planCommand(args), 2)
     assertEq(applyCommand(args ++ ["--yes"]), 0)
     assertEq(
-      outOf(root, "cat /opt/fettle-archive/tree/bin/run; ls /opt/fettle-archive/tree"),
+      outOf(root, s"cat $archFieldsDir/tree/bin/run; ls $archFieldsDir/tree"),
       s"$format\nREADME\nbin\n"
     )
-    assertEq(outOf(root, owners), "root:root\n" + "fettlearch:fettlearch\n".repeat(4))
+    assertEq(outOf(root, owners), "root:root\n" + s"$archAccount:$archAccount\n".repeat(4))
     assertEq(
-      outOf(root, s"cat /opt/fettle-archive/$name.unpacked; ls -A /opt/fettle-archive"),
+      outOf(root, s"cat $archFieldsDir/$name.unpacked; ls -A $archFieldsDir"),
       s"1\n$name\n$name.unpacked\ntree\n"
     )
     assertEq(planCommand(args), 0)
@@ -1627,23 +1722,23 @@ private archiveFieldsOn(alias: string, formats: Vector[string])
     writeProject(dir, target, "Sudo", body(1, "root"))
     assertEq(planCommand(args), 2)
     assertEq(applyCommand(args ++ ["--yes"]), 0)
-    assertEq(outOf(root, owners), "root:root\n" + "fettlearch:root\n".repeat(4))
+    assertEq(outOf(root, owners), "root:root\n" + s"$archAccount:root\n".repeat(4))
     assertEq(planCommand(args), 0)
 
     // No strip: the tree is unpacked whole into the same directory and the record goes.
-    writeProject(dir, target, "Sudo", body(0, "fettlearch"))
+    writeProject(dir, target, "Sudo", body(0, archAccount))
     assertEq(planCommand(args), 2)
     assertEq(applyCommand(args ++ ["--yes"]), 0)
-    assertEq(outOf(root, "cat /opt/fettle-archive/tree/app-1.0/bin/run"), s"$format\n")
-    assertEq(outOf(root, "ls -A /opt/fettle-archive"), s"$name\ntree\n")
+    assertEq(outOf(root, s"cat $archFieldsDir/tree/app-1.0/bin/run"), s"$format\n")
+    assertEq(outOf(root, s"ls -A $archFieldsDir"), s"$name\ntree\n")
     assertEq(planCommand(args), 0)
 
     // A strip deeper than the archive fails before `into` is made, and keeps nothing.
-    _ = root.run("rm -rf /opt/fettle-archive/*", Array.empty[byte]())
-    writeProject(dir, target, "Sudo", body(3, "fettlearch"))
+    _ = root.run(s"rm -rf $archFieldsDir/*", Array.empty[byte]())
+    writeProject(dir, target, "Sudo", body(3, archAccount))
     assertEq(applyCommand(args ++ ["--yes"]), 1)
-    assertEq(outOf(root, "ls -A /opt/fettle-archive"), "")
-  _ = root.run("rm -rf /opt/fettle-archive; " + archiveAccountsGone, Array.empty[byte]())
+    assertEq(outOf(root, s"ls -A $archFieldsDir"), "")
+  _ = root.run(s"rm -rf $archFieldsDir; " + archiveAccountsGone, Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -1659,19 +1754,24 @@ archiveFieldsAlpine() = archiveFieldsOn("fettle-alpine3", ["tar", "tgz", "zip"])
 @test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on ubuntu2604")
 linesUbuntu2604() = linesOn("fettle-ubuntu2604")
 
-// The script that removes the user `fettleit` and the group `fettleitg` where they are.
-private val accountsGone: string =
-  "id fettleit >/dev/null 2>&1 && { userdel -r fettleit 2>/dev/null || deluser --remove-home fettleit; }; "
-    + "grep -q '^fettleitg:' /etc/group && { groupdel fettleitg 2>/dev/null || delgroup fettleitg; }; true"
+// This run's own user and group of the account tests, and their id.
+private val acctUser: string = account("fettleit")
+private val acctGroup: string = account("fettleitg")
+private val acctId: int = runId()
 
-// The group `fettleitg` and the user `fettleit` in it, with `shell`, each present as said.
+// The script that removes the user `acctUser` and the group `acctGroup` where they are.
+private val accountsGone: string =
+  s"id $acctUser >/dev/null 2>&1 && { userdel -r $acctUser 2>/dev/null || deluser --remove-home $acctUser; }; "
+    + s"grep -q '^$acctGroup:' /etc/group && { groupdel $acctGroup 2>/dev/null || delgroup $acctGroup; }; true"
+
+// The group `acctGroup` and the user `acctUser` in it, with `shell`, each present as said.
 private accountsBody(shell: string, groupPresent: bool, userPresent: bool) -> Vector[string] = [
-  "group \"fettleitg\"",
-  "  gid = 2601",
+  s"group \"$acctGroup\"",
+  s"  gid = $acctId",
   s"  present = $groupPresent",
-  "user \"fettleit\"",
-  "  uid = 2601",
-  "  group = \"fettleitg\"",
+  s"user \"$acctUser\"",
+  s"  uid = $acctId",
+  s"  group = \"$acctGroup\"",
   s"  shell = \"$shell\"",
   s"  present = $userPresent"
 ]
@@ -1689,7 +1789,7 @@ private accountsOn(alias: string)
   val gone = accountsGone
   _ = root.run(gone, Array.empty[byte]())
   val body = (shell: string, present: bool) -> accountsBody(shell, true, present)
-  val show = "id fettleit; getent passwd fettleit | cut -d: -f7; getent group fettleitg | cut -d: -f1,3"
+  val show = s"id $acctUser; getent passwd $acctUser | cut -d: -f7; getent group $acctGroup | cut -d: -f1,3"
 
   // The first apply makes the group, then the user in it.
   writeProject(dir, target, "Sudo", body("/bin/sh", true))
@@ -1697,7 +1797,7 @@ private accountsOn(alias: string)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(
     outOf(root, show),
-    "uid=2601(fettleit) gid=2601(fettleitg) groups=2601(fettleitg)\n/bin/sh\nfettleitg:2601\n"
+    s"uid=$acctId($acctUser) gid=$acctId($acctGroup) groups=$acctId($acctGroup)\n/bin/sh\n$acctGroup:$acctId\n"
   )
 
   // Nothing is left to do.
@@ -1708,21 +1808,21 @@ private accountsOn(alias: string)
   writeProject(dir, target, "Sudo", body("/bin/false", true))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "getent passwd fettleit | cut -d: -f7"), "/bin/false\n")
+  assertEq(outOf(root, s"getent passwd $acctUser | cut -d: -f7"), "/bin/false\n")
   assertEq(planCommand(args), 0)
 
   // The user declared absent goes, its group stays.
   writeProject(dir, target, "Sudo", body("/bin/false", false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "id fettleit >/dev/null 2>&1 || getent group fettleitg | cut -d: -f1"), "fettleitg\n")
+  assertEq(outOf(root, s"id $acctUser >/dev/null 2>&1 || getent group $acctGroup | cut -d: -f1"), s"$acctGroup\n")
   assertEq(planCommand(args), 0)
 
   // Then the group.
   writeProject(dir, target, "Sudo", accountsBody("/bin/false", false, false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "getent group fettleitg || echo gone"), "gone\n")
+  assertEq(outOf(root, s"getent group $acctGroup || echo gone"), "gone\n")
   assertEq(planCommand(args), 0)
   _ = root.run(gone, Array.empty[byte]())
   _ = t.close()
@@ -1762,8 +1862,63 @@ private accountsRemovedTogetherOn(alias: string)
   writeProject(dir, target, "Sudo", accountsBody("/bin/sh", false, false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, "id fettleit >/dev/null 2>&1 || getent group fettleitg || echo gone"), "gone\n")
+  assertEq(outOf(root, s"id $acctUser >/dev/null 2>&1 || getent group $acctGroup || echo gone"), "gone\n")
   assertEq(planCommand(args), 0)
   _ = root.run(accountsGone, Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
+
+// The names the tests create on the shared targets: two runs have none in common, and each is valid
+// for what it names. Needs no target.
+@test("ssh target: every name a run creates on a target carries its own token, valid for its kind")
+runNamesAreUnique()
+  val (a, b, c) = (tokenOf(4242, 1700000), tokenOf(4243, 1700000), tokenOf(4242, 1700001))
+  assertEq([a, b, c].toSet.size, 3)
+  val paths = [
+    "/opt/fettle-it", "/opt/fettle-line", "/opt/fettle-rep", "/opt/fettle-archive", "/root/fettle-it-par",
+    "/tmp/fettleenv"
+  ]
+  val jobs = ["fettle-it", "fettleenv"]
+  val accounts = ["fettleit", "fettleitg", "fettlearch", "fettletty", "fettlettypw"]
+  val names = (tok: string) -> paths.map(p -> named(p, tok)) ++ jobs.map(j -> named(j, tok)) ++ accounts.map(
+    u -> account(u, tok)
+  )
+  val (na, nb, nc) = (names(a), names(b), names(c))
+  assertEq(na.toSet.size, na.length)
+  assertEq(na.filter(x -> nb.contains(x)), [])
+  assertEq(na.filter(x -> nc.contains(x)), [])
+  assertEq(nb.filter(x -> nc.contains(x)), [])
+  // Even the longest pid and clock reading make a user name the targets take: a lower-case letter,
+  // then lower-case letters and digits, at most 32 characters.
+  val longest = tokenOf(9999999999, 99999)
+  for u in accounts
+    for tok in [a, b, longest]
+      val name = account(u + "ab", tok)
+      assertEq(Regex("[a-z][a-z0-9]*").matches(name), true)
+      assertEq(name.charCount <= 32, true)
+  // A token is also fit for a path and for a cron job's name (a file in `/etc/cron.d`, no dot).
+  for tok in [a, b, c, longest, token()]
+    assertEq(Regex("[a-z][a-z0-9]*").matches(tok), true)
+  // The names of this run's tests are all its own.
+  for mine in [
+    webDir,
+    cronJob,
+    cronJob2,
+    envJob,
+    envFile,
+    multiFile,
+    parFile,
+    rollFile,
+    lineDir,
+    repDir,
+    archDir,
+    archFieldsDir,
+    archAccount,
+    acctUser,
+    acctGroup,
+    ttyUser("a"),
+    ttyPwUser("b")
+  ]
+    assertEq(mine.contains(token()), true)
+  assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
+  assertEq(idOf(4242, 1700000) != idOf(4243, 1700000), true)

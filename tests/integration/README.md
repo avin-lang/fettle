@@ -74,8 +74,15 @@ passes. To run them for real, from the repository root:
     tests/integration/run.zsh             up, then `avin test . "ssh target"`, a skip failing
     tests/integration/run.zsh "become"    only the tests whose names hold "become"
 
-Some tests change their target: they add users (`fettletty`, `fettlettypw`, with `requiretty`), a
-key to `fettle`'s `authorized_keys`, and doas on alpine3. `reset <name>` gives a fresh one.
+Some tests change their target: they add users (`fettletty…`, `fettlettypw…`, with `requiretty`),
+groups, files, directories and cron jobs, and doas on alpine3. The targets are shared by every test
+run on the machine, several at a time, so every name a test makes carries a token of its run
+(process and time, from `named` and `account` in `ssh_integration_tests.avin`; a new test uses them
+for each name it creates) and the test removes what it made. What a run cannot make its own stays
+shared: the packages and services it installs (`nginx`, `cron`), the doas rule for `fettle`, fettle's
+own pending-trigger record (`/var/lib/fettle/pending`, `~/.local/state/fettle/pending`), and the
+crontabs and `/etc/cron.d`, in which a test looks only at its own jobs. `reset <name>` gives a fresh
+target.
 
 ## Tearing down
 
