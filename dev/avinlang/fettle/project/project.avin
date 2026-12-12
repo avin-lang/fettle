@@ -46,21 +46,45 @@ private named(root: string) -> string =
 // The module of the directory `dir`, relative to the root: its path with `.` for `/`.
 moduleOfDir(dir: string) -> string = dir.replace("/", ".")
 
-// Every file below `root` whose name ends with `suffix`, relative to it, in name order. `dir` is the
-// directory looked in, relative to the root, empty for the root itself.
-filesUnder(root: string, dir: string, suffix: string) -> List[string]
-  val out = Buffer[string]()
+// The walk that finds a project's files: the files below `root` whose names end with `suffix` go to
+// `out`, relative to the root, in name order, and each directory that cannot be listed adds its
+// reason to `unread`. `dir` is the directory looked in, relative to the root, empty for the root
+// itself. A hidden name (one that starts with `.`) is not looked at. A symbolic link to a directory is
+// not gone into, so the walk never leaves the tree and a link back up it is no loop; a link to a
+// file is that file under the link's name; a link that names nothing is skipped. The root itself may
+// be a link.
+private walk(root: string, dir: string, suffix: string, out: Buffer[string], unread: Buffer[string]) -> unit
   val names: Vector[string] = fs.listDir(under(root, dir)) match
     Ok(es) -> es.sorted
-    Err(_) -> []
+    Err(e) ->
+      unread += s"$e"
+      []
   for n in names
     if n.startsWith(".") then continue
     val rel = if dir.isEmpty then n else s"$dir/$n"
-    if fs.isDir(under(root, rel))
-      out ++= filesUnder(root, rel, suffix)
+    val at = under(root, rel)
+    if fs.isLink(at)
+      if n.endsWith(suffix) && fs.isFile(at) then out += rel
+    else if fs.isDir(at)
+      walk(root, rel, suffix, out, unread)
     else if n.endsWith(suffix)
       out += rel
+
+// Every file below `root` whose name ends with `suffix`, relative to it, in name order, as `walk`
+// finds them; a directory that cannot be listed holds none. `dir` is the directory looked in,
+// relative to the root, empty for the root itself.
+filesUnder(root: string, dir: string, suffix: string) -> List[string]
+  val out = Buffer[string]()
+  walk(root, dir, suffix, out, Buffer[string]())
   out.toList
+
+// Every file below `root` whose name ends with `suffix`, as `filesUnder` answers them, or the reason
+// the first directory that cannot be listed gives: a project is read whole or not at all.
+findFiles(root: string, suffix: string) -> Result[List[string], string]
+  val out = Buffer[string]()
+  val unread = Buffer[string]()
+  walk(root, "", suffix, out, unread)
+  if unread.isEmpty then Ok(out.toList) else Err(unread(0))
 
 private dirOf(rel: string) -> string
   val slash = rel.lastIndexOf("/")
@@ -68,13 +92,13 @@ private dirOf(rel: string) -> string
 
 // Reads and parses the project at `root`. A file's module is its directory's; a `module` line naming
 // another is an error. A root that is no directory, or holds no `.fettle` file, is no project, and the
-// error names it.
+// error names it; a directory below it that cannot be listed is an error that names that directory.
 load(root: string) -> Result[Project, string]
   if !fs.isDir(under(root, "")) then return Err(s"`${named(root)}` is not a directory")
-  val sources = filesUnder(root, "", ".fettle")
+  val sources = findFiles(root, ".fettle")?
   if sources.isEmpty then return Err(s"`${named(root)}` holds no `.fettle` files")
   val texts = Buffer[(string, string)]()
-  for rel in sources ++ filesUnder(root, "", ".tmpl")
+  for rel in sources ++ findFiles(root, ".tmpl")?
     fs.readText(under(root, rel)) match
       Ok(t) -> texts += (rel, t)
       Err(e) -> return Err(s"$e")

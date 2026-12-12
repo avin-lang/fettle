@@ -1412,3 +1412,19 @@ user.
     they would apply to every line under them, the user's own among them (where BusyBox crond reads
     such a line at all), so the two hosts could not be made to mean the same. Left for the user to
     decide. Review with the user.
+108. **The walk that finds a project's files does not go through a symbolic link to a directory.**
+    A link to a directory, inside the project or out of it, is not gone into: the walk never leaves
+    the project's tree, a link back up it (`ln -s .. loop`) is no loop, and a directory linked beside
+    itself gives each file once, under its own name. A link to a file is the file it names, read
+    under the link's name, wherever that file is; a link that names nothing is skipped without a
+    word. The project's own directory may still be a link (decision 70). `fmt` over a directory
+    finds its files the same way. A directory shared between projects is therefore not brought in by
+    linking it; whether a link to a directory outside the tree should be followed (with the loop
+    guarded) is left for the user. Review with the user.
+109. **A directory of the project that cannot be listed is an error, and a hidden name is not looked
+    at.** `check`, `graph`, `plan`, `apply` and `fmt` over a directory stop with the file system's
+    reason, which names the directory, exit status 1, and `fmt` rewrites nothing: a project is read
+    whole or not at all, since a role left out silently would change what a run does. A name that
+    starts with `.` (`.git`, an editor's `.draft.fettle`, a hidden link) is passed over, as it was
+    before this was written down, so a hidden directory that cannot be read is no error. Review
+    with the user.
