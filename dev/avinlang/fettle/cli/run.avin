@@ -10,6 +10,7 @@ import dev.avinlang.fettle.project.{Project, checkProject}
 import dev.avinlang.fettle.report.{Unplanned, progressLine, runApplyStatus, runPlanStatus, showRunApplied, showRunPlan}
 import dev.avinlang.fettle.syntax.{GroupD}
 import dev.avinlang.fettle.hosts.{Reach, reachOf as inventoryReach, selectedHosts, selectionTerms}
+import dev.avinlang.fettle.runner.{HostWork, Out, fanOut}
 
 import dev.avinlang.fettle.transport.{
   BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Transport, TransportError,
@@ -20,7 +21,7 @@ import dev.avinlang.ssh
 import dev.avinlang.fettle.vault.{Sources, Vaults}
 
 // `fettle plan` and `fettle apply`: the project checked, the hosts the target selection names taken
-// one after another in the inventory's order, each one's facts gathered and the program evaluated for
+// in the inventory's order, several at once, each one's facts gathered and the program evaluated for
 // it, the plans printed, and for `apply` the plans applied after one confirmation.
 
 @sysl("sysl.posix.tty.is_tty")
@@ -30,7 +31,8 @@ private isTerminal(fd: int) -> bool
 // `host` (empty: the inventory's only host), or against the inventory's hosts the target selection
 // `selection` names (its words, as written), over SSH; without asking (`yes`); for the project in
 // `dir`. For remote hosts, `sshConfig` is read in place of `~/.ssh/config`, `knownHosts` is the
-// known-hosts file, and `acceptNew` records a host key no file lists yet.
+// known-hosts file, `acceptNew` records a host key no file lists yet, and at most `parallel` hosts
+// are at work at once.
 data RunArgs(
     local: bool,
     host: string,
@@ -39,8 +41,17 @@ data RunArgs(
     sshConfig: Option[string] = None,
     knownHosts: Option[string] = None,
     acceptNew: bool = false,
-    selection: Vector[string] = []
+    selection: Vector[string] = [],
+    parallel: int = defaultParallel
 )
+
+// How many hosts of a run are at work at once when `--parallel` does not say (section 5.4).
+val defaultParallel: int = 32
+
+// The value of `--parallel`, a whole number of hosts from 1, or the message refusing it.
+private parallelOf(v: string, command: string) -> Result[int, string] = v.toIntOption() match
+  Some(n) if n >= 1 -> Ok(n)
+  _ -> Err(s"fettle: --parallel needs a whole number of hosts from 1, not `$v`\n${hint(command)}")
 
 // The arguments of `plan` (`yes` not allowed) or `apply`, or the message refusing them. Without
 // `--local` the words are the target selection and the project's directory is `--dir`'s; with it,
@@ -55,17 +66,19 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
   var dir: Option[string] = None
   var sshConfig: Option[string] = None
   var knownHosts: Option[string] = None
+  var parallel: Option[int] = None
   val words = Buffer[string]()
   var i = 0
   while i < args.length
     val a = args(i)
-    if a == "--host" || a == "--dir" || a == "--ssh-config" || a == "--known-hosts"
+    if a == "--host" || a == "--dir" || a == "--ssh-config" || a == "--known-hosts" || a == "--parallel"
       if i + 1 >= args.length then return Err(s"fettle: `$a` needs a value\n${hint(command)}")
       val v = Some(args(i + 1))
       a match
         "--host" -> named = v
         "--dir" -> dir = v
         "--ssh-config" -> sshConfig = v
+        "--parallel" -> parallel = Some(parallelOf(args(i + 1), command)?)
         _ -> knownHosts = v
       i += 2
       continue
@@ -80,6 +93,9 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
     if sshConfig.isDefined || knownHosts.isDefined || acceptNew then return Err(
       s"fettle: --ssh-config, --known-hosts and --accept-new are for a remote host, and --local reaches none\n${hint(command)}"
     )
+    if parallel.isDefined then return Err(
+      s"fettle: --parallel is for a run over the inventory's hosts, and --local runs on this machine alone\n${hint(command)}"
+    )
     val extra = if dir.isDefined then 0 else 1
     if words.length > extra then return Err(s"fettle: unexpected argument `${words(extra)}`\n${hint(command)}")
     return Ok(RunArgs(true, named.getOrElse(""), yes, dir.orElse(words.headOption).getOrElse(".")))
@@ -92,7 +108,19 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
   selectionTerms(words.toVector) match
     Err(e) -> return Err(s"$e\n${hint(command)}")
     Ok(_) -> ()
-  Ok(RunArgs(false, "", yes, dir.getOrElse("."), sshConfig, knownHosts, acceptNew, words.toVector))
+  Ok(
+    RunArgs(
+      false,
+      "",
+      yes,
+      dir.getOrElse("."),
+      sshConfig,
+      knownHosts,
+      acceptNew,
+      words.toVector,
+      parallel.getOrElse(defaultParallel)
+    )
+  )
 
 // The inventory's host names, in the order they are declared.
 inventoryHosts(p: Project) -> Vector[string]
@@ -210,20 +238,20 @@ private transportOf(t: Target, config: Option[ssh.SshConfig]) -> Result[Transpor
   _ -> Ok(LocalTransport())
 
 // A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made; or
-// why there is none, in words under the host's name. `progress` hears each resource's outcome when the
-// plan is applied.
+// why there is none, in words under the host's name. The program's diagnostics for the host, and each
+// resource's outcome when the plan is applied, are printed through `out`.
 private planned(
     p: Project,
     vaults: Vaults,
     name: string,
     t: Transport,
-    progress: bool
+    out: Out
 ) -> Result[(Engine, Plan), string]
   val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
   val e = evaluate(p.files, name, facts, x -> p.read(x), p.templates, x -> vaults.names(x))
-  if report(p, e.diagnostics) > 0 then return Err(
-    "the program cannot be evaluated for it; its errors are reported above"
-  )
+  val (text, errors) = rendered(p, e.diagnostics)
+  out.err(text)
+  if errors > 0 then return Err("the program cannot be evaluated for it; its errors are reported above")
   val ctx = Context(
     facts.root,
     file -> fs.readBytes(file).mapErr(x -> x.message),
@@ -233,7 +261,7 @@ private planned(
     t,
     ctx,
     pendingRecord(facts.root),
-    listener = (node, action, outcome) -> if progress then print(progressLine(name, node, action, outcome))
+    listener = (node, action, outcome) -> out.out(progressLine(name, node, action, outcome))
   )
   val plan = engine.plan(name, facts, e.graph)?
   Ok((engine, plan))
@@ -242,14 +270,44 @@ private planned(
 // 2 for a target selection the inventory cannot satisfy (a usage error), else 1.
 data Refused(message: string, status: int = 1)
 
-// A host of a run: its engine and plan, or why it has none.
-type HostRun = Result[(Engine, Plan), Unplanned]
+// A host's plan in a run, or why it has none.
+type HostPlan = Result[Plan, Unplanned]
 
-// Each target's engine and plan, or why it has none, the targets taken one after another in the
-// inventory's order; or why the run could not start, before any host was reached. Vaults are opened
-// with the passphrase from `sources`, asked for at the terminal when needed. A target whose plan cannot
-// be made has its transport closed; one that was not reached does not stop the others.
-plans(a: RunArgs, sources: Sources, progress: bool) -> Result[Vector[HostRun], Refused]
+// What a run's hosts came to: each host's plan, or why it has none, and what applying each host
+// gave, `None` for a host not applied; both in the inventory's order.
+data Ran(plans: Vector[HostPlan], applied: Vector[Option[Applied]])
+
+// The work of the host `t` in a run (`fanOut`): reached as `config` says, planned, and applied
+// once told to go on. Its transport is made, used and closed on the host's own thread, and is closed
+// when the host has no plan, once it is applied, or when it is told not to go on.
+private hostWork(
+    p: Project,
+    vaults: Vaults,
+    t: Target,
+    config: Option[ssh.SshConfig]
+) -> HostWork[HostPlan, Option[Applied]] = out ->
+  val made: Result[(Engine, Plan), Unplanned] = transportOf(t, config) match
+    Err(u) -> Err(u)
+    Ok(transport) -> planned(p, vaults, t.name, transport, out) match
+      Ok(x) -> Ok(x)
+      Err(why) ->
+        _ = transport.close()
+        Err(Unplanned(t.name, false, why))
+  val rest = (_: Out, go: bool) -> made match
+    Ok((engine, plan)) ->
+      val applied = if go then Some(engine.apply(plan)) else None
+      _ = engine.transport.close()
+      applied
+    Err(_) -> None
+  (made.map((_, plan) -> plan), rest)
+
+// The hosts of a run, or why the run could not start, before any host was reached: the targets
+// taken in the inventory's order and planned, at most `a.parallel` at work at once, each host's text
+// printed whole and in that order (`fanOut`). Once every host has planned, `decide` hears the plans
+// and answers which hosts are applied. Vaults are opened with the passphrase from `sources`, asked
+// for at the terminal when needed. A host that was not reached or not planned does not stop the
+// others.
+private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[bool]) -> Result[Ran, Refused]
   val p = loaded(a.dir) match
     Some(x) -> x
     None -> return Err(Refused(""))
@@ -261,23 +319,16 @@ plans(a: RunArgs, sources: Sources, progress: bool) -> Result[Vector[HostRun], R
       Ok(_) -> ()
   val ts = targets(a, p, (file, secret) -> vaults.secret(file, secret)).mapErr(e -> Refused(e))?
   val config = if a.local then None else Some(configOf(a.sshConfig).mapErr(e -> Refused(e))?)
-  val out = Buffer[HostRun]()
-  for t in ts
-    out += transportOf(t, config) match
-      Err(u) -> Err(u)
-      Ok(transport) -> planned(p, vaults, t.name, transport, progress) match
-        Ok(x) -> Ok(x)
-        Err(why) ->
-          _ = transport.close()
-          Err(Unplanned(t.name, false, why))
-  Ok(out.toVector)
+  val (made, applied) = fanOut(a.parallel, ts.map(t -> hostWork(p, vaults, t, config)), decide)
+  Ok(Ran(made, applied))
 
-// Closes the transport of every host of `made` that was reached.
-private closeAll(made: Vector[HostRun])
-  for h in made
-    h match
-      Ok((engine, _)) -> _ = engine.transport.close()
-      Err(_) -> ()
+// Each target's plan, or why it has none, in the inventory's order; or why the run could not start,
+// before any host was reached. Nothing is applied, and every transport is closed.
+plans(a: RunArgs, sources: Sources) -> Result[Vector[HostPlan], Refused] = run(
+  a,
+  sources,
+  ps -> ps.map(_ -> false)
+).map(r -> r.plans)
 
 // The vault options of `args` and the arguments of `plan` or `apply` after them, or the exit status
 // of refusing them, the message printed.
@@ -306,68 +357,69 @@ private notStarted(r: Refused, command: string) -> int
     return 2
   failed(r.message)
 
-// The plans of a run's hosts, or why each has none.
-private planOf(made: Vector[HostRun]) -> Vector[Result[Plan, Unplanned]] = made.map(h -> h.map((_, p) -> p))
-
-// `fettle plan <targets> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault
-// options>]`: the plan of the program for each inventory host the targets name, reached over SSH one
-// after another. `fettle plan --local [--host <name>] [<vault options>] [dir]`: the plan for this
-// machine. Exit status 0 when nothing would change, 2 when something would, 1 on an error, a host
-// not reached among them; 2 also for a usage error.
+// `fettle plan <targets> [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
+// [<vault options>]`: the plan of the program for each inventory host the targets name, reached over
+// SSH, at most `n` hosts at once. `fettle plan --local [--host <name>] [<vault options>] [dir]`: the
+// plan for this machine. Exit status 0 when nothing would change, 2 when something would, 1 on an
+// error, a host not reached among them; 2 also for a usage error.
 plan(args: Vector[string]) -> int
   val (sources, a) = parsed(args, false) match
     Ok(x) -> x
     Err(code) -> return code
-  val made = plans(a, sources, false) match
+  val ps = plans(a, sources) match
     Ok(x) -> x
     Err(r) -> return notStarted(r, "plan")
-  closeAll(made)
-  val ps = planOf(made)
   print(showRunPlan(ps))
   runPlanStatus(ps)
 
-// `fettle apply <targets> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
-// [<vault options>]`, or `fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]`: the
-// plans printed and, once confirmed at a terminal (or with `--yes`), applied host after host, each
-// changed or failed resource printed as it ends, then the summary. Exit status 0 when everything
-// applied, 1 when anything failed, a host was not reached or not applied, or on an error; 2 for a
-// usage error.
+// `fettle apply <targets> [--yes] [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f]
+// [--accept-new] [<vault options>]`, or `fettle apply --local [--host <name>] [--yes] [<vault
+// options>] [dir]`: the plans printed and, once confirmed at a terminal (or with `--yes`), applied, at
+// most `n` hosts at once, each host's changed or failed resources printed as they end, whole and in
+// the inventory's order, then the summary. Exit status 0 when everything applied, 1 when anything
+// failed, a host was not reached or not applied, or on an error; 2 for a usage error.
 apply(args: Vector[string]) -> int
   val (sources, a) = parsed(args, true) match
     Ok(x) -> x
     Err(code) -> return code
-  val made = plans(a, sources, true) match
+  // The exit status of a run that ends once its plans are printed, and when applying started.
+  var ended: Option[int] = None
+  var start = time.monotonic()
+  val decide = (ps: Vector[HostPlan]) ->
+    val go = ps.map(h -> h.exists(p -> p.errors == 0))
+    ended = confirmed(ps, a.yes)
+    start = time.monotonic()
+    if ended.isDefined then ps.map(_ -> false) else go
+  val r = run(a, sources, decide) match
     Ok(x) -> x
-    Err(r) -> return notStarted(r, "apply")
-  val status = applied(made, a.yes)
-  closeAll(made)
-  status
-
-// The plans of `made` printed and, once confirmed, applied by their engines one host after another;
-// the exit status. A host whose plan has a resource that cannot be planned is not applied, and
-// neither is one with no plan; the others are.
-private applied(made: Vector[HostRun], yes: bool) -> int
-  val ps = planOf(made)
-  print(showRunPlan(ps))
-  val troubled = runPlanStatus(ps) == 1
-  val runnable = (h: HostRun) -> h.exists((_, p) -> p.errors == 0)
-  if !made.exists(h -> runnable(h) && h.exists((_, p) -> p.hasWork))
-    if troubled then return 1
-    println("Nothing to apply.")
-    return 0
-  if !yes
-    if !isTerminal(0) || !isTerminal(1) then return failed(
-      "fettle: not at a terminal; pass --yes to apply without asking"
-    )
-    print("Apply this plan? [y/N] ")
-    val answer = io.readLine().getOrElse("").trim.toLower
-    if answer != "y" && answer != "yes"
-      println("Nothing applied.")
-      return 1
-  val start = time.monotonic()
-  val results = made.map(h -> h match
-    Ok((engine, p)) if p.errors == 0 -> Ok(engine.apply(p))
-    Ok((_, p)) -> Err(Unplanned(p.host, false, "a resource cannot be planned"))
-    Err(u) -> Err(u))
+    Err(e) -> return notStarted(e, "apply")
+  ended match
+    Some(code) -> return code
+    None -> ()
+  val results = r.plans.zip(r.applied).map((h, done) -> (h, done) match
+    (Ok(_), Some(x)) -> Ok(x)
+    (Ok(p), None) -> Err(Unplanned(p.host, false, "a resource cannot be planned"))
+    (Err(u), _) -> Err(u))
   print(showRunApplied(results, (time.monotonic() - start).toSeconds))
   runApplyStatus(results)
+
+// The plans `ps` printed and, unless the run ends there, confirmed; `None` to go on and apply, else
+// the run's exit status. A host whose plan has a resource that cannot be planned is not applied, and
+// neither is one with no plan. When no host that may be applied has work, the run ends.
+private confirmed(ps: Vector[HostPlan], yes: bool) -> Option[int]
+  print(showRunPlan(ps))
+  val troubled = runPlanStatus(ps) == 1
+  if !ps.exists(h -> h.exists(p -> p.errors == 0 && p.hasWork))
+    if troubled then return Some(1)
+    println("Nothing to apply.")
+    return Some(0)
+  if yes then return None
+  if !isTerminal(0) || !isTerminal(1) then return Some(
+    failed("fettle: not at a terminal; pass --yes to apply without asking")
+  )
+  print("Apply this plan? [y/N] ")
+  val answer = io.readLine().getOrElse("").trim.toLower
+  if answer != "y" && answer != "yes"
+    println("Nothing applied.")
+    return Some(1)
+  None

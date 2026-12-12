@@ -9,8 +9,8 @@ The design is [`docs/design.md`](docs/design.md). The front end exists: the lexe
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
 machine through a local transport, the engine that plans and applies every phase 1 kind, and the
 SSH transport with `become`. `plan` and `apply` run against the hosts and groups of the inventory
-named on the command line over SSH, one host after another, or against this machine with `--local`;
-running hosts in parallel and in rollout batches is not built yet.
+named on the command line over SSH, up to 32 hosts at once (`--parallel n`), or against this machine
+with `--local`; rollout batches, `--max-failures` and timeouts are not built yet.
 
 ```
 fettle check [<vault options>] [dir]
@@ -19,9 +19,9 @@ fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
 fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]
-fettle plan <targets> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle plan <targets> [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle plan --local [--host <name>] [<vault options>] [dir]
-fettle apply <targets> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle apply <targets> [--yes] [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 fettle help [<command>]
@@ -245,8 +245,11 @@ an error, a host not reached or not planned among them, whatever the other hosts
 
 `fettle apply <targets>` (or `fettle apply --local`) prints the plan of every host, asks once for the
 whole run at a terminal (`--yes` skips the question; away from a terminal it is required), then
-applies host after host; a host not reached, or whose plan has a resource that cannot be planned, is
-not applied, and the others are. Each host's line ends the run, `unreachable` or `not applied` in
+applies the hosts; a host not reached, or whose plan has a resource that cannot be planned, is not
+applied, and the others are. Hosts are planned, and then applied, up to `--parallel` (32) at once,
+each on a thread of its own with its own SSH session, started in the inventory's order; what each
+prints comes out whole and in that order, never interleaved, exactly as `--parallel 1` (one host
+after another) prints it. Each host's line ends the run, `unreachable` or `not applied` in
 place of the counts for one that was not, and one summary names every host:
 
 ```

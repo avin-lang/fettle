@@ -6,7 +6,7 @@ import dev.avinlang.fettle.graph.{SecretV, StrV}
 import dev.avinlang.fettle.vault.{Sources, Vaults}
 
 import dev.avinlang.fettle.cli.{
-  HostRun,
+  HostPlan,
   Refused,
   RunArgs,
   Target,
@@ -124,6 +124,27 @@ remoteArguments()
       "fettle: --host says which host this machine is, with --local; a remote host is an argument: `fettle apply web1`"
     )
   )
+
+@test("--parallel says how many hosts are at work at once, 32 when left out, a whole number from 1")
+parallelArguments()
+  assertEq(runArgs(["web1"], false).map(a -> a.parallel), Ok(32))
+  assertEq(runArgs(["web1", "--parallel", "4"], false), Ok(remote(["web1"]) with {parallel = 4}))
+  assertEq(runArgs(["--parallel", "1", "web", "--yes"], true), Ok(remote(["web"], yes = true) with {parallel = 1}))
+  // The last one given wins, as for every option that takes a value.
+  assertEq(runArgs(["web", "--parallel", "2", "--parallel", "5"], true).map(a -> a.parallel), Ok(5))
+  for bad in ["0", "-1", "two", "", "1.5", " 3"]
+    assertEq(
+      refusal(runArgs(["web", "--parallel", bad], true)),
+      Err(s"fettle: --parallel needs a whole number of hosts from 1, not `$bad`")
+    )
+  assertEq(refusal(runArgs(["web", "--parallel"], false)), Err("fettle: `--parallel` needs a value"))
+  assertEq(
+    refusal(runArgs(["--local", "--parallel", "2"], true)),
+    Err("fettle: --parallel is for a run over the inventory's hosts, and --local runs on this machine alone")
+  )
+  // A refused value is a usage error before anything is read.
+  assertEq(planCommand(["web", "--parallel", "0"]), 2)
+  assertEq(applyCommand(["web", "--parallel", "x", "--yes"]), 2)
 
 @test("several words, lists and exclusions are a target selection; a malformed one is a usage error")
 severalHosts()
@@ -403,11 +424,9 @@ private unreachableProject() -> (string, string)
   (dir, s"$dir/known_hosts")
 
 // The hosts of a run as `name: unreachable` or `name: planned`, or why it could not start.
-private outcomes(r: Result[Vector[HostRun], Refused]) -> Result[Vector[string], (string, int)] = r.map(
+private outcomes(r: Result[Vector[HostPlan], Refused]) -> Result[Vector[string], (string, int)] = r.map(
   hs -> hs.map(h -> h match
-    Ok((engine, p)) ->
-      _ = engine.transport.close()
-      s"${p.host}: planned"
+    Ok(p) -> s"${p.host}: planned"
     Err(u) -> s"${u.host}: ${if u.unreachable then "unreachable" else "not planned"}")
 ).mapErr(x -> (x.message, x.status))
 
@@ -415,23 +434,23 @@ private outcomes(r: Result[Vector[HostRun], Refused]) -> Result[Vector[string], 
 unreachableHost()
   val (dir, kh) = unreachableProject()
   val a = RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), false, ["box"])
-  assertEq(outcomes(runPlans(a, envSource("pw"), false)), Ok(["box: unreachable"]))
+  assertEq(outcomes(runPlans(a, envSource("pw"))), Ok(["box: unreachable"]))
   assertEq(
-    runPlans(a, envSource("pw"), false).map(
+    runPlans(a, envSource("pw")).map(
       hs -> hs.map(h -> h.err.map(u -> u.why.startsWith("unreachable: ssh nobody@127.0.0.1:1: ")))
     ),
     Ok([Some(true)])
   )
   // Both hosts are tried, one after the other in the inventory's order, however they are named.
   assertEq(
-    outcomes(runPlans(a with {selection = ["far", "box"]}, envSource("pw"), false)),
+    outcomes(runPlans(a with {selection = ["far", "box"]}, envSource("pw"))),
     Ok(["box: unreachable", "far: unreachable"])
   )
   assertEq(
-    outcomes(runPlans(a with {selection = ["edge"]}, envSource("pw"), false)),
+    outcomes(runPlans(a with {selection = ["edge"]}, envSource("pw"))),
     Ok(["box: unreachable", "far: unreachable"])
   )
-  assertEq(outcomes(runPlans(a with {selection = ["all:!box"]}, envSource("pw"), false)), Ok(["far: unreachable"]))
+  assertEq(outcomes(runPlans(a with {selection = ["all:!box"]}, envSource("pw"))), Ok(["far: unreachable"]))
   val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
   assertEq(planCommand(["box"] ++ options), 1)
   assertEq(planCommand(["edge"] ++ options), 1)
@@ -444,14 +463,14 @@ unreachableHost()
   // What is refused before any connection: an unknown host or group, a selection that excludes every
   // host (usage errors), a missing project, a missing SSH configuration.
   assertEq(
-    outcomes(runPlans(a with {selection = ["nobody"]}, envSource("pw"), false)),
+    outcomes(runPlans(a with {selection = ["nobody"]}, envSource("pw"))),
     Err(("fettle: the inventory has no host or group `nobody`", 2))
   )
   assertEq(planCommand(["nobody"] ++ options), 2)
   assertEq(applyCommand(["box", "edge:!edge", "--yes"] ++ options), 2)
   assertEq(planCommand(["box", "--dir", s"$dir/none"]), 1)
   assertEq(
-    outcomes(runPlans(a with {sshConfig = Some(s"$dir/no-config")}, envSource("pw"), false)).mapErr((_, code) -> code),
+    outcomes(runPlans(a with {sshConfig = Some(s"$dir/no-config")}, envSource("pw"))).mapErr((_, code) -> code),
     Err(1)
   )
   _ = fs.removeDirAll(dir)

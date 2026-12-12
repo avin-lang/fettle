@@ -4,6 +4,7 @@ module dev.avinlang.fettle.transport
 import avin.fs
 import avin.io
 import avin.process
+import avin.threads.{Mutex}
 import avin.time.{Duration, seconds}
 import dev.avinlang.fettle.shell.{quote}
 import dev.avinlang.ssh
@@ -32,8 +33,9 @@ data SshTarget(
   connectTimeout: Option[Duration] = None,
   // How long one wait for the host may last once connected, while a script runs; none where `None`.
   timeout: Option[Duration] = None,
-  // The passphrase of a private key that cannot be used without one, asked for by the key's path.
-  passphrase: (string) -> Option[string] = askPassphrase
+  // The passphrase of a private key that cannot be used without one, asked for by the key's path; it
+  // may be asked from the thread of any host of a run.
+  passphrase: @sendable (string) -> Option[string] = askPassphrase
 )
 
 // What a connection uses once the SSH configuration has filled in what the target leaves out.
@@ -62,10 +64,14 @@ impl SshPlan
   where -> string = s"$user@$hostName:$port"
 
 // A key's passphrase: `FETTLE_SSH_PASSPHRASE` where it is set, else one typed at the terminal; `None`
-// where there is no terminal to ask at.
+// where there is no terminal to ask at. The hosts of a run ask one at a time, so that two prompts never
+// share the terminal.
 askPassphrase(key: string) -> Option[string] = process.env("FETTLE_SSH_PASSPHRASE") match
   Some(p) -> Some(p)
-  None -> io.readSecret(s"Passphrase for $key: ").ok
+  None -> asking.with(_ -> io.readSecret(s"Passphrase for $key: ").ok)
+
+// Held while a passphrase is asked for at the terminal.
+private val asking: Mutex[unit] = Mutex(())
 
 // `~/` at the start of `p` read as the home directory.
 expandHome(p: string) -> string =

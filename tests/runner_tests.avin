@@ -1,0 +1,169 @@
+module tests
+
+import avin.threads.{Atomic, Mutex}
+import dev.avinlang.fettle.runner.{HostWork, Out, fanOut}
+import dev.avinlang.fettle.transport.{LocalTransport}
+
+// The fan-out of a run over its hosts: hosts at work at once up to the limit, one after another under
+// a limit of 1, their text whole and in the run's order whatever finishes first, one decision between
+// planning and applying, and a host that fails beside the others.
+
+// A host of a stub run: `sleep`'s seconds its planning and its applying take, each run over a local
+// transport of its own, and whether it has no plan (as a host not reached has none).
+data Stub(name: string, planning: string, applying: string, fails: bool = false)
+
+// What a stub run records: every event in the order it happened (`plan+ a` as `a` starts planning,
+// `plan- a` as it ends, `apply+`, `apply-`, `closed`), how many hosts are at work now and the most
+// that ever were, and the text the hosts printed, `E ` before a piece on standard error and `O ` before
+// one on standard output.
+class Record(): Sendable
+  val events: Mutex[Buffer[string]] = Mutex(Buffer[string]())
+  val busy: Atomic[int] = Atomic(0)
+  val most: Atomic[int] = Atomic(0)
+  val printed: Mutex[Buffer[string]] = Mutex(Buffer[string]())
+
+  log(event: string) = events.with(b -> b += event)
+
+  // A host starts work: counted, and the most at once kept.
+  enter()
+    val now = busy.add(1)
+    _ = most.update(m -> m.max(now))
+
+  leave() = _ = busy.sub(1)
+
+  eventList -> Vector[string] = events.with(b -> b.toVector)
+
+  text -> string = printed.with(b -> b.mkString(""))
+
+// The work of the stub host `s`, recorded in `r`.
+private stubWork(s: Stub, r: Record) -> HostWork[Result[string, string], string] = out ->
+  val t = LocalTransport()
+  r.enter()
+  r.log(s"plan+ ${s.name}")
+  out.err(s"${s.name}: planning\n")
+  _ = t.run(s"sleep ${s.planning}", Array.empty[byte]())
+  out.err(s"${s.name}: planned\n")
+  r.log(s"plan- ${s.name}")
+  r.leave()
+  val plan: Result[string, string] = if s.fails then Err(s"${s.name} unreachable") else Ok(s.name)
+  val rest = (o: Out, go: bool) ->
+    val outcome =
+      if go
+        r.enter()
+        r.log(s"apply+ ${s.name}")
+        o.out(s"${s.name}: applying\n")
+        _ = t.run(s"sleep ${s.applying}", Array.empty[byte]())
+        o.out(s"${s.name}: applied\n")
+        r.log(s"apply- ${s.name}")
+        r.leave()
+        s"${s.name}: applied"
+      else s"${s.name}: not applied"
+    _ = t.close()
+    r.log(s"closed ${s.name}")
+    outcome
+  (plan, rest)
+
+// A stub run of `stubs` under `limit`, every host with a plan applied: the plans `decide` heard, the
+// plans and outcomes answered, and the record.
+private stubRun(
+    limit: int,
+    stubs: Vector[Stub],
+    apply: bool = true
+) -> (Vector[Result[string, string]], Vector[Result[string, string]], Vector[string], Record)
+  val r = Record()
+  var heard = Vector[Result[string, string]]()
+  val decide = (ps: Vector[Result[string, string]]) ->
+    heard = ps
+    ps.map(p -> apply && p.isOk)
+  val (plans, outcomes) = fanOut(
+    limit,
+    stubs.map(s -> stubWork(s, r)),
+    decide,
+    (err, text) -> r.printed.with(b -> b += (if err then "E " else "O ") + text)
+  )
+  (heard, plans, outcomes, r)
+
+// Where `event` is among `events`; fails where it is not there.
+private at(events: Vector[string], event: string) -> int = events.indexOf(event) match
+  i if i >= 0 -> i
+  _ -> fail(s"no event `$event` in ${events.mkString(", ")}")
+
+@test("two slow hosts overlap under a limit of 2, planning and applying, and run one after another under 1")
+fanOutOverlaps()
+  val two = [Stub("a", "0.3", "0.3"), Stub("b", "0.3", "0.3")]
+  val (_, _, _, r2) = stubRun(2, two)
+  val e2 = r2.eventList
+  assertEq(at(e2, "plan+ b") < at(e2, "plan- a"), true)
+  assertEq(at(e2, "plan+ a") < at(e2, "plan- b"), true)
+  assertEq(at(e2, "apply+ b") < at(e2, "apply- a"), true)
+  assertEq(at(e2, "apply+ a") < at(e2, "apply- b"), true)
+  assertEq(r2.most.load(), 2)
+  // Applying starts only once every host has planned.
+  assertEq(at(e2, "plan- a") < at(e2, "apply+ a") && at(e2, "plan- b") < at(e2, "apply+ a"), true)
+  val (_, _, _, r1) = stubRun(1, two)
+  assertEq(
+    r1.eventList,
+    ["plan+ a", "plan- a", "plan+ b", "plan- b", "apply+ a", "apply- a", "closed a", "apply+ b", "apply- b", "closed b"]
+  )
+  assertEq(r1.most.load(), 1)
+
+@test("the hosts' text comes out whole and in the run's order whatever finishes first, as under a limit of 1")
+fanOutOrder()
+  // `c` ends first and `a` last, in both stages.
+  val stubs = [Stub("a", "0.4", "0.4"), Stub("b", "0.2", "0.2"), Stub("c", "0", "0")]
+  val (heard, plans, outcomes, r) = stubRun(3, stubs)
+  val e = r.eventList
+  assertEq(at(e, "plan- c") < at(e, "plan- a"), true)
+  assertEq(at(e, "apply- c") < at(e, "apply- a"), true)
+  val sequential = [
+    "E a: planning\n", "E a: planned\n", "E b: planning\n", "E b: planned\n", "E c: planning\n", "E c: planned\n",
+    "O a: applying\n", "O a: applied\n", "O b: applying\n", "O b: applied\n", "O c: applying\n", "O c: applied\n"
+  ].mkString("")
+  assertEq(r.text, sequential)
+  assertEq(heard, [Ok("a"), Ok("b"), Ok("c")])
+  assertEq(plans, [Ok("a"), Ok("b"), Ok("c")])
+  assertEq(outcomes, ["a: applied", "b: applied", "c: applied"])
+  val (_, _, _, one) = stubRun(1, stubs)
+  assertEq(one.text, sequential)
+
+@test("no more hosts are at work at once than the limit, in either stage, and a limit above the hosts runs them all")
+fanOutLimit()
+  val seven = Vector.tabulate(7, i -> Stub(s"h$i", "0.2", "0.2"))
+  val (_, _, outcomes, r3) = stubRun(3, seven)
+  assertEq(r3.most.load(), 3)
+  assertEq(r3.busy.load(), 0)
+  assertEq(outcomes, Vector.tabulate(7, i -> s"h$i: applied"))
+  val (_, _, _, r1) = stubRun(1, seven)
+  assertEq(r1.most.load(), 1)
+  val (_, _, _, all) = stubRun(32, seven)
+  assertEq(all.most.load(), 7)
+  // Hosts start each stage in the run's order.
+  val e = r3.eventList.filter(x -> x.startsWith("plan+ "))
+  assertEq(e.take(3).sorted, ["plan+ h0", "plan+ h1", "plan+ h2"])
+
+@test("a host with no plan among parallel ones is not applied, is let go, and the others still run")
+fanOutFailure()
+  val stubs = [Stub("a", "0.2", "0.2"), Stub("b", "0", "0", fails = true), Stub("c", "0.1", "0.1")]
+  val (heard, plans, outcomes, r) = stubRun(3, stubs)
+  assertEq(heard, [Ok("a"), Err("b unreachable"), Ok("c")])
+  assertEq(plans, heard)
+  assertEq(outcomes, ["a: applied", "b: not applied", "c: applied"])
+  val e = r.eventList
+  assertEq(e.contains("apply+ b"), false)
+  assertEq(e.filter(x -> x.startsWith("closed ")).sorted, ["closed a", "closed b", "closed c"])
+  assertEq(
+    r.text,
+    "E a: planning\nE a: planned\nE b: planning\nE b: planned\nE c: planning\nE c: planned\nO a: applying\nO a: applied\nO c: applying\nO c: applied\n"
+  )
+
+@test("a run that applies nothing lets every host go once all have planned; a run of no hosts decides on none")
+fanOutNothingApplied()
+  val stubs = [Stub("a", "0.1", "0"), Stub("b", "0", "0")]
+  val (_, plans, outcomes, r) = stubRun(2, stubs, apply = false)
+  assertEq(plans, [Ok("a"), Ok("b")])
+  assertEq(outcomes, ["a: not applied", "b: not applied"])
+  assertEq(r.eventList.filter(x -> x.startsWith("apply")), [])
+  assertEq(r.eventList.filter(x -> x.startsWith("closed ")).sorted, ["closed a", "closed b"])
+  val (heard, none, nothing, empty) = stubRun(2, [])
+  assertEq((heard, none, nothing), ([], [], []))
+  assertEq(empty.text, "")

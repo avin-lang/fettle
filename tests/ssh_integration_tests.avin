@@ -7,6 +7,7 @@ module tests
 // up and runs only these with `FETTLE_INTEGRATION=required`, under which a skip is a failure.
 import avin.fs
 import avin.process
+import avin.threads.{Mutex}
 import avin.time.{Duration, seconds}
 
 import dev.avinlang.fettle.cli.{
@@ -626,14 +627,14 @@ passphraseKeys()
   )
   _ = admin.close()
   val locked = target with {keys = [dir + "/locked"]}
-  val asked = Buffer[string]()
-  val ask: (string) -> Option[string] = k ->
-    asked += k
+  val asked = Mutex(Buffer[string]())
+  val ask: @sendable (string) -> Option[string] = k ->
+    asked.with(b -> b += k)
     Some("pass phrase")
   connectSsh(locked with {passphrase = ask}, config) match
     Ok(t) -> _ = t.close()
     Err(e) -> assertEq(e.reason, "logged in")
-  assertEq(asked.toVector, [dir + "/locked"])
+  assertEq(asked.with(b -> b.toVector), [dir + "/locked"])
   assertEq(
     connectSsh(locked with {passphrase = _ -> Some("wrong")}, config).map(_ -> ()).mapErr(e -> e.failure),
     Err(LoginRefused)
@@ -675,11 +676,9 @@ private boxArgs(dir: string, kh: string) -> Vector[string] = [
 
 // What a run against `box` fails with before it has a plan, or `planned` where it has one.
 private runRefusal(dir: string, kh: string, acceptNew: bool) -> string =
-  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), acceptNew, ["box"]), noVaults(), false) match
+  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), acceptNew, ["box"]), noVaults()) match
     Ok(made) -> made(0) match
-      Ok((engine, _)) ->
-        _ = engine.transport.close()
-        "planned"
+      Ok(_) -> "planned"
       Err(u) -> s"fettle: ${u.host}: ${u.why}"
     Err(r) -> r.message
 
@@ -1046,13 +1045,87 @@ private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
 
 // The hosts a run against the selection `words` plans, as `name: planned` or `name: unreachable`.
 private multiOutcomes(dir: string, kh: string, words: Vector[string]) -> Vector[string] =
-  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, words), noVaults(), false) match
+  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, words), noVaults()) match
     Ok(made) -> made.map(h -> h match
-      Ok((engine, p)) ->
-        _ = engine.transport.close()
-        s"${p.host}: planned"
+      Ok(p) -> s"${p.host}: planned"
       Err(u) -> s"${u.host}: ${if u.unreachable then "unreachable" else "not planned"}")
     Err(r) -> [r.message]
+
+// The four integration targets, as aliases of the targets' SSH configuration.
+private val allTargets: Vector[string] = ["fettle-debian12", "fettle-ubuntu2404", "fettle-ubuntu2604", "fettle-alpine3"]
+
+// Writes into `dir` a project whose group `four` holds a host for each of `targets` (`h0` …), each
+// with its address, port, user and key: a file `/root/fettle-it-par` whose change runs a command that
+// writes the second it starts, sleeps three seconds, and writes the second it ends.
+private writeFourProject(dir: string, targets: Vector[SshTarget])
+  val hosts = Buffer[string]()
+  for (t, i) in targets.zipWithIndex
+    hosts ++= [
+      s"  host h$i at \"${t.host}\"",
+      s"    port = ${t.port.get}",
+      s"    user = \"${t.user.get}\"",
+      s"    key = \"${t.keys(0)}\""
+    ]
+  val lines = [
+    "role r()",
+    "  val f = file \"/root/fettle-it-par\"",
+    "    content = \"par\\n\"",
+    "  command \"slow\"",
+    "    run = sh\"date +%s >/root/fettle-it-par.start; sleep 3; date +%s >/root/fettle-it-par.end\"",
+    "    on f -> run",
+    "",
+    "connect all",
+    "  become = Sudo",
+    "",
+    "group four"
+  ] ++ hosts.toVector ++ ["", "apply four -> r()", ""]
+  _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
+
+@test(
+  "ssh target: apply to all four targets at once, every host changed, their applying overlapping; one after another under --parallel 1"
+)
+applyFourAtOnce()
+  val roots = Buffer[Transport]()
+  for alias in allTargets
+    onTarget(alias) match
+      Some(t) -> roots += BecomeTransport(t, Sudo)
+      None ->
+        for r in roots
+          _ = r.close()
+        return
+  val (dir, kh) = scratchKnownHosts()
+  writeFourProject(dir, allTargets.map(a -> direct(a, kh).get))
+  val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
+  val clear = () ->
+    for r in roots
+      _ = r.run("rm -f /root/fettle-it-par /root/fettle-it-par.start /root/fettle-it-par.end", Array.empty[byte]())
+  // Each host's start and end second, in the inventory's order.
+  val times = () -> roots.toVector.map(
+    r -> (
+      outOf(r, "cat /root/fettle-it-par.start").trim.toLongOption().getOrElse(-1),
+      outOf(r, "cat /root/fettle-it-par.end").trim.toLongOption().getOrElse(-1)
+    )
+  )
+  clear()
+  assertEq(multiOutcomes(dir, kh, ["four"]), ["h0: planned", "h1: planned", "h2: planned", "h3: planned"])
+  assertEq(planCommand(["four", "--parallel", "4"] ++ options), 2)
+  assertEq(applyCommand(["four", "--yes", "--parallel", "4"] ++ options), 0)
+  assertEq(roots.toVector.map(r -> outOf(r, "cat /root/fettle-it-par")), ["par\n", "par\n", "par\n", "par\n"])
+  val together = times()
+  assertEq(together.forall((s, e) -> s > 0 && e >= s + 3), true)
+  // Every host started before any ended: the four ran at once.
+  assertEq(together.map((s, _) -> s).max < together.map((_, e) -> e).min, true)
+  assertEq(planCommand(["four"] ++ options), 0)
+  // Under --parallel 1 each host starts once the one before it has ended, in the inventory's order.
+  clear()
+  assertEq(applyCommand(["four", "--yes", "--parallel", "1"] ++ options), 0)
+  val apart = times()
+  for i in 1 ..< apart.length
+    assertEq(apart(i).0 >= apart(i - 1).1, true)
+  clear()
+  for r in roots
+    _ = r.close()
+  _ = fs.removeDirAll(dir)
 
 @test("ssh target: plan and apply two targets in one run, in the inventory's order, one unreachable host beside them")
 applySeveralHosts()
