@@ -3,11 +3,17 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  Applied, CronJob, CronProvider, Failed, cronCommand, cronJobOf, cronLineFields, cronProbe
+  Applied, CronJob, CronProvider, Failed, cronCommand, cronEnvironment, cronJobOf, cronLineFields, cronProbe,
+  cronVariableLine, fileEnvironment, tabCommand, tabCommandParts
 }
 
-import dev.avinlang.fettle.graph.{BoolV, CommandV, GraphBuilder, IntV, Node, StrV, Value}
-import dev.avinlang.fettle.kinds.{cronNameError, cronSchedule, cronScheduleError, kindNamed}
+import dev.avinlang.fettle.graph.{BoolV, CommandV, GraphBuilder, IntV, ListV, MapV, Node, StrV, Value}
+
+import dev.avinlang.fettle.kinds.{
+  MapT, StringT, cronNameError, cronSchedule, cronScheduleError, cronVariableNameError, cronVariableValueError,
+  kindNamed
+}
+
 import dev.avinlang.fettle.shell.{Shell}
 
 // `cron`: what a schedule and a name may be, the checker's errors for the ones a program writes
@@ -189,9 +195,10 @@ cronNames()
 cronSchema()
   val k = kindNamed("cron").get
   assertEq(k.refType, "Cron")
-  assertEq(k.fields.map(f -> f.name).mkString(" "), "schedule user command present")
+  assertEq(k.fields.map(f -> f.name).mkString(" "), "schedule user command environment present")
   assertEq(k.fields.exists(f -> f.required || f.secret), false)
   assertEq(k.field("user").get.default, "root")
+  assertEq(k.field("environment").get.kind == MapT(StringT, StringT), true)
   assertEq(k.actions.isEmpty, true)
 
 // --- the checker -----------------------------------------------------------------------------------
@@ -691,4 +698,284 @@ tabOddCommand()
     textAt(s"$dir/tabs/root"),
     "0 1 * * * echo 'a%b' \"$X\" \\n\n# fettle: cron stamp\n@daily " + text + " & wait\n"
   )
+  _ = fs.removeDirAll(dir)
+
+// --- a job's environment ---------------------------------------------------------------------------
+
+// A job's `environment` holding `pairs`.
+vars(pairs: List[(string, string)]) -> Value = MapV(pairs.map((k, v) -> (StrV(k), StrV(v))))
+
+// The job `backup` with the variables `pairs`.
+backupWith(pairs: List[(string, string)]) -> Node =
+  job("backup", "0 3 * * *", "/usr/local/bin/backup --all", [("environment", vars(pairs))])
+
+// A value with blanks at its start, `"`, `#`, `%` and `=`, which a job file must quote.
+val oddValue: string = "  say \"hi\" # 50% a=b"
+
+@test("a job's variable is named as the shell names one, not LOGNAME or USER, and its value is one line")
+variableRules()
+  assertEq(cronVariableNameError("PATH"), None)
+  assertEq(cronVariableNameError("_app_2"), None)
+  assertEq(cronVariableNameError("mailto"), None)
+  assertEq(
+    cronVariableNameError("2X"),
+    Some("`2X` is not a variable's name: a letter or `_`, then letters, digits and `_`")
+  )
+  assertEq(cronVariableNameError("A-B").isDefined, true)
+  assertEq(cronVariableNameError("A B").isDefined, true)
+  assertEq(cronVariableNameError("A=B").isDefined, true)
+  assertEq(cronVariableNameError("É").isDefined, true)
+  assertEq(cronVariableNameError("").isDefined, true)
+  assertEq(
+    cronVariableNameError("LOGNAME"),
+    Some("`LOGNAME` is set by cron to the job's user, so the job would never see this value")
+  )
+  assertEq(cronVariableNameError("USER").isDefined, true)
+  assertEq(cronVariableValueError("X", ""), None)
+  assertEq(cronVariableValueError("X", oddValue + "\tx"), None)
+  assertEq(cronVariableValueError("X", "\t it's"), None)
+  // Debian's cron drops a value's trailing blanks even between quotes (seen on debian12).
+  assertEq(
+    cronVariableValueError("X", "a "),
+    Some("the value of `X` ends in a blank, which cron drops from a value even between quotes")
+  )
+  assertEq(cronVariableValueError("X", "a\t").isDefined, true)
+  assertEq(cronVariableValueError("X", " ").isDefined, true)
+  assertEq(cronVariableValueError("X", "café ☕"), None)
+  assertEq(cronVariableValueError("X", "a\nb"), Some("the value of `X` is one line with no control characters"))
+  assertEq(cronVariableValueError("X", "a\rb").isDefined, true)
+  assertEq(cronVariableValueError("X", "a\u{0}b").isDefined, true)
+  assertEq(cronVariableValueError("X", "a\u{7f}b").isDefined, true)
+  assertEq(
+    cronVariableValueError("X", "it's \"x\""),
+    Some("the value of `X` holds both `'` and `\"`, and cron reads a value between quotes of one kind with no escape")
+  )
+
+@test("the checker takes a job's environment as a map of strings, and refuses a name or value cron cannot take")
+checkerEnvironment()
+  val head = ["cron \"backup\"", "  schedule = \"@daily\"", "  command = sh\"backup\""]
+  assertEq(cronDiags(head ++ ["  environment = {\"PATH\": \"/usr/bin:/bin\", \"MAILTO\": \"\"}"]), "")
+  assertEq(cronDiags(head ++ ["  environment = {}"]), "")
+  assertEq(cronDiags(head ++ ["  environment = {\"A\": \"  say \\\"hi\\\" # 50% a=b\"}"]), "")
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"A\": \"a \"}"]),
+    "main.fettle:5:25 E0256 the value of `A` ends in a blank, which cron drops from a value even between quotes"
+  )
+  assertEq(cronDiags(["cron \"backup\"", "  present = false", "  environment = {\"A\": \"b\"}"]), "")
+  // Names and values the program computes are the provider's to check.
+  assertEq(cronDiags(["val n = \"2X\"", "val v = \"a\\nb\""] ++ head ++ ["  environment = {n: v}"]), "")
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"2X\": \"a\"}"]),
+    "main.fettle:5:20 E0256 `2X` is not a variable's name: a letter or `_`, then letters, digits and `_`"
+  )
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"LOGNAME\": \"a\"}"]),
+    "main.fettle:5:20 E0256 `LOGNAME` is set by cron to the job's user, so the job would never see this value"
+  )
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"A\": \"1\", \"A\": \"2\"}"]),
+    "main.fettle:5:30 E0256 the variable `A` is given twice"
+  )
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"A\": \"a\\nb\"}"]),
+    "main.fettle:5:25 E0256 the value of `A` is one line with no control characters"
+  )
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"A\": \"it's \\\"x\\\"\"}"]),
+    "main.fettle:5:25 E0256 the value of `A` holds both `'` and `\"`, and cron reads a value between quotes of one kind with no escape"
+  )
+  assertEq(
+    cronDiags(head ++ ["  environment = [\"A\"]"]),
+    "main.fettle:5:19 E0207 the field `environment` of `cron` is a `Map[string, string]`, but this is a `List[string]`"
+  )
+  assertEq(
+    cronDiags(head ++ ["  environment = {\"A\": 1}"]),
+    "main.fettle:5:19 E0207 the field `environment` of `cron` is a `Map[string, string]`, but this is a `Map[string, int]`"
+  )
+
+@test("a job's environment is checked whole and kept in the order of its names")
+jobEnvironment()
+  assertEq(
+    cronJobOf(backupWith([("PATH", "/bin"), ("MAILTO", "ops"), ("_A", "")])),
+    Ok(
+      CronJob(
+        "backup",
+        "0 3 * * *",
+        "root",
+        "/usr/local/bin/backup --all",
+        [("MAILTO", "ops"), ("PATH", "/bin"), ("_A", "")]
+      )
+    )
+  )
+  assertEq(cronJobOf(backup).map(j -> j.environment.isEmpty), Ok(true))
+  assertEq(cronEnvironment(None), Ok([]))
+  assertEq(cronEnvironment(Some(vars([]))), Ok([]))
+  assertEq(
+    cronJobOf(backupWith([("2X", "a")])),
+    Err("`2X` is not a variable's name: a letter or `_`, then letters, digits and `_`")
+  )
+  assertEq(cronJobOf(backupWith([("USER", "a")])).isErr, true)
+  assertEq(cronJobOf(backupWith([("A", "a\nb")])), Err("the value of `A` is one line with no control characters"))
+  assertEq(cronJobOf(backupWith([("A", "it's \"x\"")])).isErr, true)
+  assertEq(cronJobOf(backupWith([("A", "1"), ("A", "2")])), Err("the variable `A` is given twice"))
+  assertEq(cronEnvironment(Some(MapV([(StrV("A"), IntV(1))]))), Err("`\"A\": 1` is not a variable and its value"))
+  assertEq(cronEnvironment(Some(ListV([]))), Err("`[]` is not a map of variables"))
+  // A job to remove writes nothing, so its variables are not looked at.
+  assertEq(cronJobOf(noJob("backup", [("environment", vars([("2X", "a")]))])), Ok(CronJob("backup", "", "root", "")))
+
+@test("a job file's variables are quoted as cron reads them, and read back the same")
+fileVariables()
+  assertEq(cronVariableLine("A", "/usr/bin:/bin"), "A=\"/usr/bin:/bin\"")
+  assertEq(cronVariableLine("A", ""), "A=\"\"")
+  assertEq(cronVariableLine("A", oddValue), "A='" + oddValue + "'")
+  assertEq(cronVariableLine("A", "it's 50% #1"), "A=\"it's 50% #1\"")
+  val env: Vector[(string, string)] = [("A", oddValue), ("B", "it's"), ("C", ""), ("D", "x=y")]
+  val j = CronJob("stamp", "@daily", "ana", "date +%F", env)
+  assertEq(
+    j.fileText,
+    managed("stamp") + "A='" + oddValue + "'\nB=\"it's\"\nC=\"\"\nD=\"x=y\"\n@daily ana date +\\%F\n"
+  )
+  assertEq(fileEnvironment(j.fileText), env)
+  // As a hand writes them: blanks around `=`, a bare value without its trailing blanks, any order.
+  assertEq(
+    fileEnvironment("# x=y\nZ = 'a b' \nPATH=/bin:/usr/bin  \nMAILTO=\"\"\n@daily root x=y\n0 3 * * * root A=1 run\n"),
+    [("MAILTO", ""), ("PATH", "/bin:/usr/bin"), ("Z", "a b")]
+  )
+  assertEq(fileEnvironment(""), [])
+
+@test("a crontab line exports the job's variables for its own command, read back the same")
+tabVariables()
+  assertEq(tabCommand([], "run --all"), "run --all")
+  val env: Vector[(string, string)] = [("A", oddValue), ("B", "it's"), ("C", ""), ("D", "'"), ("E", "x; y `z` $HOME")]
+  val line = tabCommand(env, "run --all")
+  assertEq(
+    line,
+    "export A='" + oddValue + "' B='it'\\''s' C='' D=''\\''' E='x; y `z` $HOME'; run --all"
+  )
+  assertEq(tabCommandParts(line), (env, "run --all"))
+  assertEq(tabCommandParts("run --all"), ([], "run --all"))
+  // What fettle did not write is all command.
+  assertEq(tabCommandParts("export A=1; run"), ([], "export A=1; run"))
+  assertEq(tabCommandParts("export A='1' run"), ([], "export A='1' run"))
+  assertEq(tabCommandParts("export 2X='1'; run"), ([], "export 2X='1'; run"))
+  assertEq(tabCommandParts("export A='1"), ([], "export A='1"))
+  assertEq(tabCommandParts("exporter"), ([], "exporter"))
+  // The shell that runs the line sees each value as declared, and nothing in it is expanded.
+  assertEq(
+    shOut(tabCommand(env, "printf '[%s]' \"$A\" \"$B\" \"$C\" \"$D\" \"$E\"")),
+    "[" + oddValue + "][it's][]['][x; y `z` $HOME]"
+  )
+
+@test("a job's environment: what the probe's answer means on each host, MAILTO and SHELL refused on BusyBox")
+environmentStates()
+  val file = (text: string) -> "daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=yes\n--\n" + text
+  val line = "0 3 * * * root /usr/local/bin/backup --all\n"
+  val n = backupWith([("PATH", "/bin"), ("MAILTO", "ops")])
+  assertEq(cronNeeds(n, file(managed("backup") + "MAILTO=\"ops\"\nPATH=\"/bin\"\n" + line)), "=")
+  assertEq(cronNeeds(n, file(managed("backup") + "MAILTO=\"ops\"\nPATH=\"/usr/bin\"\n" + line)), "~ environment")
+  assertEq(cronNeeds(n, file(managed("backup") + "PATH=\"/bin\"\n" + line)), "~ environment")
+  assertEq(cronNeeds(n, file(managed("backup") + line)), "~ environment")
+  assertEq(cronNeeds(backup, file(managed("backup") + "PATH=\"/bin\"\n" + line)), "~ environment")
+  // The same variables in another order or another quoting: the file is written again.
+  assertEq(cronNeeds(n, file(managed("backup") + "PATH=/bin\nMAILTO=ops\n" + line)), "~ rewrite its entry")
+  assertEq(
+    cronNeeds(n, file(managed("backup") + "PATH=\"/usr/bin\"\n0 3 * * * root /usr/local/bin/backup\n")),
+    "~ environment, command"
+  )
+  val tab = (text: string) -> "daemon=yes\nuser=yes\nvia=crontab\ntool=yes\ntab=yes\n--\n# fettle: cron backup\n" + text
+  val p = backupWith([("PATH", "/bin")])
+  assertEq(cronNeeds(p, tab("0 3 * * * export PATH='/bin'; /usr/local/bin/backup --all\n")), "=")
+  assertEq(cronNeeds(p, tab("0 3 * * * export PATH='/usr/bin'; /usr/local/bin/backup --all\n")), "~ environment")
+  assertEq(cronNeeds(p, tab("0 3 * * * /usr/local/bin/backup --all\n")), "~ environment")
+  assertEq(cronNeeds(backup, tab("0 3 * * * export PATH='/bin'; /usr/local/bin/backup --all\n")), "~ environment")
+  // MAILTO and SHELL are BusyBox crond's own, which a crontab sets for every line under it.
+  assertEq(
+    cronNeeds(n, tab("")),
+    "error: this host's cron is BusyBox crond, where a job's variables are exported by its own line, and `MAILTO` is cron's own (where it mails a job's output): a crontab sets it for every line under it, the user's other jobs too"
+  )
+  assertEq(
+    cronNeeds(backupWith([("SHELL", "/bin/bash")]), tab("")).startsWith(
+      "error: this host's cron is BusyBox crond, where a job's variables are exported by its own line, and `SHELL` is cron's own (the shell it runs a job's line with)"
+    ),
+    true
+  )
+  // Both are honoured in a job file, which is the job's alone; and a job to remove is removed.
+  assertEq(
+    cronNeeds(backupWith([("SHELL", "/bin/bash"), ("MAILTO", "")]), "daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=no\n"),
+    "+ 0 3 * * * as root"
+  )
+  assertEq(cronNeeds(noJob("backup", [("environment", vars([("MAILTO", "ops")]))]), tab("@daily x\n")), "- remove")
+
+@test("job files: a job's variables stand in its file before its line; changed, added, removed and dropped")
+fileEnvironmentApplied()
+  val dir = cronHost("cron-env", false)
+  val path = s"$dir/cron.d/backup"
+  val first = backupWith(
+    [("PATH", "/usr/local/bin:/usr/bin:/bin"), ("GREETING", oddValue), ("EMPTY", ""), ("QUOTE", "it's")]
+  )
+  assertEq(cronPlan(dir, false, [first]), [" + cron backup 0 3 * * * as root"])
+  assertEq(cronApply(dir, false, [first]), "changed")
+  val jobLine = "0 3 * * * root /usr/local/bin/backup --all\n"
+  assertEq(
+    textAt(path),
+    managed(
+      "backup"
+    ) + "EMPTY=\"\"\nGREETING='" + oddValue + "'\nPATH=\"/usr/local/bin:/usr/bin:/bin\"\nQUOTE=\"it's\"\n" + jobLine
+  )
+  assertEq(cronSettled(dir, false, [first]), true)
+  val changed = backupWith([("PATH", "/usr/bin:/bin"), ("GREETING", oddValue), ("EMPTY", ""), ("QUOTE", "it's")])
+  assertEq(
+    cronPlan(dir, false, [changed]),
+    [
+      " ~ cron backup environment",
+      " @@ -3 +3 @@",
+      " -PATH=/usr/local/bin:/usr/bin:/bin",
+      " +PATH=/usr/bin:/bin"
+    ]
+  )
+  assertEq(cronApply(dir, false, [changed]), "changed")
+  assertEq(cronSettled(dir, false, [changed]), true)
+  val added = backupWith([("PATH", "/usr/bin:/bin"), ("MAILTO", "ops")])
+  assertEq(cronPlan(dir, false, [added])(0), " ~ cron backup environment")
+  assertEq(cronApply(dir, false, [added]), "changed")
+  assertEq(textAt(path), managed("backup") + "MAILTO=\"ops\"\nPATH=\"/usr/bin:/bin\"\n" + jobLine)
+  assertEq(cronSettled(dir, false, [added]), true)
+  assertEq(cronApply(dir, false, [backup]), "changed")
+  assertEq(textAt(path), managed("backup") + jobLine)
+  assertEq(cronSettled(dir, false, [backup]), true)
+  assertEq(cronApply(dir, false, [added]), "changed")
+  assertEq(cronApply(dir, false, [noJob("backup")]), "changed")
+  assertEq(entriesOf(s"$dir/cron.d"), "")
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: a job's variables are exported by its own line, so the user's other lines never see them")
+tabEnvironmentApplied()
+  val dir = cronHost("tab-env", true)
+  _ = fs.writeText(s"$dir/tabs/root", alpineRoot)
+  val first = backupWith([("PATH", "/usr/local/bin:/usr/bin:/bin"), ("GREETING", oddValue), ("QUOTE", "it's")])
+  assertEq(cronApply(dir, true, [first]), "changed")
+  val wanted = (env: string) -> alpineRoot + s"# fettle: cron backup\n0 3 * * * $env/usr/local/bin/backup --all\n"
+  assertEq(
+    textAt(s"$dir/tabs/root"),
+    wanted("export GREETING='" + oddValue + "' PATH='/usr/local/bin:/usr/bin:/bin' QUOTE='it'\\''s'; ")
+  )
+  assertEq(cronSettled(dir, true, [first]), true)
+  val changed = backupWith([("PATH", "/usr/bin:/bin"), ("GREETING", oddValue), ("QUOTE", "it's")])
+  assertEq(
+    cronPlan(dir, true, [changed]),
+    [
+      " ~ cron backup environment",
+      " @@ -2 +2 @@",
+      " -PATH=/usr/local/bin:/usr/bin:/bin",
+      " +PATH=/usr/bin:/bin"
+    ]
+  )
+  assertEq(cronApply(dir, true, [changed]), "changed")
+  assertEq(cronSettled(dir, true, [changed]), true)
+  assertEq(cronApply(dir, true, [backup]), "changed")
+  assertEq(textAt(s"$dir/tabs/root"), wanted(""))
+  assertEq(cronSettled(dir, true, [backup]), true)
+  assertEq(cronApply(dir, true, [changed]), "changed")
+  assertEq(cronApply(dir, true, [noJob("backup")]), "changed")
+  assertEq(textAt(s"$dir/tabs/root"), alpineRoot)
   _ = fs.removeDirAll(dir)

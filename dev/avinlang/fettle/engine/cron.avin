@@ -1,7 +1,11 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{CommandV, Node, StrV, Value}
-import dev.avinlang.fettle.kinds.{cronNameError, cronSchedule, cronScheduleError}
+import dev.avinlang.fettle.graph.{CommandV, MapV, Node, StrV, Value}
+
+import dev.avinlang.fettle.kinds.{
+  cronFixedVariables, cronNameError, cronSchedule, cronScheduleError, cronVariableNameError, cronVariableValueError
+}
+
 import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
 
 // The provider of `cron`: one scheduled job, known by its name.
@@ -26,19 +30,104 @@ import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
 // written `\%`) is undone where the job is a file, and BusyBox crond has none.
 
 // What a `cron` declares, checked: its name, its schedule with one space between its fields, the
-// user it runs as and the line of shell it runs. A job to remove has no schedule and no command.
-data CronJob(name: string, schedule: string, user: string, command: string)
+// user it runs as, the line of shell it runs and the variables it runs with, by name. A job to
+// remove has no schedule, no command and no variables.
+data CronJob(
+    name: string,
+    schedule: string,
+    user: string,
+    command: string,
+    environment: Vector[(string, string)] = []
+)
 
 impl CronJob
-  // The whole of the job's file in `/etc/cron.d`.
+  // The whole of the job's file in `/etc/cron.d`: its variables, one line each, then its line.
   fileText -> string =
-    s"# Managed by fettle (cron $name): changes made here are overwritten.\n$schedule $user ${command.replace("%", "\\%")}\n"
+    s"# Managed by fettle (cron $name): changes made here are overwritten.\n"
+      + environment.map((n, v) -> cronVariableLine(n, v) + "\n").mkString("")
+      + s"$schedule $user ${command.replace("%", "\\%")}\n"
 
   // The comment that marks the job's line in a crontab.
   marker -> string = s"# fettle: cron $name"
 
   // The job's line in its user's crontab.
-  tabLine -> string = s"$schedule $command"
+  tabLine -> string = s"$schedule ${tabCommand(environment, command)}"
+
+// A variable of a job's file: `NAME="value"`, or `NAME='value'` where the value holds a `"`. cron
+// takes a value between quotes as it is, its spaces at either end too, expanding nothing; it has no
+// escape for the quote, so a value never holds both (`cronVariableValueError`).
+cronVariableLine(name: string, value: string) -> string =
+  if value.contains("\"") then s"$name='$value'" else s"$name=\"$value\""
+
+// `value` as one shell word between single quotes, each `'` in it written `'\''`.
+private singleQuoted(value: string) -> string = s"'${value.replace("'", "'\\''")}'"
+
+// The command of a crontab line running `command` with the variables `env`: `command` itself where
+// there are none, otherwise `export NAME='value' …; command`, so the variables reach whatever
+// `command` runs and no other line of the crontab.
+tabCommand(env: Vector[(string, string)], command: string) -> string =
+  if env.isEmpty then command
+  else s"export ${env.map((n, v) -> s"$n=${singleQuoted(v)}").mkString(" ")}; $command"
+
+// A crontab line's command read back as the variables it exports and the command they are for, as
+// `tabCommand` writes them; a command it did not write is all command.
+tabCommandParts(text: string) -> (Vector[(string, string)], string)
+  val whole: (Vector[(string, string)], string) = ([], text)
+  if !text.startsWith("export ") then return whole
+  val env = Buffer[(string, string)]()
+  var at = 7
+  while at < text.byteLength
+    val eq = text.indexOf("=", at)
+    if eq < 0 then return whole
+    val name = text.slice(at, eq)
+    if !variableShaped(name) then return whole
+    at = eq + 1
+    var value = ""
+    var quoted = false
+    while text.slice(at, at + 1) == "'"
+      val close = text.indexOf("'", at + 1)
+      if close < 0 then return whole
+      value += text.slice(at + 1, close)
+      at = close + 1
+      quoted = true
+      if text.slice(at, at + 3) == "\\''"
+        value += "'"
+        at += 2
+    if !quoted then return whole
+    env += (name, value)
+    if text.slice(at, at + 2) == "; " then return (env.toVector, text.slice(at + 2, text.byteLength))
+    if text.slice(at, at + 1) != " " then return whole
+    at += 1
+  whole
+
+// Whether `name` is written as a variable's name, one cron sets itself among them.
+private variableShaped(name: string) -> bool =
+  cronVariableNameError(name).isEmpty || cronFixedVariables.contains(name)
+
+// The variables a job's file sets, by name: each line `NAME=value` or `NAME = value`, the value
+// between `"` or `'` as cron reads it, or with the blanks at its end dropped where it has none.
+fileEnvironment(content: string) -> Vector[(string, string)]
+  val env = Buffer[(string, string)]()
+  for line in content.lines
+    val eq = line.indexOf("=")
+    if eq > 0
+      val name = line.slice(0, eq).trim
+      if variableShaped(name)
+        val rest = line.slice(eq + 1, line.byteLength).stripLeading
+        val q = rest.slice(0, 1)
+        val close = if q == "\"" || q == "'" then rest.indexOf(q, 1) else -1
+        if q != "\"" && q != "'" then env += (name, rest.stripTrailing)
+        else if close < 0 then env += (name, rest.slice(1, rest.byteLength))
+        else env += (name, rest.slice(1, close))
+  env.toVector.sortBy((n, _) -> n)
+
+// The variables `env` as the plan shows them: a map from each name to its value.
+private environmentShown(env: Vector[(string, string)]) -> string =
+  MapV(env.map((n, v) -> (StrV(n), StrV(v))).toList).shown
+
+// The variables `env` and then `command`, a line each, as the plan's diff shows a job's entry.
+private entryText(env: Vector[(string, string)], command: string) -> string =
+  env.map((n, v) -> s"$n=$v\n").mkString("") + command + "\n"
 
 // Whether `node` is declared present (the default).
 private wantsJob(node: Node) -> bool = flag(node, "present").getOrElse(true)
@@ -72,7 +161,29 @@ cronJobOf(node: Node) -> Result[CronJob, string]
   val command = node.field("command") match
     Some(c) -> cronCommand(c)?
     None -> return Err("a cron job needs `command`")
-  Ok(CronJob(name, schedule, user, command))
+  Ok(CronJob(name, schedule, user, command, cronEnvironment(node.field("environment"))?))
+
+// A job's `environment`, checked, in the order of its names: each name a variable's name given once,
+// each value one line cron reads back as it is.
+cronEnvironment(field: Option[Value]) -> Result[Vector[(string, string)], string]
+  val entries = field match
+    None -> return Ok([])
+    Some(MapV(es)) -> es
+    Some(other) -> return Err(s"`${other.shown}` is not a map of variables")
+  val env = Buffer[(string, string)]()
+  for (k, v) in entries
+    (k, v) match
+      (StrV(n), StrV(t)) ->
+        cronVariableNameError(n) match
+          Some(e) -> return Err(e)
+          None -> ()
+        cronVariableValueError(n, t) match
+          Some(e) -> return Err(e)
+          None -> ()
+        if env.exists((m, _) -> m == n) then return Err(s"the variable `$n` is given twice")
+        env += (n, t)
+      _ -> return Err(s"`${k.shown}: ${v.shown}` is not a variable and its value")
+  Ok(env.toVector.sortBy((n, _) -> n))
 
 // The first `count` words of `line` and what follows them, past the blanks between.
 private leadingWords(line: string, count: int) -> Option[(Vector[string], string)]
@@ -186,6 +297,12 @@ private val putFunction: string = "put() {\n"
   + "  crontab -u \"$1\" - <\"$w\"\n"
   + "}\n"
 
+// The variables BusyBox crond reads from a crontab for itself, and what each does there.
+private val busyboxOwnVariables: List[(string, string)] = [
+  ("MAILTO", "where it mails a job's output"),
+  ("SHELL", "the shell it runs a job's line with")
+]
+
 private val noCrontab: string =
   "this host's cron is BusyBox crond, which reads only users' crontabs, and it has no `crontab` command to write them"
 
@@ -207,6 +324,13 @@ class CronProvider(val dir: string = "/etc/cron.d", val tabs: string = "/var/spo
       if !f.found && f.also.isEmpty then return Ok(Delta(InSync, "", [], None, p))
       if f.inTab && !f.tool then return Err(noCrontab)
       return Ok(Delta(Remove, "remove", [FieldChange("present", "true", "false")], None, p))
+    if f.inTab
+      for (n, _) in job.environment
+        busyboxOwnVariables.find((v, _) -> v == n) match
+          Some((_, what)) -> return Err(
+            s"this host's cron is BusyBox crond, where a job's variables are exported by its own line, and `$n` is cron's own ($what): a crontab sets it for every line under it, the user's other jobs too"
+          )
+          None -> ()
     if f.exact && f.also.isEmpty then return Ok(Delta(InSync, "", [], None, p))
     if f.inTab && !f.tool then return Err(noCrontab)
     if !f.inTab && f.daemon && !f.dir
@@ -220,17 +344,22 @@ class CronProvider(val dir: string = "/etc/cron.d", val tabs: string = "/var/spo
     var diff: Option[(string, string)] = None
     if f.found
       cronLineFields(f.line, !f.inTab) match
-        Some((schedule, user, command)) ->
+        Some((schedule, user, line)) ->
+          val (env, command) = if f.inTab then tabCommandParts(line) else (fileEnvironment(p.rest.getOrElse("")), line)
           if schedule != job.schedule
             changes += FieldChange("schedule", schedule, job.schedule)
             words += s"schedule $schedule -> ${job.schedule}"
           if !f.inTab && user != job.user
             changes += FieldChange("user", user, job.user)
             words += s"user $user -> ${job.user}"
+          if env != job.environment
+            changes += FieldChange("environment", environmentShown(env), environmentShown(job.environment))
+            words += "environment"
           if command != job.command
             changes += FieldChange("command", command, job.command)
             words += "command"
-            diff = Some((command + "\n", job.command + "\n"))
+          if env != job.environment || command != job.command
+            diff = Some((entryText(env, command), entryText(job.environment, job.command)))
         None -> ()
       if changes.isEmpty && !f.exact
         changes += FieldChange("entry", "differs", "declared")
