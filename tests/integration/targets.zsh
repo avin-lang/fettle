@@ -30,7 +30,9 @@ valid_name() {
 ensure_colima() {
   if ! colima status -p $profile >/dev/null 2>&1; then
     print -u2 "starting colima profile $profile"
-    colima start $profile --cpu 2 --memory 4 --disk 30 --runtime docker >&2
+    # `--activate=false`: starting the profile must not make it the user's current docker context;
+    # every docker call here names its context.
+    colima start $profile --cpu 2 --memory 4 --disk 30 --runtime docker --activate=false >&2
   fi
   dk info >/dev/null 2>&1 || die "docker context $ctx does not answer"
 }

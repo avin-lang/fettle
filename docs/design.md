@@ -1246,9 +1246,9 @@ user.
 62. **`requiretty`**: once sudo says it wants a terminal, every later run of that `BecomeTransport`
     goes through a pseudo-terminal for sudo alone, the script's input, output and error output through
     files in a private `mktemp -d` directory made and removed by plain runs, the password over the
-    terminal (echo off), never a file. It does not work yet over SSH: avin-lang/ssh's `Exec.wait`
-    closes the channel when output ends, which on a terminal is before the command exits, and the
-    hang-up kills it (tests ignored until fixed). Review with the user.
+    terminal (echo off), never a file. Over SSH it needs avin-lang/ssh 0.0.2, whose `Exec.wait`
+    waits for the server's close before sending its own: on a terminal, output ends before the
+    command exits, and an earlier close would hang it up. Review with the user.
 63. **`fettle facts <host>`** takes an inventory host (from `--dir`, the current directory by
     default) when the inventory holds one by that name, else `[user@]host[:port]`, `host` possibly an
     SSH configuration alias. Facts are gathered as the login user. A host with no `become` runs as
