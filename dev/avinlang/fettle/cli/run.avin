@@ -43,7 +43,8 @@ private isTerminal(fd: int) -> bool
 // known-hosts file, `acceptNew` records a host key no file lists yet, and at most `parallel` hosts
 // are at work at once. No host is started once more than `maxFailures` hosts have failed, a host
 // stops at its first failed resource with `stopOnFailure`, and a host's planning, and its applying,
-// may each take at most `hostTimeout`.
+// may each take at most `hostTimeout`. `become` is `run`'s: its command runs as root the way each
+// host's `become` says, where without it the command runs as the login user.
 data RunArgs(
     local: bool,
     host: string,
@@ -56,7 +57,8 @@ data RunArgs(
     parallel: int = defaultParallel,
     maxFailures: Option[int] = None,
     stopOnFailure: bool = false,
-    hostTimeout: Option[Duration] = None
+    hostTimeout: Option[Duration] = None,
+    become: bool = false
 )
 
 // How many hosts of a run are at work at once when `--parallel` does not say (section 5.4).
@@ -104,8 +106,15 @@ private val longestTimeout: long = 9223372036854
 // `--local` the words are the target selection and the project's directory is `--dir`'s; with it,
 // the word is the directory, as is `--dir`'s value, and `--host` says which host this machine is. A
 // selection is checked for its form here (`selectionTerms`) and against the inventory by `targets`.
-runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
-  val command = if apply then "apply" else "plan"
+runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string] = argsOf(args, if apply then "apply" else "plan")
+
+// The arguments of `command`, `plan`, `apply` or `run`, as `runArgs` reads them: `--yes` and
+// `--stop-on-failure` are `apply`'s alone, `--max-failures` is `apply`'s and `run`'s, and `--become`
+// is `run`'s alone, refused with `--local` (this machine has no `become` setting).
+argsOf(args: Vector[string], command: string) -> Result[RunArgs, string]
+  val apply = command == "apply"
+  val adHoc = command == "run"
+  var become = false
   var local = false
   var yes = false
   var acceptNew = false
@@ -122,7 +131,7 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
   while i < args.length
     val a = args(i)
     val valued = ["--host", "--dir", "--ssh-config", "--known-hosts", "--parallel", "--host-timeout"].contains(a)
-    if valued || (apply && a == "--max-failures")
+    if valued || ((apply || adHoc) && a == "--max-failures")
       if i + 1 >= args.length then return Err(s"fettle: `$a` needs a value\n${hint(command)}")
       val v = Some(args(i + 1))
       a match
@@ -139,6 +148,7 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
       "--local" -> local = true
       "--yes" if apply -> yes = true
       "--stop-on-failure" if apply -> stopOnFailure = true
+      "--become" if adHoc -> become = true
       "--accept-new" -> acceptNew = true
       _ if a.startsWith("-") -> return Err(s"fettle: unknown argument `$a`\n${hint(command)}")
       _ -> words += a
@@ -152,6 +162,9 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
       return Err(
         s"fettle: $which is for a run over the inventory's hosts, and --local runs on this machine alone\n${hint(command)}"
       )
+    if become then return Err(
+      s"fettle: --become runs the command as root the way a host's `become` says, and --local runs it as fettle's own user; run fettle as root instead\n${hint(command)}"
+    )
     val extra = if dir.isDefined then 0 else 1
     if words.length > extra then return Err(s"fettle: unexpected argument `${words(extra)}`\n${hint(command)}")
     return Ok(
@@ -186,7 +199,8 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
       parallel.getOrElse(defaultParallel),
       maxFailures,
       stopOnFailure,
-      hostTimeout
+      hostTimeout,
+      become
     )
   )
 
@@ -282,9 +296,10 @@ unusable(name: string, e: TransportError) -> Unplanned =
   Unplanned(name, if e.failure == BecomeRefused then NotPlanned else Unreached, reachWhy(e))
 
 // A transport to the host `reach` describes, every script run as root the way its `become` says, on
-// a terminal where sudo wants one.
-private connected(reach: Reach, config: ssh.SshConfig) -> Result[Transport, TransportError]
+// a terminal where sudo wants one; without `become`, every script runs as the login user.
+private connected(reach: Reach, config: ssh.SshConfig, become: bool) -> Result[Transport, TransportError]
   val session = connectSsh(reach.target, config)?
+  if !become then return Ok(session)
   Ok(BecomeTransport(session, reach.become, "root", Some((script, input) -> session.runOnTerminal(script, input))))
 
 // `t`, once an empty script has run over it, so that a host that refuses to run anything (sudo
@@ -301,9 +316,12 @@ private readied(t: Transport) -> Result[Transport, TransportError] = t.run(":", 
 
 // The transport a run against `t` uses: this machine, or the host over SSH under the SSH
 // configuration `config` (a run with a remote host has one), connected, logged in and able to run a
-// script; or the host as unusable.
-private transportOf(t: Target, config: Option[ssh.SshConfig]) -> Result[Transport, Unplanned] = (t.remote, config) match
-  (Some(reach), Some(c)) -> connected(reach, c).flatMap(x -> readied(x)).mapErr(e -> unusable(t.name, e))
+// script, as root where `become` says so (`connected`); or the host as unusable.
+private transportOf(t: Target, config: Option[ssh.SshConfig], become: bool = true) -> Result[Transport, Unplanned] = (
+  t.remote,
+  config
+) match
+  (Some(reach), Some(c)) -> connected(reach, c, become).flatMap(x -> readied(x)).mapErr(e -> unusable(t.name, e))
   _ -> Ok(LocalTransport())
 
 // A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made; or
@@ -421,14 +439,15 @@ private hostWork(
     Err(_) -> None
   (made.map((_, plan) -> plan), rest)
 
-// The hosts of a run, or why the run could not start, before any host was reached: the targets
-// taken in the inventory's order and planned, at most `a.parallel` at work at once, each host's text
-// printed whole and in that order (`fanOut`). Once every host has planned, `decide` hears the plans
-// and answers which hosts are applied. Vaults are opened with the passphrase from `sources`, asked
-// for at the terminal when needed. A host that was not reached or not planned does not stop the
-// others, unless the run's rollout (`rolloutOf`) allows fewer failed hosts: then the hosts not yet
-// started are not run. The hosts to apply are applied in the rollout's batches.
-private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[bool]) -> Result[Ran, Refused]
+// What a run over hosts starts from: the project, checked; its vaults; the hosts to run against; and
+// the SSH configuration they are reached under (`None` with `--local`).
+private data Prepared(p: Project, vaults: Vaults, ts: Vector[Target], config: Option[ssh.SshConfig])
+
+// The project of `a` loaded and checked, its vaults opened with the passphrase from `sources`, and its
+// targets; or why a run cannot start, before any host was reached: the project cannot be loaded or
+// has errors (reported already), the target selection names nothing the inventory has (a usage
+// error), a host's connection cannot be read, or the SSH configuration cannot.
+private prepared(a: RunArgs, sources: Sources) -> Result[Prepared, Refused]
   val p = loaded(a.dir) match
     Some(x) -> x
     None -> return Err(Refused(""))
@@ -440,11 +459,22 @@ private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[b
       Ok(_) -> ()
   val ts = targets(a, p, (file, secret) -> vaults.secret(file, secret)).mapErr(e -> Refused(e))?
   val config = if a.local then None else Some(configOf(a.sshConfig).mapErr(e -> Refused(e))?)
+  Ok(Prepared(p, vaults, ts, config))
+
+// The hosts of a run, or why the run could not start, before any host was reached: the targets
+// taken in the inventory's order and planned, at most `a.parallel` at work at once, each host's text
+// printed whole and in that order (`fanOut`). Once every host has planned, `decide` hears the plans
+// and answers which hosts are applied. Vaults are opened with the passphrase from `sources`, asked
+// for at the terminal when needed. A host that was not reached or not planned does not stop the
+// others, unless the run's rollout (`rolloutOf`) allows fewer failed hosts: then the hosts not yet
+// started are not run. The hosts to apply are applied in the rollout's batches.
+private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[bool]) -> Result[Ran, Refused]
+  val r = prepared(a, sources)?
   val (made, applied) = fanOut(
     a.parallel,
-    ts.map(t -> hostWork(p, vaults, t, config, a)),
+    r.ts.map(t -> hostWork(r.p, r.vaults, t, r.config, a)),
     decide,
-    rollout = rolloutOf(ts, a.maxFailures),
+    rollout = rolloutOf(r.ts, a.maxFailures),
     planFailed = planFailed,
     failed = applyFailed
   )

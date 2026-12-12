@@ -679,6 +679,8 @@ fettle lsp                       language server on standard input and output
 fettle facts <targets>           gather, print and cache facts
 fettle plan <targets> [-o file] [--json] [--parallel n]
 fettle apply <targets> | <plan file> [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
+fettle run <targets> [--become] [--parallel n] [--max-failures n] -- <command> [args…]
+                                 one command on every host, not a resource (decisions 151-156)
 fettle test [filter] [--integration]
 fettle trust <targets>
 fettle graph <host>              the ordered graph as DOT
@@ -1898,3 +1900,59 @@ user.
     path's lines, 133, the lines declared after it, but not those before it). Absent lines
     of the path plan as declared, as in 148; at apply they are skipped once a line ordered before
     them has failed, as any resource is. Review with the user.
+151. **`fettle run <targets> -- <command> [args…]` is the ad-hoc command** (Ansible's `ansible
+    <pattern> -m command -a …`). It shares `apply`'s machinery and copies none of it: the project is
+    loaded and checked, the selection read and the hosts reached by the same `prepared` and
+    `transportOf`, and the hosts fanned out by the same `fanOut` (5.4) with the same `rolloutOf`.
+    Its first stage reaches each host (connect, log in, run an empty script), its second runs the
+    command on the hosts reached. Nothing of the program is evaluated, no facts are gathered, and
+    nothing is recorded on a host (no pending record): the command is not a resource, and a run has
+    no plan to confirm, so it takes no `--yes`. The project must still check, as the inventory is
+    part of it and a host's connection may read a vault. `--local` runs it on this machine as
+    `plan --local` names the host. Review with the user.
+152. **The command runs as the login user; `--become` runs it as root the way each host's `become`
+    says** (Ansible's opt-in `-b`). An inventory `become` is how a host becomes root, which `apply`
+    always needs; for a command, whether to is the run's choice, and running as the login user by
+    default keeps a read-only look (`uptime`, `df`) from asking sudo for anything. A host with no
+    `become` runs the command as its login user either way, as it runs `apply`'s scripts. A sudo that
+    refuses is caught in the first stage, by the empty script, and the host's line says `its scripts
+    cannot run as root: …`; it counts as failed. `--become` with `--local` is a usage error: this
+    machine has no `become` setting (`apply --local` runs as fettle's own user too), so the way is
+    to run fettle as root. Only the long flag exists, like every fettle flag. Review with the user.
+153. **The words after the first `--` are the program and its arguments, each quoted once for the
+    host's `/bin/sh`** (`quote`, so `'` becomes `'\''`), joined by spaces: the host runs exactly that
+    program with exactly those arguments, nothing expanded, split, globbed or read as an operator, a
+    first word with `=` the program and not an assignment. This is Ansible's `command` module; its
+    `shell` module is written `-- sh -c '<text>'`, one argument holding the shell text, so no
+    second syntax is needed. No `--` (the words would be read as targets), nothing after it, or a
+    word holding a NUL (which no argument can carry) is a usage error. A later `--` belongs to the
+    command, and fettle's `--help` and `-h` are read only before the first `--` (for every command),
+    so `-- grep --help` asks grep. The command's standard input is empty. Review with the user.
+154. **A host's part of the output, its outcome, and the run's summary.** Each host's part is printed
+    whole and in the inventory's order, byte for byte as `--parallel 1` prints it (114): a line
+    `<host>  exited with status N` (or `killed by signal N`, or why it did not run: `unreachable: …`,
+    `its scripts cannot run as root: …`, `timed out: …`, `not run: …`); then each line of its standard
+    output after `  | `, on standard output; then each line of its standard error after `  ! `, on
+    fettle's standard error, so `2>/dev/null` leaves only the output. The two streams are captured
+    apart (as every script fettle runs is), so a command's interleaving of them is not kept; a last
+    line without a line end is printed with one, and bytes that are not UTF-8 are each U+FFFD, as a
+    script's output is read everywhere. A host's part comes out once its command has ended, never
+    line by line, so parallel hosts cannot interleave. Then a blank line and `Run: N hosts; S
+    succeeded, F failed, U unreachable.`, with ` N hosts timed out.` and ` N hosts not run.` only when
+    there are any (126's rule). Failed counts a non-zero exit, a kill, and a host whose sudo refused.
+    No elapsed time is printed, unlike `apply`'s ending, so the whole output is the same on every
+    run. Exit status 0 when the command exited with status 0 on every host, 1 otherwise (a non-zero
+    exit, a host not reached, timed out or not run) or on an error, 2 for a usage error. Review with
+    the user.
+155. **`--max-failures` and the inventory's `rollout` apply to `run` as to `apply`; `--stop-on-failure`
+    does not.** A command run across a fleet (a restart, a cleanup) is exactly where batches and a
+    failure limit matter, and they are connection settings of the hosts, not of `apply`. A host
+    counts as failed when it was not reached, its sudo refused, it timed out, or its command did not
+    exit with status 0; past the limit, the hosts not yet started print `not run: more hosts failed
+    than the run allows`. `--stop-on-failure` stops a host at its first failed resource, and a run
+    has one command a host, so it is refused as an unknown argument. Review with the user.
+156. **`--host-timeout` bounds reaching a host and, apart, running its command** (as 123 bounds
+    planning and applying): a host past it is `timed out: it did not finish connecting in 300ms` or
+    `… running the command in …`, its transport closed, and the other hosts go on. With no
+    `--host-timeout` a command may run as long as it likes; it has no resource `timeout` (124), as it
+    is not a resource. Review with the user.

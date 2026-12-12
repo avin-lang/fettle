@@ -24,6 +24,8 @@ fettle plan <targets> [--parallel n] [--host-timeout d] [--dir d] [--ssh-config 
 fettle plan --local [--host <name>] [--host-timeout d] [<vault options>] [dir]
 fettle apply <targets> [--yes] [--parallel n] [--max-failures n] [--stop-on-failure] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle apply --local [--host <name>] [--yes] [--stop-on-failure] [--host-timeout d] [<vault options>] [dir]
+fettle run <targets> [--become] [--parallel n] [--max-failures n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>] -- <command> [args…]
+fettle run --local [--host <name>] [--host-timeout d] [<vault options>] [dir] -- <command> [args…]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 fettle help [<command>]
 fettle --version
@@ -81,6 +83,32 @@ fettle --version
   after another in the order the inventory declares them, each once. A name the inventory does not
   have, a group with no host, or a selection that excludes every host is a usage error naming the
   word.
+- `run <targets> -- <command> [args…]` runs one command on every host the targets name, the way
+  `ansible <pattern> -m command -a …` does, reached as `plan` and `apply` reach them (same targets,
+  connection settings, `--parallel`, rollout, `--max-failures` and `--host-timeout`). The command
+  runs as the login user; `--become` runs it as root the way each host's `become` says. The words
+  after `--` are the program and its arguments, each quoted once for the host's shell, so nothing in
+  them is expanded or split: a pipe, a redirect or a variable is written `-- sh -c 'df -h | tail
+  -1'`. The command reads nothing on its standard input. Each host's part is printed whole, in the
+  inventory's order and byte for byte as `--parallel 1` prints it: a line with the host and how its
+  command ended (`exited with status 0`, `killed by signal 9`, or why it did not run: `unreachable:
+  …`, `its scripts cannot run as root: …`, `timed out: …`, `not run: …`), then each line it printed
+  on standard output after `  | `, then each line it printed on standard error after `  ! `, on
+  fettle's standard error. A summary line ends the run:
+
+  ```
+  web1  exited with status 0
+    |  10:02:11 up 3 days,  1:04,  0 users,  load average: 0.00, 0.01, 0.00
+  web2  unreachable: ssh deploy@10.0.0.2:22: connection refused
+
+  Run: 2 hosts; 1 succeeded, 0 failed, 1 unreachable.
+  ```
+
+  Nothing of the program is evaluated, planned or recorded on a host: the command is not a resource.
+  `run --local` runs the command on this machine as fettle's own user (`--become` is refused with
+  it). Exit status 0 when the command exited with status 0 on every host, 1 when it did not on any,
+  a host was not reached, timed out or not run, or on an error; 2 for a usage error. A `--help` after
+  the `--` is the command's, not fettle's.
 
 ## Reaching a host
 
