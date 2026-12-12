@@ -1531,3 +1531,30 @@ user.
     `-S` password `Authentication failed` (refused the password), and a user with no rule `I'm afraid
     I can't do that` (not permitted). sudo-rs knows no `Defaults requiretty` (it warns about the
     setting and ignores it), so the terminal path is never taken on it. Review with the user.
+
+118. **A FIFO, socket or device named like a project file is an error that names it, and is never
+    opened.** The walk of decisions 108–109 reports a regular file (or a link that resolves to one)
+    with the `.fettle` or `.tmpl` suffix; any other entry with the suffix — a FIFO left by `mkfifo
+    roles/x.fettle`, a socket, a device, or a link to one — stops `check`, `graph`, `plan`, `apply`
+    and `fmt` over a directory as an unlistable directory does (109): exit status 1, `fettle: cannot
+    read <path>: a FIFO, not a regular file`, and `fmt` rewrites nothing. It is an error and not a
+    silent skip because a role that vanishes changes what a run does; it is checked before opening
+    because opening a FIFO nobody writes to waits for ever. A directory named like a file
+    (`x.fettle/`) is a directory: the suffix picks files, so it is gone into like any other, and its
+    files are found; a link to one is a link to a directory and is not gone into (108). A link that
+    names nothing is still skipped (108). A project file that may not be read is the file system's
+    error naming it (`cannot read <path>: permission denied`). `fmt` given a file by name refuses a
+    FIFO the same way. Review with the user.
+119. **Every local file fettle reads by a path it is given is a regular file.** What `local(...)`
+    reads, a `file`'s and an `archive`'s `source`, a `secret.file`, a vault (in a project and under
+    `fettle vault`), the vault passphrase file, `graph --facts`, and the known-hosts file `trust`
+    appends to are looked at before they are opened: a directory is `cannot read <path>: is a
+    directory`, a FIFO, socket or device `cannot read <path>: a FIFO, not a regular file` (naming
+    which), each at the point that read already reported its errors — `local` and `secret.vault` at
+    check time (E0211/E0250 now say `which is a FIFO, not a regular file` or `which is a directory`
+    where they said only `does not exist`), a source when its resource is planned, a secret or a vault
+    when it is opened. The passphrase file loses process substitution (`<(pass show x)` is a pipe);
+    `--vault-password-command` covers that use without a pipe that can block. `/dev/null` is a
+    device and is refused too. Files fettle makes itself (its scratch files, the file `vault edit`
+    hands the editor) and the ssh configuration the ssh package reads are outside this rule. Review
+    with the user.

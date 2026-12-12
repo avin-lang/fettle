@@ -1,0 +1,54 @@
+module dev.avinlang.fettle.localfile
+
+import avin.fs
+import avin.fs.{FileKind}
+import avin.io.{IoError, IsADirectory, Other}
+
+// The local files fettle reads by a path it was given — a project's `.fettle` files and templates, a
+// file's or an archive's `source`, what `local(...)` reads, a secret file, a vault and its passphrase
+// file, a facts fixture — are regular files. A directory, a FIFO, a socket or a device is refused
+// before it is opened, since opening a FIFO nobody writes to waits for ever.
+
+// What an entry of `kind` is, when it is no regular file: `a directory`, `a FIFO`, `a socket`, `a
+// character device`, `a block device`, or `a special file` for any other kind.
+private special(kind: FileKind) -> Option[string] = kind match
+  fs.Regular -> None
+  fs.Directory -> Some("a directory")
+  fs.Fifo -> Some("a FIFO")
+  fs.Socket -> Some("a socket")
+  fs.CharDevice -> Some("a character device")
+  fs.BlockDevice -> Some("a block device")
+  _ -> Some("a special file")
+
+// The error a read of `file` answers without opening it: a directory is `IsADirectory`, and a FIFO, a
+// socket or a device says which it is. A regular file, or a link that resolves to one, is `None`, and
+// so is a path that names nothing or cannot be looked at, which the read itself then reports.
+notRegular(file: string) -> Option[IoError] = fs.metadata(file) match
+  Ok(m) if m.kind == fs.Directory -> Some(IoError(IsADirectory, "read", file))
+  Ok(m) -> special(m.kind).map(what -> IoError(Other(s"$what, not a regular file"), "read", file))
+  Err(_) -> None
+
+// Why `file` is no local file to read, in words that follow "which": `does not exist`, `is a
+// directory`, `is a FIFO, not a regular file` (a socket or a device alike); `None` for a regular
+// file or a link that resolves to one. A path that cannot be looked at does not exist as far as a
+// reader can tell.
+whyNotFile(file: string) -> Option[string] = fs.metadata(file) match
+  Ok(m) if m.kind == fs.Directory -> Some("is a directory")
+  Ok(m) -> special(m.kind).map(what -> s"is $what, not a regular file")
+  Err(_) -> Some("does not exist")
+
+// The text of the regular file `file`, as `fs.readText` reads it; anything else is the error
+// `notRegular` gives, and is never opened.
+readText(file: string) -> Result[string, IoError] = notRegular(file) match
+  Some(e) -> Err(e)
+  None -> fs.readText(file)
+
+// The bytes of the regular file `file`, as `fs.readBytes` reads them; anything else is the error
+// `notRegular` gives, and is never opened.
+readBytes(file: string) -> Result[Array[byte], IoError] = notRegular(file) match
+  Some(e) -> Err(e)
+  None -> fs.readBytes(file)
+
+// The bytes of the regular file `file`, or the sentence saying why they cannot be read: how a run
+// reads a `file`'s or an `archive`'s `source`.
+sourceBytes(file: string) -> Result[Array[byte], string] = readBytes(file).mapErr(e -> e.message)

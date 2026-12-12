@@ -5,6 +5,7 @@ import avin.collections.mutable.{Map as Table}
 import avin.fs
 import avin.process.{Command}
 import dev.avinlang.fettle.check.{Names, Unopened, Unreadable, VaultNames}
+import dev.avinlang.fettle.localfile
 import dev.avinlang.fettle.report.{render}
 
 // `fettle vault create | edit | view | encrypt | decrypt | rekey <file>`, the passphrase each takes,
@@ -35,7 +36,7 @@ private chomp(
 // two must agree. An empty passphrase is refused.
 passphrase(src: Sources, confirm: bool = false) -> Result[ByteBlock, string]
   val text = src.file match
-    Some(f) -> fs.readText(f) match
+    Some(f) -> localfile.readText(f) match
       Ok(t) -> chomp(t)
       Err(e) -> return Err(s"the vault passphrase file: $e")
     None -> src.command match
@@ -81,7 +82,7 @@ private store(file: string, plain: string, pass: ByteBlock, limits: Limits) -> R
 
 // The plaintext of the vault `file`, opened with `pass`.
 private opened(file: string, pass: ByteBlock) -> Result[string, string]
-  val text = fs.readText(file).mapErr(e -> s"$e")?
+  val text = localfile.readText(file).mapErr(e -> s"$e")?
   openVault(text, pass).mapErr(e -> s"$file ${e.shown}")
 
 // How an edit is made: the editor's command line, run by `/bin/sh` with the plaintext's path as its
@@ -157,7 +158,7 @@ view(file: string, src: Sources) -> Result[string, string]
 // `fettle vault encrypt <file>`: the plaintext file sealed in place. Text that does not read, and a
 // file that is already a vault, are refused.
 encrypt(file: string, src: Sources, limits: Limits = moderate()) -> Result[unit, string]
-  val plain = fs.readText(file).mapErr(e -> s"$e")?
+  val plain = localfile.readText(file).mapErr(e -> s"$e")?
   if plain.startsWith("$FETTLE_VAULT;") then return Err(s"`$file` is already a vault")
   val errors = plainErrors(file, plain)
   if !errors.isEmpty then return Err(s"`$file` was not sealed, since its secrets do not read:\n$errors")
@@ -212,7 +213,7 @@ class Vaults(val root: string, val src: Sources, val interactive: bool)
       Ok(b) -> b
       Err(e) -> return Unreadable(s"cannot be opened: $e")
     val path = if root == "." || root.isEmpty then file else s"$root/$file"
-    val text = fs.readText(path) match
+    val text = localfile.readText(path) match
       Ok(t) -> t
       Err(e) -> return Unreadable(s"cannot be read: $e")
     openVault(text, p) match

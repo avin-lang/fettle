@@ -35,16 +35,17 @@ data VaultNames
 // read relative to the file's directory, as a template is.
 vaultPath(from: string, file: string) -> string = templatePath(from, file)
 
-// Checks `files` and `templates`, answering every diagnostic in the order found. `exists` says
-// whether a file next to the program exists, for `local(…)` and `secret.vault(…)`; `vaults` what a
-// vault holds, by its path relative to the project.
+// Checks `files` and `templates`, answering every diagnostic in the order found. `missing` says why
+// a file next to the program cannot be read, for `local(…)` and `secret.vault(…)`, in words that
+// follow "which" (`does not exist`, `is a directory`), and `None` for a file that can; `vaults` what
+// a vault holds, by its path relative to the project.
 check(
     files: List[SourceFile],
-    exists: (string) -> bool = _ -> true,
+    missing: (string) -> Option[string] = _ -> None,
     templates: List[Template] = [],
     vaults: (string) -> VaultNames = _ -> Unopened
 ) -> Vector[Diagnostic]
-  val c = Checker(files, exists, templates, vaults)
+  val c = Checker(files, missing, templates, vaults)
   c.run()
   c.diagnostics.toVector
 
@@ -83,7 +84,7 @@ data Where(role: string, inKind: string)
 
 class Checker(
     val files: List[SourceFile],
-    val exists: (string) -> bool,
+    val missing: (string) -> Option[string],
     val templates: List[Template],
     val vaults: (string) -> VaultNames
 )
@@ -136,15 +137,17 @@ class Checker(
     args match
       [Arg("", StrE([TextP(file)], _, fs), _), Arg("", StrE([TextP(name)], _, _), _)] ->
         val path = vaultPath(currentFile, file)
-        if !exists(path)
-          error(
-            "E0250",
-            s"`secret.vault` reads `$path`, which does not exist",
-            fs,
-            "no such vault",
-            "a vault is read relative to the file that names it; `fettle vault create` makes one"
-          )
-          return
+        missing(path) match
+          Some(why) ->
+            error(
+              "E0250",
+              s"`secret.vault` reads `$path`, which $why",
+              fs,
+              if why == "does not exist" then "no such vault" else "not a regular file",
+              "a vault is read relative to the file that names it; `fettle vault create` makes one"
+            )
+            return
+          None -> ()
         vaults(path) match
           Names(ns) if !ns.contains(name) ->
             error("E0251", s"the vault `$path` holds no secret `$name`", s, "no such secret", didYouMean(name, ns))
@@ -1421,14 +1424,15 @@ class Checker(
     NameE("local", _) ->
       args match
         [Arg(_, StrE([TextP(file)], _, fs), _)] ->
-          if !exists(file)
-            error(
+          missing(file) match
+            Some(why) -> error(
               "E0211",
-              s"`local` reads `$file`, which does not exist",
+              s"`local` reads `$file`, which $why",
               fs,
-              "no such file",
+              if why == "does not exist" then "no such file" else "not a regular file",
               "local files are read relative to the project"
             )
+            None -> ()
         _ -> for a in args
           mismatch(expr(a.value, env, Some(StrTy)), StrTy, a.value, "`local`'s file")
       StrTy
