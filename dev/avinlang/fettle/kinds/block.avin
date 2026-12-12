@@ -1,0 +1,34 @@
+module dev.avinlang.fettle.kinds
+
+// The marker lines and the lines of a `blockInFile` (decisions 157 and 158), as the checker (for
+// what a program writes out), the graph (for two edits of one path that would undo each other) and
+// the provider (for what it computes) all read them. A block's markers are
+// `<comment> BEGIN fettle <name>` and `<comment> END fettle <name>`, each followed by a space and
+// `<commentEnd>` when that is not empty, so that `<!--` and `-->` make them XML comments.
+
+// The longest `block`, in bytes: it reaches `awk` in the environment, as a `lineInFile`'s line does.
+val blockLimit: int = 65536
+
+// Why `text` cannot be the marker part `field` (`name`, `comment` or `commentEnd`), if it cannot: a
+// marker is one line compared whole, so no part holds a line break or a carriage return, and
+// `name` and `comment` are not empty (a block with no name, or markers that are no comment, would
+// not say whose they are).
+blockMarkerError(field: string, text: string) -> Option[string]
+  if text.isEmpty && field != "commentEnd" then return Some(s"`$field` is empty, and a block's markers need one")
+  if text.contains("\n") then return Some(s"`$field` is part of a marker line, and this holds a line break")
+  if text.contains("\r") then return Some(s"`$field` is part of a marker line, and this holds a carriage return")
+  if text.byteLength > blockLimit then return Some(s"`$field` is longer than $blockLimit bytes")
+  None
+
+// The begin and end marker lines of the block `name` written with `comment` and `commentEnd`.
+blockMarkers(name: string, comment: string, commentEnd: string) -> (string, string)
+  val end = if commentEnd.isEmpty then "" else s" $commentEnd"
+  (s"$comment BEGIN fettle $name$end", s"$comment END fettle $name$end")
+
+// The lines of `block`: none for the empty string, and otherwise its text split at each line break,
+// a line break at its very end ending the last line rather than beginning another, so `"a\n"` and
+// `"a"` are one line and `"\n"` is one empty line.
+blockLines(block: string) -> Vector[string]
+  if block.isEmpty then return []
+  val body = if block.endsWith("\n") then block.slice(0, block.byteLength - 1) else block
+  body.split('\n').toVector

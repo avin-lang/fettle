@@ -1,7 +1,8 @@
 module dev.avinlang.fettle.kinds
 
-// What a `lineInFile`'s `replaces` may be, as both the checker (for what a program writes out) and
-// the provider (for what it computes) hold it to (decision 131). The pattern is a POSIX extended
+// What a `lineInFile`'s `replaces`, or a `blockInFile`'s `insertAfter` or `insertBefore`, may be, as
+// both the checker (for what a program writes out) and the provider (for what it computes) hold it
+// to (decisions 131 and 159). The pattern is a POSIX extended
 // regular expression that the host's `awk` reads, wrapped as `^(…)$` so that it matches whole
 // lines; fettle has no engine of that dialect, so it checks here only what it can without one: that
 // the pattern is one line, not empty, not too long, and that its parentheses, bracket expressions
@@ -12,30 +13,31 @@ module dev.avinlang.fettle.kinds
 // The longest pattern, in bytes: it reaches `awk` in the environment as `line` does.
 val patternLimit: int = 65536
 
-// Why `pattern` cannot be a `replaces`, if it cannot.
-linePatternError(pattern: string) -> Option[string]
-  if pattern.isEmpty then return Some("`replaces` is empty, and an empty pattern matches only an empty line")
-  if pattern.contains("\n") then return Some("`replaces` is one line, and this holds a line break")
-  if pattern.byteLength > patternLimit then return Some(s"`replaces` is longer than $patternLimit bytes")
+// Why `pattern` cannot be the pattern field `field`, if it cannot.
+linePatternError(pattern: string, field: string = "replaces") -> Option[string]
+  val f = s"`$field`"
+  if pattern.isEmpty then return Some(s"$f is empty, and an empty pattern matches only an empty line")
+  if pattern.contains("\n") then return Some(s"$f is one line, and this holds a line break")
+  if pattern.byteLength > patternLimit then return Some(s"$f is longer than $patternLimit bytes")
   val cs = pattern.charIterator().toVector
   var depth = 0
   var i = 0
   while i < cs.length
     val c = cs(i)
     if c == '\\'
-      if i + 1 == cs.length then return Some("`replaces` ends with a lone `\\`, which escapes nothing")
+      if i + 1 == cs.length then return Some(s"$f ends with a lone `\\`, which escapes nothing")
       i += 2
     else if c == '['
       bracketEnd(cs, i) match
         Some(end) -> i = end + 1
-        None -> return Some("a `[` of `replaces` is never closed by its `]`")
+        None -> return Some(s"a `[` of $f is never closed by its `]`")
     else
       if c == '(' then depth += 1
       if c == ')'
-        if depth == 0 then return Some("a `)` of `replaces` closes no `(`")
+        if depth == 0 then return Some(s"a `)` of $f closes no `(`")
         depth -= 1
       i += 1
-  if depth > 0 then Some("a `(` of `replaces` is never closed") else None
+  if depth > 0 then Some(s"a `(` of $f is never closed") else None
 
 // The index of the `]` that ends the bracket expression opened at `start`, if there is one: a `]`
 // first (after any `^`) is one of its characters, `[:`, `[.` and `[=` open a class, a collating

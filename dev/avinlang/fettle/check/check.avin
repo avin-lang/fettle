@@ -3,12 +3,12 @@ module dev.avinlang.fettle.check
 import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
-  KindSpec, builtinKinds, cronNameError, cronScheduleError, cronVariableNameError, cronVariableValueError,
-  gitRevisionError, kindNamed, linePatternError
+  KindSpec, blockMarkerError, builtinKinds, cronNameError, cronScheduleError, cronVariableNameError,
+  cronVariableValueError, gitRevisionError, kindNamed, linePatternError
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
-import dev.avinlang.fettle.graph.{ResourceId}
+import dev.avinlang.fettle.graph.{ResourceId, identityField}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
@@ -800,7 +800,8 @@ class Checker(
       if f.required && !set.contains(f.name)
         error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `${f.name}`", r.span, s"no `${f.name}`")
     if r.kind == "cron" then cronJob(r, set.toVector)
-    if r.kind == "lineInFile" then linePattern(r)
+    if r.kind == "lineInFile" || r.kind == "blockInFile" then linePattern(r)
+    if r.kind == "blockInFile" then blockFields(r, set.toVector)
     if r.kind == "archive" && !set.contains("url") && !set.contains("source")
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
@@ -825,20 +826,48 @@ class Checker(
           error("E0266", s"`depth` is 1 or more, and this is $n", sp, "less than 1")
         _ -> ()
 
-  // A `lineInFile`'s `replaces`, checked where it is written out, without interpolation, as far as
-  // fettle can check a pattern the host's `awk` reads (decision 131).
+  // A `lineInFile`'s `replaces` and a `blockInFile`'s `insertAfter` and `insertBefore`, checked where
+  // they are written out, without interpolation, as far as fettle can check a pattern the host's
+  // `awk` reads (decisions 131 and 159).
   private linePattern(r: ResourceDecl)
     for s in r.body
       s match
-        FieldS("replaces", StrE(parts, _, sp), _) ->
-          val written: Option[string] = parts match
-            [TextP(text)] -> Some(text)
-            [] -> Some("")
-            _ -> None
-          written.flatMap(t -> linePatternError(t)).foreach(
+        FieldS(name, StrE(parts, _, sp), _) if name == "replaces" || name == "insertAfter" || name == "insertBefore" ->
+          literalText(parts).flatMap(t -> linePatternError(t, name)).foreach(
             e -> error("E0256", e, sp, "not a pattern awk can read whole")
           )
         _ -> ()
+
+  // A `blockInFile`'s marker parts as written out (`E0261`, decision 158), its placements, of which
+  // one at most is given (`E0262`, decision 159), and its `block`, which a block not declared absent
+  // needs. Computed ones are the provider's to check.
+  private blockFields(r: ResourceDecl, set: Vector[string])
+    var placed = 0
+    for s in r.body
+      s match
+        FieldS(name, StrE(parts, _, sp), _) if name == "name" || name == "comment" || name == "commentEnd" ->
+          literalText(parts).flatMap(t -> blockMarkerError(name, t)).foreach(
+            e -> error("E0261", e, sp, "not part of a marker line")
+          )
+        _ -> ()
+    // A computed `atStart` is counted when the host is planned.
+    for s in r.body
+      s match
+        FieldS(name, value, sp) if name == "insertAfter" || name == "insertBefore" || name == "atStart" ->
+          val counts = name != "atStart" || value == BoolE(true, value.extent)
+          if counts
+            placed += 1
+            if placed > 1
+              error(
+                "E0262",
+                "a `blockInFile` is placed by one of `insertAfter`, `insertBefore` and `atStart`, and this is a second",
+                sp,
+                "a second placement",
+                "keep one of them"
+              )
+        _ -> ()
+    if !set.contains("present") && !set.contains("block")
+      error("E0245", "a `blockInFile` needs the field `block`", r.span, "no `block`")
 
   // An archive's `stripComponents` written out as a negative number, which strips nothing: it is
   // 0 or more. A computed one is checked when the host is planned.
@@ -945,9 +974,10 @@ class Checker(
       s match
         ResourceS(r, _, _) -> r.title match
           StrE([TextP(t)], _, _) ->
-            // A `lineInFile` is its path and its line (decision 133): one written differently is
-            // another resource here, and the graph finds two that evaluate to one line.
-            val line = if r.kind != "lineInFile" then None else fieldWritten(r, "line")
+            // A `lineInFile` is its path and its line (decision 133), a `blockInFile` its path and
+            // its name (decision 157): one written differently is another resource here, and the
+            // graph finds two that evaluate to one.
+            val line = identityField(r.kind).flatMap(f -> fieldWritten(r, f))
             val written = line match
               Some(StrE([TextP(l)], _, _)) -> Some(l)
               Some(StrE([], _, _)) -> Some("")
