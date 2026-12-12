@@ -83,7 +83,7 @@ The modules under the front end:
 - `hosts`: how a host named on the command line is reached, from the inventory or ad hoc.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
   implements, the `file`, `directory`, `symlink`, `user`, `group`, `command`, `download`,
-  `package`, `service` and `aptRepository` providers, and the pending-trigger record.
+  `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
 
 ## Plan and apply
 
@@ -129,6 +129,29 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
+| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+
+A scheduled job is a `cron`, known by its name, so applying it again changes that one job and never
+adds a second:
+
+```fettle
+cron "backup"
+  schedule = "0 3 * * *"
+  user = "deploy"
+  command = sh"/usr/local/bin/backup --all >/dev/null 2>&1"
+```
+
+`schedule` is cron's five fields (minute, hour, day of the month, month, weekday) or one of
+`@reboot`, `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly`, `@annually`; one that
+cron could not read is an error of `fettle check`. `command` is one line of shell (`sh"…"`, or
+`cmd(…)` for quoted words); a `%` in it is the character itself, whichever cron runs it. The name is
+letters, digits, `_` and `-`. Where cron reads `/etc/cron.d` (Debian, Ubuntu, the RHEL family) the job
+is the file `/etc/cron.d/<name>` and no other file there is touched. BusyBox crond (Alpine as
+installed) reads only crontabs, so there the job is a marked pair of lines in its user's crontab,
+changed where it stands, and every other line of the crontab is kept in its order. `present = false`
+removes the job. A job comes after the `user` it runs as; the cron daemon is the program's to install
+and start (`package "cron"`, `service "cron"`), and a host without one fails the job saying so. There
+is no field for a job's environment (`PATH`, `MAILTO`) yet: set what the command needs in the command.
 
 A host's packages are probed in one command and those next to each other install in one
 transaction; the package index is refreshed at most once a run. Packages come after every

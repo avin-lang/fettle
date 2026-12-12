@@ -1,0 +1,289 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{CommandV, Node, StrV, Value}
+import dev.avinlang.fettle.kinds.{cronNameError, cronSchedule, cronScheduleError}
+import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
+
+// The provider of `cron`: one scheduled job, known by its name.
+//
+// Where the host's cron reads `/etc/cron.d` (Vixie cron on Debian and Ubuntu, cronie on Fedora, RHEL
+// and Alpine when installed) the job is the file `/etc/cron.d/<name>`: a comment saying whose it is
+// and one line, the schedule, the user and the command. No other file there is read or written.
+//
+// BusyBox crond (Alpine as installed) reads only each user's crontab, so there the job is two lines
+// of its user's crontab: the comment `# fettle: cron <name>` and, under it, the schedule and the
+// command. They are changed where they stand and every other line is kept as it is, in its order; a
+// job whose user changes leaves the crontab of the user it had. The crontab is read from the spool
+// directory and written with `crontab -u <user> -`, which tells crond to read it again.
+//
+// The probe says which of the two the host has (`via=file` or `via=crontab`: crontab when `crond`
+// is BusyBox's), so one program serves both. It prints `daemon=` (whether `crond` or `cron` is on
+// the host), `user=` (whether the job's user exists), then for a file `dir=` and `job=` and the
+// file after `--`, and for a crontab `tool=` (whether `crontab` is there), `also=<user>` for each
+// other user whose crontab holds the job, `tab=` and the user's crontab after `--`.
+//
+// A `%` in the command is the character itself: cron's own reading of it (a line end, unless
+// written `\%`) is undone where the job is a file, and BusyBox crond has none.
+
+// What a `cron` declares, checked: its name, its schedule with one space between its fields, the
+// user it runs as and the line of shell it runs. A job to remove has no schedule and no command.
+data CronJob(name: string, schedule: string, user: string, command: string)
+
+impl CronJob
+  // The whole of the job's file in `/etc/cron.d`.
+  fileText -> string =
+    s"# Managed by fettle (cron $name): changes made here are overwritten.\n$schedule $user ${command.replace("%", "\\%")}\n"
+
+  // The comment that marks the job's line in a crontab.
+  marker -> string = s"# fettle: cron $name"
+
+  // The job's line in its user's crontab.
+  tabLine -> string = s"$schedule $command"
+
+// Whether `node` is declared present (the default).
+private wantsJob(node: Node) -> bool = flag(node, "present").getOrElse(true)
+
+// The line of shell a cron job's `command` stands for: the text of an `sh"…"`, or a `cmd(…)` as its
+// quoted words. It is one line, since a job is one line.
+cronCommand(c: Value) -> Result[string, string]
+  val line = c match
+    CommandV(_, _, Some(_), _) -> return Err("a cron job's `command` takes no standard input")
+    CommandV(t, _, None, true) -> t.trim
+    CommandV(program, args, None, false) -> Program(program, args.map(a -> word(a)).toVector).render?
+    other -> return Err(s"`${other.shown}` is not a command")
+  if line.isEmpty then return Err("a cron job's `command` is empty")
+  if line.exists(c -> int(c) < 32 && c != '\t' || int(c) == 127)
+    return Err("a cron job's `command` is one line with no control characters")
+  Ok(line)
+
+// The job `node` declares, checked.
+cronJobOf(node: Node) -> Result[CronJob, string]
+  val name = node.id.title
+  cronNameError(name) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val user = accountName(text(node, "user").getOrElse("root"))?
+  if !wantsJob(node) then return Ok(CronJob(name, "", user, ""))
+  val schedule = node.field("schedule") match
+    Some(StrV(t)) -> cronScheduleError(t) match
+      Some(e) -> return Err(s"`$t` is not a cron schedule: $e")
+      None -> cronSchedule(t)
+    _ -> return Err("a cron job needs `schedule`")
+  val command = node.field("command") match
+    Some(c) -> cronCommand(c)?
+    None -> return Err("a cron job needs `command`")
+  Ok(CronJob(name, schedule, user, command))
+
+// The first `count` words of `line` and what follows them, past the blanks between.
+private leadingWords(line: string, count: int) -> Option[(Vector[string], string)]
+  val blank = (i: int) -> line.slice(i, i + 1) == " " || line.slice(i, i + 1) == "\t"
+  val words = Buffer[string]()
+  var at = 0
+  while words.length < count
+    while at < line.byteLength && blank(at)
+      at += 1
+    val from = at
+    while at < line.byteLength && !blank(at)
+      at += 1
+    if at == from then return None
+    words += line.slice(from, at)
+  while at < line.byteLength && blank(at)
+    at += 1
+  Some((words.toVector, line.slice(at, line.byteLength)))
+
+// A job's line read back as its schedule, its user (empty in a crontab, whose lines name none) and
+// its command, or `None` where it is not such a line.
+cronLineFields(line: string, withUser: bool) -> Option[(string, string, string)]
+  val times = if line.trim.startsWith("@") then 1 else 5
+  leadingWords(line, if withUser then times + 1 else times) match
+    Some((words, command)) if command.nonEmpty ->
+      val schedule = words.slice(0, times).mkString(" ")
+      if withUser then Some((schedule, words(times), command.replace("\\%", "%"))) else Some((schedule, "", command))
+    _ -> None
+
+// What the probe found of a job: whether the host keeps jobs in crontabs (BusyBox crond) or in
+// files, whether it has a cron daemon, the job's user, the `crontab` command and the directory of
+// job files, whether the job is there, its line, whether it is exactly as `job` declares, and the
+// other users whose crontabs hold it.
+data CronFound(
+    inTab: bool,
+    daemon: bool,
+    userKnown: bool,
+    tool: bool,
+    dir: bool,
+    found: bool,
+    line: string,
+    exact: bool,
+    also: Vector[string]
+)
+
+// The state of `job` in what its probe printed.
+cronFound(p: Probed, job: CronJob) -> CronFound
+  val inTab = p.value("via") == "crontab"
+  val also = p.entries.filter((k, _) -> k == "also").map((_, v) -> v)
+  val content = p.rest.getOrElse("")
+  val lines = content.lines
+  var found = false
+  var line = ""
+  var exact = false
+  if inTab
+    var i = 0
+    while i < lines.length && !found
+      if lines(i) == job.marker
+        found = true
+        line = if i + 1 < lines.length then lines(i + 1) else ""
+      i += 1
+    exact = found && line == job.tabLine
+  else
+    found = p.value("job") == "yes"
+    for l in lines
+      if l.trim.nonEmpty && !l.trim.startsWith("#") then line = l
+    exact = found && content == job.fileText
+  CronFound(
+    inTab,
+    p.value("daemon") == "yes",
+    p.value("user") == "yes",
+    p.value("tool") == "yes",
+    p.value("dir") == "yes",
+    found,
+    line,
+    exact,
+    also
+  )
+
+// The probe of the job `n` of the user `u`, with job files in `d` and crontabs in `t` (shell words).
+cronProbe(d: string, t: string, n: string, u: string) -> string =
+  s"export LC_ALL=C\nPATH=$$PATH:/usr/sbin:/sbin\nd=$d\nt=$t\nn=$n\nu=$u\n"
+    + "c=$(command -v crond 2>/dev/null || command -v cron 2>/dev/null) || c=\n"
+    + "if [ -n \"$c\" ]; then echo daemon=yes; else echo daemon=no; fi\n"
+    + "if id -u \"$u\" >/dev/null 2>&1; then echo user=yes; else echo user=no; fi\n"
+    + "case $(readlink -f \"$c\" 2>/dev/null) in\n"
+    + "*/busybox)\n"
+    + "  echo via=crontab\n"
+    + "  if command -v crontab >/dev/null 2>&1; then echo tool=yes; else echo tool=no; fi\n"
+    + "  for f in \"$t\"/*; do\n"
+    + "    if [ -f \"$f\" ] && [ \"${f##*/}\" != \"$u\" ] && grep -qxF \"# fettle: cron $n\" \"$f\"; then echo \"also=${f##*/}\"; fi\n"
+    + "  done\n"
+    + "  if [ -f \"$t/$u\" ]; then echo tab=yes; echo --; cat \"$t/$u\"; else echo tab=no; fi ;;\n"
+    + "*)\n"
+    + "  echo via=file\n"
+    + "  if [ -d \"$d\" ]; then echo dir=yes; else echo dir=no; fi\n"
+    + "  if [ -f \"$d/$n\" ]; then echo job=yes; echo --; cat \"$d/$n\"; else echo job=no; fi ;;\n"
+    + "esac"
+
+// The shell function `put USER LINE`: the crontab of USER with the job marked `$m` set to LINE where
+// it stands (added at the end where it is not there), or taken out when LINE is empty, every other
+// line as it was; written through `crontab`, which takes it on its standard input since it reads a
+// file as USER, who cannot read root's temporary file.
+private val putFunction: string = "put() {\n"
+  + "  if [ -f \"$t/$1\" ]; then s=$t/$1; else s=/dev/null; fi\n"
+  + "  M=$m E=$2 awk '\n"
+  + "    skip { skip = 0; next }\n"
+  + "    $0 == ENVIRON[\"M\"] { if (ENVIRON[\"E\"] != \"\" && !done) { print; print ENVIRON[\"E\"]; done = 1 } skip = 1; next }\n"
+  + "    { print }\n"
+  + "    END { if (ENVIRON[\"E\"] != \"\" && !done) { print ENVIRON[\"M\"]; print ENVIRON[\"E\"] } }\n"
+  + "  ' \"$s\" >\"$w\"\n"
+  + "  crontab -u \"$1\" - <\"$w\"\n"
+  + "}\n"
+
+private val noCrontab: string =
+  "this host's cron is BusyBox crond, which reads only users' crontabs, and it has no `crontab` command to write them"
+
+// `dir` is where job files are kept (`/etc/cron.d`) and `tabs` where BusyBox crond keeps crontabs
+// (scratch directories in tests).
+class CronProvider(val dir: string = "/etc/cron.d", val tabs: string = "/var/spool/cron/crontabs"): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val job = cronJobOf(node)?
+    Ok([Shell(cronProbe(quote(dir)?, quote(tabs)?, quote(job.name)?, quote(job.user)?))])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(o.stdout)
+    val job = cronJobOf(node)?
+    val f = cronFound(p, job)
+    if !wantsJob(node)
+      if !f.found && f.also.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+      if f.inTab && !f.tool then return Err(noCrontab)
+      return Ok(Delta(Remove, "remove", [FieldChange("present", "true", "false")], None, p))
+    if f.exact && f.also.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+    if f.inTab && !f.tool then return Err(noCrontab)
+    if !f.inTab && f.daemon && !f.dir
+      return Err(s"this host's cron keeps no job files: there is no `$dir`, and it is not BusyBox crond")
+    val note = (if f.daemon then "" else " (cron is not installed yet)") + (
+      if f.userKnown then "" else s" (no user `${job.user}` yet)"
+    )
+    if !f.found && f.also.isEmpty then return Ok(Delta(Create, s"${job.schedule} as ${job.user}$note", [], None, p))
+    val changes = Buffer[FieldChange]()
+    val words = Buffer[string]()
+    var diff: Option[(string, string)] = None
+    if f.found
+      cronLineFields(f.line, !f.inTab) match
+        Some((schedule, user, command)) ->
+          if schedule != job.schedule
+            changes += FieldChange("schedule", schedule, job.schedule)
+            words += s"schedule $schedule -> ${job.schedule}"
+          if !f.inTab && user != job.user
+            changes += FieldChange("user", user, job.user)
+            words += s"user $user -> ${job.user}"
+          if command != job.command
+            changes += FieldChange("command", command, job.command)
+            words += "command"
+            diff = Some((command + "\n", job.command + "\n"))
+        None -> ()
+      if changes.isEmpty && !f.exact
+        changes += FieldChange("entry", "differs", "declared")
+        words += "rewrite its entry"
+    val others = f.also.mkString(", ")
+    if !f.found
+      changes += FieldChange("user", others, job.user)
+      words += s"user $others -> ${job.user}"
+    else if !f.also.isEmpty
+      changes += FieldChange("crontab", others, job.user)
+      words += s"remove from the crontab of $others"
+    Ok(Delta(Modify, words.mkString(", ") + note, changes.toVector, diff, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val job = cronJobOf(node)?
+    val f = cronFound(delta.current, job)
+    val none = Array.empty[byte]()
+    val u = quote(job.user)?
+    val userCheck = s"id -u $u >/dev/null 2>&1 || { echo ${quote(s"there is no user ${job.user} on this host")?} >&2; exit 1; }\n"
+    if !f.inTab
+      val d = quote(dir)?
+      val n = quote(job.name)?
+      if delta.op == Remove
+        val line = s"rm -f $d/$n"
+        return Ok([Step(s"set -e\n$line\n", none, line)])
+      val script = s"set -e\numask 022\nPATH=$$PATH:/usr/sbin:/sbin\nd=$d\nn=$n\n"
+        + "command -v crond >/dev/null 2>&1 || command -v cron >/dev/null 2>&1 || { echo 'no cron daemon is installed on this host: install its cron package first' >&2; exit 1; }\n"
+        + "[ -d \"$d\" ] || { echo \"there is no $d on this host, so its cron reads no job files\" >&2; exit 1; }\n"
+        + userCheck
+        + "s=$(mktemp \"$d/.fettle.XXXXXX\")\n"
+        + "trap 'rm -f \"$s\"' EXIT\n"
+        + "cat >\"$s\"\n"
+        + "chmod 0644 \"$s\"\n"
+        + "mv -f \"$s\" \"$d/$n\"\n"
+        + "trap - EXIT\n"
+      return Ok([Step(script, job.fileText.utf8, s"write $dir/${job.name}")])
+    val puts = Buffer[string]()
+    val shown = Buffer[string]()
+    if delta.op == Remove
+      if f.found
+        puts += s"put $u ''"
+        shown += s"remove ${job.name} from ${job.user}'s crontab"
+    else
+      puts += userCheck + s"put $u ${quote(job.tabLine)?}"
+      shown += s"set ${job.name} in ${job.user}'s crontab"
+    for other in f.also
+      puts += s"put ${quote(other)?} ''"
+      shown += s"remove ${job.name} from $other's crontab"
+    val script = s"set -e\nPATH=$$PATH:/usr/sbin:/sbin\nt=${quote(tabs)?}\nm=${quote(job.marker)?}\n"
+      + "command -v crontab >/dev/null 2>&1 || { echo 'this host has no crontab command' >&2; exit 1; }\n"
+      + "w=$(mktemp \"${TMPDIR:-/tmp}/fettle.XXXXXX\")\n"
+      + "trap 'rm -f \"$w\"' EXIT\n"
+      + putFunction
+      + puts.mkString("\n")
+      + "\n"
+    Ok([Step(script, none, shown.mkString("; "))])

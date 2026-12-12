@@ -1,0 +1,694 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{
+  Applied, CronJob, CronProvider, Failed, cronCommand, cronJobOf, cronLineFields, cronProbe
+}
+
+import dev.avinlang.fettle.graph.{BoolV, CommandV, GraphBuilder, IntV, Node, StrV, Value}
+import dev.avinlang.fettle.kinds.{cronNameError, cronSchedule, cronScheduleError, kindNamed}
+import dev.avinlang.fettle.shell.{Shell}
+
+// `cron`: what a schedule and a name may be, the checker's errors for the ones a program writes
+// out, and the provider on stub hosts whose scripts really run: a host whose cron reads job files
+// (Debian's) and one whose cron is BusyBox crond and reads users' crontabs (Alpine's).
+
+// The text of an `sh"…"`.
+shell(text: string) -> Value = CommandV(text, [], None, true)
+
+// A cron job running the shell text `command` on `schedule`, with `more` fields.
+job(name: string, schedule: string, command: string, more: List[(string, Value)] = [], line: int = 1) -> Node
+  val fields: List[(string, Value)] = [("schedule", StrV(schedule)), ("command", shell(command))]
+  node("cron", name, line, fields ++ more)
+
+// The job `name` declared absent, with `more` fields.
+noJob(name: string, more: List[(string, Value)] = []) -> Node
+  val fields: List[(string, Value)] = [("present", BoolV(false))]
+  node("cron", name, 1, fields ++ more)
+
+val idStub: string = "#!/bin/sh\n"
+  + "if [ \"$1\" = -u ]; then [ \"$2\" = root ] || [ -e \"$STUB/users/$2\" ]; exit; fi\n"
+  + "exec /usr/bin/id \"$@\"\n"
+
+// `crontab -u USER -` as BusyBox has it: its standard input becomes the user's crontab, and a user
+// the host does not have is refused. A file is refused too: BusyBox reads one as USER, who cannot
+// read a temporary file of root's.
+val crontabStub: string = "#!/bin/sh\n"
+  + "[ \"$1\" = -u ] || exit 2\n"
+  + "[ \"$2\" = root ] || [ -e \"$STUB/users/$2\" ] || { echo \"crontab: unknown user $2\" >&2; exit 1; }\n"
+  + "[ \"$3\" = - ] || { echo \"crontab: can't open '$3': Permission denied\" >&2; exit 1; }\n"
+  + "cat >\"$STUB/tabs/$2\"\n"
+  + "echo \"crontab -u $2\" >>\"$STUB/log\"\n"
+
+// A stub host with a cron daemon and the users `users` beside root: Debian's, a `crond` of its own
+// reading the job files of `cron.d`, or with `busybox` Alpine's, `crond` a link to `busybox` and
+// crontabs in `tabs`.
+cronHost(name: string, busybox: bool, users: List[string] = []) -> string
+  val dir = stubHost(name)
+  for d in ["cron.d", "tabs", "users"]
+    _ = fs.createDirAll(s"$dir/$d")
+  for u in users
+    _ = fs.writeText(s"$dir/users/$u", "")
+  _ = fs.writeText(s"$dir/bin/id", idStub)
+  _ = fs.writeText(s"$dir/bin/crontab", crontabStub)
+  _ = fs.writeText(s"$dir/bin/${if busybox then "busybox" else "crond"}", "#!/bin/sh\n")
+  if busybox then _ = shOut(s"ln -s busybox ${sq(dir)}/bin/crond")
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/*")
+  dir
+
+// The fact fixture of a cron stub host.
+fixtureOf(busybox: bool) -> string = if busybox then "alpine320" else "debian12"
+
+// The plan's lines for `nodes` on the stub host `dir`, without its heading.
+cronPlan(dir: string, busybox: bool, nodes: Vector[Node]) -> Vector[string]
+  val text = planText(stubPlan(stubEngine(dir, StubTransport(dir)), graphOf(nodes), fixtureOf(busybox)), dir)
+  val lines = text.lines
+  var end = 1
+  while end < lines.length && lines(end).nonEmpty
+    end += 1
+  lines.slice(1, end).toVector
+
+// Applies `nodes` to the stub host `dir`: each resource's outcome.
+cronApply(dir: string, busybox: bool, nodes: Vector[Node]) -> string
+  val e = stubEngine(dir, StubTransport(dir))
+  outcomesOf(e.apply(stubPlan(e, graphOf(nodes), fixtureOf(busybox))))
+
+// Whether `nodes` leave nothing to do on the stub host `dir`.
+cronSettled(dir: string, busybox: bool, nodes: Vector[Node]) -> bool =
+  !stubPlan(stubEngine(dir, StubTransport(dir)), graphOf(nodes), fixtureOf(busybox)).hasWork
+
+// What the provider finds `n` to need when its probe printed `text`.
+cronNeeds(n: Node, text: string) -> string = planned(deltaOf(CronProvider(), n, stubbed(text)))
+
+// The last error lines of the first resource of `a`, where it failed.
+failureOf(a: Applied) -> string = a.outcomes(0) match
+  Failed(f) -> f.stderr.mkString("\n")
+  _ -> ""
+
+// The header of a job's file.
+managed(name: string) -> string = s"# Managed by fettle (cron $name): changes made here are overwritten.\n"
+
+val backup: Node = job("backup", "0 3 * * *", "/usr/local/bin/backup --all")
+
+// --- schedules and names ---------------------------------------------------------------------------
+
+@test("a schedule is five fields of values, ranges, lists and steps, or one of cron's words")
+schedules()
+  for ok in [
+    "* * * * *",
+    "0 3 * * *",
+    "*/15 * * * *",
+    "0,30 8-18 * * 1-5",
+    "59 23 31 12 7",
+    "0 0 1 1 0",
+    "5 4 * jan-MAR sun",
+    "0 0 * * mon-fri",
+    "0-59/5 */2 1-31/10 * *",
+    "0\t3  *   * *",
+    "@daily",
+    "@reboot",
+    "@hourly",
+    "@midnight",
+    "@weekly",
+    "@monthly",
+    "@yearly",
+    "@annually"
+  ]
+    assertEq((ok, cronScheduleError(ok)), (ok, None))
+  val bad: List[(string, string)] = [
+    (
+      "",
+      "a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has 0 fields"
+    ),
+    (
+      "0 3 * *",
+      "a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has 4 fields"
+    ),
+    (
+      "0 3 * * * *",
+      "a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has 6 fields"
+    ),
+    (
+      "daily",
+      "a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has 1 field"
+    ),
+    (
+      "@dayly",
+      "`@dayly` is not a schedule cron knows (@reboot, @yearly, @annually, @monthly, @weekly, @daily, @midnight, @hourly)"
+    ),
+    (
+      "@daily 0",
+      "a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has 2 fields"
+    ),
+    ("60 * * * *", "`60` cannot be the minute (0 to 59)"),
+    ("0 24 * * *", "`24` cannot be the hour (0 to 23)"),
+    ("0 0 0 * *", "`0` cannot be the day of the month (1 to 31)"),
+    ("0 0 32 * *", "`32` cannot be the day of the month (1 to 31)"),
+    ("0 0 * 13 *", "`13` cannot be the month (1 to 12)"),
+    ("0 0 * 0 *", "`0` cannot be the month (1 to 12)"),
+    ("0 0 * * 8", "`8` cannot be the weekday (0 to 7)"),
+    ("0 0 * * monday", "`monday` cannot be the weekday (0 to 7)"),
+    ("0 0 * mon *", "`mon` cannot be the month (1 to 12)"),
+    ("x * * * *", "`x` cannot be the minute (0 to 59)"),
+    ("-1 * * * *", "`` cannot be the minute (0 to 59)"),
+    ("1.5 * * * *", "`1.5` cannot be the minute (0 to 59)"),
+    ("007 * * * *", "`007` cannot be the minute (0 to 59)"),
+    ("0 9-25 * * *", "`25` cannot be the hour (0 to 23)"),
+    ("0 18-8 * * *", "the range `18-8` of the hour runs backwards"),
+    ("0 8- * * *", "`` cannot be the hour (0 to 23)"),
+    ("0,,5 * * * *", "the minute `0,,5` has an empty entry"),
+    ("0, * * * *", "the minute `0,` has an empty entry"),
+    ("*/0 * * * *", "`0` cannot be a step of the minute (1 to 59)"),
+    ("*/ * * * *", "`` cannot be a step of the minute (1 to 59)"),
+    ("*/x * * * *", "`x` cannot be a step of the minute (1 to 59)"),
+    ("5/15 * * * *", "the step of `5/15` follows `*` or a range, not one minute"),
+    ("** * * * *", "`**` cannot be the minute (0 to 59)")
+  ]
+  for (text, why) in bad
+    assertEq((text, cronScheduleError(text)), (text, Some(why)))
+  assertEq(cronSchedule(" 0\t3  *   * * "), "0 3 * * *")
+  assertEq(cronSchedule("@daily"), "@daily")
+
+@test("a cron job's name is letters, digits, `_` and `-`, what cron reads in /etc/cron.d")
+cronNames()
+  for ok in ["backup", "db-backup", "rotate_logs", "Job2", "0"]
+    assertEq((ok, cronNameError(ok)), (ok, None))
+  for bad in ["", "-x", "db.backup", "my job", "a/b", "it's", "50%", "a\"b", "ünï", "a\n"]
+    assertEq(
+      (bad, cronNameError(bad)),
+      (
+        bad,
+        Some(
+          s"`$bad` is not a cron job's name: letters, digits, `_` and `-`, as cron reads the files of `/etc/cron.d`"
+        )
+      )
+    )
+
+@test("the cron kind: its fields, none required by the schema, no actions, no secrets")
+cronSchema()
+  val k = kindNamed("cron").get
+  assertEq(k.refType, "Cron")
+  assertEq(k.fields.map(f -> f.name).mkString(" "), "schedule user command present")
+  assertEq(k.fields.exists(f -> f.required || f.secret), false)
+  assertEq(k.field("user").get.default, "root")
+  assertEq(k.actions.isEmpty, true)
+
+// --- the checker -----------------------------------------------------------------------------------
+
+// The checker's errors for a role holding `body`.
+cronDiags(body: Vector[string]) -> string = diagsOf(
+  ["role r()"] ++ body.map(l -> s"  $l") ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+)
+
+@test("the checker takes a cron job with a schedule and a command, and one declared absent with neither")
+checkerAccepts()
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"0 3 * * *\"", "  command = sh\"/usr/local/bin/backup --all\""]),
+    ""
+  )
+  assertEq(
+    cronDiags(
+      ["cron \"backup\"", "  schedule = \"@daily\"", "  user = \"deploy\"", "  command = cmd(\"backup\", \"--all\")"]
+    ),
+    ""
+  )
+  assertEq(cronDiags(["cron \"backup\"", "  present = false"]), "")
+  // The README's example.
+  assertEq(
+    cronDiags(
+      [
+        "cron \"backup\"",
+        "  schedule = \"0 3 * * *\"",
+        "  user = \"deploy\"",
+        "  command = sh\"/usr/local/bin/backup --all >/dev/null 2>&1\""
+      ]
+    ),
+    ""
+  )
+  assertEq(
+    graphText(["role r()", "  cron \"backup\"", "    schedule = \"0 3 * * *\"", "    command = sh\"backup --all\""]),
+    "1. cron \"backup\"\n     schedule = \"0 3 * * *\"\n     command = sh(\"backup --all\")\n"
+  )
+
+@test("the checker refuses a schedule cron cannot read, where the program writes it out")
+checkerSchedules()
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"0 25 * * *\"", "  command = sh\"backup\""]),
+    "main.fettle:3:16 E0255 this is not a cron schedule: `25` cannot be the hour (0 to 23)"
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"0 3 * *\"", "  command = sh\"backup\""]),
+    "main.fettle:3:16 E0255 this is not a cron schedule: a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has 4 fields"
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"@noon\"", "  command = sh\"backup\""]),
+    "main.fettle:3:16 E0255 this is not a cron schedule: `@noon` is not a schedule cron knows (@reboot, @yearly, @annually, @monthly, @weekly, @daily, @midnight, @hourly)"
+  )
+  // A schedule the program computes is the provider's to check.
+  assertEq(
+    cronDiags(["val hour = 25", "cron \"backup\"", "  schedule = \"0 ${hour} * * *\"", "  command = sh\"backup\""]),
+    ""
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = 3", "  command = sh\"backup\""]),
+    "main.fettle:3:16 E0207 the field `schedule` of `cron` is a `string`, but this is a `int`"
+  )
+
+@test("the checker refuses a name cron would pass over, a missing schedule or command, and an unknown field")
+checkerNamesAndFields()
+  assertEq(
+    cronDiags(["cron \"db.backup\"", "  schedule = \"@daily\"", "  command = sh\"backup\""]),
+    "main.fettle:2:8 E0254 `db.backup` is not a cron job's name: letters, digits, `_` and `-`, as cron reads the files of `/etc/cron.d`"
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"@daily\""]),
+    "main.fettle:2:3 E0245 a `cron` needs the field `command`"
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  command = sh\"backup\""]),
+    "main.fettle:2:3 E0245 a `cron` needs the field `schedule`"
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"@daily\"", "  command = sh\"backup\"", "  environment = \"x\""]),
+    "main.fettle:5:5 E0202 `cron` has no field `environment`"
+  )
+  assertEq(
+    cronDiags(["cron \"backup\"", "  schedule = \"@daily\"", "  command = \"backup\""]),
+    "main.fettle:4:15 E0207 the field `command` of `cron` is a `Command`, but this is a `string`"
+  )
+
+// --- what a job declares ---------------------------------------------------------------------------
+
+@test("a job's command is the text of sh\"…\" or the quoted words of cmd(…), one line, with no input")
+commands()
+  assertEq(cronCommand(shell("  backup --all >/dev/null 2>&1  ")), Ok("backup --all >/dev/null 2>&1"))
+  assertEq(
+    cronCommand(CommandV("backup", [StrV("--to"), StrV("my dir"), StrV("it's"), IntV(5)], None, false)),
+    Ok("backup --to 'my dir' 'it'\\''s' 5")
+  )
+  assertEq(cronCommand(shell("a\nb")), Err("a cron job's `command` is one line with no control characters"))
+  assertEq(cronCommand(shell("a\u{0}b")), Err("a cron job's `command` is one line with no control characters"))
+  assertEq(cronCommand(shell("  ")), Err("a cron job's `command` is empty"))
+  assertEq(
+    cronCommand(CommandV("cat", [], Some(StrV("x")), false)),
+    Err("a cron job's `command` takes no standard input")
+  )
+  assertEq(cronCommand(StrV("backup")), Err("`\"backup\"` is not a command"))
+
+@test("a job is checked whole: its name, its user, its schedule made one space apart, its command")
+jobs()
+  assertEq(
+    cronJobOf(job("backup", "0  3\t* * *", "backup --all", [("user", StrV("deploy"))])),
+    Ok(CronJob("backup", "0 3 * * *", "deploy", "backup --all"))
+  )
+  assertEq(cronJobOf(backup).map(j -> j.user), Ok("root"))
+  assertEq(cronJobOf(noJob("backup")), Ok(CronJob("backup", "", "root", "")))
+  assertEq(
+    cronJobOf(job("backup", "0 25 * * *", "x")),
+    Err("`0 25 * * *` is not a cron schedule: `25` cannot be the hour (0 to 23)")
+  )
+  assertEq(
+    cronJobOf(job("my job", "@daily", "x")),
+    Err("`my job` is not a cron job's name: letters, digits, `_` and `-`, as cron reads the files of `/etc/cron.d`")
+  )
+  assertEq(cronJobOf(job("backup", "@daily", "x", [("user", StrV("a b"))])).isErr, true)
+  assertEq(cronJobOf(noJob("it's")).isErr, true)
+  assertEq(cronJobOf(node("cron", "backup", 1, [("command", shell("x"))])), Err("a cron job needs `schedule`"))
+  assertEq(cronJobOf(node("cron", "backup", 1, [("schedule", StrV("@daily"))])), Err("a cron job needs `command`"))
+  // What is written: a `%` escaped for the cron that reads it as a line end, bare for BusyBox.
+  val j = CronJob("stamp", "@daily", "ana", "date +%F >\"/tmp/a b\"")
+  assertEq(j.fileText, managed("stamp") + "@daily ana date +\\%F >\"/tmp/a b\"\n")
+  assertEq(j.marker, "# fettle: cron stamp")
+  assertEq(j.tabLine, "@daily date +%F >\"/tmp/a b\"")
+
+@test("a job's line reads back as its schedule, its user and its command")
+lineFields()
+  assertEq(cronLineFields("0 3 * * * root backup --all", true), Some(("0 3 * * *", "root", "backup --all")))
+  assertEq(cronLineFields("@daily ana date +\\%F", true), Some(("@daily", "ana", "date +%F")))
+  assertEq(cronLineFields("0\t3 *  * *   backup  --all", false), Some(("0 3 * * *", "", "backup  --all")))
+  assertEq(cronLineFields("@reboot start", false), Some(("@reboot", "", "start")))
+  assertEq(cronLineFields("0 3 * * *", false), None)
+  assertEq(cronLineFields("0 3 * * * root", true), None)
+  assertEq(cronLineFields("", true), None)
+
+@test("a cron job comes after the user it runs as")
+jobAfterUser()
+  val b = GraphBuilder()
+  b.add(job("backup", "@daily", "backup", [("user", StrV("deploy"))]))
+  b.add(job("tidy", "@daily", "tidy", [], 2))
+  b.add(node("user", "deploy", 3))
+  assertEq(orderOf(b), "cron tidy, user deploy, cron backup")
+  assertEq(errorsOf(b), "")
+
+// --- the scripts -----------------------------------------------------------------------------------
+
+@test("the probe and the scripts that write and remove a job, as the host runs them")
+cronScripts()
+  val p = CronProvider()
+  val odd = job("stamp", "*/5 * * * *", "echo 'it''s 50%' \"$HOME\" >>'/tmp/a b'", [("user", StrV("ana"))])
+  assertEq(
+    p.probes(odd, rootContext()),
+    Ok([Shell(cronProbe("/etc/cron.d", "/var/spool/cron/crontabs", "stamp", "ana"))])
+  )
+  assertGolden("cron-probe.txt", probeText(p, odd))
+  val absent = stubbed("daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=no\n")
+  assertGolden("cron-file-write.txt", stepsText(p, odd, deltaOf(p, odd, absent)))
+  val there = stubbed("daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=yes\n--\n" + managed("stamp") + "@daily ana true\n")
+  assertGolden("cron-file-remove.txt", stepsText(p, noJob("stamp"), deltaOf(p, noJob("stamp"), there)))
+  val moved = stubbed(
+    "daemon=yes\nuser=yes\nvia=crontab\ntool=yes\nalso=bob\nalso=o'neil\ntab=yes\n--\nMAILTO=ops\n# fettle: cron stamp\n@daily true\n"
+  )
+  assertGolden("cron-crontab-write.txt", stepsText(p, odd, deltaOf(p, odd, moved)))
+  assertGolden(
+    "cron-crontab-remove.txt",
+    stepsText(p, noJob("stamp", [("user", StrV("ana"))]), deltaOf(p, noJob("stamp", [("user", StrV("ana"))]), moved))
+  )
+
+// --- what the probe's answer means -----------------------------------------------------------------
+
+@test("job files: what a job needs in each state the probe finds")
+fileStates()
+  val file = (text: string) -> "daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=yes\n--\n" + text
+  val none = "daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=no\n"
+  assertEq(cronNeeds(backup, none), "+ 0 3 * * * as root")
+  assertEq(cronNeeds(backup, file(managed("backup") + "0 3 * * * root /usr/local/bin/backup --all\n")), "=")
+  assertEq(
+    cronNeeds(backup, file(managed("backup") + "0 4 * * * root /usr/local/bin/backup --all\n")),
+    "~ schedule 0 4 * * * -> 0 3 * * *"
+  )
+  assertEq(
+    cronNeeds(backup, file(managed("backup") + "0 3 * * * ana /usr/local/bin/backup --all\n")),
+    "~ user ana -> root"
+  )
+  assertEq(cronNeeds(backup, file(managed("backup") + "0 3 * * * root /usr/local/bin/backup\n")), "~ command")
+  assertEq(
+    cronNeeds(backup, file(managed("backup") + "@daily ana other\n")),
+    "~ schedule @daily -> 0 3 * * *, user ana -> root, command"
+  )
+  // The same job under another header, or a file that is no job at all, is written again.
+  assertEq(cronNeeds(backup, file("0 3 * * * root /usr/local/bin/backup --all\n")), "~ rewrite its entry")
+  assertEq(cronNeeds(backup, file("# nothing here\n")), "~ rewrite its entry")
+  assertEq(cronNeeds(backup, file("")), "~ rewrite its entry")
+  assertEq(cronNeeds(noJob("backup"), file("anything\n")), "- remove")
+  assertEq(cronNeeds(noJob("backup"), none), "=")
+  // A host that has no cron yet (its package may install in this run), and a user not made yet.
+  assertEq(
+    cronNeeds(backup, "daemon=no\nuser=yes\nvia=file\ndir=no\njob=no\n"),
+    "+ 0 3 * * * as root (cron is not installed yet)"
+  )
+  assertEq(
+    cronNeeds(job("backup", "@daily", "x", [("user", StrV("ana"))]), "daemon=yes\nuser=no\nvia=file\ndir=yes\njob=no\n"),
+    "+ @daily as ana (no user `ana` yet)"
+  )
+  assertEq(
+    cronNeeds(backup, "daemon=yes\nuser=yes\nvia=file\ndir=no\njob=no\n"),
+    "error: this host's cron keeps no job files: there is no `/etc/cron.d`, and it is not BusyBox crond"
+  )
+  assertEq(
+    cronNeeds(job("backup", "0 99 * * *", "x"), none).startsWith("error: `0 99 * * *` is not a cron schedule"),
+    true
+  )
+  assertEq(planned(deltaOf(CronProvider(), backup, [])), "error: the probe gave no output")
+
+@test("crontabs: what a job needs in each state the probe finds, and a host with no crontab command")
+tabStates()
+  val head = "daemon=yes\nuser=yes\nvia=crontab\ntool=yes\n"
+  val line = "# fettle: cron backup\n0 3 * * * /usr/local/bin/backup --all\n"
+  assertEq(cronNeeds(backup, head + "tab=no\n"), "+ 0 3 * * * as root")
+  assertEq(cronNeeds(backup, head + "tab=yes\n--\n"), "+ 0 3 * * * as root")
+  assertEq(cronNeeds(backup, head + "tab=yes\n--\nMAILTO=ops\n0 1 * * * other\n"), "+ 0 3 * * * as root")
+  assertEq(cronNeeds(backup, head + "tab=yes\n--\nMAILTO=ops\n" + line + "0 1 * * * other\n"), "=")
+  assertEq(
+    cronNeeds(backup, head + "tab=yes\n--\n# fettle: cron backup\n@daily /usr/local/bin/backup --all\n"),
+    "~ schedule @daily -> 0 3 * * *"
+  )
+  assertEq(cronNeeds(backup, head + "tab=yes\n--\n# fettle: cron backup\n0 3 * * * old\n"), "~ command")
+  assertEq(cronNeeds(backup, head + "tab=yes\n--\n# fettle: cron backup\n"), "~ rewrite its entry")
+  // Another job's marker, and this one's as part of a longer line, are not this job.
+  assertEq(
+    cronNeeds(backup, head + "tab=yes\n--\n# fettle: cron backup2\n0 3 * * * x\n## fettle: cron backup\n"),
+    "+ 0 3 * * * as root"
+  )
+  // The job in another user's crontab: it moves, or leaves the one it should not be in.
+  assertEq(cronNeeds(backup, head + "also=ana\ntab=no\n"), "~ user ana -> root")
+  assertEq(
+    cronNeeds(backup, head + "also=ana\nalso=bob\ntab=yes\n--\n" + line),
+    "~ remove from the crontab of ana, bob"
+  )
+  assertEq(cronNeeds(noJob("backup"), head + "tab=yes\n--\n" + line), "- remove")
+  assertEq(cronNeeds(noJob("backup"), head + "also=ana\ntab=no\n"), "- remove")
+  assertEq(cronNeeds(noJob("backup"), head + "tab=yes\n--\n0 1 * * * other\n"), "=")
+  assertEq(cronNeeds(noJob("backup"), head + "tab=no\n"), "=")
+  val noTool = "daemon=yes\nuser=yes\nvia=crontab\ntool=no\n"
+  val why = "error: this host's cron is BusyBox crond, which reads only users' crontabs, and it has no `crontab` command to write them"
+  assertEq(cronNeeds(backup, noTool + "tab=no\n"), why)
+  assertEq(cronNeeds(backup, noTool + "tab=yes\n--\n# fettle: cron backup\n@daily x\n"), why)
+  assertEq(cronNeeds(noJob("backup"), noTool + "tab=yes\n--\n" + line), why)
+  // A job already as declared needs no command at all.
+  assertEq(cronNeeds(backup, noTool + "tab=yes\n--\n" + line), "=")
+  assertEq(cronNeeds(noJob("backup"), noTool + "tab=no\n"), "=")
+
+// --- job files on a stub host ----------------------------------------------------------------------
+
+@test("job files: a job is created as /etc/cron.d/<name>, then there is nothing to do")
+fileCreated()
+  val dir = cronHost("cron-create", false)
+  _ = fs.writeText(s"$dir/cron.d/e2scrub_all", "30 3 * * 0 root test -e /run/systemd/system || e2scrub_all\n")
+  assertEq(cronPlan(dir, false, [backup]), [" + cron backup 0 3 * * * as root"])
+  assertEq(cronApply(dir, false, [backup]), "changed")
+  assertEq(textAt(s"$dir/cron.d/backup"), managed("backup") + "0 3 * * * root /usr/local/bin/backup --all\n")
+  assertEq(modeOf(s"$dir/cron.d/backup"), "644")
+  assertEq(entriesOf(s"$dir/cron.d"), "backup\ne2scrub_all\n")
+  assertEq(textAt(s"$dir/cron.d/e2scrub_all"), "30 3 * * 0 root test -e /run/systemd/system || e2scrub_all\n")
+  assertEq(cronSettled(dir, false, [backup]), true)
+  assertEq(cronApply(dir, false, [backup]), "ok")
+  assertEq(entriesOf(s"$dir/tabs"), "")
+  _ = fs.removeDirAll(dir)
+
+@test("job files: a changed schedule, command or user rewrites the one file, and a removed job deletes it")
+fileChanged()
+  val dir = cronHost("cron-change", false, ["deploy"])
+  assertEq(cronApply(dir, false, [backup]), "changed")
+  val later = job("backup", "30 4 * * 1-5", "/usr/local/bin/backup --all")
+  assertEq(cronPlan(dir, false, [later]), [" ~ cron backup schedule 0 3 * * * -> 30 4 * * 1-5"])
+  assertEq(cronApply(dir, false, [later]), "changed")
+  assertEq(textAt(s"$dir/cron.d/backup"), managed("backup") + "30 4 * * 1-5 root /usr/local/bin/backup --all\n")
+  val quiet = job("backup", "30 4 * * 1-5", "/usr/local/bin/backup --quiet")
+  assertEq(
+    cronPlan(dir, false, [quiet]),
+    [
+      " ~ cron backup command",
+      " @@ -1 +1 @@",
+      " -/usr/local/bin/backup --all",
+      " +/usr/local/bin/backup --quiet"
+    ]
+  )
+  assertEq(cronApply(dir, false, [quiet]), "changed")
+  val other = job("backup", "30 4 * * 1-5", "/usr/local/bin/backup --quiet", [("user", StrV("deploy"))])
+  assertEq(cronPlan(dir, false, [other]), [" ~ cron backup user root -> deploy"])
+  assertEq(cronApply(dir, false, [other]), "changed")
+  assertEq(textAt(s"$dir/cron.d/backup"), managed("backup") + "30 4 * * 1-5 deploy /usr/local/bin/backup --quiet\n")
+  assertEq(entriesOf(s"$dir/cron.d"), "backup\n")
+  assertEq(cronSettled(dir, false, [other]), true)
+  assertEq(cronPlan(dir, false, [noJob("backup")]), [" - cron backup remove"])
+  assertEq(cronApply(dir, false, [noJob("backup")]), "changed")
+  assertEq(entriesOf(s"$dir/cron.d"), "")
+  assertEq(cronSettled(dir, false, [noJob("backup")]), true)
+  assertEq(cronApply(dir, false, [noJob("backup")]), "ok")
+  _ = fs.removeDirAll(dir)
+
+@test("job files: two jobs for one user are two files, and a job for another user names it")
+fileTwoJobs()
+  val dir = cronHost("cron-two", false, ["deploy"])
+  val tidy = job("tidy", "@weekly", "find /var/tmp -mtime +7 -delete", [("user", StrV("deploy"))], 2)
+  val sync = job("sync", "*/10 * * * *", "rsync -a /srv/ backup:/srv/", [("user", StrV("deploy"))], 3)
+  assertEq(
+    cronPlan(dir, false, [backup, tidy, sync]),
+    [" + cron backup 0 3 * * * as root", " + cron tidy @weekly as deploy", " + cron sync */10 * * * * as deploy"]
+  )
+  assertEq(cronApply(dir, false, [backup, tidy, sync]), "changed changed changed")
+  assertEq(entriesOf(s"$dir/cron.d"), "backup\nsync\ntidy\n")
+  assertEq(textAt(s"$dir/cron.d/tidy"), managed("tidy") + "@weekly deploy find /var/tmp -mtime +7 -delete\n")
+  assertEq(textAt(s"$dir/cron.d/sync"), managed("sync") + "*/10 * * * * deploy rsync -a /srv/ backup:/srv/\n")
+  assertEq(cronSettled(dir, false, [backup, tidy, sync]), true)
+  // Changing one leaves the other two as they are.
+  val hourly = job("sync", "@hourly", "rsync -a /srv/ backup:/srv/", [("user", StrV("deploy"))], 3)
+  assertEq(cronApply(dir, false, [backup, tidy, hourly]), "ok ok changed")
+  assertEq(textAt(s"$dir/cron.d/tidy"), managed("tidy") + "@weekly deploy find /var/tmp -mtime +7 -delete\n")
+  _ = fs.removeDirAll(dir)
+
+@test("job files: a job for a user the host does not have fails saying so, and writes nothing")
+fileNoUser()
+  val dir = cronHost("cron-nouser", false)
+  val n = job("backup", "@daily", "backup", [("user", StrV("ghost"))])
+  assertEq(cronPlan(dir, false, [n]), [" + cron backup @daily as ghost (no user `ghost` yet)"])
+  val e = stubEngine(dir, StubTransport(dir))
+  val applied = e.apply(stubPlan(e, graphOf([n]), "debian12"))
+  assertEq(outcomesOf(applied), "failed")
+  assertEq(failureOf(applied).contains("there is no user ghost on this host"), true)
+  assertEq(entriesOf(s"$dir/cron.d"), "")
+  _ = fs.removeDirAll(dir)
+
+@test("job files: quotes, `%`, `$` and spaces in a command reach the file as written, `%` escaped for cron")
+fileOddCommand()
+  val dir = cronHost("cron-odd", false)
+  val text = "echo 'it'\\''s 50%' \"$HOME `date +%F`\" >>'/tmp/a  b' # \\ done"
+  val n = job("stamp", "@daily", text)
+  assertEq(cronApply(dir, false, [n]), "changed")
+  assertEq(textAt(s"$dir/cron.d/stamp"), managed("stamp") + "@daily root " + text.replace("%", "\\%") + "\n")
+  assertEq(cronSettled(dir, false, [n]), true)
+  // A command of words is quoted word by word.
+  val words = node(
+    "cron",
+    "words",
+    1,
+    [("schedule", StrV("@daily")), ("command", CommandV("backup", [StrV("my dir"), StrV("100%")], None, false))]
+  )
+  assertEq(cronApply(dir, false, [words]), "changed")
+  assertEq(textAt(s"$dir/cron.d/words"), managed("words") + "@daily root backup 'my dir' 100\\%\n")
+  assertEq(cronSettled(dir, false, [words]), true)
+  _ = fs.removeDirAll(dir)
+
+// --- crontabs on a stub host -----------------------------------------------------------------------
+
+val alpineRoot: string = "# do daily/weekly/monthly maintenance\n"
+  + "# min\thour\tday\tmonth\tweekday\tcommand\n"
+  + "*/15\t*\t*\t*\t*\trun-parts /etc/periodic/15min\n"
+  + "0\t2\t*\t*\t*\trun-parts /etc/periodic/daily\n"
+  + "\n"
+  + "MAILTO=ops@example.com\n"
+
+val backupLines: string = "# fettle: cron backup\n0 3 * * * /usr/local/bin/backup --all\n"
+
+@test("crontabs: a job is added under the lines already in the user's crontab, which stay as they are")
+tabCreated()
+  val dir = cronHost("tab-create", true)
+  _ = fs.writeText(s"$dir/tabs/root", alpineRoot)
+  assertEq(cronPlan(dir, true, [backup]), [" + cron backup 0 3 * * * as root"])
+  assertEq(cronApply(dir, true, [backup]), "changed")
+  assertEq(textAt(s"$dir/tabs/root"), alpineRoot + backupLines)
+  assertEq(logOf(dir), "crontab -u root\n")
+  assertEq(entriesOf(s"$dir/cron.d"), "")
+  // Nothing to do: the crontab is not written again.
+  assertEq(cronSettled(dir, true, [backup]), true)
+  assertEq(cronApply(dir, true, [backup]), "ok")
+  assertEq(logOf(dir), "crontab -u root\n")
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: a user with no crontab, and one whose crontab is empty, get one holding the job")
+tabFromNothing()
+  val dir = cronHost("tab-none", true, ["deploy"])
+  val n = job("backup", "0 3 * * *", "/usr/local/bin/backup --all", [("user", StrV("deploy"))])
+  assertEq(cronApply(dir, true, [n]), "changed")
+  assertEq(textAt(s"$dir/tabs/deploy"), backupLines)
+  assertEq(entriesOf(s"$dir/tabs"), "deploy\n")
+  assertEq(cronSettled(dir, true, [n]), true)
+  _ = fs.writeText(s"$dir/tabs/root", "")
+  assertEq(cronApply(dir, true, [backup]), "changed")
+  assertEq(textAt(s"$dir/tabs/root"), backupLines)
+  // Removing a job that is in no crontab, of a user with none, makes none.
+  assertEq(cronApply(dir, true, [noJob("tidy", [("user", StrV("nobody"))])]), "ok")
+  assertEq(entriesOf(s"$dir/tabs"), "deploy\nroot\n")
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: a job changes where it stands and is removed alone, the other lines in their order")
+tabChanged()
+  val dir = cronHost("tab-change", true)
+  _ = fs.writeText(s"$dir/tabs/root", alpineRoot)
+  assertEq(cronApply(dir, true, [backup]), "changed")
+  val after = "30 1 * * * /usr/local/bin/added-by-hand\n# a note\n"
+  _ = fs.writeText(s"$dir/tabs/root", alpineRoot + backupLines + after)
+  val later = job("backup", "@daily", "/usr/local/bin/backup --all")
+  assertEq(cronPlan(dir, true, [later]), [" ~ cron backup schedule 0 3 * * * -> @daily"])
+  assertEq(cronApply(dir, true, [later]), "changed")
+  assertEq(
+    textAt(s"$dir/tabs/root"),
+    alpineRoot + "# fettle: cron backup\n@daily /usr/local/bin/backup --all\n" + after
+  )
+  val quiet = job("backup", "@daily", "/usr/local/bin/backup --quiet")
+  assertEq(
+    cronPlan(dir, true, [quiet]),
+    [
+      " ~ cron backup command",
+      " @@ -1 +1 @@",
+      " -/usr/local/bin/backup --all",
+      " +/usr/local/bin/backup --quiet"
+    ]
+  )
+  assertEq(cronApply(dir, true, [quiet]), "changed")
+  assertEq(
+    textAt(s"$dir/tabs/root"),
+    alpineRoot + "# fettle: cron backup\n@daily /usr/local/bin/backup --quiet\n" + after
+  )
+  assertEq(cronSettled(dir, true, [quiet]), true)
+  assertEq(cronPlan(dir, true, [noJob("backup")]), [" - cron backup remove"])
+  assertEq(cronApply(dir, true, [noJob("backup")]), "changed")
+  assertEq(textAt(s"$dir/tabs/root"), alpineRoot + after)
+  assertEq(cronSettled(dir, true, [noJob("backup")]), true)
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: two jobs for one user stand one under the other, each changed and removed by its name")
+tabTwoJobs()
+  val dir = cronHost("tab-two", true)
+  val tidy = job("tidy", "@weekly", "find /var/tmp -mtime +7 -delete", [], 2)
+  assertEq(cronApply(dir, true, [backup, tidy]), "changed changed")
+  val tidyLines = "# fettle: cron tidy\n@weekly find /var/tmp -mtime +7 -delete\n"
+  assertEq(textAt(s"$dir/tabs/root"), backupLines + tidyLines)
+  assertEq(cronSettled(dir, true, [backup, tidy]), true)
+  val early = job("backup", "0 1 * * *", "/usr/local/bin/backup --all")
+  assertEq(cronApply(dir, true, [early, tidy]), "changed ok")
+  assertEq(textAt(s"$dir/tabs/root"), "# fettle: cron backup\n0 1 * * * /usr/local/bin/backup --all\n" + tidyLines)
+  assertEq(cronApply(dir, true, [noJob("backup"), tidy]), "changed ok")
+  assertEq(textAt(s"$dir/tabs/root"), tidyLines)
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: a job whose user changes moves to that user's crontab and leaves the old one")
+tabUserChanged()
+  val dir = cronHost("tab-move", true, ["deploy"])
+  _ = fs.writeText(s"$dir/tabs/root", alpineRoot)
+  assertEq(cronApply(dir, true, [backup]), "changed")
+  val moved = job("backup", "0 3 * * *", "/usr/local/bin/backup --all", [("user", StrV("deploy"))])
+  assertEq(cronPlan(dir, true, [moved]), [" ~ cron backup user root -> deploy"])
+  assertEq(cronApply(dir, true, [moved]), "changed")
+  assertEq(textAt(s"$dir/tabs/deploy"), backupLines)
+  assertEq(textAt(s"$dir/tabs/root"), alpineRoot)
+  assertEq(cronSettled(dir, true, [moved]), true)
+  // Declared absent, it is removed wherever it is.
+  _ = fs.writeText(s"$dir/tabs/root", alpineRoot + backupLines)
+  assertEq(cronApply(dir, true, [noJob("backup", [("user", StrV("deploy"))])]), "changed")
+  assertEq(textAt(s"$dir/tabs/root"), alpineRoot)
+  assertEq(textAt(s"$dir/tabs/deploy"), "")
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: a job for a user the host does not have fails saying so, and no crontab is made")
+tabNoUser()
+  val dir = cronHost("tab-nouser", true)
+  val n = job("backup", "@daily", "backup", [("user", StrV("ghost"))])
+  assertEq(cronPlan(dir, true, [n]), [" + cron backup @daily as ghost (no user `ghost` yet)"])
+  val e = stubEngine(dir, StubTransport(dir))
+  val applied = e.apply(stubPlan(e, graphOf([n]), "alpine320"))
+  assertEq(outcomesOf(applied), "failed")
+  assertEq(failureOf(applied).contains("there is no user ghost on this host"), true)
+  assertEq(entriesOf(s"$dir/tabs"), "")
+  _ = fs.removeDirAll(dir)
+
+@test("crontabs: quotes, `%`, `$` and spaces in a command reach the crontab as written, `%` bare")
+tabOddCommand()
+  val dir = cronHost("tab-odd", true)
+  _ = fs.writeText(s"$dir/tabs/root", "0 1 * * * echo 'a%b' \"$X\" \\n\n")
+  val text = "echo 'it'\\''s 50%' \"$HOME `date +%F`\" >>'/tmp/a  b' # \\ done"
+  val n = job("stamp", "@daily", text)
+  assertEq(cronApply(dir, true, [n]), "changed")
+  assertEq(
+    textAt(s"$dir/tabs/root"),
+    "0 1 * * * echo 'a%b' \"$X\" \\n\n# fettle: cron stamp\n@daily " + text + "\n"
+  )
+  assertEq(cronSettled(dir, true, [n]), true)
+  val other = job("stamp", "@daily", text + " & wait")
+  assertEq(cronApply(dir, true, [other]), "changed")
+  assertEq(
+    textAt(s"$dir/tabs/root"),
+    "0 1 * * * echo 'a%b' \"$X\" \\n\n# fettle: cron stamp\n@daily " + text + " & wait\n"
+  )
+  _ = fs.removeDirAll(dir)
