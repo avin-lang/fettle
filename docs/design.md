@@ -1332,3 +1332,39 @@ user.
     Review with the user.
 78. **A suggestion is never the name asked for**: "did you mean" offers only a different name.
     Review with the user.
+79. **`lineInFile` as built: `line` (required), `validate`, `present`; no `match` yet.** The title is
+    the path, as 4.2 has it. The file is as declared when any of its lines is `line`, compared whole
+    and as bytes (never as a pattern, never as a number); otherwise the line is added at the end.
+    `present = false` removes every line that is `line`. Lines already there, repeats among them,
+    are left where they are. `match` is not built, for two reasons that are the user's to settle:
+    `match` is a reserved word, so `match = "…"` in a resource's body is a syntax error (`E0150`),
+    and 4.2 does not say which regular expressions it is written in or what happens to a second
+    matching line. Review with the user.
+80. **`lineInFile` has `validate`**, which 4.2's row does not list: it is what makes editing
+    `sshd_config` or `sudoers` safe, and it is `file`'s (36), `staged` and `%s` naming the staged
+    file. Review with the user.
+81. **The host compares the lines**: one POSIX `awk` program, run under `LC_ALL=C`, both reports the
+    changes (the probe) and writes the changed file (the step), so a file of any size is never sent
+    and a plan cannot differ from its apply. The line travels as one quoted word of `awk`'s
+    environment (`ENVIRON`, which no `awk` rewrites, unlike `-v`), so it is at most 64 KiB; a longer
+    one, one holding a line break, or one ending in a carriage return cannot be planned. No `sed`.
+    The plan shows the hunks of a unified diff with the file's real line numbers, which the provider
+    writes from the probe's records (`Delta.hunks`), since the content never leaves the host. Review
+    with the user.
+82. **Line ends**: a carriage return at a line's end is set aside when comparing, so a CRLF file is
+    matched, and the line added ends as the file's last line does. A last line with no end is a
+    line, and a file that is rewritten ends with a line end. An unchanged file is never rewritten.
+    Review with the user.
+83. **A `lineInFile` never creates or removes its file.** The changed file is staged beside it
+    (`mktemp`), given the file's owner and group (when root) and mode (`stat`), validated and moved
+    into place. A file that is not there plans as `1 line added (no such file yet)`, as a service
+    whose package comes in the same run does (54), and fails at apply if it is still missing;
+    `present = false` with no file is as declared. A symlink at the path is not edited through (as
+    44) and cannot be planned; a directory or special file is an error. Review with the user.
+84. **One `lineInFile` a path, and no line of a path declared whole.** Identity is kind plus title
+    (4.5), so two different lines for one path are one resource declared twice (`E0218` in a role,
+    `E0401` across roles). A `lineInFile` whose path a `file` with `content`, `source` or
+    `present = false`, a `download`, a `symlink` or a `directory` also declares is an error
+    (`E0403`), whichever is declared first. A `file` that declares only attributes may share the
+    path, and the line is ordered after it, and after its nearest managed directory. Review with the
+    user.
