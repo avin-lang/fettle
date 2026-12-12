@@ -182,7 +182,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
-| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`Map[string, string]`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
 
 An `archive` is titled by where the archive is kept on the host; its format is that path's suffix
 (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`):
@@ -222,6 +222,7 @@ cron "backup"
   schedule = "0 3 * * *"
   user = "deploy"
   command = sh"/usr/local/bin/backup --all >/dev/null 2>&1"
+  environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "BACKUP_TARGET": "/srv/backup"}
 ```
 
 `schedule` is cron's five fields (minute, hour, day of the month, month, weekday) or one of
@@ -233,8 +234,17 @@ is the file `/etc/cron.d/<name>` and no other file there is touched. BusyBox cro
 installed) reads only crontabs, so there the job is a marked pair of lines in its user's crontab,
 changed where it stands, and every other line of the crontab is kept in its order. `present = false`
 removes the job. A job comes after the `user` it runs as; the cron daemon is the program's to install
-and start (`package "cron"`, `service "cron"`), and a host without one fails the job saying so. There
-is no field for a job's environment (`PATH`, `MAILTO`) yet: set what the command needs in the command.
+and start (`package "cron"`, `service "cron"`), and a host without one fails the job saying so.
+
+`environment` gives the job variables, for this job only, each exactly as written: no `$` in a value
+is expanded. A name is a shell variable's (`[A-Za-z_][A-Za-z0-9_]*`), not `LOGNAME` or `USER` (cron
+sets those to the job's user); a value is one line, does not end in a blank (Debian's cron drops
+those), and may not hold both `'` and `"` (cron has no escape for its quotes). In a job file they are `NAME="value"` lines before the job's line, in name
+order, so `MAILTO`, `SHELL`, `HOME` and `PATH` work as cron documents them. In a BusyBox crontab a
+variable line would reach the user's other jobs too, so there the job's own line exports them
+(`export NAME='value'; <command>`), and `MAILTO` and `SHELL`, which are BusyBox crond's own, are a
+plan error on such a host; so is a `#` in the command or a value, since BusyBox crond reads one
+anywhere in a line as a comment's start. A changed, added or removed variable is a change, with a diff in the plan.
 
 A host's packages are probed in one command and those next to each other install in one
 transaction; the package index is refreshed at most once a run. Packages come after every

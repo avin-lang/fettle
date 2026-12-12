@@ -495,7 +495,7 @@ preview, the per-resource probe is the truth.
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
-| `cron` | name | `schedule`, `user`, `command`; one file in `/etc/cron.d` per job |
+| `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
 
 `render(template, args…)` makes a `file`'s `content`. Templates are text files whose first line
@@ -1443,11 +1443,8 @@ user.
     have (`(no user … yet)`). fettle neither installs nor starts the daemon: that is a `package` and
     a `service` of the program. A cron job is ordered after the `user` resource its `user` names
     (4.4's known relationships), and after nothing else. Review with the user.
-91. **`cron` has no field for a job's environment** (`PATH`, `MAILTO`): 4.2 lists none, and no kind
-    has a map-typed field yet. In a job file such lines would be the file's own; in a BusyBox crontab
-    they would apply to every line under them, the user's own among them (where BusyBox crond reads
-    such a line at all), so the two hosts could not be made to mean the same. Left for the user to
-    decide. Review with the user.
+91. **A job's environment** (`PATH`, `MAILTO`) is the field `environment`, decided by the user:
+    see 140 and 141.
 92. **A target selection's form**: a word is names separated by commas; a name written `!name` is an
     exclusion, as its own word, in a list (`web,!web2`) or after a `:` (`web:!web2`). Every exclusion
     applies after every inclusion, wherever it is written (`!web1 web` is `web` without `web1`). A
@@ -1802,6 +1799,37 @@ user.
     `u`, `a` when a consonant and then a vowel follow it, which sound "you" (`a `user``, `a `uri``),
     and `an` otherwise (`an `update``); `a` before anything else. Custom kinds get the same choice.
     Review with the user.
+140. **`cron` takes `environment: Map[string, string]`** (decided by the user 2026-12-12, replacing
+    91), unset meaning none; it is the first map-typed field of a kind (the schema's `MapT`), written
+    with the language's map literal. A name is `[A-Za-z_][A-Za-z0-9_]*` and not `LOGNAME` or `USER`,
+    which Vixie cron and cronie set from the job's user after reading the file, so a value given
+    there would be written and never seen. A value is one line with no control characters; it does
+    not end in a blank, since Debian's cron drops a value's trailing blanks even between quotes (seen
+    on debian12: `A='  x  '` reaches the job as `  x`); and it does not hold both `'` and `"`: cron
+    reads a value between quotes of one kind and has no escape for that quote. Such values cannot be
+    written, so they are refused on every host, as a schedule one cron cannot read is (87). A name given twice is refused. Names and values written out are checked by
+    `fettle check` (`E0258`), computed ones when the host is planned. In `/etc/cron.d/<name>` each
+    variable is a line `NAME="value"` (`NAME='value'` where the value holds a `"`) between the
+    comment and the job's line, in name order so the file is the same whatever order the map was
+    written in; always quoted, since cron keeps a quoted value's leading blanks and expands nothing
+    in it, and a `%`, `#` or `=` in it is the character itself. The file is the job's alone,
+    so `MAILTO`, `SHELL`, `HOME` and `PATH` do what cron documents for this job only. A changed,
+    added or removed variable plans `environment`, and the plan's diff shows the variables
+    (`NAME=value`, one a line) above the command; the same variables written in another order or
+    quoting rewrite the entry. A job file's variables are read back as cron reads them (blanks
+    around `=`, a bare value without its trailing blanks). Values cannot be secrets: the job file is
+    mode 0644. Review with the user.
+141. **On BusyBox crond a job's variables are exported by its own line**: the crontab line is
+    `<schedule> export NAME='value' …; <command>` (each value between single quotes, a `'` written
+    `'\''`), so they reach everything the command runs, as cron's environment would, and no other
+    line of the user's crontab; a job with none is its command alone, as before. The line is read
+    back by undoing exactly that form, and a line fettle did not write that way is all command.
+    `MAILTO` and `SHELL` are BusyBox crond's own (where it mails output, the shell it runs a line
+    with), which a crontab can only set for every line under it, so a job giving either is a plan
+    error on such a host, saying why, rather than exporting a variable that does not do what it
+    says. The other choices were `env NAME=value sh -c '<command>'`, which quotes the command a
+    second time and looks `sh` up in the job's own `PATH`, and dropping the two silently. Review with
+    the user.
 142. **A template's block lines** are `@for p in xs`, `@if c`, `@else if c`, `@else` and `@end`, each
     alone on its line after any blanks (spaces or tabs). The whole directive line writes nothing —
     its indentation, the directive and its line end — and every other line is written as it stands,
@@ -1830,3 +1858,11 @@ user.
 146. **A template's line ends**: a CRLF template's directive lines go whole, CR and LF; its text's
     carriage returns are dropped as they always were, so a CRLF template renders as its LF form.
     `fettle fmt` reads only `.fettle` files and never touches a template. Review with the user.
+147. **A `#` cannot stand in a BusyBox crontab line.** BusyBox crond reads a `#` anywhere in a line
+    as the start of a comment and runs what comes before it (seen on alpine3: `export A='x # y';
+    cmd` ran as `export A='x`, a shell syntax error), so a job whose command or one of whose
+    variables holds a `#` is a plan error on such a host, saying so, where it was written before and
+    ran cut short. A job file has no such limit (Vixie cron and cronie read a comment only where a
+    line begins with one). The other choice was to spell a `#` in the line some other way
+    (`$(printf '\043')`), which a value could take but a command, being the program's own shell,
+    could not without fettle rewriting it. Review with the user.

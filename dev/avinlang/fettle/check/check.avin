@@ -1,7 +1,12 @@
 module dev.avinlang.fettle.check
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.kinds.{KindSpec, builtinKinds, cronNameError, cronScheduleError, kindNamed, linePatternError}
+
+import dev.avinlang.fettle.kinds.{
+  KindSpec, builtinKinds, cronNameError, cronScheduleError, cronVariableNameError, cronVariableValueError, kindNamed,
+  linePatternError
+}
+
 import dev.avinlang.fettle.fmt.{showExpr}
 import dev.avinlang.fettle.graph.{ResourceId}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
@@ -841,10 +846,35 @@ class Checker(
         FieldS("schedule", StrE([TextP(text)], _, sp), _) -> cronScheduleError(text) match
           Some(e) -> error("E0255", s"this is not a cron schedule: $e", sp, "not a schedule")
           None -> ()
+        FieldS("environment", MapE(entries, _), _) -> cronEnvironment(entries)
         _ -> ()
     if !set.contains("present")
       for f in ["schedule", "command"]
         if !set.contains(f) then error("E0245", s"a `cron` needs the field `$f`", r.span, s"no `$f`")
+
+  // A cron job's `environment` as written out: each name a variable's name, given once, and each
+  // value a line cron reads back as it is. Computed names and values are the provider's to check.
+  private cronEnvironment(entries: List[(Expr, Expr)])
+    val seen = Buffer[string]()
+    for (k, v) in entries
+      val name = k match
+        StrE(parts, _, _) -> literalText(parts)
+        _ -> None
+      name match
+        Some(n) ->
+          cronVariableNameError(n) match
+            Some(e) -> error("E0258", e, k.extent, "not a variable")
+            None -> ()
+          if seen.contains(n) then error("E0258", s"the variable `$n` is given twice", k.extent, "given before")
+          seen += n
+          v match
+            StrE(parts, _, sp) -> literalText(parts) match
+              Some(t) -> cronVariableValueError(n, t) match
+                Some(e) -> error("E0258", e, sp, "not a value cron reads")
+                None -> ()
+              None -> ()
+            _ -> ()
+        None -> ()
 
   // An expression `on` or `after` names: a resource reference, or for `after` a role's group.
   private refExpr(e: Expr, env: List[Local], what: string)
