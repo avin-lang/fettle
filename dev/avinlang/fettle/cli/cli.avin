@@ -16,7 +16,7 @@ import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, reachOf as hostReac
 import dev.avinlang.fettle.transport.{ChangedKey, KnownKey, LocalTransport, NoBecome, PinnedKey, UnknownKey, connectSsh, hostKeyOf, trustHostKey}
 import dev.avinlang.ssh
 
-val usage: string = "usage: fettle check [<vault options>] [dir]\n       fettle fmt [--check] [files…]\n       fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]\n       fettle facts --local [--json]\n       fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]\n       fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]\n       fettle plan --local [--host <name>] [<vault options>] [dir]\n       fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]\n       fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>\n<vault options> are --vault-password-file <file> and --vault-password-command <command>; rekey also\ntakes --new-vault-password-file <file>"
+val usage: string = "usage: fettle check [<vault options>] [dir]\n       fettle fmt [--check] [files…]\n       fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]\n       fettle facts --local [--json]\n       fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]\n       fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]\n       fettle plan <host> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]\n       fettle plan --local [--host <name>] [<vault options>] [dir]\n       fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]\n       fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]\n       fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>\n<vault options> are --vault-password-file <file> and --vault-password-command <command>; rekey also\ntakes --new-vault-password-file <file>"
 
 // Runs the command `args` names, answering the exit status.
 main(args: Vector[string]) -> int
@@ -280,13 +280,16 @@ factsText(args: Vector[string]) -> Result[string, (int, string)]
     Ok(f) -> Ok(if r.json then factsJson(f) + "\n" else showFacts(f))
     Err(e) -> Err((1, e))
 
+// The SSH configuration in `file`, or the user's (`~/.ssh/config`) where none is named.
+configOf(file: Option[string]) -> Result[ssh.SshConfig, string] = (file match
+  Some(f) -> ssh.SshConfig.read(f)
+  None -> ssh.SshConfig.load()).mapErr(e -> s"fettle: ${e.message}")
+
 // How to reach the host `r` names, and the SSH configuration: a host of the inventory in `r.dir`
 // where it holds one by that name, otherwise `[user@]host[:port]`, an alias of the configuration among
 // them. The command line's known-hosts file and `--accept-new` go over what the inventory says.
 reachOf(r: Remote) -> Result[(Reach, ssh.SshConfig), string]
-  val config = (r.sshConfig match
-    Some(f) -> ssh.SshConfig.read(f)
-    None -> ssh.SshConfig.load()).mapErr(e -> s"fettle: ${e.message}")?
+  val config = configOf(r.sshConfig)?
   val inventory: Option[Project] = if r.name.contains("@") then None else load(r.dir) match
     Ok(p) -> if inInventory(p.files, r.name) then Some(p) else None
     Err(e) -> if r.dirGiven then return Err(s"fettle: $e") else None

@@ -7,9 +7,10 @@ a plan, and changes only that.
 
 The design is [`docs/design.md`](docs/design.md). The front end exists: the lexer, the parser, the
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
-machine through a local transport, the engine that plans and applies every phase 1 kind on this
-machine, and the SSH transport with `become`, which gathers a remote host's facts. Plans are not
-yet made over SSH.
+machine through a local transport, the engine that plans and applies every phase 1 kind, and the
+SSH transport with `become`. `plan` and `apply` run against one host of the inventory over SSH, or
+against this machine with `--local`; several hosts in one run (lists, groups, patterns, batches)
+are not reached yet and are refused.
 
 ```
 fettle check [<vault options>] [dir]
@@ -18,7 +19,9 @@ fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
 fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]
+fettle plan <host> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle plan --local [--host <name>] [<vault options>] [dir]
+fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 ```
@@ -36,6 +39,8 @@ fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 - `trust <host>` shows the fingerprint of a host key the known-hosts file does not list and, once
   confirmed (`--yes` confirms at once), records it. A key that changed is refused; remove the old
   line with `ssh-keygen -R` first.
+- `plan <host>` and `apply <host>` plan and apply the program for one host of the inventory in
+  `--dir` over SSH; with `--local` they do it on this machine (below).
 
 ## Reaching a host
 
@@ -59,8 +64,9 @@ with its OpenSSL, so running `fettle` needs neither; building needs them (`brew 
   as the first line of standard input and the script's own input after it, byte for byte (the
   password is checked once first, alone), `Doas` runs `doas -n`, `NoBecome` runs as the login user. A
   sudo or doas that refuses, wants a password, refuses the password or wants a terminal
-  (`requiretty`) is an error saying which, never a failed script. A connection's secrets are read
-  from `secret.env` and `secret.file`; `secret.vault` is not read for a connection yet.
+  (`requiretty`) is an error saying which, never a failed script. A connection's secrets (`password`,
+  `SudoPassword`'s) are read as a run reads any secret; one from `secret.vault` is read by `plan`
+  and `apply`, which take the vault options, and refused by `facts` and `trust`, which take none.
 
 Failures are `TransportError`s of a kind: `Unreachable` (DNS, refused, timed out, not SSH),
 `HostKeyRefused`, `LoginRefused`, `BecomeRefused` and `Broken` (the session failed mid-run).
@@ -81,9 +87,22 @@ The modules under the front end:
 
 ## Plan and apply
 
-`fettle plan --local` evaluates the program for one host of the inventory (`--host`, or the only
-one) against this machine's facts, probes every resource in one round trip, and prints what would
-change:
+`fettle plan <host>` connects to a host of the inventory as its `connect` settings say, gathers its
+facts, evaluates the program for it, probes every resource in one round trip, and prints what would
+change. Every script, the facts' among them, runs as root the way the host's `become` says, or as
+the login user where it has none. The host is one host of the inventory by name: a list (`web,db`),
+a group or a pattern is refused, as is a name the inventory does not have. A host that cannot be used
+ends the run with exit status 1 and one line saying which trouble it is:
+
+```
+fettle: web1: unreachable: ssh deploy@10.0.0.11:22: …
+fettle: web1: its host key is not trusted: ssh deploy@10.0.0.11:22: …; if that is its key, record it with `fettle trust`
+fettle: web1: the login was refused: ssh deploy@10.0.0.11:22: …
+fettle: web1: its scripts cannot run as root: become root: sudo needs a password to run as `root`, …
+```
+
+`fettle plan --local` does the same on this machine, with no connection: the program of one host of
+the inventory (`--host`, or the only one) against this machine's facts:
 
 ```
 me (macos 15.1, arm64)
@@ -122,7 +141,7 @@ every time, `x` is a resource that cannot be planned. A secret is shown as
 `(secret)`, never its content. `plan` exits 0 when nothing would change, 2 when something would, 1 on
 an error.
 
-`fettle apply --local` prints the plan, asks at a terminal (`--yes` skips the question; away from a
+`fettle apply <host>` (or `fettle apply --local`) prints the plan, asks at a terminal (`--yes` skips the question; away from a
 terminal it is required), then applies each resource in order: probed again, changed, and probed once
 more to verify it. A resource that fails skips only what depends on it. A file's content travels on
 standard input to a temporary file beside the target, is checked by `validate` (`%s` names the staged

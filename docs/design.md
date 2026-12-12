@@ -1262,3 +1262,26 @@ user.
     targets up and runs only them with `FETTLE_INTEGRATION=required`, under which a skip fails. Tests
     that need special users or tools (requiretty users, doas) set them up themselves on the target.
     Review with the user.
+66. **`fettle plan <host>` and `fettle apply <host>`** take the host as their one word, as 6.1 writes
+    `<targets>` and as `facts` and `trust` take theirs, and the project's directory from `--dir`
+    (the current directory by default); `--ssh-config`, `--known-hosts` and `--accept-new` are those
+    of `facts`. The host is a host of the inventory by name, never an address: the program is
+    evaluated for a host the inventory declares. With `--local` the word stays the directory and
+    `--host` says which host this machine is (41); `--host` without `--local`, and the SSH options
+    with it, are usage errors. Review with the user.
+67. **One host a run**: more than one word, a list (`web,db`) or a pattern (`web:!web2`) is a usage
+    error (exit status 2), and a group's name, `all` among them, an error (exit status 1) that lists
+    the group's hosts; both say that several hosts are not implemented. A bare `plan` or `apply` is
+    a usage error asking for a host or `--local`, never every host. Review with the user.
+68. **A remote run's scripts all go through the host's `become`**, the facts script among them, so
+    the `user` and `root` facts describe the user the resources are applied as, and the pending record
+    is root's (`/var/lib/fettle/pending`) under `Sudo`, `SudoPassword` and `Doas` and the login
+    user's under `NoBecome`. `fettle facts <host>` still gathers as the login user (63). sudo is
+    given a terminal when it asks for one (62). Review with the user.
+69. **A host is checked before its facts are asked for**: once connected, an empty script is run
+    through `become`, so a refusal is reported as the host's, in one line by its kind, and ends the
+    run with exit status 1 before anything else runs: `unreachable`, `its host key is not trusted`,
+    `the login was refused`, `its scripts cannot run as root`, `the connection failed`, each
+    followed by the transport's reason. The project is checked before any connection is made, and a
+    connection's `secret.vault` secrets are read through the run's vault options. Review with the
+    user.

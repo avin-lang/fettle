@@ -4,9 +4,32 @@ import avin.fs
 import dev.avinlang.fettle.engine.{reveal}
 import dev.avinlang.fettle.graph.{SecretV, StrV}
 import dev.avinlang.fettle.vault.{Sources, Vaults}
-import dev.avinlang.fettle.cli.{RunArgs, apply as applyCommand, inventoryHosts, plan as planCommand, runArgs, targets}
 
-// `fettle plan` and `fettle apply` against this machine.
+import dev.avinlang.fettle.cli.{
+  RunArgs,
+  Target,
+  apply as applyCommand,
+  groupHosts,
+  inventoryHosts,
+  plan as planCommand,
+  plans as runPlans,
+  reachFailure,
+  ready,
+  runArgs,
+  targets
+}
+
+import dev.avinlang.fettle.project.{Project}
+
+import dev.avinlang.fettle.transport.{
+  BecomeRefused, BecomeTransport, ExitCode, HostKeyRefused, NoBecome, Ran, SshTarget, Sudo, SudoPassword, Transport,
+  TransportError, Unreachable, sshFailure
+}
+
+import dev.avinlang.ssh
+
+// `fettle plan` and `fettle apply`: their arguments, the host they run against and how it is reached,
+// and runs against this machine.
 
 @test("a vault's secret reaches a file through apply, opened with the passphrase file given")
 vaultApply()
@@ -52,20 +75,72 @@ vaultSecrets()
   )
   _ = fs.removeDirAll(dir)
 
-@test("the arguments of plan and apply")
+// The first line of a refusal, without the usage under it.
+private refusal(r: Result[RunArgs, string]) -> Result[unit, string] = r.map(_ -> ()).mapErr(e -> e.lines(0))
+
+@test("the arguments of plan and apply with --local: --host, the directory as a word or --dir's")
 runArguments()
   assertEq(runArgs(["--local"], false), Ok(RunArgs(true, "", false, ".")))
   assertEq(runArgs(["--local", "--host", "web1", "site"], true), Ok(RunArgs(true, "web1", false, "site")))
   assertEq(runArgs(["site", "--yes", "--local"], true), Ok(RunArgs(true, "", true, "site")))
+  assertEq(runArgs(["--local", "--dir", "site"], false), Ok(RunArgs(true, "", false, "site")))
   assertEq(runArgs(["--local", "--yes"], false).isErr, true)
-  assertEq(
-    runArgs(["site"], false).map(_ -> ()).mapErr(e -> e.lines(0)),
-    Err("fettle: remote hosts are not reached yet; use --local")
-  )
-  assertEq(runArgs(["--local", "a", "b"], false).mapErr(e -> e.lines(0)), Err("fettle: unexpected argument `b`"))
-  assertEq(runArgs(["--local", "--bogus"], false).mapErr(e -> e.lines(0)), Err("fettle: unknown argument `--bogus`"))
+  assertEq(refusal(runArgs(["--local", "a", "b"], false)), Err("fettle: unexpected argument `b`"))
+  assertEq(refusal(runArgs(["--local", "--dir", "a", "b"], false)), Err("fettle: unexpected argument `b`"))
+  assertEq(refusal(runArgs(["--local", "--bogus"], false)), Err("fettle: unknown argument `--bogus`"))
+  assertEq(refusal(runArgs(["--local", "--host"], false)), Err("fettle: `--host` needs a value"))
+  for remoteOnly in [["--accept-new"], ["--ssh-config", "c"], ["--known-hosts", "k"]]
+    assertEq(
+      refusal(runArgs(["--local"] ++ remoteOnly, true)),
+      Err("fettle: --ssh-config, --known-hosts and --accept-new are for a remote host, and --local reaches none")
+    )
 
-@test("the host --local applies as: the one --host names, or the inventory's only host")
+@test("the arguments of plan and apply for a remote host: one host, the project in --dir")
+remoteArguments()
+  assertEq(runArgs(["web1"], false), Ok(RunArgs(false, "web1", false, ".")))
+  assertEq(runArgs(["--dir", "site", "web1"], false), Ok(RunArgs(false, "web1", false, "site")))
+  assertEq(
+    runArgs(["web1", "--yes", "--dir", "site", "--ssh-config", "c", "--known-hosts", "k", "--accept-new"], true),
+    Ok(RunArgs(false, "web1", true, "site", Some("c"), Some("k"), true))
+  )
+  assertEq(refusal(runArgs([], false)), Err("fettle: plan needs a host, or --local"))
+  assertEq(refusal(runArgs(["--yes"], true)), Err("fettle: apply needs a host, or --local"))
+  assertEq(refusal(runArgs(["web1", "--yes"], false)), Err("fettle: unknown argument `--yes`"))
+  assertEq(refusal(runArgs(["web1", "--dir"], false)), Err("fettle: `--dir` needs a value"))
+  assertEq(refusal(runArgs(["web1", "--ssh-config"], false)), Err("fettle: `--ssh-config` needs a value"))
+  assertEq(refusal(runArgs(["web1", "--known-hosts"], false)), Err("fettle: `--known-hosts` needs a value"))
+  assertEq(
+    refusal(runArgs(["--host", "web1"], true)),
+    Err(
+      "fettle: --host says which host this machine is, with --local; a remote host is an argument: `fettle apply web1`"
+    )
+  )
+
+@test("several hosts, a list or a pattern are refused: one host is reached a run")
+severalHosts()
+  val refused = (words: Vector[string]) -> refusal(runArgs(words, false)).mapErr(
+    e -> e.contains(
+      "names several hosts, and plan reaches one host a run: several hosts, groups and patterns are not implemented yet"
+    )
+  )
+  assertEq(refused(["web1", "web2"]), Err(true))
+  assertEq(refused(["web,db"]), Err(true))
+  assertEq(refused(["web:!web2"]), Err(true))
+  assertEq(refused(["!web2"]), Err(true))
+  assertEq(
+    refusal(runArgs(["web1", "db1"], true)).mapErr(
+      e -> e.startsWith("fettle: `web1 db1` names several hosts, and apply")
+    ),
+    Err(true)
+  )
+  assertEq(planCommand(["web1", "web2"]), 2)
+  assertEq(applyCommand(["web,db", "--yes"]), 2)
+  assertEq(planCommand([]), 2)
+
+// The names of the targets, or the refusal.
+private namesOf(r: Result[Vector[Target], string]) -> Result[Vector[string], string] = r.map(ts -> ts.map(t -> t.name))
+
+@test("the host --local applies as: the one --host names, or the inventory's only host, on this machine")
 localTargets()
   val one = projectOf([("main.fettle", src(["group web", "  host web1 at \"10.0.0.1\""]))])
   val two = projectOf(
@@ -73,20 +148,256 @@ localTargets()
   )
   val none = projectOf([("main.fettle", src(["role r()", "  file \"/x\""]))])
   assertEq(inventoryHosts(two), ["web1", "web2"])
-  assertEq(targets(RunArgs(true, "", false, "."), one).map(ts -> ts.map((n, _) -> n)), Ok(["web1"]))
-  assertEq(targets(RunArgs(true, "web2", false, "."), two).map(ts -> ts.map((n, _) -> n)), Ok(["web2"]))
+  assertEq(namesOf(targets(RunArgs(true, "", false, "."), one)), Ok(["web1"]))
+  assertEq(namesOf(targets(RunArgs(true, "web2", false, "."), two)), Ok(["web2"]))
+  assertEq(targets(RunArgs(true, "web2", false, "."), two).map(ts -> ts.map(t -> t.remote.isDefined)), Ok([false]))
   assertEq(
-    targets(RunArgs(true, "", false, "."), two).map(ts -> ts.length),
+    namesOf(targets(RunArgs(true, "", false, "."), two)),
     Err("fettle: name the host to apply here with --host (one of web1, web2)")
   )
+  assertEq(namesOf(targets(RunArgs(true, "db9", false, "."), two)), Err("fettle: the inventory has no host `db9`"))
+  assertEq(namesOf(targets(RunArgs(true, "", false, "."), none)), Err("fettle: the inventory declares no host"))
+
+// An inventory of three hosts: `web1` and `web2` under `connect all`'s user and sudo, `web2` with its
+// own port and no become, `db1` with a sudo password out of a vault.
+private remoteInventory() -> Project = projectOf(
+  [
+    (
+      "main.fettle",
+      src(
+        [
+          "connect all",
+          "  user = \"deploy\"",
+          "  become = Sudo",
+          "group web",
+          "  host web1 at \"10.0.0.1\"",
+          "  host web2 at \"10.0.0.2\"",
+          "    port = 2200",
+          "    become = NoBecome",
+          "group db",
+          "  host db1 at \"10.0.0.3\"",
+          "    become = SudoPassword(secret.vault(\"s.vault\", \"pw\"))"
+        ]
+      )
+    )
+  ]
+)
+
+// How the one target of `r` is reached, in words.
+private reachText(r: Result[Vector[Target], string]) -> Result[string, string] = r.map(ts -> ts(0).remote match
+  Some(reach) -> s"${ts(0).name} ${ts.length} ${targetText(reach.target)} become=${reach.become}"
+  None -> s"${ts(0).name} here")
+
+@test("a remote host is the inventory's, reached over SSH as its connect settings and become say")
+remoteTargets()
+  val p = remoteInventory()
   assertEq(
-    targets(RunArgs(true, "db9", false, "."), two).map(ts -> ts.length),
-    Err("fettle: the inventory has no host `db9`")
+    reachText(targets(RunArgs(false, "web1", false, "."), p)),
+    Ok(s"web1 1 ${targetText(SshTarget("10.0.0.1", user = Some("deploy")))} become=Sudo")
   )
   assertEq(
-    targets(RunArgs(true, "", false, "."), none).map(ts -> ts.length),
-    Err("fettle: the inventory declares no host")
+    reachText(targets(RunArgs(false, "web2", true, "."), p)),
+    Ok(s"web2 1 ${targetText(SshTarget("10.0.0.2", port = Some(2200), user = Some("deploy")))} become=NoBecome")
   )
+  // With --local the same host is this machine, and nothing is connected to.
+  assertEq(reachText(targets(RunArgs(true, "web1", false, "."), p)), Ok("web1 here"))
+  // A host with no `become` anywhere runs as the login user.
+  val plain = projectOf([("main.fettle", src(["group g", "  host h at \"h.example\""]))])
+  assertEq(
+    reachText(targets(RunArgs(false, "h", false, "."), plain)),
+    Ok(s"h 1 ${targetText(SshTarget("h.example"))} become=NoBecome")
+  )
+
+@test("--known-hosts and --accept-new go over what the inventory and the configuration say")
+remoteOverrides()
+  val p = remoteInventory()
+  assertEq(
+    reachText(targets(RunArgs(false, "web1", false, ".", Some("c"), Some("/k/h"), true), p)),
+    Ok(
+      s"web1 1 ${targetText(SshTarget("10.0.0.1", user = Some("deploy"), knownHosts = Some("/k/h"), acceptNew = true))} become=Sudo"
+    )
+  )
+  assertEq(
+    targets(RunArgs(false, "web1", false, "."), p).map(
+      ts -> ts(0).remote.map(r -> (r.target.knownHosts, r.target.acceptNew))
+    ),
+    Ok(Some((None, false)))
+  )
+
+@test("a connection's vault secret is read through the run's vaults, and refused without them")
+remoteVaultSecret()
+  val p = remoteInventory()
+  assertEq(
+    targets(RunArgs(false, "db1", false, "."), p, (f, n) -> Ok(s"$n of $f")).map(ts -> ts(0).remote.map(r -> r.become)),
+    Ok(Some(SudoPassword("pw of s.vault")))
+  )
+  assertEq(
+    namesOf(targets(RunArgs(false, "db1", false, "."), p, (_, _) -> Err("the vault `s.vault` needs a passphrase"))),
+    Err("fettle: host `db1`: the vault `s.vault` needs a passphrase")
+  )
+  assertEq(
+    namesOf(targets(RunArgs(false, "db1", false, "."), p)),
+    Err("fettle: host `db1`: the vault `s.vault` is not open")
+  )
+
+@test("a remote host the inventory lacks, a group, and an inventory with no host are refused")
+remoteTargetsRefused()
+  val p = remoteInventory()
+  assertEq(namesOf(targets(RunArgs(false, "db9", false, "."), p)), Err("fettle: the inventory has no host `db9`"))
+  assertEq(
+    namesOf(targets(RunArgs(false, "web", false, "."), p)),
+    Err(
+      "fettle: `web` is a group, and one host is reached a run: groups are not implemented yet; name one of its hosts (web1, web2)"
+    )
+  )
+  assertEq(
+    namesOf(targets(RunArgs(false, "all", false, "."), p)),
+    Err(
+      "fettle: `all` is a group, and one host is reached a run: groups are not implemented yet; name one of its hosts (web1, web2, db1)"
+    )
+  )
+  assertEq(groupHosts(p, "db"), Some(["db1"]))
+  assertEq(groupHosts(p, "web1"), None)
+  // A name that is a directory here was likely meant as the project's.
+  assertEq(
+    namesOf(targets(RunArgs(false, "tests", false, "."), p)),
+    Err("fettle: the inventory has no host `tests`; the project's directory is given with --dir")
+  )
+  // An address or `user@host` is not a host of the inventory: the program is evaluated for a host.
+  assertEq(
+    namesOf(targets(RunArgs(false, "deploy@10.0.0.1", false, "."), p)),
+    Err("fettle: the inventory has no host `deploy@10.0.0.1`")
+  )
+  val none = projectOf([("main.fettle", src(["role r()", "  file \"/x\""]))])
+  assertEq(namesOf(targets(RunArgs(false, "web1", false, "."), none)), Err("fettle: the inventory declares no host"))
+  val empty = projectOf([("main.fettle", src(["group web"]))])
+  assertEq(
+    namesOf(targets(RunArgs(false, "web", false, "."), empty)).mapErr(e -> e.startsWith("fettle: `web` is a group")),
+    Err(true)
+  )
+
+@test("why a host could not be used: unreachable, key not trusted, login refused, root refused, broken")
+reachFailures()
+  assertEq(
+    reachFailure("web1", TransportError("ssh deploy@10.0.0.1:22: cannot connect: Connection refused", Unreachable)),
+    "fettle: web1: unreachable: ssh deploy@10.0.0.1:22: cannot connect: Connection refused"
+  )
+  assertEq(
+    reachFailure("web1", TransportError("ssh d@h:22: no key; record it with `fettle trust`", HostKeyRefused)),
+    "fettle: web1: its host key is not trusted: ssh d@h:22: no key; record it with `fettle trust`"
+  )
+  assertEq(
+    reachFailure("web1", sshFailure(ssh.NotAuthenticated, "d@h:22", true)).startsWith(
+      "fettle: web1: the login was refused: ssh d@h:22: "
+    ),
+    true
+  )
+  assertEq(
+    reachFailure("db1", TransportError("become root: sudo refused the password", BecomeRefused)),
+    "fettle: db1: its scripts cannot run as root: become root: sudo refused the password"
+  )
+  assertEq(
+    reachFailure("db1", TransportError("ssh d@h:22: the session ended")),
+    "fettle: db1: the connection failed: ssh d@h:22: the session ended"
+  )
+
+// A transport that answers every script with `answer` and says whether it was closed.
+class Answering(val answer: Result[Ran, TransportError]): Transport
+  var closed = false
+  var runs = 0
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError]
+    runs += 1
+    answer
+
+  override close() -> Result[unit, TransportError]
+    closed = true
+    Ok(())
+
+@test("a host is ready once a script ran; sudo refusing, or a broken session, is that host's failure")
+readiness()
+  val done = Answering(Ok(Ran(ExitCode(0), Array.empty[byte](), Array.empty[byte]())))
+  assertEq(ready("web1", done).isOk, true)
+  assertEq((done.runs, done.closed), (1, false))
+  // sudo answers without the marker: the script never ran.
+  val asking = Answering(Ok(failedWith(1, "sudo: a password is required\n")))
+  assertEq(
+    ready("web1", BecomeTransport(asking, Sudo)).map(_ -> ()).mapErr(
+      e -> e.startsWith(
+        "fettle: web1: its scripts cannot run as root: become root: sudo needs a password to run as `root`"
+      )
+    ),
+    Err(true)
+  )
+  assertEq(asking.closed, true)
+  val wrong = Answering(Ok(failedWith(1, "Sorry, try again.\nsudo: 1 incorrect password attempt\n")))
+  assertEq(
+    ready("db1", BecomeTransport(wrong, SudoPassword("not-it"))).map(_ -> ()).mapErr(
+      e -> e.startsWith(
+        "fettle: db1: its scripts cannot run as root: become root: sudo refused the password"
+      )
+    ),
+    Err(true)
+  )
+  assertEq((wrong.runs, wrong.closed), (1, true))
+  val gone = Answering(Err(TransportError("ssh d@h:22: the session ended")))
+  assertEq(
+    ready("web1", BecomeTransport(gone, NoBecome)).map(_ -> ()),
+    Err("fettle: web1: the connection failed: ssh d@h:22: the session ended")
+  )
+  assertEq(gone.closed, true)
+
+// A project in a scratch directory whose one host `box` is at 127.0.0.1's port 1, where nothing
+// listens, and the known-hosts file beside it.
+private unreachableProject() -> (string, string)
+  val dir = scratchDir("cli-remote")
+  val program = [
+    "role r()",
+    s"  file \"$dir/never\"",
+    "    content = \"x\"",
+    "",
+    "connect all",
+    "  user = \"nobody\"",
+    "  become = Sudo",
+    "",
+    "group edge",
+    "  host box at \"127.0.0.1\"",
+    "    port = 1",
+    "",
+    "apply edge -> r()"
+  ]
+  _ = fs.writeText(s"$dir/main.fettle", src(program))
+  (dir, s"$dir/known_hosts")
+
+@test("plan and apply of a host nothing answers at fail saying it is unreachable, and change nothing here")
+unreachableHost()
+  val (dir, kh) = unreachableProject()
+  val a = RunArgs(false, "box", true, dir, Some("/dev/null"), Some(kh))
+  assertEq(
+    runPlans(a, envSource("pw"), false).map(ps -> ps.length).mapErr(
+      e -> e.startsWith(
+        "fettle: box: unreachable: ssh nobody@127.0.0.1:1: "
+      )
+    ),
+    Err(true)
+  )
+  val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
+  assertEq(planCommand(["box"] ++ options), 1)
+  assertEq(applyCommand(["box", "--yes"] ++ options), 1)
+  assertEq(textAt(s"$dir/never"), "(missing)")
+  // The same host with --local is this machine: the SSH transport is not used, and the file is made.
+  assertEq(applyCommand(["--local", "--yes", dir]), 0)
+  assertEq(textAt(s"$dir/never"), "x")
+  // What is refused before any connection: a group, an unknown host, a missing project, a missing
+  // SSH configuration.
+  assertEq(planCommand(["edge"] ++ options), 1)
+  assertEq(planCommand(["nobody"] ++ options), 1)
+  assertEq(planCommand(["box", "--dir", s"$dir/none"]), 1)
+  assertEq(
+    runPlans(RunArgs(false, "box", true, dir, Some(s"$dir/no-config"), Some(kh)), envSource("pw"), false).isErr,
+    true
+  )
+  _ = fs.removeDirAll(dir)
 
 @test("apply --local --yes makes a project's files here, and a plan after it has nothing to do")
 localApply()
