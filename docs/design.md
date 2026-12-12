@@ -1449,8 +1449,8 @@ user.
     host had trouble, else `Nothing to apply.` and 0. Review with the user.
 98. **Each reached host keeps its one session from its plan to the end of the run** (5.7), on the
     host's own thread (112): every host is planned, then every host is applied, up to `--parallel` of
-    them at work at once. `rollout` batches, `--max-failures` and timeouts are not built; they plug
-    in where 117 says and use the same per-host outcomes. Review with the user.
+    them at work at once, the applying in `rollout` batches where the inventory asks for them (117,
+    120). Review with the user.
 99. **`plan`'s exit status is 1 when any host was not reached or not planned, or a resource cannot be
     planned**, even when other hosts have changes: 5.2's error outranks its 2, so a script never takes
     a partly unreachable run for a complete one. Review with the user.
@@ -1561,11 +1561,13 @@ user.
     an SSH key's passphrase is asked for at the terminal by one host at a time, so prompts never
     share it; a passphrase source and an SSH target's passphrase function are `@sendable`. Review
     with the user.
-117. **Where the rest of 5.4 and 5.5 plugs in** (`dev/avinlang/fettle/runner/runner.avin`,
-    `fanOut`): `rollout` batches and `--max-failures` / stop-on-failure decide, in the second stage's
-    loop that starts hosts, whether the next host is told to go on; a per-host timeout wraps a
-    host's work (`withTimeout`) and a per-resource one the engine's run of the resource. None is
-    built. Review with the user.
+117. **Where the rest of 5.4 and 5.5 lives.** `rollout` batches and `--max-failures` decide, in the
+    loop of `fanOut` (`dev/avinlang/fettle/runner/runner.avin`) that starts the second stage's
+    hosts, whether the next host is told to go (`Go`), or that it is not run (`Held`) (120–122);
+    `--host-timeout` wraps a host's planning and its applying in `withTimeout` (`hostWork`,
+    `cli/run.avin`; 123); a resource's `timeout` wraps the engine's change of the resource and each
+    action on it (124); `--stop-on-failure` is the engine's, within one host (125). Review with the
+    user.
 
 118. **A FIFO, socket or device named like a project file is an error that names it, and is never
     opened.** The walk of decisions 108–109 reports a regular file (or a link that resolves to one)
@@ -1593,3 +1595,65 @@ user.
     device and is refused too. Files fettle makes itself (its scratch files, the file `vault edit`
     hands the editor) and the ssh configuration the ssh package reads are outside this rule. Review
     with the user.
+
+120. **A run's rollout is the strictest its hosts ask for.** `rollout` is a connection setting (a
+    `connect`, a group or a host may set it, a later one over an earlier, as `become`), so the hosts
+    of one run may ask for different ones; 5.4 says only that "a group's" rollout batches its hosts.
+    The run takes the smallest batch size any selected host's `Batches` names and the smallest
+    `maxFailures` any of them, or `--max-failures`, names; `AllAtOnce` (the default) asks for
+    neither. So `apply all` over the design's example (web batched by 1, db not) applies db1 in a
+    batch of one too: a rollout never runs more hosts at once, or tolerates more failures, than one
+    of its hosts asked for. A `Batches` size below 1 or a `maxFailures` below 0 stops the run before
+    any host is reached, naming the host (`host `web1`: a rollout's batches hold at least 1 host, not
+    0`). Planning is not batched: every host is planned, up to `--parallel` at once, as before.
+    Review with the user.
+121. **Batches are cut from the run's hosts in inventory order, after exclusions, before planning.**
+    The selected hosts (decision 114's order) are taken `size` at a time; a host that will not be
+    applied (not reached, not planned, a resource that cannot be planned) keeps its place in its
+    batch, so which hosts share a batch depends on the inventory and the selection alone, never on
+    what a run met, and no batch ever holds more hosts to apply than `size`. Inside a batch,
+    `--parallel` still bounds how many hosts work at once. A batch ends when every host of it that
+    was started has ended. No percentage form exists: `Batches` takes a count of hosts, as 2.1's
+    example and the built-in type say. Review with the user.
+122. **"Past `maxFailures`" means more failed hosts than it, and every kind of trouble counts.** No
+    host is started once the failed hosts outnumber the limit, `maxFailures = 0` stopping at the
+    first; this is checked before each host is started, so a failure stops the rest of its own batch
+    too where `--parallel` held them back, and hosts already at work finish. A failed host is one
+    not reached, not planned, with a resource that cannot be planned (counted from the start of
+    applying, as Ansible counts an unreachable host), one where a resource failed or timed out, and
+    one that timed out (123). A host not started is `not run` in its line of the ending, and the
+    summary adds ` n hosts not run.` when there are any; the session it opened to plan is closed, and
+    the exit status is 1. `--max-failures n` takes a whole number from 0 (anything else is a usage
+    error, exit status 2), only on `apply`, and is refused with `--local` (one host). Review with
+    the user.
+123. **`--host-timeout` bounds a host's planning and, separately, its applying.** The time between
+    the two is the person reading the plan, so one budget across both would time out a host while
+    the question waits. Reaching and planning a host (connection, facts, probe) is one span; applying
+    it is another; each may take at most the value, which is a whole number above 0 and a unit of
+    the language's durations (`ms`, `s`, `m`, `h`, `d`: `--host-timeout 30s`), on `plan` and `apply`,
+    with `--local` too; anything else is a usage error. A host past it is cancelled where it is
+    (`withTimeout`), its session closed, and is its own outcome, `timed out`: under its name in the
+    plan (`it did not finish planning in 30s`), in its line of apply's ending, and counted in either
+    summary (` n hosts timed out.`) only when there are any. What a host timed out while applying had
+    changed is in its progress lines, not in the summary's counts. Review with the user.
+124. **A resource's `timeout` is a field every kind has**, a `duration`, `10m` by default (5.4). It
+    bounds the change of the resource (its steps and the probe that verifies it) and each action on
+    it; resources of a batching kind changed together share the longest of their timeouts. One
+    that runs longer fails, its line and its failure saying `timed out` (`it ran longer than its
+    timeout, 10m`, with the command at work) and counted among the host's failures. As the session
+    it was cut off in cannot be trusted with another command (the ssh package marks it unusable),
+    every resource after it on that host is skipped, naming it, whatever `--stop-on-failure` says. A
+    `timeout` of `0s` times out at once. Planning (the batch probe) is bounded by `--host-timeout`
+    only. Review with the user.
+125. **`--stop-on-failure` is the host's, as 5.5 says, not the run's.** 5.5 places it within a host:
+    the host's first failed resource or action skips every resource after it (each `skipped`, naming
+    the failed one), while other hosts go on; it starts or holds back no host. It is taken by
+    `apply` only, with `--local` too. Review with the user.
+126. **Without the new options a run's output is what it was, byte for byte.** A host's line in
+    apply's ending reads `unreachable`, `not applied`, `timed out` or `not run`; the summary lines
+    gain ` n hosts timed out.` and ` n hosts not run.` after the existing counts, each only when it is
+    not zero. A resource's progress word `timed out` is longer than the column of eight the others
+    fill, so one space follows it. Review with the user.
+127. **The reported host outcomes are one type** (`Trouble` in `report/plan.avin`: `Unreached`,
+    `NotPlanned`, `TimedOut`, `NotRun`) in place of a flag for "unreachable", so a summary counts each
+    kind and the exit status treats each as trouble (exit status 1). Review with the user.

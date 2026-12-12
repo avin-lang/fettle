@@ -1127,6 +1127,89 @@ applyFourAtOnce()
     _ = r.close()
   _ = fs.removeDirAll(dir)
 
+// Writes into `dir` a project whose group `four` holds a host for each of `targets` (`h0` …) and
+// is rolled out two at a time, no failure allowed: a file `/root/fettle-it-roll` whose change runs a
+// command that writes the second it starts, sleeps two seconds, writes the second it ends, and fails
+// where `/root/fettle-it-roll.fail` exists.
+private writeRolloutProject(dir: string, targets: Vector[SshTarget])
+  val hosts = Buffer[string]()
+  for (t, i) in targets.zipWithIndex
+    hosts ++= [
+      s"  host h$i at \"${t.host}\"",
+      s"    port = ${t.port.get}",
+      s"    user = \"${t.user.get}\"",
+      s"    key = \"${t.keys(0)}\""
+    ]
+  val lines = [
+    "role r()",
+    "  val f = file \"/root/fettle-it-roll\"",
+    "    content = \"roll\\n\"",
+    "  command \"slow\"",
+    "    run = sh\"date +%s >/root/fettle-it-roll.start; sleep 2; date +%s >/root/fettle-it-roll.end; test ! -e /root/fettle-it-roll.fail\"",
+    "    on f -> run",
+    "",
+    "connect all",
+    "  become = Sudo",
+    "",
+    "group four",
+    "  rollout = Batches(size = 2, maxFailures = 0)"
+  ] ++ hosts.toVector ++ ["", "apply four -> r()", ""]
+  _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
+
+@test(
+  "ssh target: a rollout of the four targets in batches of two, the second batch after the first; a failure in the first stops the second"
+)
+applyFourInBatches()
+  val roots = Buffer[Transport]()
+  for alias in allTargets
+    onTarget(alias) match
+      Some(t) -> roots += BecomeTransport(t, Sudo)
+      None ->
+        for r in roots
+          _ = r.close()
+        return
+  val (dir, kh) = scratchKnownHosts()
+  writeRolloutProject(dir, allTargets.map(a -> direct(a, kh).get))
+  val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
+  val clear = () ->
+    for r in roots
+      _ = r.run(
+        "rm -f /root/fettle-it-roll /root/fettle-it-roll.start /root/fettle-it-roll.end /root/fettle-it-roll.fail /var/lib/fettle/pending",
+        Array.empty[byte]()
+      )
+  val made = () -> roots.toVector.map(r -> outOf(r, "cat /root/fettle-it-roll 2>/dev/null || echo none"))
+  // A failure on h1, in the first batch: h0 and h1 are applied, h2 and h3 are not run.
+  clear()
+  _ = roots(1).run("touch /root/fettle-it-roll.fail", Array.empty[byte]())
+  assertEq(applyCommand(["four", "--yes"] ++ options), 1)
+  assertEq(made(), ["roll\n", "roll\n", "none\n", "none\n"])
+  assertEq(
+    roots.toVector.map(r -> outOf(r, "test -e /root/fettle-it-roll.start && echo ran || echo none")),
+    ["ran\n", "ran\n", "none\n", "none\n"]
+  )
+  // `--max-failures 1` beside the rollout's 0 still stops at the first failure: the stricter wins.
+  clear()
+  _ = roots(1).run("touch /root/fettle-it-roll.fail", Array.empty[byte]())
+  assertEq(applyCommand(["four", "--yes", "--max-failures", "1"] ++ options), 1)
+  assertEq(made(), ["roll\n", "roll\n", "none\n", "none\n"])
+  // With no failure every host is applied, a batch of two at a time, each batch overlapping inside.
+  clear()
+  assertEq(applyCommand(["four", "--yes"] ++ options), 0)
+  assertEq(made(), ["roll\n", "roll\n", "roll\n", "roll\n"])
+  val times = roots.toVector.map(
+    r -> (
+      outOf(r, "cat /root/fettle-it-roll.start").trim.toLongOption().getOrElse(-1),
+      outOf(r, "cat /root/fettle-it-roll.end").trim.toLongOption().getOrElse(-1)
+    )
+  )
+  assertEq(times(0).0 < times(1).1 && times(1).0 < times(0).1, true)
+  assertEq(times(2).0 >= times(0).1 && times(2).0 >= times(1).1, true)
+  assertEq(times(3).0 >= times(0).1 && times(3).0 >= times(1).1, true)
+  clear()
+  for r in roots
+    _ = r.close()
+  _ = fs.removeDirAll(dir)
+
 @test("ssh target: plan and apply two targets in one run, in the inventory's order, one unreachable host beside them")
 applySeveralHosts()
   val t1 = onTarget("fettle-debian12") match
