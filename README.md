@@ -9,8 +9,9 @@ The design is [`docs/design.md`](docs/design.md). The front end exists: the lexe
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
 machine through a local transport, the engine that plans and applies every phase 1 kind, and the
 SSH transport with `become`. `plan` and `apply` run against the hosts and groups of the inventory
-named on the command line over SSH, up to 32 hosts at once (`--parallel n`), or against this machine
-with `--local`; rollout batches, `--max-failures` and timeouts are not built yet.
+named on the command line over SSH, up to 32 hosts at once (`--parallel n`), in the inventory's
+`rollout` batches, with `--max-failures`, `--stop-on-failure` and timeouts, or against this machine
+with `--local`.
 
 ```
 fettle check [<vault options>] [dir]
@@ -19,10 +20,10 @@ fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
 fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]
-fettle plan <targets> [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
-fettle plan --local [--host <name>] [<vault options>] [dir]
-fettle apply <targets> [--yes] [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
-fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]
+fettle plan <targets> [--parallel n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle plan --local [--host <name>] [--host-timeout d] [<vault options>] [dir]
+fettle apply <targets> [--yes] [--parallel n] [--max-failures n] [--stop-on-failure] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle apply --local [--host <name>] [--yes] [--stop-on-failure] [--host-timeout d] [<vault options>] [dir]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 fettle help [<command>]
 fettle --version
@@ -270,7 +271,33 @@ file) and moved into place, so a file that does not validate never replaces a wo
 change that triggers an action, the action is written to the host's pending record
 (`/var/lib/fettle/pending`, or `~/.local/state/fettle/pending` for a non-root login), and it is
 cleared once the action has run, so an action a failed run left behind runs on the next one. `apply`
-exits 0 when everything applied and 1 when anything failed or a host was not reached or not applied.
+exits 0 when everything applied and 1 when anything failed or a host was not reached, not applied,
+timed out or not run.
+
+### Rollouts, failure limits and timeouts
+
+An inventory's `rollout = Batches(size = 2, maxFailures = 0)` (on a group, a host or a `connect`)
+applies the run's hosts a batch at a time: the selected hosts are cut into batches of `size` in the
+inventory's order, and a batch starts only once every host of the one before has ended. Planning is
+not batched. Where the selected hosts ask for different rollouts, the run takes the smallest batch
+and the smallest `maxFailures` among them. Once more hosts have failed than `maxFailures` (or
+`apply --max-failures n`) allows, no further host starts, even within a batch; hosts at work finish,
+and those left are `not run`. A host not reached, not planned or timed out counts as failed. A
+host's line then says `not run`, and the summary counts it only when there are any:
+
+```
+web1  [1/2]  changed 0, failed 1
+web2  [2/2]  changed 2
+db1   not run
+web1, web2, db1: done in 6 s. 2 changed, 1 failed, 0 unreachable. 1 host not run.
+```
+
+`apply --stop-on-failure` stops a host at its first failed resource: everything after it on that
+host is skipped. `--host-timeout 30s` (on `plan` and `apply`; units `ms`, `s`, `m`, `h`, `d`) bounds
+a host's planning and, separately, its applying; a host past it is `timed out`, its session closed.
+Every resource has a `timeout` field (`timeout = 30m`, ten minutes by default) bounding its change
+and each action on it; one that runs longer is `timed out`, and as its session cannot be trusted,
+the rest of that host is skipped.
 
 ## Secrets in a vault
 

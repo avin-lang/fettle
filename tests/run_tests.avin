@@ -1,6 +1,7 @@
 module tests
 
 import avin.fs
+import avin.time
 import dev.avinlang.fettle.engine.{reveal}
 import dev.avinlang.fettle.graph.{SecretV, StrV}
 import dev.avinlang.fettle.vault.{Sources, Vaults}
@@ -17,6 +18,7 @@ import dev.avinlang.fettle.cli.{
   plans as runPlans,
   reachFailure,
   ready,
+  rolloutOf,
   runArgs,
   selected,
   targets,
@@ -24,7 +26,8 @@ import dev.avinlang.fettle.cli.{
 }
 
 import dev.avinlang.fettle.project.{Project}
-import dev.avinlang.fettle.report.{Unplanned}
+import dev.avinlang.fettle.report.{NotPlanned, Unplanned, Unreached}
+import dev.avinlang.fettle.runner.{Rollout}
 
 import dev.avinlang.fettle.transport.{
   BecomeRefused, BecomeTransport, ExitCode, HostKeyRefused, NoBecome, Ran, SshTarget, Sudo, SudoPassword, Transport,
@@ -145,6 +148,176 @@ parallelArguments()
   // A refused value is a usage error before anything is read.
   assertEq(planCommand(["web", "--parallel", "0"]), 2)
   assertEq(applyCommand(["web", "--parallel", "x", "--yes"]), 2)
+
+@test("--max-failures and --stop-on-failure are apply's, a limit a whole number from 0, and --local refuses the limit")
+failureArguments()
+  assertEq(runArgs(["web"], true).map(a -> (a.maxFailures, a.stopOnFailure)), Ok((None, false)))
+  assertEq(runArgs(["web", "--max-failures", "0"], true), Ok(remote(["web"]) with {maxFailures = Some(0)}))
+  assertEq(
+    runArgs(["--max-failures", "3", "web", "--stop-on-failure"], true).map(a -> (a.maxFailures, a.stopOnFailure)),
+    Ok((Some(3), true))
+  )
+  assertEq(runArgs(["web", "--max-failures", "1", "--max-failures", "4"], true).map(a -> a.maxFailures), Ok(Some(4)))
+  for bad in ["-1", "two", "", "1.5", " 3"]
+    assertEq(
+      refusal(runArgs(["web", "--max-failures", bad], true)),
+      Err(s"fettle: --max-failures needs a whole number of hosts from 0, not `$bad`")
+    )
+  assertEq(refusal(runArgs(["web", "--max-failures"], true)), Err("fettle: `--max-failures` needs a value"))
+  // `plan` changes nothing, so neither option is its.
+  assertEq(refusal(runArgs(["web", "--max-failures", "1"], false)), Err("fettle: unknown argument `--max-failures`"))
+  assertEq(refusal(runArgs(["web", "--stop-on-failure"], false)), Err("fettle: unknown argument `--stop-on-failure`"))
+  assertEq(
+    refusal(runArgs(["--local", "--max-failures", "1"], true)),
+    Err("fettle: --max-failures is for a run over the inventory's hosts, and --local runs on this machine alone")
+  )
+  assertEq(
+    runArgs(["--local", "--stop-on-failure", "--yes"], true),
+    Ok(RunArgs(true, "", true, ".", stopOnFailure = true))
+  )
+  assertEq(applyCommand(["web", "--max-failures", "x", "--yes"]), 2)
+  assertEq(applyCommand(["--local", "--max-failures", "0", "--yes"]), 2)
+  assertEq(planCommand(["web", "--stop-on-failure"]), 2)
+
+@test("--host-timeout takes a whole number above 0 and a duration unit, on plan and apply, with --local too")
+hostTimeoutArguments()
+  assertEq(runArgs(["web"], false).map(a -> a.hostTimeout), Ok(None))
+  val millis = (args: Vector[string], apply: bool) -> runArgs(args, apply).map(a -> a.hostTimeout.map(d -> d.toMillis))
+  assertEq(millis(["web", "--host-timeout", "30s"], false), Ok(Some(30000)))
+  assertEq(millis(["web", "--host-timeout", "250ms"], true), Ok(Some(250)))
+  assertEq(millis(["web", "--host-timeout", "10m"], true), Ok(Some(600000)))
+  assertEq(millis(["web", "--host-timeout", "2h"], true), Ok(Some(7200000)))
+  assertEq(millis(["web", "--host-timeout", "1d"], true), Ok(Some(86400000)))
+  assertEq(millis(["--local", "--host-timeout", "5s"], false), Ok(Some(5000)))
+  for bad in ["0s", "-5s", "5", "s", "", "1.5s", "5 s", "5sec", "5S", "+5s", "99999999999999999d"]
+    assertEq(
+      refusal(runArgs(["web", "--host-timeout", bad], true)),
+      Err(s"fettle: --host-timeout needs a duration such as `30s` or `10m`, not `$bad`")
+    )
+  assertEq(refusal(runArgs(["web", "--host-timeout"], false)), Err("fettle: `--host-timeout` needs a value"))
+  assertEq(planCommand(["web", "--host-timeout", "never"]), 2)
+  assertEq(applyCommand(["--local", "--host-timeout", "0s", "--yes"]), 2)
+
+@test(
+  "a host's rollout is the inventory's, a later setting over an earlier, and a run takes the strictest its hosts ask for"
+)
+rollouts()
+  val p = projectOf(
+    [
+      (
+        "main.fettle",
+        src(
+          [
+            "connect all",
+            "  rollout = Batches(size = 5, maxFailures = 3)",
+            "group web",
+            "  rollout = Batches(size = 2, maxFailures = 1)",
+            "  host web1 at \"10.0.0.1\"",
+            "  host web2 at \"10.0.0.2\"",
+            "    rollout = AllAtOnce",
+            "group db",
+            "  host db1 at \"10.0.0.3\"",
+            "group cache",
+            "  host c1 at \"10.0.0.4\"",
+            "    rollout = Batches(size = 1, maxFailures = 0)"
+          ]
+        )
+      )
+    ]
+  )
+  val rolloutsOf = (r: Result[Vector[Target], string]) -> r.map(ts -> ts.map(t -> t.remote.map(x -> x.rollout)))
+  assertEq(
+    rolloutsOf(targets(remote(["all"]), p)),
+    Ok([Some(Rollout(2, Some(1))), Some(Rollout()), Some(Rollout(5, Some(3))), Some(Rollout(1, Some(0)))])
+  )
+  val run = (words: Vector[string], most: Option[int]) -> targets(remote(words), p).map(ts -> rolloutOf(ts, most))
+  assertEq(run(["web1"], None), Ok(Rollout(2, Some(1))))
+  assertEq(run(["web2"], None), Ok(Rollout()))
+  assertEq(run(["web"], None), Ok(Rollout(2, Some(1))))
+  assertEq(run(["web2", "db1"], None), Ok(Rollout(5, Some(3))))
+  assertEq(run(["all"], None), Ok(Rollout(1, Some(0))))
+  // --max-failures tightens a rollout, and stands alone beside hosts that ask for none.
+  assertEq(run(["db1"], Some(1)), Ok(Rollout(5, Some(1))))
+  assertEq(run(["db1"], Some(7)), Ok(Rollout(5, Some(3))))
+  assertEq(run(["web2"], Some(0)), Ok(Rollout(0, Some(0))))
+  // This machine has no inventory rollout.
+  assertEq(targets(RunArgs(true, "web1", false, "."), p).map(ts -> rolloutOf(ts, None)), Ok(Rollout()))
+  // A rollout that cannot be followed refuses the run before any host is reached.
+  val bad = (setting: string) -> targets(
+    remote(["h"]),
+    projectOf([("main.fettle", src(["group g", "  host h at \"h.example\"", s"    rollout = $setting"]))])
+  ).map(_ -> ())
+  assertEq(
+    bad("Batches(size = 0, maxFailures = 0)"),
+    Err("fettle: host `h`: a rollout's batches hold at least 1 host, not 0")
+  )
+  assertEq(
+    bad("Batches(size = 1, maxFailures = -1)"),
+    Err("fettle: host `h`: a rollout's `maxFailures` is a number of hosts from 0, not -1")
+  )
+
+@test(
+  "--host-timeout: a host that runs longer while it is applied is timed out, its later resources never run, and the run fails"
+)
+localHostTimeout()
+  val dir = scratchDir("cli-host-timeout")
+  val program = [
+    "role r()",
+    "  command \"slow\"",
+    "    run = sh\"sleep 10\"",
+    "    always = true",
+    s"  file \"$dir/after\"",
+    "    content = \"x\"",
+    "",
+    "group here",
+    "  host me at \"localhost\"",
+    "",
+    "apply here -> r()"
+  ]
+  _ = fs.writeText(s"$dir/main.fettle", src(program))
+  val began = time.monotonic()
+  assertEq(applyCommand(["--local", "--yes", "--host-timeout", "2s", dir]), 1)
+  assertEq((time.monotonic() - began).toMillis < 8000, true)
+  assertEq(textAt(s"$dir/after"), "(missing)")
+  // Planning within the time is not cut off: the plan has changes.
+  assertEq(planCommand(["--local", "--host-timeout", "1m", dir]), 2)
+  // A host that cannot even be planned in the time is timed out too.
+  assertEq(planCommand(["--local", "--host-timeout", "1ms", dir]), 1)
+  _ = fs.removeDirAll(dir)
+
+@test("a resource's timeout fails it and stops its host; --stop-on-failure stops a host at its first failure")
+localResourceTimeoutAndStop()
+  val dir = scratchDir("cli-resource-timeout")
+  val write = (lines: Vector[string]) -> fs.writeText(
+    s"$dir/main.fettle",
+    src(["role r()"] ++ lines ++ ["", "group here", "  host me at \"localhost\"", "", "apply here -> r()"])
+  )
+  _ = write(
+    [
+      "  command \"slow\"",
+      "    run = sh\"sleep 5\"",
+      "    always = true",
+      "    timeout = 300ms",
+      s"  file \"$dir/after\"",
+      "    content = \"x\""
+    ]
+  )
+  assertEq(applyCommand(["--local", "--yes", dir]), 1)
+  assertEq(textAt(s"$dir/after"), "(missing)")
+  _ = write(
+    [
+      "  command \"bad\"",
+      "    run = sh\"exit 3\"",
+      "    always = true",
+      s"  file \"$dir/after\"",
+      "    content = \"x\""
+    ]
+  )
+  assertEq(applyCommand(["--local", "--yes", "--stop-on-failure", dir]), 1)
+  assertEq(textAt(s"$dir/after"), "(missing)")
+  assertEq(applyCommand(["--local", "--yes", dir]), 1)
+  assertEq(textAt(s"$dir/after"), "x")
+  _ = fs.removeDirAll(dir)
 
 @test("several words, lists and exclusions are a target selection; a malformed one is a usage error")
 severalHosts()
@@ -343,14 +516,14 @@ unusableHosts()
   val kind = (e: TransportError) -> unusable("web1", e)
   assertEq(
     kind(TransportError("ssh d@h:1: refused", Unreachable)),
-    Unplanned("web1", true, "unreachable: ssh d@h:1: refused")
+    Unplanned("web1", Unreached, "unreachable: ssh d@h:1: refused")
   )
   assertEq(kind(TransportError("no key", HostKeyRefused)).unreachable, true)
   assertEq(kind(sshFailure(ssh.NotAuthenticated, "d@h:22", true)).unreachable, true)
   assertEq(kind(TransportError("ssh d@h:22: the session ended")).unreachable, true)
   assertEq(
     kind(TransportError("become root: sudo refused the password", BecomeRefused)),
-    Unplanned("web1", false, "its scripts cannot run as root: become root: sudo refused the password")
+    Unplanned("web1", NotPlanned, "its scripts cannot run as root: become root: sudo refused the password")
   )
 
 // A transport that answers every script with `answer` and says whether it was closed.
