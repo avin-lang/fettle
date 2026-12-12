@@ -454,7 +454,8 @@ unreachable arms, missing record fields, a group host missing vars, a `secret` i
 argument list or in a `string`, a `local(…)` file that does not exist, `staged` outside `validate`,
 `on` naming something that is not a resource reference, an action the target kind does not have
 (`on conf -> reload` on a `file`), call cycles, unused values and imports (warnings), duplicate
-literal titles in one role (error unless identical, section 4.5).
+literal titles in one role (error unless identical, section 4.5), a name declared or imported twice,
+and a binding that would shadow another name (decisions 75 and 76).
 
 ---
 
@@ -969,7 +970,7 @@ user.
     references only, and a name that is not bound is an unknown name, so a trigger on an undeclared
     resource is refused at `fettle check`. Review with the user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
-    line naming another directory's module), `E02xx` checker (`W02xx` warnings), `E03xx`
+    line naming another directory's module, `E0152` a name written with `-`), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -1309,3 +1310,25 @@ user.
     under it (names starting with `.` skipped, as a project's are), each named by the directory as
     given and its path under it; a directory that holds none is an error, the other arguments still
     formatted. `--check` likewise. Review with the user.
+75. **A module's top-level names are one namespace**: its types, functions, roles, values, groups
+    and the hosts of its groups, with the names each file imports. A name stands for one thing, so a
+    second declaration of it as any kind is an error (`E0230`) where the second is written, naming
+    what the first is and its line: ``` `web` is already an imported role (line 1) ```. An import
+    and a declaration of one file are reported at the declaration; an import of a name another
+    file of the module declares, and a second import of a name, at the import. A host named in
+    several groups is one host, not a second declaration. The clash is the only diagnostic: each
+    use of the name still finds whichever of the two is the kind of thing it asks for, and the
+    import counts as used. Variants are not yet part of this namespace. Review with the user.
+76. **Nothing shadows**: a parameter, a `val`, a pattern's binding, a lambda's parameter or an
+    `apply`'s alias named as a binding around it, or as a top-level name its file sees, is an error
+    (`E0246`) where it is bound, naming the other and its line. Bindings of blocks side by side
+    share no scope and may repeat a name. Review with the user.
+77. **A name written with `-`** where a line names something (`host`, `group`, `role`, `data`,
+    `val`, `apply`, `connect`) is one error (`E0152`) spanning the whole name, saying a name is
+    letters, digits and `_` and offering the name with `_`; a file that writes it several times is
+    told once. The grammar is unchanged: the name is read as one only so that the rest of the file
+    is read as it stands. A host line that does not parse is likewise reported once and skipped,
+    and the group's other lines are still read. Whether a host's name may hold `-` is open.
+    Review with the user.
+78. **A suggestion is never the name asked for**: "did you mean" offers only a different name.
+    Review with the user.

@@ -35,9 +35,11 @@ fettle --version
   with a trailing slash, through a symbolic link; where a command takes one and none is given it is
   the current directory. A directory that holds no `.fettle` file is an error that names it.
 - `check` parses and checks every `.fettle` file and `.tmpl` template of the project in `dir`, and
-  renders each diagnostic with its source excerpt. A clean check ends with one line on standard
-  output saying what was checked, `checked site: 4 files, 1 template, 3 hosts`, and exits 0; with
-  an error it exits 1.
+  renders each diagnostic with its source excerpt. A name stands for one thing: a module's types,
+  functions, roles, values, groups and hosts and the names a file imports share one namespace, and
+  no binding shadows another. A name is letters, digits and `_`; it holds no `-`. A clean check
+  ends with one line on standard output saying what was checked, `checked site: 4 files, 1
+  template, 3 hosts`, and exits 0; with an error it exits 1.
 - `fmt` writes each file in its canonical form; a directory stands for every `.fettle` file under
   it, and with no argument it is the current directory. `--check` writes nothing: it names the files
   that are not in their canonical form and exits 1 when there is any.

@@ -20,9 +20,10 @@ parseSource(file: string, text: string) -> Parsed
   val out = Buffer[Diagnostic]()
   out ++= lexed.diagnostics
   holeErrors(file, lexed.tokens.toList, out)
-  val tree = Grammar.parse(Grammar.sourceFile, lexed.tokens, endOfText(text))
+  val tokens = joinHyphenated(text, lexed.tokens, out)
+  val tree = Grammar.parse(Grammar.sourceFile, tokens, endOfText(text))
   for e in tree.errors()
-    out += syntaxError(file, e, lexed.tokens)
+    out += syntaxError(file, e, tokens)
   val (moduleName, imports, decls) = tree match
     Success((m, (ims, ds)), _) -> (m, ims, ds)
     _ -> ("", List[Import](), List[Decl]())
@@ -80,6 +81,67 @@ private syntaxError(file: string, e: ParseError, tokens: Vector[Token], help: st
     t -> t.extent.start.offset == e.pos.offset && !(t is Dedent(_)) && !(t is Indent(_))
   ).map(t -> t.extent).getOrElse(Span(file, at, at))
   Diagnostic("E0150", e.msg, span, "", [], help)
+
+// The words that begin a line whose next word is a name: a declaration's, or the target of an
+// `apply` or a `connect`.
+private val naming: Vector[string] = ["host", "group", "role", "data", "val", "apply", "connect"]
+
+// Whether the token at `i` begins its line, a `private` before it aside.
+private beginsLine(tokens: Vector[Token], i: int) -> bool
+  if i == 0 then return true
+  tokens(i - 1) match
+    Newline(_) -> true
+    Indent(_) -> true
+    Dedent(_) -> true
+    Word("private", _) -> beginsLine(tokens, i - 1)
+    _ -> false
+
+// Whether `b` is written directly after `a`, nothing between them.
+private touching(a: Token, b: Token) -> bool = a.extent.end.offset == b.extent.start.offset
+
+// What may follow a `-` in a name written with one: a word or a number.
+private isNamePiece(t: Token) -> bool = t match
+  Word(_, _) -> true
+  IntLit(_, _) -> true
+  DurationLit(_, _, _) -> true
+  SizeLit(_, _, _) -> true
+  _ -> false
+
+// `tokens` with each name written with `-` where a line names something, as `host web-1`, joined
+// into the one name that was meant. A name holds no `-`, so each such name is an error, reported
+// once however often the file writes it; read as one name, it leaves the rest of its line and the
+// lines after it to be read as they stand.
+private joinHyphenated(text: string, tokens: Vector[Token], out: Buffer[Diagnostic]) -> Vector[Token]
+  val result = Buffer[Token]()
+  val reported = Buffer[string]()
+  var i = 0
+  while i < tokens.length
+    val t = tokens(i)
+    result += t
+    i += 1
+    if i < tokens.length && naming.exists(w -> isWord(t, w)) && beginsLine(tokens, i - 1) && isName(tokens(i))
+      var last = i
+      while last + 2 < tokens.length && isSym(tokens(last + 1), "-") && touching(tokens(last), tokens(last + 1)) && touching(
+        tokens(last + 1),
+        tokens(last + 2)
+      ) && isNamePiece(tokens(last + 2))
+        last += 2
+      if last > i
+        val span = tokens(i).extent.through(tokens(last).extent)
+        val written = text.slice(span.start.offset, span.end.offset)
+        if !reported.contains(written)
+          reported += written
+          out += Diagnostic(
+            "E0152",
+            s"a name cannot contain `-`: `$written`",
+            span,
+            "not a name",
+            [],
+            s"a name is letters, digits and `_`, beginning with a letter or `_`: `${written.replace("-", "_")}`"
+          )
+        result += Word(written, span)
+        i = last + 1
+  result.toVector
 
 // Reports the syntax errors in the interpolations of every string among `tokens`, which the grammar
 // reads as expressions where it meets them.
@@ -520,8 +582,14 @@ object Grammar: TokenParsers[Token]
     val list = fields.getOrElse(List[Stmt]())
     HostDecl(n, address, list, blockSpan(h.extent.through(address.extent), list)))
 
-  lazy val groupPart: P[Option[GroupPart]] = hostDecl ^^ (h -> Some(HostPart(h)))
-    | stmtLine ^^ (s -> s.map(x -> SettingPart(x)))
+  // A host that does not parse is reported and skipped, and the group's other lines still read.
+  lazy val hostLine: P[Option[GroupPart]] = guard(kw("host")) ~> recover(
+    hostDecl ^^ (h -> Some(HostPart(h))),
+    skipLine,
+    (msg, at) -> None
+  )
+
+  lazy val groupPart: P[Option[GroupPart]] = hostLine | stmtLine ^^ (s -> s.map(x -> SettingPart(x)))
 
   lazy val groupDecl: P[Decl] = kw("group") ~! (name ~ opt(sym(":") ~> name) ~ (newline ~> opt(indent ~> rep(not(dedent | eof) ~> groupPart) <~ dedent))) ^^ (match (g, (((n, s), vars), parts)) ->
     val fields = Buffer[Stmt]()
