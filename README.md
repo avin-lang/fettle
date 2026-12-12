@@ -248,6 +248,21 @@ every time, `x` is a resource that cannot be planned. A secret is shown as
 `(secret)`, never its content. `plan` exits 0 when nothing would change, 2 when something would, 1 on
 an error, a host not reached or not planned among them, whatever the other hosts would change.
 
+A `file`, `directory`, `symlink`, `download` or `archive` creates its own path and nothing above it:
+the directory it is created in (and an `archive`'s `into`, when that is to be made) must already be a
+directory on the host or be declared by a `directory` of the same host, which the path then comes
+after. Otherwise the resource cannot be planned, its `x` line naming the directory and where the
+resource is declared, so `apply` changes nothing on that host:
+
+```
+  x file /srv/kanzora/site/index.html     cannot be planned: its directory /srv/kanzora/site does not exist on the host and is not declared (main.fettle:4:3); declare it with `directory "/srv/kanzora/site"`
+```
+
+Every such resource gets its own line. A directory declared `present = false` above a path that is
+kept, or a directory that is a file on the host or is declared as one, is refused the same way. A
+resource being removed, or already there, needs nothing of its directory. The directories are probed
+in the plan's one round trip.
+
 `fettle apply <targets>` (or `fettle apply --local`) prints the plan of every host, asks once for the
 whole run at a terminal (`--yes` skips the question; away from a terminal it is required), then
 applies the hosts; a host not reached, or whose plan has a resource that cannot be planned, is not

@@ -1593,3 +1593,30 @@ user.
     device and is refused too. Files fettle makes itself (its scratch files, the file `vault edit`
     hands the editor) and the ssh configuration the ssh package reads are outside this rule. Review
     with the user.
+128. **A path's directory must exist or be declared; the plan checks it** (user, 2026-12-12: no
+    implicit `mkdir -p`, no `parents` option). A `file`, `directory`, `symlink`, `download` or
+    `archive` to be created (op `Create`), and an `archive`'s `into` when it is missing and no
+    `directory` declares it, needs its immediate directory to be a `directory` of the host's graph
+    not declared removed, or a directory on the host (`[ -d ]`, so a link to a directory counts).
+    Otherwise the resource is an `x` line, "cannot be planned", naming the directory and the
+    resource's `file:line:column`, with `declare it with directory "<dir>"`; `plan` exits 1 and
+    `apply` does not apply that host (the existing rule for any resource that cannot be planned). A
+    directory declared `present = false` anywhere above a path that is kept is an error even when the
+    path exists, since applying would remove it; a directory declared as a `file`, `download` or
+    `archive` is an error naming that declaration; a resource being removed, or whose path exists
+    already, is not checked. Ordering needed no change: 4.4's known relationship already puts a path
+    after the nearest declared directory above it, which is its immediate directory whenever the
+    check passes through a declaration. A missing grandparent is reported on the declared parent
+    (whose own check fails), not repeated on the child. `lineInFile` is outside the rule because it
+    never creates its file; `cron`'s file goes in `/etc/cron.d`, which the cron provider already
+    requires; a `user`'s home is made by `useradd`. A declared `symlink` does not stand for a
+    directory: a path under a link fettle creates in the same run is refused unless the link is
+    already on the host and points at a directory. Review with the user.
+129. **One line per resource, one probe for every directory.** Two paths in one missing directory
+    give two `x` lines, each complete on its own, because a plan's errors are per resource and each
+    is fixed by reading its own line; the summary counts both. The directories (the immediate
+    directory of every path a resource may make, less `/`, `~`, and those a `directory` declares)
+    are probed by one `for d in …` command added to the plan's existing batched round trip, and only
+    when there is one to probe, so a graph whose every directory is declared probes as before. A
+    probe of them that fails, or prints the wrong number of lines, makes the host's plan an error.
+    The check runs at plan time only; apply re-probes each resource as before. Review with the user.

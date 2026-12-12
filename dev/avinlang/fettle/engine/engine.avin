@@ -157,8 +157,10 @@ class Engine(
   // The outputs of the probes run since the host last changed, by their commands.
   private val probed = Table[string, Vector[Output]]()
 
-  // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe and the
-  // pending record read in one round trip. An error is a host that could not be probed.
+  // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe, the
+  // pending record and the directories paths are to be created in read in one round trip. A
+  // resource whose path would be created in a directory that is neither on the host nor declared
+  // cannot be planned (`parentProblem`). An error is a host that could not be probed.
   plan(host: string, facts: Facts, graph: Graph) -> Result[Plan, string]
     ctx.facts = Some(facts)
     ctx.graph = Some(graph)
@@ -181,16 +183,25 @@ class Engine(
                 commands += c
             slots += Ok(at.toVector)
           Err(e) -> slots += Err(e)
+    // The directories paths may be created in, which the graph does not declare.
+    val dirs = parentsToProbe(graph)
+    val dirsAt = commands.length
+    if !dirs.isEmpty then commands += parentsProbe(dirs)
     val outputs = runProbes(commands.toVector)?
     if !outputs(0).succeeded then return Err(s"the pending record cannot be read: ${outputs(0).stderr.trim}")
     val recorded = readPending(outputs(0).stdout)
+    val found = if dirs.isEmpty then Table[string, string]() else readParents(dirs, outputs(dirsAt))?
+    val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
     var i = 0
     for node in graph.nodes
       val delta = slots(i) match
         Ok(at) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
         Err(e) -> Err(e)
-      entries += Entry(node, delta)
+      val checked = delta match
+        Ok(d) -> parentProblem(node, d, resources, found).map(why -> Err(why)).getOrElse(Ok(d))
+        Err(e) -> Err(e)
+      entries += Entry(node, checked)
       i += 1
     val declared = recorded.filter(r -> graph.nodes.exists(n -> n.id == r.id))
     val dropped = recorded.filter(r -> !graph.nodes.exists(n -> n.id == r.id))
