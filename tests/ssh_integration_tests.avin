@@ -136,6 +136,9 @@ factsDebian() = factsOf("fettle-debian12", "Debian", "12", "Systemd", "debian12"
 @test("ssh target: facts of ubuntu2404")
 factsUbuntu() = factsOf("fettle-ubuntu2404", "Ubuntu", "24.04", "Systemd", "ubuntu2404")
 
+@test("ssh target: facts of ubuntu2604")
+factsUbuntu2604() = factsOf("fettle-ubuntu2604", "Ubuntu", "26.04", "Systemd", "ubuntu2604")
+
 @test("ssh target: facts of alpine3")
 factsAlpine() = factsOf("fettle-alpine3", "Alpine", "3.20", "OpenRc", "alpine320")
 
@@ -228,9 +231,10 @@ timeoutOverSsh()
   assertEq(t.run("true", Array.empty[byte]()).isErr, true)
   _ = t.close()
 
-@test("ssh target: become Sudo as fettle runs as root or another user, input intact")
-becomeSudo()
-  val t = onTarget("fettle-debian12") match
+// Become Sudo on the target `alias`, whose login user has passwordless sudo: root and another user,
+// input byte for byte, output, exit codes and signals, and a user the host does not have.
+private becomeSudoOn(alias: string)
+  val t = onTarget(alias) match
     Some(x) -> x
     None -> return
   val root = BecomeTransport(t, Sudo)
@@ -252,9 +256,15 @@ becomeSudo()
   )
   _ = t.close()
 
-@test("ssh target: become Sudo where sudo wants a password is refused, saying so")
-sudoNeedsPassword()
-  val t = onTarget("fettle-debian12-pw") match
+@test("ssh target: become Sudo as fettle runs as root or another user, input intact")
+becomeSudo() = becomeSudoOn("fettle-debian12")
+
+@test("ssh target: become Sudo through sudo-rs on ubuntu2604 runs as root or another user, input intact")
+becomeSudoRs() = becomeSudoOn("fettle-ubuntu2604")
+
+// Become Sudo on the target `alias`, whose login user's sudo wants a password: refused, saying so.
+private sudoNeedsPasswordOn(alias: string)
+  val t = onTarget(alias) match
     Some(x) -> x
     None -> return
   BecomeTransport(t, Sudo).run("true", Array.empty[byte]()) match
@@ -264,9 +274,15 @@ sudoNeedsPassword()
     Ok(_) -> assertEq("ran", "refused")
   _ = t.close()
 
+@test("ssh target: become Sudo where sudo wants a password is refused, saying so")
+sudoNeedsPassword() = sudoNeedsPasswordOn("fettle-debian12-pw")
+
+@test("ssh target: become Sudo where sudo-rs wants a password is refused, saying so")
+sudoRsNeedsPassword() = sudoNeedsPasswordOn("fettle-ubuntu2604-pw")
+
 @test("ssh target: become SudoPassword as fettlepw, the script's input intact after the password")
 becomeSudoPassword()
-  for alias in ["fettle-debian12-pw", "fettle-alpine3-pw"]
+  for alias in ["fettle-debian12-pw", "fettle-ubuntu2604-pw", "fettle-alpine3-pw"]
     val t = onTarget(alias) match
       Some(x) -> x
       None -> return
@@ -280,9 +296,9 @@ becomeSudoPassword()
     assertEq(root.run("cat", Array.empty[byte]()).map(r -> r.stdout.length), Ok(0))
     _ = t.close()
 
-@test("ssh target: a wrong sudo password is refused before the script runs")
-wrongSudoPassword()
-  val t = onTarget("fettle-ubuntu2404-pw") match
+// A wrong password on the target `alias`: refused before the script runs, the password not shown.
+private wrongSudoPasswordOn(alias: string)
+  val t = onTarget(alias) match
     Some(x) -> x
     None -> return
   BecomeTransport(t, SudoPassword("not-it")).run("touch /tmp/fettle-should-not-exist", Array.empty[byte]()) match
@@ -293,6 +309,12 @@ wrongSudoPassword()
     Ok(_) -> assertEq("ran", "refused")
   assertEq(outOf(t, "test -e /tmp/fettle-should-not-exist && echo there || echo absent"), "absent\n")
   _ = t.close()
+
+@test("ssh target: a wrong sudo password is refused before the script runs")
+wrongSudoPassword() = wrongSudoPasswordOn("fettle-ubuntu2404-pw")
+
+@test("ssh target: a wrong sudo-rs password on ubuntu2604 is refused before the script runs")
+wrongSudoRsPassword() = wrongSudoPasswordOn("fettle-ubuntu2604-pw")
 
 // Makes the user `name` on the target `t` reaches as root: its key the login user's, sudo as
 // `sudoers` says, its password `password`.
@@ -765,6 +787,9 @@ applyDebian() = appliesTo("fettle-debian12")
 @test("ssh target: plan and apply a package, directory, files, service and triggers on alpine3")
 applyAlpine() = appliesTo("fettle-alpine3")
 
+@test("ssh target: plan and apply a package, directory, files, service and triggers on ubuntu2604")
+applyUbuntu2604() = appliesTo("fettle-ubuntu2604")
+
 // Two cron jobs, one root's on `schedule` and one the login user's, each present or not; `first`
 // lines come before them (the package that brings cron).
 private cronBody(first: Vector[string], schedule: string, present: bool) -> Vector[string] = first ++ [
@@ -859,9 +884,12 @@ cronDebian() = cronOn("fettle-debian12", true)
 @test("ssh target: cron jobs in BusyBox crond's crontabs on alpine3: applied, unchanged, changed, removed")
 cronAlpine() = cronOn("fettle-alpine3", false)
 
+@test("ssh target: cron jobs as files in /etc/cron.d on ubuntu2604: applied, unchanged, changed, removed")
+cronUbuntu2604() = cronOn("fettle-ubuntu2604", true)
+
 @test("ssh target: apply as a user whose sudo needs a password, and what a wrong or missing one says")
 applySudoPassword()
-  for alias in ["fettle-debian12-pw", "fettle-alpine3-pw"]
+  for alias in ["fettle-debian12-pw", "fettle-ubuntu2604-pw", "fettle-alpine3-pw"]
     val t = onTarget(alias) match
       Some(x) -> x
       None -> return
@@ -1237,3 +1265,111 @@ archiveDebian() = archiveOn("fettle-debian12", ["tar", "tgz"], ["zip", "tar.xz"]
 
 @test("ssh target: archives on alpine3 with BusyBox tar, unzip, bzip2 and xzcat")
 archiveAlpine() = archiveOn("fettle-alpine3", ["tar", "tgz", "tar.bz2", "tar.xz", "zip"], [])
+
+@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on ubuntu2604")
+linesUbuntu2604() = linesOn("fettle-ubuntu2604")
+
+// The script that removes the user `fettleit` and the group `fettleitg` where they are.
+private val accountsGone: string =
+  "id fettleit >/dev/null 2>&1 && { userdel -r fettleit 2>/dev/null || deluser --remove-home fettleit; }; "
+    + "grep -q '^fettleitg:' /etc/group && { groupdel fettleitg 2>/dev/null || delgroup fettleitg; }; true"
+
+// The group `fettleitg` and the user `fettleit` in it, with `shell`, each present as said.
+private accountsBody(shell: string, groupPresent: bool, userPresent: bool) -> Vector[string] = [
+  "group \"fettleitg\"",
+  "  gid = 2601",
+  s"  present = $groupPresent",
+  "user \"fettleit\"",
+  "  uid = 2601",
+  "  group = \"fettleitg\"",
+  s"  shell = \"$shell\"",
+  s"  present = $userPresent"
+]
+
+// A group and a user in it through the commands on the target `alias`: applied, applied again with
+// nothing to do, changed, and removed: the user, and then its group.
+private accountsOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val gone = accountsGone
+  _ = root.run(gone, Array.empty[byte]())
+  val body = (shell: string, present: bool) -> accountsBody(shell, true, present)
+  val show = "id fettleit; getent passwd fettleit | cut -d: -f7; getent group fettleitg | cut -d: -f1,3"
+
+  // The first apply makes the group, then the user in it.
+  writeProject(dir, target, "Sudo", body("/bin/sh", true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(
+    outOf(root, show),
+    "uid=2601(fettleit) gid=2601(fettleitg) groups=2601(fettleitg)\n/bin/sh\nfettleitg:2601\n"
+  )
+
+  // Nothing is left to do.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+
+  // A changed shell changes the user and nothing else.
+  writeProject(dir, target, "Sudo", body("/bin/false", true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "getent passwd fettleit | cut -d: -f7"), "/bin/false\n")
+  assertEq(planCommand(args), 0)
+
+  // The user declared absent goes, its group stays.
+  writeProject(dir, target, "Sudo", body("/bin/false", false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "id fettleit >/dev/null 2>&1 || getent group fettleitg | cut -d: -f1"), "fettleitg\n")
+  assertEq(planCommand(args), 0)
+
+  // Then the group.
+  writeProject(dir, target, "Sudo", accountsBody("/bin/false", false, false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "getent group fettleitg || echo gone"), "gone\n")
+  assertEq(planCommand(args), 0)
+  _ = root.run(gone, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a group and a user in it on debian12: applied, unchanged, changed, removed")
+accountsDebian() = accountsOn("fettle-debian12")
+
+@test("ssh target: a group and a user in it on ubuntu2604: applied, unchanged, changed, removed")
+accountsUbuntu2604() = accountsOn("fettle-ubuntu2604")
+
+@test("ssh target: a group and a user in it on alpine3: applied, unchanged, changed, removed")
+accountsAlpine() = accountsOn("fettle-alpine3")
+
+// TODO: un-ignore when removing a user and its primary group in one apply removes the user first
+// (the group -> user edge orders the group's removal ahead of the user's; groupdel refuses a group
+// that is still a user's primary group).
+@test(
+    "ssh target: a user and its primary group both declared absent go in one apply",
+    ignore: "the group is removed before the user that has it as primary group"
+)
+accountsRemovedTogether()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct("fettle-debian12", kh).get
+  val args = boxArgs(dir, kh)
+  _ = root.run(accountsGone, Array.empty[byte]())
+  writeProject(dir, target, "Sudo", accountsBody("/bin/sh", true, true))
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  writeProject(dir, target, "Sudo", accountsBody("/bin/sh", false, false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "id fettleit >/dev/null 2>&1 || getent group fettleitg || echo gone"), "gone\n")
+  assertEq(planCommand(args), 0)
+  _ = root.run(accountsGone, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)

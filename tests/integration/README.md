@@ -7,7 +7,12 @@ Containers that fettle's integration tests connect to over SSH, run in their own
 |---|---|---|---|
 | `debian12` | `debian:12` | systemd | `ssh` |
 | `ubuntu2404` | `ubuntu:24.04` | systemd | `ssh` |
+| `ubuntu2604` | `ubuntu:26.04` | systemd | `ssh` |
 | `alpine3` | `alpine:3.20` | OpenRC | `sshd` |
+
+`ubuntu2604` is what a 26.04 server is: its `sudo` is sudo-rs (the others have classic sudo, and
+alpine3 doas as well), systemd 259 and OpenSSH 10. sudo-rs ignores `Defaults requiretty`, so the
+requiretty tests run on ubuntu2404 only.
 
 Each has two users, both with key-only SSH login (password login is off):
 
@@ -52,7 +57,7 @@ keeps its state in `tests/integration/.state`.
     Host fettle-debian12            user fettle, passwordless sudo
     Host fettle-debian12-pw         user fettlepw, sudo with a password
 
-(and likewise `fettle-ubuntu2404`, `fettle-alpine3`). Each block names the mapped port, the test
+(and likewise `fettle-ubuntu2404`, `fettle-ubuntu2604`, `fettle-alpine3`). Each block names the mapped port, the test
 private key, `StrictHostKeyChecking accept-new`, and a known_hosts file in the state directory. A test run
 reads the file, or runs `ssh -F "$(./targets.zsh state-dir)/ssh_config" fettle-debian12 ...`, and
 uses `reset <name>` to
