@@ -24,6 +24,7 @@ import dev.avinlang.fettle.cli.{
   trust
 }
 
+import dev.avinlang.fettle.report.{showRunPlan}
 import dev.avinlang.fettle.vault.{Sources}
 import dev.avinlang.fettle.facts.{factsScript, gather, parseFacts}
 
@@ -2234,3 +2235,81 @@ treeDebian() = treeOn("fettle-debian12")
 
 @test("ssh target: a directory tree copied and purged on alpine3 (BusyBox)")
 treeAlpine() = treeOn("fettle-alpine3")
+
+@test(
+  "ssh target: plan of four containers, a host nothing answers and a host sudo refuses prints the same at --parallel 1, 2 and 8"
+)
+planParallelSameText()
+  val roots = Buffer[Transport]()
+  for alias in allTargets
+    onTarget(alias) match
+      Some(t) -> roots += BecomeTransport(t, Sudo)
+      None ->
+        for r in roots
+          _ = r.close()
+        return
+  for r in roots
+    _ = r.close()
+  val sick = "fettle-debian12-pw"
+  onTarget(sick) match
+    Some(t) -> _ = t.close()
+    None -> return
+  val (dir, kh) = scratchKnownHosts()
+  val targets = allTargets.map(a -> direct(a, kh).get)
+  val pw = direct(sick, kh).get
+  val hosts = Buffer[string]()
+  for (t, i) in targets.zipWithIndex
+    hosts ++= [
+      s"  host h$i at \"${t.host}\"",
+      s"    port = ${t.port.get}",
+      s"    user = \"${t.user.get}\"",
+      s"    key = \"${t.keys(0)}\""
+    ]
+  // h4 is where nothing listens; h5 is the first container with a password sudo does not take.
+  hosts ++= [
+    "  host h4 at \"127.0.0.1\"",
+    "    port = 1",
+    s"  host h5 at \"${pw.host}\"",
+    s"    port = ${pw.port.get}",
+    s"    user = \"${pw.user.get}\"",
+    s"    key = \"${pw.keys(0)}\""
+  ]
+  val lines = [
+    "role r()",
+    s"  file \"$parFile\"",
+    "    content = \"par\\n\"",
+    "",
+    "connect all",
+    "  become = Sudo",
+    "",
+    "connect h5",
+    "  become = SudoPassword(secret.literal(\"not-it\"))",
+    "",
+    "group six"
+  ] ++ hosts.toVector ++ ["", "apply six -> r()", ""]
+  _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
+  val textAt = (n: int, timeout: Option[Duration]) -> runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["six"], n, hostTimeout = timeout),
+    noVaults()
+  ).map(showRunPlan)
+  val one = textAt(1, None)
+  assertEq(one.isOk, true)
+  // Four are planned, h4 is not reached, h5 is not planned.
+  assertEq(
+    one.map(t -> (t.contains("unreachable") && t.contains("h4"), t.contains("h5"), t.contains("h3"))),
+    Ok((true, true, true))
+  )
+  assertEq(
+    multiOutcomes(dir, kh, ["six"]),
+    [
+      "h0: planned", "h1: planned", "h2: planned", "h3: planned", "h4: unreachable", "h5: not planned"
+    ]
+  )
+  assertEq(textAt(2, None), one)
+  assertEq(textAt(8, None), one)
+  assertEq(textAt(8, Some(60.seconds)), one)
+  assertEq(
+    planCommand(["six", "--parallel", "8", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]),
+    1
+  )
+  _ = fs.removeDirAll(dir)
