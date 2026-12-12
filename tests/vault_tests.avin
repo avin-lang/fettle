@@ -3,6 +3,7 @@ module tests
 import avin.c.{ByteBlock}
 import avin.encoding.{fromBase64, toBase64, toHex}
 import avin.fs
+import avin.threads.{Atomic}
 import dev.avinlang.fettle.check.{Names, Unopened, Unreadable}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.graph.{showGraph}
@@ -239,7 +240,7 @@ given(src: Sources, confirm: bool = false) -> string = passphrase(src, confirm) 
 vaultPassphraseSources()
   val dir = scratch()
   fs.writeText(s"$dir/pw", "from-file\n").getOrElse(())
-  val typed: (string) -> Result[string, string] = _ -> Ok("typed")
+  val typed: @sendable (string) -> Result[string, string] = _ -> Ok("typed")
   assertEq(given(Sources(Some(s"$dir/pw"), Some("printf from-command"), Some("from-env"), typed)), "from-file")
   assertEq(given(Sources(None, Some("printf from-command"), Some("from-env"), typed)), "from-command")
   assertEq(given(Sources(None, None, Some("from-env"), typed)), "from-env")
@@ -265,7 +266,7 @@ vaultPassphraseSources()
   )
   assertEq(given(Sources(None, None, Some(""), typed)), "error: the vault passphrase is empty")
   // Typed twice where it is confirmed; the two must agree. Other sources are not asked twice.
-  val differ: (string) -> Result[string, string] = q -> Ok(if q == "Vault passphrase: " then "one" else "two")
+  val differ: @sendable (string) -> Result[string, string] = q -> Ok(if q == "Vault passphrase: " then "one" else "two")
   assertEq(given(Sources(None, None, None, differ), true), "error: the two passphrases differ")
   assertEq(given(Sources(None, None, None, differ)), "one")
   assertEq(given(Sources(None, None, None, typed), true), "typed")
@@ -507,12 +508,15 @@ vaultCache()
   assertEq(none, true)
   fs.removeDirAll(dir).getOrElse(())
 
-// A prompt that answers `answer` and counts how often it was asked.
-class CountingPrompt(val answer: string)
-  var count = 0
+// A prompt that answers `answer` and counts how often it was asked, from any thread.
+class CountingPrompt(val answer: string): Sendable
+  private val asked = Atomic(0)
+
+  // How often it was asked.
+  count -> int = asked.load()
 
   ask(question: string) -> Result[string, string]
-    count += 1
+    _ = asked.add(1)
     Ok(answer)
 
 @test("a passphrase that cannot be had makes every vault of the run unreadable, asked once")

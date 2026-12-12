@@ -1,0 +1,109 @@
+module dev.avinlang.fettle.runner
+
+import avin.threads.{Channel, Mutex, Semaphore, Thread, spawn}
+
+// The fan-out of a run over its hosts (section 5.4): each host on a lightweight thread of its own,
+// which makes, uses and closes the host's session (a session belongs to the thread that made it), at
+// most a limit of them at work at once. A run has two stages, planning and applying, and between them
+// the calling thread hears every plan and says which hosts go on. Hosts start each stage in the run's
+// order, so with a limit of 1 they run one after another exactly as a loop over them would.
+//
+// What a host's thread prints goes through its `Out`, and comes out whole and in the run's order: the
+// text of the first host still at work in a stage is written as it comes, and a later host's is held
+// back until every host before it has ended the stage.
+
+// The text a run's hosts print, by stage: what each host wrote while an earlier host was still at
+// work, and which hosts have ended the stage. `sink` writes a piece of text, to standard error where
+// its flag says so.
+private class Printer(n: int, private val sink: @sendable (bool, string) -> unit)
+  private val held: Array[Buffer[(bool, string)]] = Array.tabulate(n, _ -> Buffer[(bool, string)]())
+  private val ended: Array[bool] = Array.fill(n, false)
+  private var next = 0
+
+  // `text` from the host `host`, written now where every host before it has ended the stage.
+  write(host: int, err: bool, text: string)
+    if host == next then sink(err, text) else held(host) += (err, text)
+
+  // The host `host` has ended the stage: the text of the hosts after it that it held back is written,
+  // up to the next host still at work.
+  end(host: int)
+    ended(host) = true
+    while next < n && ended(next)
+      next += 1
+      if next < n
+        for (err, text) in held(next)
+          sink(err, text)
+        held(next).clear()
+
+  // A new stage, every host at work in it again.
+  restart()
+    for i in 0 ..< n
+      ended(i) = false
+    next = 0
+
+// Where the host numbered `host` of a run prints: its text comes out in the run's order, never
+// interleaved with another host's.
+class Out(private val printer: Mutex[Printer], val host: int): Sendable
+  // Prints `text` on standard output.
+  out(text: string) = printer.with(p -> p.write(host, false, text))
+
+  // Prints `text` on standard error.
+  err(text: string) = printer.with(p -> p.write(host, true, text))
+
+// A host's work in a run: given where it prints, it plans its host and answers what is shown of the
+// plan and how it goes on. Going on is told whether the host is to be applied, and answers the
+// host's outcome; told not to, it only lets the host go (closes its session).
+type HostWork[P, A] = @sendable (Out) -> (P, (Out, bool) -> A)
+
+// Text written as it is printed: on standard error where the flag says so, else on standard output.
+private printed(err: bool, text: string)
+  if err then eprint(text) else print(text)
+
+// The hosts whose work is `work`, in the run's order, at most `limit` (at least 1) at work at once:
+// each host is started as a place frees up, in that order, and plans. Once every host has planned,
+// `decide` hears every plan, in that order, on the calling thread, and answers whether each host is
+// applied; those that are start again in order as places free up, and the others are told to stop.
+// Answers every plan and every host's outcome, in the run's order. A host's failure is its own
+// outcome and does not stop the others. `sink` writes the hosts' text (standard output and error).
+//
+// Policies over the hosts as a whole (`rollout` batches, `--max-failures`) belong where the second
+// stage starts its hosts, and a host's timeout inside its work.
+fanOut[P: Sendable, A: Sendable](
+    limit: int,
+    work: Vector[HostWork[P, A]],
+    decide: (Vector[P]) -> Vector[bool],
+    sink: @sendable (bool, string) -> unit = printed
+) -> (Vector[P], Vector[A])
+  val n = work.length
+  val printer = Mutex(Printer(n, sink))
+  val places = Semaphore(limit.max(1))
+  val turns: Vector[Channel[bool]] = Vector.tabulate(n, _ -> Channel[bool](1))
+  val plans: Vector[Channel[P]] = Vector.tabulate(n, _ -> Channel[P](1))
+  val threads: Vector[Thread[A]] = Vector.tabulate(
+    n,
+    i -> spawn(() ->
+      _ = turns(i).receive()
+      val out = Out(printer, i)
+      val (plan, rest) = work(i)(out)
+      printer.with(p -> p.end(i))
+      places.release()
+      plans(i).send(plan)
+      val go = turns(i).receive().getOrElse(false)
+      val outcome = rest(out, go)
+      printer.with(p -> p.end(i))
+      if go then places.release()
+      outcome)
+  )
+  for i in 0 ..< n
+    places.acquire()
+    turns(i).send(true)
+  val made = Vector.tabulate(n, i -> plans(i).receive().get)
+  val going = decide(made)
+  printer.with(p -> p.restart())
+  for i in 0 ..< n
+    if !going(i) then turns(i).send(false)
+  for i in 0 ..< n
+    if going(i)
+      places.acquire()
+      turns(i).send(true)
+  (made, threads.map(t -> t.join()))

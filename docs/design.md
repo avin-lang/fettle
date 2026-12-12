@@ -646,7 +646,7 @@ fettle check [path]              parse, check, evaluate every host against cache
 fettle fmt [--check] [path…]     format in place
 fettle lsp                       language server on standard input and output
 fettle facts <targets>           gather, print and cache facts
-fettle plan <targets> [-o file] [--json]
+fettle plan <targets> [-o file] [--json] [--parallel n]
 fettle apply <targets> | <plan file> [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
 fettle test [filter] [--integration]
 fettle trust <targets>
@@ -1444,13 +1444,13 @@ user.
     then `k hosts not applied.` when there are any. Review with the user.
 97. **`apply` asks once for the whole run**, after every host's plan is printed. A host whose plan
     holds a resource that cannot be planned is not applied (`not applied`), nor is one with no plan;
-    the other hosts are applied one after another in the selection's order. When no host that may be
-    applied has work, nothing is asked: the run ends with exit status 1 if any host had trouble, else
-    `Nothing to apply.` and 0. Review with the user.
-98. **Each reached host keeps its one session from its plan to the end of the run** (5.7): every
-    host is planned, then every host is applied, each in turn. 5.4's parallelism, `rollout` batches,
-    `--max-failures` and timeouts are not built; they replace the two loops over the hosts and use
-    the same per-host outcomes. Review with the user.
+    the other hosts are applied, several at once (112), each started in the selection's order. When
+    no host that may be applied has work, nothing is asked: the run ends with exit status 1 if any
+    host had trouble, else `Nothing to apply.` and 0. Review with the user.
+98. **Each reached host keeps its one session from its plan to the end of the run** (5.7), on the
+    host's own thread (112): every host is planned, then every host is applied, up to `--parallel` of
+    them at work at once. `rollout` batches, `--max-failures` and timeouts are not built; they plug
+    in where 117 says and use the same per-host outcomes. Review with the user.
 99. **`plan`'s exit status is 1 when any host was not reached or not planned, or a resource cannot be
     planned**, even when other hosts have changes: 5.2's error outranks its 2, so a script never takes
     a partly unreachable run for a complete one. Review with the user.
@@ -1531,3 +1531,38 @@ user.
     `-S` password `Authentication failed` (refused the password), and a user with no rule `I'm afraid
     I can't do that` (not permitted). sudo-rs knows no `Defaults requiretty` (it warns about the
     setting and ignores it), so the terminal path is never taken on it. Review with the user.
+112. **A run's hosts are planned, and then applied, several at once: `--parallel n`, 32 when left
+    out** (5.4, 6.1). Each host has a lightweight thread of its own, which connects, plans, applies
+    and closes the host's session: avin-lang/ssh lets a session be used only by the thread that made
+    it, and its waits park only that thread. `n` counts hosts at work, not sessions open: a planned
+    host keeps its session (98) while it waits for the others and the confirmation, so a limit on
+    open sessions would deadlock any run of more than `n` hosts. Hosts start each stage in the
+    selection's order as a place frees up, so `--parallel 1` runs them one after another exactly as
+    before. Review with the user.
+113. **`--parallel` is taken by `plan` as well as `apply`**, though 6.1 lists it for `apply` only:
+    planning is where most of a run's time goes (facts and probes), and the two commands take the
+    same hosts. Its value is a whole number from 1; anything else, or the option without a value, is
+    a usage error (exit status 2). With `--local` it is refused, as the SSH options are: one host
+    runs. Review with the user.
+114. **Output stays what one host after another prints, byte for byte.** What a host prints (the
+    program's diagnostics on standard error while it plans, each resource's line while it is
+    applied) goes through the run: the first host still at work in a stage prints as it goes, and a
+    later host's text is held until every host before it has ended the stage, then printed whole.
+    Hosts are never interleaved, they come in the selection's order whatever finishes first, and
+    the plans, the summary and the exit statuses (99) are unchanged. 5.4's live view (one row per
+    host at a terminal) is not built. Review with the user.
+115. **One confirmation for the whole run, on the main thread, between the stages** (97): every
+    host's thread waits after planning; once every plan is in, the plans are printed and the
+    question asked, and each host is then told to go on (applied) or to stop (its session closed).
+    A host that was not reached or not planned, or has a resource that cannot be planned, is told
+    to stop and the others still run (95). Review with the user.
+116. **What the hosts share is safe across their threads.** The project's vaults are opened under
+    a lock, so the passphrase is asked for once and a vault read once whichever host needs it first;
+    an SSH key's passphrase is asked for at the terminal by one host at a time, so prompts never
+    share it; a passphrase source and an SSH target's passphrase function are `@sendable`. Review
+    with the user.
+117. **Where the rest of 5.4 and 5.5 plugs in** (`dev/avinlang/fettle/runner/runner.avin`,
+    `fanOut`): `rollout` batches and `--max-failures` / stop-on-failure decide, in the second stage's
+    loop that starts hosts, whether the next host is told to go on; a per-host timeout wraps a
+    host's work (`withTimeout`) and a per-resource one the engine's run of the resource. None is
+    built. Review with the user.

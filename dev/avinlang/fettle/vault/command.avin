@@ -4,6 +4,7 @@ import avin.c.{ByteBlock}
 import avin.collections.mutable.{Map as Table}
 import avin.fs
 import avin.process.{Command}
+import avin.threads.{Mutex}
 import dev.avinlang.fettle.check.{Names, Unopened, Unreadable, VaultNames}
 import dev.avinlang.fettle.report.{render}
 
@@ -14,12 +15,13 @@ import dev.avinlang.fettle.report.{render}
 private chmodRaw(file: string, mode: int) -> int
 
 // Where a run's passphrase comes from, in this order: a file, a command's output, the environment's
-// `FETTLE_VAULT_PASSWORD`, and otherwise `prompt`, which asks at the terminal without echo.
+// `FETTLE_VAULT_PASSWORD`, and otherwise `prompt`, which asks at the terminal without echo. A run's
+// hosts share them, each on a thread of its own.
 data Sources(
     file: Option[string],
     command: Option[string],
     env: Option[string],
-    prompt: (string) -> Result[string, string]
+    prompt: @sendable (string) -> Result[string, string]
 )
 
 impl Sources
@@ -181,13 +183,25 @@ rekey(file: string, src: Sources, next: Sources, limits: Limits = moderate()) ->
   result
 
 // The vaults of the project at `root`, opened once each with one passphrase, for `secret.vault`. With
-// `interactive` false no one is asked, and a vault with no passphrase at hand stays unopened.
-class Vaults(val root: string, val src: Sources, val interactive: bool)
+// `interactive` false no one is asked, and a vault with no passphrase at hand stays unopened. The hosts
+// of a run share one, each on a thread of its own: a vault is opened, and the passphrase asked for,
+// by one thread at a time.
+class Vaults(val root: string, val src: Sources, val interactive: bool): Sendable
+  private val opening: Mutex[Opened] = Mutex(Opened(root, src, interactive))
+
+  // What the vault at `file`, relative to the root, holds.
+  names(file: string) -> VaultNames = opening.with(o -> o.names(file))
+
+  // The text of the secret `name` in the vault at `file`, relative to the root, for a run that
+  // needs it. An error says why it cannot be had, never what it holds.
+  secret(file: string, name: string) -> Result[string, string] = opening.with(o -> o.secret(file, name))
+
+// The vaults of `Vaults` opened so far, and the passphrase once it was asked for.
+private class Opened(val root: string, val src: Sources, val interactive: bool)
   private val seen = Table[string, VaultNames]()
   private val opened = Table[string, Plain]()
   private var pass: Option[Result[ByteBlock, string]] = None
 
-  // What the vault at `file`, relative to the root, holds.
   names(file: string) -> VaultNames
     seen.get(file) match
       Some(n) -> return n
@@ -196,8 +210,6 @@ class Vaults(val root: string, val src: Sources, val interactive: bool)
     seen(file) = found
     found
 
-  // The text of the secret `name` in the vault at `file`, relative to the root, for a run that
-  // needs it. An error says why it cannot be had, never what it holds.
   secret(file: string, name: string) -> Result[string, string] = names(file) match
     Unopened -> Err(s"the vault `$file` needs a passphrase")
     Unreadable(why) -> Err(s"the vault `$file` $why")
