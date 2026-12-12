@@ -1,8 +1,9 @@
 module dev.avinlang.fettle.check
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.kinds.{KindSpec, builtinKinds, cronNameError, cronScheduleError, kindNamed}
+import dev.avinlang.fettle.kinds.{KindSpec, builtinKinds, cronNameError, cronScheduleError, kindNamed, linePatternError}
 import dev.avinlang.fettle.fmt.{showExpr}
+import dev.avinlang.fettle.graph.{ResourceId}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
@@ -778,9 +779,25 @@ class Checker(
       if f.required && !set.contains(f.name)
         error("E0245", s"a `${r.kind}` needs the field `${f.name}`", r.span, s"no `${f.name}`")
     if r.kind == "cron" then cronJob(r, set.toVector)
+    if r.kind == "lineInFile" then linePattern(r)
     if r.kind == "archive" && !set.contains("url") && !set.contains("source")
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     RefTy(r.kind)
+
+  // A `lineInFile`'s `replaces`, checked where it is written out, without interpolation, as far as
+  // fettle can check a pattern the host's `awk` reads (decision 131).
+  private linePattern(r: ResourceDecl)
+    for s in r.body
+      s match
+        FieldS("replaces", StrE(parts, _, sp), _) ->
+          val written: Option[string] = parts match
+            [TextP(text)] -> Some(text)
+            [] -> Some("")
+            _ -> None
+          written.flatMap(t -> linePatternError(t)).foreach(
+            e -> error("E0256", e, sp, "not a pattern awk can read whole")
+          )
+        _ -> ()
 
   // What a `cron` owes beyond its fields' types: a name cron reads, a schedule cron reads (both
   // checked where they are written out, without interpolation), and `schedule` and `command` unless
@@ -851,13 +868,24 @@ class Checker(
       s match
         ResourceS(r, _, _) -> r.title match
           StrE([TextP(t)], _, _) ->
-            val key = s"${r.kind} $t"
+            // A `lineInFile` is its path and its line (decision 133): one written differently is
+            // another resource here, and the graph finds two that evaluate to one line.
+            val line = if r.kind != "lineInFile" then None else fieldWritten(r, "line")
+            val written = line match
+              Some(StrE([TextP(l)], _, _)) -> Some(l)
+              Some(StrE([], _, _)) -> Some("")
+              _ -> None
+            // The text that tells two apart, and the name a message gives them.
+            val (key, named) = (line, written) match
+              (_, Some(l)) -> (s"${r.kind} $t\n$l", ResourceId(r.kind, t, Some(l)).shown)
+              (Some(v), None) -> (s"${r.kind} $t\n${showExpr(v)}", s"${r.kind} $t ${showExpr(v)}")
+              _ -> (s"${r.kind} $t", s"${r.kind} $t")
             seen.get(key) match
               Some(first) ->
                 if declText(first) != declText(r)
                   error(
                     "E0218",
-                    s"`$key` is declared twice in this role with different fields",
+                    s"`$named` is declared twice in this role with different fields",
                     r.span,
                     "declared again here",
                     "declare it once, or make both the same",
@@ -867,6 +895,14 @@ class Checker(
               None -> seen(key) = r
           _ -> ()
         _ -> ()
+
+  // What the field `name` of `r` is written as, if `r` sets it.
+  private fieldWritten(r: ResourceDecl, name: string) -> Option[Expr]
+    for s in r.body
+      s match
+        FieldS(n, v, _) if n == name -> return Some(v)
+        _ -> ()
+    None
 
   private declText(r: ResourceDecl) -> string = r.body.map(s -> s match
     FieldS(n, v, _) -> s"$n=${showExpr(v)}"

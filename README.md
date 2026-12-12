@@ -162,7 +162,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `file` | path | `content` (string or secret) or `source`, `owner`, `group`, `mode`, `validate`, `present` | POSIX shell |
 | `directory` | path | `owner`, `group`, `mode`, `present` | POSIX shell |
 | `symlink` | path | `target`, `present` | POSIX shell |
-| `lineInFile` | path | `line` (required), `validate`, `present` | POSIX shell and `awk` |
+| `lineInFile` | path and line | `line` (required), `replaces`, `validate`, `present` | POSIX shell and `awk` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
@@ -236,11 +236,32 @@ the end, ending as the file's last line does. `present = false` removes every li
 The changed file is staged beside the file with its owner, group and mode, checked by `validate`, and
 moved into place. The file is never created or removed: a line for a file that is not there plans as
 `1 line added (no such file yet)`, for a file a package brings in the same run, and fails at apply if
-it is still not there. A symlink is not edited through. A resource's identity is its kind and title,
-so a path takes one `lineInFile`, and one whose path a `file` with `content` or `source`, a
-`download`, a `symlink` or a `directory` declares is an error (`E0403`); a `file` that declares only
-attributes may share its path, and the line comes after it. Replacing a line that matches a pattern
-(the design's `match`) is not implemented.
+it is still not there. A symlink is not edited through.
+
+`replaces` is a pattern for the lines the line takes the place of:
+
+```
+lineInFile "/etc/ssh/sshd_config"
+  line = "PermitRootLogin no"
+  replaces = "#?PermitRootLogin .*"
+```
+
+It is a POSIX extended regular expression, read by the host's `awk` and matched against whole lines
+(fettle writes it as `^(…)$`), with no capture groups put back. With it, a line counts when it
+matches the pattern or is the line: the first such line becomes the line and the others are
+removed; with none, the line is added at the end; the line there once and nothing else matching is
+no change. With `present = false`, every line that is the line or matches the pattern is removed.
+`fettle check` refuses a pattern that is empty or whose parentheses, brackets or backslashes are not
+complete (`E0256`); one the host's `awk` refuses cannot be planned, saying what `awk` said.
+
+A `lineInFile` is its path and its line, so a path takes several with different lines; the same
+line twice with different fields is an error (`E0218` in a role, `E0401` across roles). They apply in
+the order declared, and the plan shows each one's changes to the file as the ones before it leave
+it. One whose `replaces`, as written with no special character, is another's line is an error
+(`E0404`): the two would undo each other on every run. A `lineInFile` whose path a `file` with
+`content` or `source`, a `download`, a `symlink`, a `directory` or an `archive` (its kept file)
+declares is an error (`E0403`); a `file` that declares only attributes may share its path, and the
+line comes after it.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs

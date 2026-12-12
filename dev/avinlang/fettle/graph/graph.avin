@@ -25,6 +25,8 @@ data Why
   Target
   // `from` is the `file` whose lines the `lineInFile` `to` edits.
   Edited
+  // `from` is a `lineInFile` of the same path declared before the `lineInFile` `to`.
+  SameFile
   // `from` is an apt repository, which every package comes after.
   Repository
   // `from` is the directory the archive `to` unpacks into, or the nearest managed one above it.
@@ -52,6 +54,7 @@ impl Why
     Member -> "the user is in that group"
     Target -> "the link points at it"
     Edited -> "it edits a line of that file"
+    SameFile -> "both edit that file, in the order declared"
     Repository -> "packages come after apt repositories"
     Unpacked -> "it unpacks into that directory"
     After -> "`after` says so"
@@ -249,7 +252,8 @@ class GraphBuilder
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)
           None -> ()
-        for owner in ["file", "download", "symlink", "directory"]
+        sameFile(k)
+        for owner in ["file", "download", "symlink", "directory", "archive"]
           find(ResourceId(owner, node.id.title)) match
             Some(i) -> if owner == "file" && attributesOnly(nodes(i)) then order(i, k, Edited, node.span)
             else
@@ -294,6 +298,32 @@ class GraphBuilder
             None -> ()
       k += 1
 
+  // The `lineInFile` `k` after the one of its path declared just before it, so that the lines of a
+  // path are edited in the order declared (decision 133); and an error where it and an earlier one
+  // would undo each other on every run because one's `replaces` is, as written, the other's line
+  // (decision 134): only a pattern with no character special to a regular expression is compared,
+  // since fettle has no engine of the host's dialect.
+  private sameFile(k: int)
+    val node = nodes(k)
+    var previous = -1
+    for j in 0 ..< k
+      val other = nodes(j)
+      if other.id.kind == "lineInFile" && other.id.title == node.id.title
+        previous = j
+        for (a, b) in [(other, node), (node, other)]
+          if replacesLiterally(a, b)
+            diagnostics += Diagnostic(
+              "E0404",
+              s"`${a.id.shown}` replaces the line `${b.id.shown}` declares, so each would undo the other on every run",
+              node.span,
+              "the same path",
+              [],
+              "give `replaces` a pattern that the other line does not match, or declare one line",
+              false,
+              [(other.span, s"`${other.id.shown}` declared here")]
+            )
+    if previous >= 0 then order(previous, k, SameFile, node.span)
+
   // The nearest managed directory above `file`, if any.
   private parentDirectory(file: string) -> Option[int]
     var dir = file
@@ -310,6 +340,16 @@ class GraphBuilder
 // its lines are not the program's and a `lineInFile` may edit them.
 private attributesOnly(n: Node) -> bool =
   n.field("content").isEmpty && n.field("source").isEmpty && n.field("present") != Some(BoolV(false))
+
+// Whether the `lineInFile` `a`'s `replaces` is, as written, the line of `b`, which is present: a
+// pattern with none of the characters special to a POSIX extended regular expression matches only
+// the line it spells.
+private replacesLiterally(a: Node, b: Node) -> bool =
+  if b.field("present") == Some(BoolV(false)) then false
+  else
+    (a.field("replaces"), b.field("line")) match
+      (Some(StrV(p)), Some(StrV(l))) -> p == l && !p.exists(c -> "\\.[]()*+?{}|^$".exists(m -> m == c))
+      _ -> false
 
 // The fields in which two declarations of one resource differ, in the order they are declared,
 // with `user` standing for the user they run as.
