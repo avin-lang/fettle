@@ -1621,3 +1621,11 @@ user.
     says. The other choices were `env NAME=value sh -c '<command>'`, which quotes the command a
     second time and looks `sh` up in the job's own `PATH`, and dropping the two silently. Review with
     the user.
+142. **A `#` cannot stand in a BusyBox crontab line.** BusyBox crond reads a `#` anywhere in a line
+    as the start of a comment and runs what comes before it (seen on alpine3: `export A='x # y';
+    cmd` ran as `export A='x`, a shell syntax error), so a job whose command or one of whose
+    variables holds a `#` is a plan error on such a host, saying so, where it was written before and
+    ran cut short. A job file has no such limit (Vixie cron and cronie read a comment only where a
+    line begins with one). The other choice was to spell a `#` in the line some other way
+    (`$(printf '\043')`), which a value could take but a command, being the program's own shell,
+    could not without fettle rewriting it. Review with the user.

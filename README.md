@@ -220,7 +220,8 @@ those), and may not hold both `'` and `"` (cron has no escape for its quotes). I
 order, so `MAILTO`, `SHELL`, `HOME` and `PATH` work as cron documents them. In a BusyBox crontab a
 variable line would reach the user's other jobs too, so there the job's own line exports them
 (`export NAME='value'; <command>`), and `MAILTO` and `SHELL`, which are BusyBox crond's own, are a
-plan error on such a host. A changed, added or removed variable is a change, with a diff in the plan.
+plan error on such a host; so is a `#` in the command or a value, since BusyBox crond reads one
+anywhere in a line as a comment's start. A changed, added or removed variable is a change, with a diff in the plan.
 
 A host's packages are probed in one command and those next to each other install in one
 transaction; the package index is refreshed at most once a run. Packages come after every

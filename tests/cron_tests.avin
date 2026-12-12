@@ -277,8 +277,8 @@ checkerNamesAndFields()
     "main.fettle:2:3 E0245 a `cron` needs the field `schedule`"
   )
   assertEq(
-    cronDiags(["cron \"backup\"", "  schedule = \"@daily\"", "  command = sh\"backup\"", "  environment = \"x\""]),
-    "main.fettle:5:5 E0202 `cron` has no field `environment`"
+    cronDiags(["cron \"backup\"", "  schedule = \"@daily\"", "  command = sh\"backup\"", "  mailto = \"x\""]),
+    "main.fettle:5:5 E0202 `cron` has no field `mailto`"
   )
   assertEq(
     cronDiags(["cron \"backup\"", "  schedule = \"@daily\"", "  command = \"backup\""]),
@@ -684,7 +684,7 @@ tabNoUser()
 tabOddCommand()
   val dir = cronHost("tab-odd", true)
   _ = fs.writeText(s"$dir/tabs/root", "0 1 * * * echo 'a%b' \"$X\" \\n\n")
-  val text = "echo 'it'\\''s 50%' \"$HOME `date +%F`\" >>'/tmp/a  b' # \\ done"
+  val text = "echo 'it'\\''s 50%' \"$HOME `date +%F`\" >>'/tmp/a  b' \\ done"
   val n = job("stamp", "@daily", text)
   assertEq(cronApply(dir, true, [n]), "changed")
   assertEq(
@@ -711,6 +711,9 @@ backupWith(pairs: List[(string, string)]) -> Node =
 
 // A value with blanks at its start, `"`, `#`, `%` and `=`, which a job file must quote.
 val oddValue: string = "  say \"hi\" # 50% a=b"
+
+// The same without the `#`, which BusyBox crond reads as a comment's start anywhere in a line.
+val tabValue: string = "  say \"hi\" 50% a=b"
 
 @test("a job's variable is named as the shell names one, not LOGNAME or USER, and its value is one line")
 variableRules()
@@ -899,6 +902,25 @@ environmentStates()
     ),
     true
   )
+  // BusyBox crond cuts a line at a `#` anywhere in it (seen on alpine3), in a command or a value.
+  assertEq(
+    cronNeeds(job("backup", "@daily", "echo a # b"), tab("")),
+    "error: this host's cron is BusyBox crond, which reads a `#` anywhere in a crontab line as the start of a comment, so the job's command cannot hold one"
+  )
+  assertEq(
+    cronNeeds(backupWith([("A", "x#y")]), tab("0 3 * * * export A='x#y'; /usr/local/bin/backup --all\n")),
+    "error: this host's cron is BusyBox crond, which reads a `#` anywhere in a crontab line as the start of a comment, so the value of `A` cannot hold one"
+  )
+  assertEq(cronNeeds(noJob("backup"), tab("@daily echo a # b\n")), "- remove")
+  // A job file has no such limit.
+  assertEq(
+    cronNeeds(backupWith([("A", "x#y")]), file(managed("backup") + "A=\"x#y\"\n" + line)),
+    "="
+  )
+  assertEq(
+    cronNeeds(job("backup", "@daily", "echo a # b"), "daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=no\n"),
+    "+ @daily as root"
+  )
   // Both are honoured in a job file, which is the job's alone; and a job to remove is removed.
   assertEq(
     cronNeeds(backupWith([("SHELL", "/bin/bash"), ("MAILTO", "")]), "daemon=yes\nuser=yes\nvia=file\ndir=yes\njob=no\n"),
@@ -952,15 +974,15 @@ fileEnvironmentApplied()
 tabEnvironmentApplied()
   val dir = cronHost("tab-env", true)
   _ = fs.writeText(s"$dir/tabs/root", alpineRoot)
-  val first = backupWith([("PATH", "/usr/local/bin:/usr/bin:/bin"), ("GREETING", oddValue), ("QUOTE", "it's")])
+  val first = backupWith([("PATH", "/usr/local/bin:/usr/bin:/bin"), ("GREETING", tabValue), ("QUOTE", "it's")])
   assertEq(cronApply(dir, true, [first]), "changed")
   val wanted = (env: string) -> alpineRoot + s"# fettle: cron backup\n0 3 * * * $env/usr/local/bin/backup --all\n"
   assertEq(
     textAt(s"$dir/tabs/root"),
-    wanted("export GREETING='" + oddValue + "' PATH='/usr/local/bin:/usr/bin:/bin' QUOTE='it'\\''s'; ")
+    wanted("export GREETING='" + tabValue + "' PATH='/usr/local/bin:/usr/bin:/bin' QUOTE='it'\\''s'; ")
   )
   assertEq(cronSettled(dir, true, [first]), true)
-  val changed = backupWith([("PATH", "/usr/bin:/bin"), ("GREETING", oddValue), ("QUOTE", "it's")])
+  val changed = backupWith([("PATH", "/usr/bin:/bin"), ("GREETING", tabValue), ("QUOTE", "it's")])
   assertEq(
     cronPlan(dir, true, [changed]),
     [
