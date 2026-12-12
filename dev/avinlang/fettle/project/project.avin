@@ -31,13 +31,23 @@ impl Project
   // Reads the file at `path`, relative to the root.
   read(path: string) -> Option[string] = fs.readText(under(root, path)).ok
 
-// `rel` under `root`.
-under(root: string, rel: string) -> string = if root == "." || root.isEmpty then rel else s"$root/$rel"
+// `rel` under `root`, a path the file system reads: the root itself for an empty `rel` (`.` where the
+// root is empty too, never the empty path), `rel` alone under the current directory, and otherwise
+// the two with one `/` between, however the root ends.
+under(root: string, rel: string) -> string =
+  if rel.isEmpty then if root.isEmpty then "." else root
+  else if root == "." || root.isEmpty then rel
+  else fs.join(root, rel)
+
+// `root` as a message names it: the current directory by its absolute path.
+private named(root: string) -> string =
+  if root == "." || root.isEmpty then fs.absolute(".").getOrElse(".") else root
 
 // The module of the directory `dir`, relative to the root: its path with `.` for `/`.
 moduleOfDir(dir: string) -> string = dir.replace("/", ".")
 
-// Every file below `root` whose name ends with `suffix`, relative to it, in name order.
+// Every file below `root` whose name ends with `suffix`, relative to it, in name order. `dir` is the
+// directory looked in, relative to the root, empty for the root itself.
 filesUnder(root: string, dir: string, suffix: string) -> List[string]
   val out = Buffer[string]()
   val names: Vector[string] = fs.listDir(under(root, dir)) match
@@ -57,11 +67,14 @@ private dirOf(rel: string) -> string
   if slash < 0 then "" else rel.slice(0, slash)
 
 // Reads and parses the project at `root`. A file's module is its directory's; a `module` line naming
-// another is an error.
+// another is an error. A root that is no directory, or holds no `.fettle` file, is no project, and the
+// error names it.
 load(root: string) -> Result[Project, string]
-  if !fs.isDir(root) then return Err(s"`$root` is not a directory")
+  if !fs.isDir(under(root, "")) then return Err(s"`${named(root)}` is not a directory")
+  val sources = filesUnder(root, "", ".fettle")
+  if sources.isEmpty then return Err(s"`${named(root)}` holds no `.fettle` files")
   val texts = Buffer[(string, string)]()
-  for rel in filesUnder(root, "", ".fettle") ++ filesUnder(root, "", ".tmpl")
+  for rel in sources ++ filesUnder(root, "", ".tmpl")
     fs.readText(under(root, rel)) match
       Ok(t) -> texts += (rel, t)
       Err(e) -> return Err(s"$e")

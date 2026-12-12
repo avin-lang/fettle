@@ -1285,3 +1285,27 @@ user.
     followed by the transport's reason. The project is checked before any connection is made, and a
     connection's `secret.vault` secrets are read through the run's vault options. Review with the
     user.
+70. **A project's directory is read however it is written**: absolute, relative, `.`, `..`, with a
+    trailing slash, through a symbolic link, and the current directory where none is given, for
+    `check`, `graph`, `plan`, `apply`, `fmt` and `--dir`. A directory that holds no `.fettle` file is
+    an error that names it (the current directory by its absolute path), exit status 1, for every
+    command that reads a project; `facts` and `trust` without `--dir` still reach a host named ad
+    hoc from a directory that is no project. A project that declares no host still checks (its line
+    says `0 hosts`); `plan` and `apply` refuse it, naming the directory. Review with the user.
+71. **`fettle --help`, `-h` and `fettle help` print every command's forms on standard output and exit
+    0; `fettle <command> --help` (or `-h`, anywhere among its arguments) and `fettle help <command>`
+    print that command's forms and a few lines on what it does; `fettle --version` prints `fettle
+    <version>`**, the version a constant a test holds equal to the package manifest's. A bare
+    `fettle` prints the forms on standard error and exits 2. Review with the user.
+72. **A usage error is two lines on standard error**, `fettle: <the mistake>` and `` run `fettle
+    <command> --help` for its usage `` (`` run `fettle --help` for the commands `` for a command there
+    is none of), exit status 2. `check`, `fmt` and `graph` refuse an option they do not know and a
+    second directory rather than reading them as a directory or a file. Review with the user.
+73. **A clean `fettle check` ends with one line on standard output**: `checked <dir as given>: <n>
+    files, <n> templates, <n> hosts`, the templates left out where there are none, the hosts those
+    the inventory declares. Diagnostics, warnings among them, stay on standard error; with an error
+    there is no line and the exit status is 1. Review with the user.
+74. **`fettle fmt` takes directories as well as files**: a directory stands for every `.fettle` file
+    under it (names starting with `.` skipped, as a project's are), each named by the directory as
+    given and its path under it; a directory that holds none is an error, the other arguments still
+    formatted. `--check` likewise. Review with the user.
