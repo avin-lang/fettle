@@ -520,6 +520,11 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
 3. **Declaration order** for everything else, as Puppet does since 3.3: the program runs in the order a
    reader sees it. This removes almost every `after` from real programs and makes output stable.
 4. **`after a, b`** where nothing above says it.
+5. **Removals run in reverse.** A resource declared `present = false` is removed after everything that
+   is created or changed, and the removals run in the reverse of the order above: whatever must exist
+   before X to create it is removed after X (a user before its groups, a file before its directory, a
+   cron job before its user, a service stopped before its package goes). The one exception is a
+   trigger: a removed source still goes before the resource it triggers (decision 135).
 
 A cycle is a checker error (or an evaluation error when it depends on host values) printing each edge
 with its source span and why it exists.
@@ -1593,3 +1598,27 @@ user.
     device and is refused too. Files fettle makes itself (its scratch files, the file `vault edit`
     hands the editor) and the ssh configuration the ssh package reads are outside this rule. Review
     with the user.
+135. **Removals run in the reverse of the order that creates them, after everything else** (the
+    user's rule, 2026-12-12; 4.4 item 5). A resource is a removal when it declares `present = false`,
+    known when the graph is built, so the graph's order is the run order and the plan lists the
+    resources in it. Every edge out of a removal is reversed — whatever must exist before X to create
+    it is removed after X — whether the edge is a known relationship (a user's groups, a path's
+    directory, a cron job's or an owner's user), a reference or an `after`; resources with no edge
+    between them are removed in the reverse of the order that would create them, so a unit file
+    declared after its package goes first. Creations and changes come first in their own order, then
+    the removals: a service stopped (a change) therefore goes before the package it comes from is
+    removed, with or without an `after` between them. The exception is a trigger: a removed source of
+    `on a -> action` still goes before the resource the action runs on, so the action runs after its
+    source changed, as 4.6 says; a removal that such a source must follow (the file inside a removed
+    directory that triggers a reload) goes early with it. A resource that fails skips the resources
+    that run after it because of an edge, in the run's direction (a user that cannot be removed skips
+    its group's removal). An ordering that only the reversal makes circular is E0402 like any cycle,
+    each reversed edge shown as `removed after`, and the graph keeps the creating order. `fettle
+    graph` marks a reversed edge (`; removed, so <a> goes after <b>`). Review with the user.
+136. **A removal never needs to run before a creation for a path to change type, so none does.** A
+    path declared absent as one kind and present as another (`directory /x` absent, `file /x`
+    present) cannot be planned: the plan probes everything before anything runs, finds a directory
+    where the file is wanted, and refuses the host (`the path is a directory, not a file`), as it did
+    before this ordering. Replacing one kind with another at a path is a change of one resource
+    (`~ replace the symlink with a file`, a file replaced by a symlink, an archive replacing a
+    symlink), which runs in the creating order. Review with the user.
