@@ -89,7 +89,11 @@ role webServer(site: Site, certificate: string, key: secret)
 // roles/site.conf.tmpl
 @params(site: Site, crt: path, key: path)
 server {
+@if site.port == 443
   listen ${site.port} ssl;
+@else
+  listen ${site.port};
+@end
   server_name ${site.domain};
   root ${site.root};
   ssl_certificate ${crt};
@@ -498,6 +502,27 @@ preview, the per-resource probe is the truth.
 declares typed parameters (`@params(site: Site)`); the body uses `${expr}` and `@for`/`@if` lines.
 The same checker checks them, so a typo in a template is found at `fettle check` with the template's
 line, which is the whole difference from Jinja.
+
+```
+@for site in sites
+server ${site.name};
+@end
+@if tls
+listen 443 ssl;
+@else if redirect
+return 301 https://$host$request_uri;
+@else
+listen 80;
+@end
+```
+
+A directive line is one whose first non-blank characters are `@for p in xs`, `@if cond`,
+`@else if cond`, `@else` or `@end`; the whole line — its indentation, the directive and its line
+end — writes nothing, and the lines between are written exactly as they stand. `@for` takes the
+binding forms and collections of the language's `for`, its names in scope in its block only; `@if`
+and `@else if` take a `bool`. `@else if` chains, `@else` comes at most once and last, and every
+block closes with `@end`; blocks nest. `@@` at the start of a line writes one `@`; any other line
+beginning with `@` is text.
 
 A `command` with no guard and no trigger is a checker error; `always = true` makes it legal and the
 plan shows it as `! runs every time`.
@@ -970,7 +995,8 @@ user.
     references only, and a name that is not bound is an unknown name, so a trigger on an undeclared
     resource is refused at `fettle check`. Review with the user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
-    line naming another directory's module, `E0152` a name written with `-`), `E02xx` checker (`W02xx` warnings), `E03xx`
+    line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
+    template's block structure, decision 145), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -987,7 +1013,8 @@ user.
     configuration file's backslashes stay as written. A template's module is its directory's.
     `render("name.tmpl", arg = …)` reads the template relative to the file that renders it, checks
     its arguments against the parameters as a call's, and checks the template's interpolations
-    against its parameters, so `site.prot` is an error at the template's line. Review with the user.
+    against its parameters, so `site.prot` is an error at the template's line. Its `@for`/`@if`
+    block lines are decisions 142–146. Review with the user.
 18. **A trailing comma** is allowed before the closing bracket of a list, a map, a call's arguments,
     a parameter list, a `with` and an import's names. Review with the user.
 19. **`;` separates the arms of a one-line `match e { p -> x; q -> y }`**, the form the formatter
@@ -1593,3 +1620,31 @@ user.
     device and is refused too. Files fettle makes itself (its scratch files, the file `vault edit`
     hands the editor) and the ssh configuration the ssh package reads are outside this rule. Review
     with the user.
+142. **A template's block lines** are `@for p in xs`, `@if c`, `@else if c`, `@else` and `@end`, each
+    alone on its line after any blanks (spaces or tabs). The whole directive line writes nothing —
+    its indentation, the directive and its line end — and every other line is written as it stands,
+    its own indentation kept and nothing trimmed or re-indented. A directive line is lexed as
+    tokens, so a `//` on it is a comment, as on a `.fettle` line. Review with the user.
+143. **A block is the expression it stands for**: the parser reads `@for p in xs` and its body `b`
+    as the interpolation `${(for p in xs yield "b").mkString()}`, and `@if c`/`@else if d`/`@else`
+    as `${if c then "b" else if d then … else "e"}` (an absent `@else` is `""`). The checker and the
+    evaluator see only expressions, so `@for` has exactly the binding forms (a tuple over a map's
+    entries, a range of ints), the collections, the scoping and the totality of the language's
+    `for`, and a condition's or an iterable's type error is the language's own diagnostic at the
+    template's line. Review with the user.
+144. **Only the five directive words are special after `@`.** A line beginning with `@` and any
+    other word, or `@` alone, is text — crontab's `@reboot` and `@daily`, a zone file's `@ IN SOA`,
+    `@endpoint` (a directive word followed by a name character is no directive) — so the formats
+    templates write commonly need no escape. `@@` at the start of a line (after any blanks) writes
+    one `@`, so `@@end` writes `@end`; elsewhere on a line `@@` is two `@`s. The strict alternative,
+    every other `@` line an "unknown template directive" error, would have made every crontab and
+    zone-file template escape its lines. Review with the user.
+145. **The block structure's mistakes** are reported at `fettle check`, at the directive's line:
+    `E0153` an `@end` that closes no block; `E0154` a block never closed (at its opening line);
+    `E0155` an `@else` or `@else if` out of place (outside an `@if`, in a `@for`, or after the
+    `@if`'s `@else`). A directive line that does not parse is a syntax error (`E0150`, "the end of
+    the line" where a `.fettle` error says "the end of the file"); its block is still read up to its
+    `@end`, so the one mistake is reported once. Review with the user.
+146. **A template's line ends**: a CRLF template's directive lines go whole, CR and LF; its text's
+    carriage returns are dropped as they always were, so a CRLF template renders as its LF form.
+    `fettle fmt` reads only `.fettle` files and never touches a template. Review with the user.

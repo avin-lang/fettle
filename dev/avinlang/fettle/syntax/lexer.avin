@@ -20,12 +20,24 @@ lex(file: string, text: string) -> Lexed
   l.run()
   Lexed(l.tokens.toVector, l.diagnostics.toVector, l.comments.toVector, l.blankLines.toVector)
 
-// What lexing a template gave: the tokens of its `@params(…)` line, its text and interpolations, and
-// every mistake found.
-data LexedTemplate(header: Vector[Token], body: List[Piece], diagnostics: Vector[Diagnostic])
+// What a template's body holds, in order: runs of text and interpolations, and directive lines.
+data TemplateItem
+  TextT(pieces: List[Piece])
+  // A directive line: the tokens of the line from its `@`, ending with `EndOfFile` at the end of the
+  // line, and the span of the directive (its leading blanks and line end outside it).
+  DirectiveT(tokens: Vector[Token], span: Span)
+
+// What lexing a template gave: the tokens of its `@params(…)` line, its body, and every mistake found.
+data LexedTemplate(header: Vector[Token], body: List[TemplateItem], diagnostics: Vector[Diagnostic])
+
+// The words that make a line beginning with `@` a template directive.
+private val directiveWords: Vector[string] = ["for", "if", "else", "end"]
 
 // Lexes the template `text`, the contents of `file`. Its first line is `@params(…)`; the rest is text
-// in which `${expr}` is an interpolation and `$${` writes `${`. Nothing else is an escape.
+// in which `${expr}` is an interpolation and `$${` writes `${`. A line whose first non-blank
+// characters are `@` and one of `for`, `if`, `else`, `end` (not followed by a name character) is a
+// directive line, lexed as tokens, its blanks and line end no text; `@@` at the start of a line,
+// after any blanks, writes one `@`. Any other `@` is text, and nothing else is an escape.
 lexTemplate(file: string, text: string) -> LexedTemplate
   val l = Lexer(file, text)
   val (header, body) = l.runTemplate()
@@ -164,15 +176,45 @@ class Lexer(val file: string, val text: string)
       advance()
     comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine)
 
-  // Lexes a template: the tokens of its first line, then its text and interpolations.
-  runTemplate() -> (Vector[Token], List[Piece])
+  // Lexes a template: the tokens of its first line, then its text, interpolations and directive lines.
+  runTemplate() -> (Vector[Token], List[TemplateItem])
     lexLine()
     val e = pos()
     tokens += EndOfFile(Span(file, e, e))
+    val header = tokens.toVector
+    val items = Buffer[TemplateItem]()
     val parts = Buffer[Piece]()
     val buf = StringWriter()
     var chunkStart = pos()
+    var lineStart = true
     while !atEnd
+      if lineStart
+        lineStart = false
+        var blanks = 0
+        while peekAt(blanks) == ' ' || peekAt(blanks) == '\t'
+          blanks += 1
+        if peekAt(blanks) == '@' && peekAt(blanks + 1) == '@'
+          for _ in 0 ..< blanks
+            buf.writeChar(peek())
+            advance()
+          advance()
+          continue
+        if isDirectiveAt(blanks)
+          flushChunk(parts, buf, chunkStart)
+          if !parts.isEmpty
+            items += TextT(parts.toList)
+            parts.clear()
+          for _ in 0 ..< blanks
+            advance()
+          val start = pos()
+          tokens.clear()
+          lexLine()
+          val end = if tokens.isEmpty then start else tokens.last.extent.end
+          tokens += EndOfFile(Span(file, end, end))
+          items += DirectiveT(tokens.toVector, Span(file, start, end))
+          chunkStart = pos()
+          lineStart = true
+          continue
       val c = peek()
       if c == '$' && peekAt(1) == '$' && peekAt(2) == '{'
         advance()
@@ -187,9 +229,18 @@ class Lexer(val file: string, val text: string)
         if !closed then break
       else
         if c != '\r' then buf.writeChar(c)
+        if c == '\n' then lineStart = true
         advance()
     flushChunk(parts, buf, chunkStart)
-    (tokens.toVector, parts.toList)
+    if !parts.isEmpty then items += TextT(parts.toList)
+    (header, items.toList)
+
+  // Whether the text `blanks` bytes on is `@` and a directive word not followed by a name character.
+  private isDirectiveAt(blanks: int) -> bool
+    if peekAt(blanks) != '@' then return false
+    directiveWords.exists(
+      w -> text.startsWith(w, at + blanks + 1) && !isNameChar(peekAt(blanks + 1 + w.byteLength))
+    )
 
   private emitNewline()
     if tokens.length == 0 then return

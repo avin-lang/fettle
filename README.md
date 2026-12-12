@@ -50,6 +50,16 @@ fettle --version
   no binding shadows another. A name is letters, digits and `_`; it holds no `-`. A clean check
   ends with one line on standard output saying what was checked, `checked site: 4 files, 1
   template, 3 hosts`, and exits 0; with an error it exits 1.
+- A template (`*.tmpl`, made a `file`'s content by `render("name.tmpl", arg = …)`) begins with
+  `@params(name: Type, …)`; the rest is text in which `${expr}` interpolates and `$${` writes `${`.
+  A line whose first non-blank characters are `@for p in xs`, `@if cond`, `@else if cond`, `@else`
+  or `@end` is a directive line and writes nothing — its indentation and line end included; the
+  lines between are written as they stand, once per element of a `@for` (the binding forms and
+  collections of the language's `for`) and for the first `@if` branch whose condition holds. Blocks
+  nest, and each closes with `@end`. `@@` at the start of a line writes one `@`; any other line
+  beginning with `@` (`@reboot`, a zone file's `@`) is text. `check` checks a template against its
+  parameters and reports each mistake, a misplaced `@else` or an unclosed block too, at the
+  template's line. `fmt` never touches a template.
 - `fmt` writes each file in its canonical form; a directory stands for every `.fettle` file under
   it, and with no argument it is the current directory. `--check` writes nothing: it names the files
   that are not in their canonical form and exits 1 when there is any.

@@ -171,6 +171,57 @@ rejectTemplateMistakes()
     "roles/web.fettle:3:16 E0243 there is no template `roles/none.tmpl`"
   )
 
+// Every diagnostic of checking a project holding only the template `t.tmpl` with `text`.
+templateDiags(text: string) -> string = projectDiags([("t.tmpl", text)])
+
+@test("a template's block structure is refused where it is wrong, at the directive's line")
+rejectTemplateBlockStructure()
+  assertEq(templateDiags("@params()\na\n@end\n"), "t.tmpl:3:1 E0153 `@end` closes no block")
+  assertEq(templateDiags("@params(ok: bool)\n@if ok\na\n"), "t.tmpl:2:1 E0154 this `@if` is never closed")
+  assertEq(
+    templateDiags("@params(xs: List[int])\n@for x in xs\n  @if x > 1\na\n@end\n"),
+    "t.tmpl:2:1 E0154 this `@for` is never closed"
+  )
+  assertEq(
+    templateDiags("@params(ok: bool)\n@if ok\na\n@else\nb\n@else\nc\n@end\n"),
+    "t.tmpl:6:1 E0155 an `@if`'s `@else` comes last, and this follows it"
+  )
+  assertEq(
+    templateDiags("@params(ok: bool)\n@if ok\na\n@else\nb\n@else if ok\nc\n@end\n"),
+    "t.tmpl:6:1 E0155 an `@if`'s `@else` comes last, and this follows it"
+  )
+  assertEq(templateDiags("@params()\n  @else\na\n"), "t.tmpl:2:3 E0155 `@else` is outside an `@if`")
+  assertEq(templateDiags("@params(ok: bool)\n@else if ok\n"), "t.tmpl:2:1 E0155 `@else` is outside an `@if`")
+  assertEq(
+    templateDiags("@params(xs: List[int])\n@for x in xs\n@else\n@end\n"),
+    "t.tmpl:3:1 E0155 `@else` belongs to an `@if`, and this is in a `@for`"
+  )
+
+@test(
+  "a template's block refuses a condition that is not a `bool`, an iterable that is not one, and a name out of its block"
+)
+rejectTemplateBlockTypes()
+  assertEq(
+    templateDiags("@params(n: int)\n@if n\na\n@end\n"),
+    "t.tmpl:2:5 E0203 an `if` condition is a `bool`, but this is a `int`"
+  )
+  assertEq(
+    templateDiags("@params(n: int)\n@if true\n@else if n\n@end\n"),
+    "t.tmpl:3:10 E0203 an `if` condition is a `bool`, but this is a `int`"
+  )
+  assertEq(
+    templateDiags("@params(n: string)\n@for x in n\n${x}\n@end\n"),
+    "t.tmpl:2:11 E0219 `for` ranges over a list, a set, a map or a range of ints, not a `string`"
+  )
+  assertEq(
+    templateDiags("@params(xs: List[int])\n@for x in xs\n@end\n${x}\n"),
+    "t.tmpl:4:3 E0201 there is no value `x`"
+  )
+  assertEq(
+    templateDiags("@params(xs: List[int])\n@for x in xs\n${x.name}\n@end\n"),
+    "t.tmpl:3:3 E0202 a `int` has no field `name`"
+  )
+
 @test("a file's module line must name its directory's module")
 rejectWrongModule()
   assertEq(
