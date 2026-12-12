@@ -105,18 +105,58 @@ val fileKind: KindSpec = KindSpec(
   ]
 )
 
+// A directory; with `source`, a copy of that local directory tree, one `directory` or `file` a
+// subdirectory or file, given `owner` and `group`, `mode` (subdirectories) and `fileMode` (files)
+// (decisions 163 and 164); with `purge`, what it and the tree's subdirectories hold that no resource
+// declares is removed (decisions 166 to 168).
 val directoryKind: KindSpec = KindSpec(
   "directory",
   PathT,
   "Directory",
   [
+    FieldSpec("source", PathT),
     FieldSpec("owner", StringT),
     FieldSpec("group", StringT),
     FieldSpec("mode", ModeT),
+    FieldSpec("fileMode", ModeT),
     FieldSpec("present", BoolT, false, "true"),
     FieldSpec("purge", BoolT, false, "false")
   ]
 )
+
+// The directories `purge` refuses, a slip in whose path would empty a system (decision 167): `/`,
+// every directory directly under it, each home under `/home`, and the shared hierarchies under `/usr`
+// and `/var`.
+private val refusedUnderUsr: List[string] = [
+  "bin", "include", "lib", "lib32", "lib64", "libexec", "local", "sbin", "share", "src"
+]
+
+private val refusedUnderVar: List[string] = [
+  "cache", "lib", "local", "lock", "log", "mail", "opt", "run", "spool", "tmp"
+]
+
+// The absolute path `p` made normal as evaluation makes a path: `//` and `/./` folded, `..` taken
+// back, no trailing `/`.
+normalAbsolute(p: string) -> string
+  val parts = Buffer[string]()
+  for seg in p.split("/")
+    if seg == ".." && !parts.isEmpty then parts.remove(parts.length - 1)
+    else if !(seg.isEmpty || seg == "." || seg == "..") then parts += seg
+  s"/${parts.mkString("/")}"
+
+// Why `purge` refuses the directory `path` (absolute and normal), or `None` where it may purge it.
+refusedPurge(path: string) -> Option[string]
+  val parts = path.split("/").filter(p -> p.nonEmpty)
+  val refused = parts.length match
+    0 -> true
+    1 -> true
+    2 -> parts(0) match
+      "home" -> true
+      "usr" -> refusedUnderUsr.contains(parts(1))
+      "var" -> refusedUnderVar.contains(parts(1))
+      _ -> false
+    _ -> false
+  if refused then Some(s"`purge` refuses `$path`, which holds what the system or its users need") else None
 
 val symlinkKind: KindSpec = KindSpec(
   "symlink",

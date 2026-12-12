@@ -200,7 +200,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | Kind | Title | Fields | Providers |
 |---|---|---|---|
 | `file` | path | `content` (string or secret) or `source`, `owner`, `group`, `mode`, `validate`, `present` | POSIX shell |
-| `directory` | path | `owner`, `group`, `mode`, `present` | POSIX shell |
+| `directory` | path | `owner`, `group`, `mode`, `present`, `source` (a local tree to copy) with `fileMode`, `purge` (`false`) | POSIX shell |
 | `symlink` | path | `target`, `present` | POSIX shell |
 | `lineInFile` | path and line | `line` (required), `replaces`, `validate`, `present` | POSIX shell and `awk` |
 | `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
@@ -214,6 +214,35 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`Map[string, string]`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
+
+A `directory` with a `source` copies that local directory tree to the host, and with `purge`
+removes what it holds there that nothing declares:
+
+```
+directory "/srv/site"
+  source = "/home/me/site"
+  owner = "www-data"
+  mode = 0o755
+  fileMode = 0o644
+  purge = true
+```
+
+Each subdirectory of the tree becomes a `directory` and each file a `file` (with that local file as
+its `source`) when the program is evaluated, planned and applied like any other; `fettle graph` shows
+them `(from directory "/srv/site")`. `owner` and `group` go to every entry, `mode` to the
+subdirectories and `fileMode` to the files; a mode left out is the local entry's. Hidden names are
+copied, a link to a file is copied as that file, and a link to a directory, a dangling link or a
+FIFO in the tree means the directory cannot be planned. Templates are not rendered in a tree: a
+`file` declared at a path in it (`content = render(...)`), or any other resource declared there,
+replaces the tree's entry. `on site -> reload` runs when any entry changes, and `after site` waits
+for all of them.
+
+`purge` removes, in the directory and in each subdirectory its tree made, every entry that no
+resource of the host declares at or below it (a directory with all it holds), listing each in the
+plan under `- purge /srv/site`. It runs with the removals, after everything is created or changed. A
+`directory` declared itself below it is kept with all it holds. It refuses `/`, every directory
+directly under it, each `/home/<name>` and the shared directories of `/usr` and `/var`, and a
+directory an `archive` unpacks into.
 
 An `archive` is titled by where the archive is kept on the host; its format is that path's suffix
 (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`):

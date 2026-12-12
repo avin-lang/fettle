@@ -1924,7 +1924,8 @@ runNamesAreUnique()
     ttyPwUser("b"),
     gitDir,
     gitAccount,
-    blockDir
+    blockDir,
+    treeDir
   ]
     assertEq(mine.contains(token()), true)
   assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
@@ -2184,3 +2185,52 @@ blocksDebian() = blocksOn("fettle-debian12")
 
 @test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on alpine3 (BusyBox awk)")
 blocksAlpine() = blocksOn("fettle-alpine3")
+
+// A directory's `source` tree and its `purge` on a target (decisions 163 to 168).
+private val treeDir: string = named("/opt/fettle-tree")
+
+private treeBody(source: string) -> Vector[string] = [
+  s"directory \"$treeDir\"",
+  s"  source = \"$source\"",
+  "  owner = \"root\"",
+  "  fileMode = 0o640",
+  "  purge = true"
+]
+
+// A local tree copied to the target `alias`, what the target held undeclared purged, a second plan
+// empty, and a file removed from the local tree purged from the target in the next apply.
+private treeOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val source = s"$dir/site"
+  _ = fs.createDirAll(s"$source/css")
+  _ = fs.writeText(s"$source/index.html", "<p>hi</p>\n")
+  _ = fs.writeText(s"$source/.htaccess", "deny\n")
+  _ = fs.writeText(s"$source/css/a.css", "p {}\n")
+  _ = root.run(s"rm -rf $treeDir; mkdir -p $treeDir/stale/deep; echo x > $treeDir/old.html", Array.empty[byte]())
+  writeProject(dir, target, "Sudo", treeBody(source))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cd $treeDir && find . | sort"), ".\n./.htaccess\n./css\n./css/a.css\n./index.html\n")
+  assertEq(outOf(root, s"stat -c '%a %U' $treeDir/index.html"), "640 root\n")
+  assertEq(outOf(root, s"cat $treeDir/css/a.css"), "p {}\n")
+  assertEq(planCommand(args), 0)
+  _ = fs.remove(s"$source/css/a.css")
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cd $treeDir && find . | sort"), ".\n./.htaccess\n./css\n./index.html\n")
+  assertEq(planCommand(args), 0)
+  _ = root.run(s"rm -rf $treeDir", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a directory tree copied and purged on debian12")
+treeDebian() = treeOn("fettle-debian12")
+
+@test("ssh target: a directory tree copied and purged on alpine3 (BusyBox)")
+treeAlpine() = treeOn("fettle-alpine3")
