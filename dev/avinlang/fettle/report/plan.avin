@@ -98,27 +98,56 @@ showHostPlan(p: Plan) -> string
 // `n` and a noun, plural unless `n` is 1.
 private counted(n: int, noun: string) -> string = if n == 1 then s"1 $noun" else s"$n ${noun}s"
 
-// The plan text of every host and the summary line.
-showPlan(plans: Vector[Plan]) -> string
-  val out = StringWriter()
-  for p in plans
-    out.write(showHostPlan(p))
+// A host of a run that has no plan: it could not be reached (`unreachable`: the connection, its host
+// key or the login) or its plan could not be made or may not be applied, and `why`, in words.
+data Unplanned(host: string, unreachable: bool, why: string)
+
+// A host's part of the plan text: its plan, or its name and under it why it has none.
+showHost(h: Result[Plan, Unplanned]) -> string
+showHost(Ok(p)) = showHostPlan(p)
+showHost(Err(u)) = s"${u.host}\n  ${u.why}\n"
+
+// The summary line of a run's plan: every host counted, the changes of those that have a plan, the
+// resources that cannot be planned, and the hosts that were not reached or have no plan.
+planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
+  val plans = hosts.flatMap(h -> h.toOption.toVector)
   val creates = plans.map(p -> p.count(Create)).sum
   val changes = plans.map(p -> p.count(Modify)).sum
   val removes = plans.map(p -> p.count(Remove)).sum
   val actions = plans.map(p -> p.actions.length + p.commandRuns).sum
   val errors = plans.map(p -> p.errors).sum
+  val unreachable = hosts.count(h -> h.err.exists(u -> u.unreachable))
+  val unplanned = hosts.count(h -> h.err.exists(u -> !u.unreachable))
+  val out = StringWriter()
   out.write(
-    s"\nPlan: ${counted(plans.length, "host")}; $creates to create, $changes to change, $removes to remove, ${counted(actions, "action")}."
+    s"\nPlan: ${counted(hosts.length, "host")}; $creates to create, $changes to change, $removes to remove, ${counted(actions, "action")}."
   )
   if errors > 0 then out.write(s" ${counted(errors, "resource")} cannot be planned.")
+  if unreachable > 0 then out.write(s" ${counted(unreachable, "host")} unreachable.")
+  if unplanned > 0 then out.write(s" ${counted(unplanned, "host")} not planned.")
   out.write("\n")
   out.text
 
-// The exit status of `fettle plan`: 1 when a resource cannot be planned, 2 when there are changes,
-// 0 when there are none.
-planStatus(plans: Vector[Plan]) -> int =
-  if plans.exists(p -> p.errors > 0) then 1 else if plans.exists(p -> p.hasWork) then 2 else 0
+// The plan text of a run: every host's part, in the order given, and the summary line.
+showRunPlan(hosts: Vector[Result[Plan, Unplanned]]) -> string = hosts.map(h -> showHost(h)).mkString("") + planSummary(
+  hosts
+)
+
+// `plans` as the hosts of a run that all have one.
+private allPlanned(plans: Vector[Plan]) -> Vector[Result[Plan, Unplanned]] = plans.map(p -> Ok(p))
+
+// The plan text of every host and the summary line.
+showPlan(plans: Vector[Plan]) -> string = showRunPlan(allPlanned(plans))
+
+// The exit status of `fettle plan`: 1 when a host was not reached or has no plan, or a resource
+// cannot be planned, 2 when there are changes, 0 when there are none.
+runPlanStatus(hosts: Vector[Result[Plan, Unplanned]]) -> int =
+  if hosts.exists(h -> h.isErr || h.exists(p -> p.errors > 0)) then 1
+  else if hosts.exists(h -> h.exists(p -> p.hasWork)) then 2
+  else 0
+
+// The exit status of a plan whose hosts all have one.
+planStatus(plans: Vector[Plan]) -> int = runPlanStatus(allPlanned(plans))
 
 // A resource's outcome as a progress line names it: `changed`, `failed`, `skipped`, `ok`.
 outcomeWord(o: Outcome) -> string = o match
@@ -154,23 +183,36 @@ private progress(a: Applied) -> (int, int)
 // Where a resource is declared: `site.fettle:12:3`.
 private declaredAt(n: Node) -> string = s"${n.span.file}:${n.span.start.line}:${n.span.start.column}"
 
-// The apply's ending: one line per host with its counts, the summary line, then each failure with
-// where the resource is declared, the command, how it ended and its error output, and each resource
-// skipped because of one.
-showApplied(results: Vector[Applied], seconds: long) -> string
+// The apply's ending: one line per host, in the order given, with its counts, or saying that it was
+// not reached or not applied; the summary line, naming every host; then each failure with where the
+// resource is declared, the command, how it ended and its error output, and each resource skipped
+// because of one.
+showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> string
   val out = StringWriter()
-  val width = results.map(a -> a.plan.host.charCount).maxOption.getOrElse(0)
-  for a in results
-    val (done, total) = progress(a)
-    val counts = Buffer[string]()
-    counts += s"changed ${a.changed}"
-    if a.failed > 0 then counts += s"failed ${a.failed}"
-    if a.skipped > 0 then counts += s"skipped ${a.skipped}"
-    out.write(s"${a.plan.host.padEnd(width)}  [$done/$total]  ${counts.mkString(", ")}\n")
-  val hosts = results.map(a -> a.plan.host).mkString(", ")
+  val nameOf = (h: Result[Applied, Unplanned]) -> h match
+    Ok(a) -> a.plan.host
+    Err(u) -> u.host
+  val width = hosts.map(h -> nameOf(h).charCount).maxOption.getOrElse(0)
+  for h in hosts
+    h match
+      Ok(a) ->
+        val (done, total) = progress(a)
+        val counts = Buffer[string]()
+        counts += s"changed ${a.changed}"
+        if a.failed > 0 then counts += s"failed ${a.failed}"
+        if a.skipped > 0 then counts += s"skipped ${a.skipped}"
+        out.write(s"${a.plan.host.padEnd(width)}  [$done/$total]  ${counts.mkString(", ")}\n")
+      Err(u) -> out.write(s"${u.host.padEnd(width)}  ${if u.unreachable then "unreachable" else "not applied"}\n")
+  val results = hosts.flatMap(h -> h.toOption.toVector)
   val changed = results.map(a -> a.changed).sum
   val failed = results.map(a -> a.failed).sum
-  out.write(s"$hosts: done in $seconds s. $changed changed, $failed failed, 0 unreachable.\n")
+  val unreachable = hosts.count(h -> h.err.exists(u -> u.unreachable))
+  val unapplied = hosts.count(h -> h.err.exists(u -> !u.unreachable))
+  out.write(
+    s"${hosts.map(h -> nameOf(h)).mkString(", ")}: done in $seconds s. $changed changed, $failed failed, $unreachable unreachable."
+  )
+  if unapplied > 0 then out.write(s" ${counted(unapplied, "host")} not applied.")
+  out.write("\n")
   for a in results
     var i = 0
     for o in a.outcomes
@@ -190,5 +232,16 @@ showApplied(results: Vector[Applied], seconds: long) -> string
       i += 1
   out.text
 
-// The exit status of `fettle apply`: 1 when anything failed, else 0.
-applyStatus(results: Vector[Applied]) -> int = if results.exists(a -> a.failed > 0) then 1 else 0
+// The apply's ending for hosts that were all applied.
+showApplied(results: Vector[Applied], seconds: long) -> string = showRunApplied(allApplied(results), seconds)
+
+// `results` as the hosts of a run that were all applied.
+private allApplied(results: Vector[Applied]) -> Vector[Result[Applied, Unplanned]] = results.map(a -> Ok(a))
+
+// The exit status of `fettle apply`: 1 when a resource failed or a host was not reached or not
+// applied, else 0.
+runApplyStatus(hosts: Vector[Result[Applied, Unplanned]]) -> int =
+  if hosts.exists(h -> h.isErr || h.exists(a -> a.failed > 0)) then 1 else 0
+
+// The exit status of an apply whose hosts were all applied.
+applyStatus(results: Vector[Applied]) -> int = runApplyStatus(allApplied(results))

@@ -1263,25 +1263,26 @@ user.
     targets up and runs only them with `FETTLE_INTEGRATION=required`, under which a skip fails. Tests
     that need special users or tools (requiretty users, doas) set them up themselves on the target.
     Review with the user.
-66. **`fettle plan <host>` and `fettle apply <host>`** take the host as their one word, as 6.1 writes
-    `<targets>` and as `facts` and `trust` take theirs, and the project's directory from `--dir`
-    (the current directory by default); `--ssh-config`, `--known-hosts` and `--accept-new` are those
-    of `facts`. The host is a host of the inventory by name, never an address: the program is
+66. **`fettle plan <targets>` and `fettle apply <targets>`** take the targets of 6.1 as their words
+    (67), and the project's directory from `--dir` (the current directory by default);
+    `--ssh-config`, `--known-hosts` and `--accept-new` are those of `facts` and apply to every host
+    of the run. A host is a host of the inventory by name, never an address: the program is
     evaluated for a host the inventory declares. With `--local` the word stays the directory and
     `--host` says which host this machine is (41); `--host` without `--local`, and the SSH options
     with it, are usage errors. Review with the user.
-67. **One host a run**: more than one word, a list (`web,db`) or a pattern (`web:!web2`) is a usage
-    error (exit status 2), and a group's name, `all` among them, an error (exit status 1) that lists
-    the group's hosts; both say that several hosts are not implemented. A bare `plan` or `apply` is
-    a usage error asking for a host or `--local`, never every host. Review with the user.
+67. **A run's hosts are a target selection** (6.1): one or more words, each a comma list of hosts
+    and groups by name (`all` is every host), where a name written `!name`, or after a `:` as
+    `web:!web2`, is an exclusion (92). The hosts run one after another in the inventory's order, each
+    once (93). A bare `plan` or `apply` is a usage error asking for hosts or groups or `--local`,
+    never every host; `all` says every host. Review with the user.
 68. **A remote run's scripts all go through the host's `become`**, the facts script among them, so
     the `user` and `root` facts describe the user the resources are applied as, and the pending record
     is root's (`/var/lib/fettle/pending`) under `Sudo`, `SudoPassword` and `Doas` and the login
     user's under `NoBecome`. `fettle facts <host>` still gathers as the login user (63). sudo is
     given a terminal when it asks for one (62). Review with the user.
 69. **A host is checked before its facts are asked for**: once connected, an empty script is run
-    through `become`, so a refusal is reported as the host's, in one line by its kind, and ends the
-    run with exit status 1 before anything else runs: `unreachable`, `its host key is not trusted`,
+    through `become`, so a refusal is reported as the host's, in one line by its kind under its
+    heading, and nothing else runs on that host (95): `unreachable`, `its host key is not trusted`,
     `the login was refused`, `its scripts cannot run as root`, `the connection failed`, each
     followed by the transport's reason. The project is checked before any connection is made, and a
     connection's `secret.vault` secrets are read through the run's vault options. Review with the
@@ -1412,3 +1413,44 @@ user.
     they would apply to every line under them, the user's own among them (where BusyBox crond reads
     such a line at all), so the two hosts could not be made to mean the same. Left for the user to
     decide. Review with the user.
+92. **A target selection's form**: a word is names separated by commas; a name written `!name` is an
+    exclusion, as its own word, in a list (`web,!web2`) or after a `:` (`web:!web2`). Every exclusion
+    applies after every inclusion, wherever it is written (`!web1 web` is `web` without `web1`). A
+    `:` followed by anything but an exclusion is refused, saying a list is written with commas: 6.1
+    shows only `,` and `:!`, so Ansible's `:` as a union and `:&` as an intersection are not taken.
+    An empty name (`web,`, `,web`, `web,,db`, `web:`, `!`) is refused. A name that is both a host and
+    a group means the host. Review with the user.
+93. **A selection's hosts are taken in the inventory's order**, a host where it is first declared,
+    each host once however many words or groups name it; a group's own order and the order of the
+    words do not matter, so the same selection always runs the same hosts in the same order. Review
+    with the user.
+94. **A selection the inventory cannot satisfy is a usage error (exit status 2)** that names the
+    word: a host or group the inventory lacks (with 70's `--dir` hint for a name that is a directory
+    here), a selection of exclusions only, groups that hold no host, or the exclusion that leaves no
+    host. It is found once the project is checked and before any host is reached. Its form (92) is
+    refused while the arguments are read. An inventory with no host stays 70's error (exit status 1).
+    Review with the user.
+95. **A host that cannot be used is its own outcome, and the others still run.** `unreachable`
+    counts a host not connected, its key not trusted, its login refused or its session broken (5.5);
+    `not planned` counts a host whose scripts cannot run as root, whose facts cannot be gathered, for
+    which the program has errors, or whose plan cannot be made. Either is printed under the host's
+    name, in its place among the plans, with why in one line (69's words), counted in the summary,
+    and makes the exit status 1. What concerns the whole run is still refused before any host is
+    reached: the project's errors, a missing SSH configuration file, and a connection's
+    `secret.vault` secret that cannot be read for one of the selected hosts. Review with the user.
+96. **A run's summary covers every host**: `Plan: 3 hosts; … 1 host unreachable. 1 host not
+    planned.`, the last two only when nonzero; apply's line per host says `unreachable` or `not
+    applied` in place of the counts, and its summary names every host and ends `… n unreachable.`,
+    then `k hosts not applied.` when there are any. Review with the user.
+97. **`apply` asks once for the whole run**, after every host's plan is printed. A host whose plan
+    holds a resource that cannot be planned is not applied (`not applied`), nor is one with no plan;
+    the other hosts are applied one after another in the selection's order. When no host that may be
+    applied has work, nothing is asked: the run ends with exit status 1 if any host had trouble, else
+    `Nothing to apply.` and 0. Review with the user.
+98. **Each reached host keeps its one session from its plan to the end of the run** (5.7): every
+    host is planned, then every host is applied, each in turn. 5.4's parallelism, `rollout` batches,
+    `--max-failures` and timeouts are not built; they replace the two loops over the hosts and use
+    the same per-host outcomes. Review with the user.
+99. **`plan`'s exit status is 1 when any host was not reached or not planned, or a resource cannot be
+    planned**, even when other hosts have changes: 5.2's error outranks its 2, so a script never takes
+    a partly unreachable run for a complete one. Review with the user.

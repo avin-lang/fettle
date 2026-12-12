@@ -1,7 +1,7 @@
 module tests
 
 import avin.fs
-import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, reachOf}
+import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, reachOf, selectedHosts, selectionTerms}
 import dev.avinlang.fettle.project.{fromTexts, load}
 import dev.avinlang.fettle.transport.{Doas, NoBecome, SshTarget, Sudo, SudoPassword}
 
@@ -127,3 +127,76 @@ targetText(t: SshTarget) -> string =
 reachUnit(r: Result[Reach, string]) -> Result[unit, string] = r.map(_ -> ())
 
 shownTarget(r: Result[SshTarget, string]) -> Result[string, string] = r.map(t -> targetText(t))
+
+// The hosts `words` select from an inventory of `web1`, `web2` and `db1` whose groups are `web`
+// (`web2`, `web1`), `db` (`db1`), `none` (no host) and `all`; or the refusal.
+private selecting(words: Vector[string]) -> Result[Vector[string], string]
+  val hosts = ["web1", "web2", "db1"]
+  val group = (name: string) -> name match
+    "web" -> Some(["web2", "web1"])
+    "db" -> Some(["db1"])
+    "none" -> Some([])
+    "all" -> Some(hosts)
+    _ -> None
+  selectedHosts(selectionTerms(words)?, hosts, group)
+
+@test("a target selection: hosts and groups by name, several words, comma lists, in the inventory's order")
+selections()
+  assertEq(selecting(["web1"]), Ok(["web1"]))
+  assertEq(selecting(["db1", "web1"]), Ok(["web1", "db1"]))
+  assertEq(selecting(["db1,web2"]), Ok(["web2", "db1"]))
+  // A group in the inventory's order, not the group's; `all` is every host.
+  assertEq(selecting(["web"]), Ok(["web1", "web2"]))
+  assertEq(selecting(["all"]), Ok(["web1", "web2", "db1"]))
+  // A host named twice, or in a group named too, runs once.
+  assertEq(selecting(["web1", "web1,web"]), Ok(["web1", "web2"]))
+  assertEq(selecting(["db", "web,db1"]), Ok(["web1", "web2", "db1"]))
+  // An empty group beside one that has hosts takes nothing away.
+  assertEq(selecting(["none,db"]), Ok(["db1"]))
+
+@test("exclusions: `:!` and `!`, a host or a group, wherever written, after every inclusion")
+exclusions()
+  assertEq(selecting(["web:!web2"]), Ok(["web1"]))
+  assertEq(selecting(["all:!web"]), Ok(["db1"]))
+  assertEq(selecting(["all:!web1:!db"]), Ok(["web2"]))
+  assertEq(selecting(["all", "!db1"]), Ok(["web1", "web2"]))
+  assertEq(selecting(["web,!web1"]), Ok(["web2"]))
+  // An exclusion written first still takes its hosts out of what the later words include.
+  assertEq(selecting(["!web1", "web"]), Ok(["web2"]))
+  // Excluding a host that is not selected, or an empty group, changes nothing.
+  assertEq(selecting(["web:!db1"]), Ok(["web1", "web2"]))
+  assertEq(selecting(["db1:!none"]), Ok(["db1"]))
+
+@test("a selection's form is refused naming its word: an empty name, a list after `:`")
+selectionForms()
+  val empty = (w: string) -> s"fettle: `$w` names an empty host or group"
+  assertEq(selecting([""]), Err(empty("")))
+  assertEq(selecting(["web,"]), Err(empty("web,")))
+  assertEq(selecting([",web"]), Err(empty(",web")))
+  assertEq(selecting(["web,,db"]), Err(empty("web,,db")))
+  assertEq(selecting(["web:"]), Err(empty("web:")))
+  assertEq(selecting(["web:!"]), Err(empty("web:!")))
+  assertEq(selecting(["!"]), Err(empty("!")))
+  assertEq(
+    selecting(["web:db"]),
+    Err("fettle: `web:db`: what follows `:` is an exclusion, `:!db`; a list is written with commas, `,db`")
+  )
+  assertEq(selectionTerms(["web1", "a,!b:!c"]).map(ts -> ts.length), Ok(4))
+
+@test("a selection the inventory cannot satisfy is refused naming the word: unknown, empty, all excluded")
+selectionsRefused()
+  assertEq(selecting(["web9"]), Err("fettle: the inventory has no host or group `web9`"))
+  assertEq(selecting(["web1,db9"]), Err("fettle: the inventory has no host or group `db9`"))
+  assertEq(selecting(["web:!db9"]), Err("fettle: the inventory has no host or group `db9`"))
+  assertEq(
+    selecting(["!web1"]),
+    Err("fettle: `!web1` only excludes: name the hosts or groups to take `web1` out of, `all` for every host")
+  )
+  assertEq(selecting(["none"]), Err("fettle: `none` selects no host: the group is empty"))
+  assertEq(selecting(["none", "none"]), Err("fettle: `none,none` selects no host: the groups are empty"))
+  assertEq(selecting(["web:!web"]), Err("fettle: `web:!web` selects no host: `!web` excludes the last of them"))
+  assertEq(
+    selecting(["web", "db1", "!web1", "!db", "!web2"]),
+    Err("fettle: `!web2` selects no host: `!web2` excludes the last of them")
+  )
+  assertEq(selectedHosts([], ["web1"], _ -> None), Err("fettle: no host or group is named"))

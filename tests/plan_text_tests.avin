@@ -7,7 +7,12 @@ import dev.avinlang.fettle.engine.{
 
 import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.graph.{GraphBuilder, ModeV, Node, ResourceId, SecretV, StrV}
-import dev.avinlang.fettle.report.{diffHunks, hostHeading, planStatus, progressLine, showApplied, showPlan}
+
+import dev.avinlang.fettle.report.{
+  Unplanned, diffHunks, hostHeading, planStatus, progressLine, runApplyStatus, runPlanStatus, showApplied, showPlan,
+  showRunApplied, showRunPlan
+}
+
 import dev.avinlang.fettle.shell.{Output}
 
 // The plan and apply text, checked whole against the design's section 2.7.
@@ -122,6 +127,70 @@ applyFailureText()
       ]
     )
   )
+
+@test("a run's plan: a host not reached and one not planned under their headings, counted in the summary")
+runPlanText()
+  val down = Err(Unplanned("db1", true, "unreachable: ssh d@10.0.0.3:22: cannot connect"))
+  val sick = Err(Unplanned("db2", false, "its facts could not be gathered: no shell"))
+  val run = [Ok(web1Plan()), down, Ok(web2Plan()), sick]
+  assertEq(
+    showRunPlan(run),
+    src(
+      [
+        "web1 (debian 12, amd64)",
+        "  + directory /etc/nginx/tls                        mode 0750, owner root:root",
+        "  + file /etc/nginx/tls/a.example.com.key           (secret)",
+        "  + file /etc/nginx/conf.d/a.example.com.conf       9 lines",
+        "db1",
+        "  unreachable: ssh d@10.0.0.3:22: cannot connect",
+        "web2 (debian 12, amd64)",
+        "  ~ file /etc/nginx/conf.d/b.example.com.conf",
+        "      @@ -2 +2 @@",
+        "      -  listen 80 ssl;",
+        "      +  listen 443 ssl;",
+        "  > service nginx                                   reload (file /etc/nginx/conf.d/b.example.com.conf)",
+        "db2",
+        "  its facts could not be gathered: no shell",
+        "",
+        "Plan: 4 hosts; 3 to create, 1 to change, 0 to remove, 1 action. 1 host unreachable. 1 host not planned."
+      ]
+    )
+  )
+  // A host not reached makes the run an error, whatever the others would change.
+  assertEq(runPlanStatus(run), 1)
+  assertEq(runPlanStatus([Ok(web1Plan()), down]), 1)
+  assertEq(runPlanStatus([down]), 1)
+  assertEq(runPlanStatus([Ok(web1Plan()), Ok(web2Plan())]), 2)
+  assertEq(
+    showRunPlan([down, down]).lines.last,
+    "Plan: 2 hosts; 0 to create, 0 to change, 0 to remove, 0 actions. 2 hosts unreachable."
+  )
+
+@test("a run's apply: each host's line in order, the one not reached or not applied saying so, every host summed")
+runApplyText()
+  val one = Applied(web1Plan(), [Changed, Changed, Changed], [])
+  val two = Applied(web2Plan(), [Changed, Unchanged], [ActionRun(1, "reload", Changed)])
+  val run = [
+    Ok(one),
+    Err(Unplanned("db1", true, "unreachable: no route")),
+    Ok(two),
+    Err(Unplanned("db10", false, "a resource cannot be planned"))
+  ]
+  assertEq(
+    showRunApplied(run, 7),
+    src(
+      [
+        "web1  [3/3]  changed 3",
+        "db1   unreachable",
+        "web2  [2/2]  changed 2",
+        "db10  not applied",
+        "web1, db1, web2, db10: done in 7 s. 5 changed, 0 failed, 1 unreachable. 1 host not applied."
+      ]
+    )
+  )
+  assertEq(runApplyStatus(run), 1)
+  assertEq(runApplyStatus([Ok(one), Ok(two)]), 0)
+  assertEq(runApplyStatus([Err(Unplanned("db1", true, "x"))]), 1)
 
 @test("a plan with nothing to do, its status, and a long title")
 quietPlans()
