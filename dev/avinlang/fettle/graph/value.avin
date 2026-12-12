@@ -30,11 +30,52 @@ data Value
   // A group of resources a role call made: what `after` on it orders after.
   GroupV(ids: List[ResourceId])
 
-// A resource's identity on a host: its kind and title (`package nginx`).
-data ResourceId(kind: string, title: string)
+// A resource's identity on a host: its kind and title (`package nginx`), and, for a kind of which
+// one title holds several resources, what tells them apart (a `lineInFile`'s line, maybe empty).
+data ResourceId(kind: string, title: string, key: Option[string] = None)
 
 impl ResourceId
-  shown -> string = s"$kind $title"
+  // As messages name it: `package nginx`, `lineInFile /etc/conf "a = 1"`, a long key cut short.
+  shown -> string = key match
+    Some(k) -> s"$kind $title ${shownKey(k)}"
+    None -> s"$kind $title"
+
+// The longest key, in characters, that a resource's name shows whole.
+private val keyShown: int = 40
+
+// `key` in double quotes, as `quote` writes it with every other control character escaped too, so
+// that it stays on one line: its first `keyShown - 1` characters and `…` when it is longer.
+shownKey(key: string) -> string
+  val chars = key.charIterator().toVector
+  val cut = chars.length > keyShown
+  val out = StringWriter()
+  out.writeChar('"')
+  for c in if cut then chars.slice(0, keyShown - 1) else chars
+    c match
+      '"' -> out.write("\\\"")
+      '\\' -> out.write("\\\\")
+      '\n' -> out.write("\\n")
+      '\t' -> out.write("\\t")
+      '\r' -> out.write("\\r")
+      _ ->
+        if int(c) < 32 || int(c) == 127 then out.write(s"\\x${hexByte(int(c))}") else out.writeChar(c)
+  out.writeChar('"')
+  if cut then out.write("…")
+  out.text
+
+// `b`, under 256, as two hexadecimal digits.
+private hexByte(b: int) -> string
+  val digits = "0123456789abcdef"
+  digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1)
+
+// The identity of a resource of `kind` titled `title` with `fields`: a `lineInFile` is its path and
+// its line, so one path holds several; every other kind is its title alone.
+identityOf(kind: string, title: string, fields: List[(string, Value)]) -> ResourceId =
+  if kind != "lineInFile" then ResourceId(kind, title)
+  else
+    fields.find((k, _) -> k == "line") match
+      Some((_, StrV(l))) -> ResourceId(kind, title, Some(l))
+      _ -> ResourceId(kind, title)
 
 impl Value
   // The value as the graph prints it: strings quoted, a secret as `(secret)`, a mode in octal.

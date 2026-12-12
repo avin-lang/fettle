@@ -489,7 +489,7 @@ preview, the per-resource probe is the truth.
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `purge` (remove unmanaged entries, off by default) |
 | `symlink` | path | `target`, `present` |
-| `lineInFile` | path | `line`, `match` (anchored regex), `present` |
+| `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates` |
 | `cron` | name | `schedule`, `user`, `command`; one file in `/etc/cron.d` per job |
 | `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
@@ -531,7 +531,8 @@ with its source span and why it exists.
 
 ### 4.5 Identity and duplicates
 
-A resource's identity is kind plus title per host (`package nginx`). Two declarations of one identity
+A resource's identity is kind plus title per host (`package nginx`); a `lineInFile`'s is its path
+plus its line, so one path holds several (decision 133). Two declarations of one identity
 with **identical** fields merge (two roles may both want `package "git"`); with any difference they
 are an error that shows both positions and the differing fields.
 
@@ -1345,7 +1346,8 @@ user.
     are left where they are. `match` is not built, for two reasons that are the user's to settle:
     `match` is a reserved word, so `match = "…"` in a resource's body is a syntax error (`E0150`),
     and 4.2 does not say which regular expressions it is written in or what happens to a second
-    matching line. Review with the user.
+    matching line. The user settled both on 2026-12-12: the field is `replaces` (130–132). Review
+    with the user.
 80. **`lineInFile` has `validate`**, which 4.2's row does not list: it is what makes editing
     `sshd_config` or `sudoers` safe, and it is `file`'s (36), `staged` and `%s` naming the staged
     file. Review with the user.
@@ -1372,7 +1374,8 @@ user.
     `E0401` across roles). A `lineInFile` whose path a `file` with `content`, `source` or
     `present = false`, a `download`, a `symlink` or a `directory` also declares is an error
     (`E0403`), whichever is declared first. A `file` that declares only attributes may share the
-    path, and the line is ordered after it, and after its nearest managed directory. Review with the
+    path, and the line is ordered after it, and after its nearest managed directory. Superseded in
+    part by 133: identity is now path plus line, so one path holds several lines. Review with the
     user.
 85. **`cron`'s fields** are those of 4.2, `schedule`, `user` (`root` when unset) and `command`, and
     `present` (4.6). `command` is a `Command` like every other command of the language: the text of
@@ -1662,7 +1665,51 @@ user.
 127. **The reported host outcomes are one type** (`Trouble` in `report/plan.avin`: `Unreached`,
     `NotPlanned`, `TimedOut`, `NotRun`) in place of a flag for "unreachable", so a summary counts each
     kind and the exit status treats each as trouble (exit status 1). Review with the user.
-
+130. **`lineInFile`'s `replaces`** (the user's decision of 2026-12-12; `match` is a reserved word): an
+    optional `string`, a pattern for the lines `line` takes the place of. With it, a line counts when
+    it matches the pattern or is `line` (compared as 79 and 82 compare). Present: the first line
+    that counts becomes `line` (keeping its carriage return, as 82), every later one is removed, and
+    with none `line` is added at the end; `line` there once and nothing else matching is no change.
+    `present = false`: every line that counts is removed. Lines that are `line` count even when
+    they do not match the pattern, so `line` repeated, or `line` after a matching line, ends as one
+    `line` where the first of them was. Without `replaces` nothing changes from 79. The plan says
+    `1 line replaced, 2 lines removed`, and its hunks show the replaced lines removed and `line` put
+    in their place. Review with the user.
+131. **The pattern's dialect is the host's `awk`'s POSIX extended regular expressions, matched
+    against the whole line**: fettle writes it as `^(…)$` and hands it to `awk` in its environment,
+    as it does `line` (81), so nothing in it is rewritten by the shell or by `awk`'s string escapes.
+    No capture group is put back into `line`. fettle has no engine of that dialect (`avin.regex` is
+    not it, so it is not used), so `check` (`E0256`, for a pattern written out) and the plan (for a
+    computed one) refuse only what can be seen without one: an empty pattern (it would match only
+    empty lines), a line break, more than 64 KiB, a `(` never closed or a `)` closing none (either
+    would move the wrapping's own parentheses: mawk reads `a)b` as `^(a)b)$`, BusyBox reads `a(b`),
+    a bracket expression never closed (`[`, `[[:alpha:]`; `]` first or after `^` is a member, `\`
+    inside one is itself), and a lone `\` at the end. Not checked locally: repetitions with nothing
+    before them, intervals (`a{` is literal to mawk), class names, back-references. The probe
+    compiles the pattern with the host's `awk` before it reads the file, and a pattern that `awk`
+    refuses cannot be planned, the error naming the resource and quoting `awk`'s first line. Review
+    with the user.
+132. **The probe's record for a replaced line is `~<number>:<text>`**, beside 81's `-` and `+`. One
+    `awk` program still both reports and writes, so a plan cannot differ from its apply. Review with
+    the user.
+133. **A `lineInFile` is its path plus its line** (supersedes 84's identity): `ResourceId` carries a
+    key, empty for every other kind, so a path takes several lines; the same path and line twice
+    with different fields is `E0218` in a role (lines compared as written) or `E0401` across roles.
+    A line's name in messages, `plan` and `graph`'s edges is `lineInFile <path> "<line>"`, the line
+    quoted as strings are and cut to 39 characters and `…` past 40 (`graph`'s numbered list shows
+    the whole `line` under it as a field). The lines of one path apply in the order declared: each
+    is ordered after the one declared before it (`both edit that file, in the order declared`), and
+    each one's probe pipes the file through the writing `awk` of those before it, so its plan, its
+    line numbers and its hunks are the file as they leave it. The pending record (4.6) is unchanged:
+    a `lineInFile` has no actions. `E0403` keeps its paths and adds an `archive`'s kept file; the
+    paths an archive unpacks inside its `into` are not known before it is fetched, so a line of one
+    of those is not detected. Review with the user.
+134. **Two lines of a path that would undo each other are detected only as written** (`E0404`):
+    when one's `replaces` holds none of `\.[]()*+?{}|^$` and equals the other's `line`, and that
+    other is present, each run would replace or remove the other's line and the other would put it
+    back. A pattern with any special character would need an engine of the host's dialect to
+    compare, so such a fight (two lines both matching `x = .*`, say) is not detected and converges
+    on neither. Review with the user.
 135. **Removals run in the reverse of the order that creates them, after everything else** (the
     user's rule, 2026-12-12; 4.4 item 5). A resource is a removal when it declares `present = false`,
     known when the graph is built, so the graph's order is the run order and the plan lists the

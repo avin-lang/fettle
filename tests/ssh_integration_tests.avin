@@ -1342,6 +1342,80 @@ linesDebian() = linesOn("fettle-debian12")
 @test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on alpine3")
 linesAlpine() = linesOn("fettle-alpine3")
 
+// Four `lineInFile`s of `/opt/fettle-rep/sshd.conf` with `replaces`, and one of another file whose
+// pattern is `pattern`.
+private replacesBody(pattern: string) -> Vector[string] = [
+  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  "  line = \"PermitRootLogin no\"",
+  "  replaces = \"#?PermitRootLogin .*\"",
+  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  "  line = \"Port 2222\"",
+  "  replaces = \"#?Port [0-9]+\"",
+  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  "  line = \"path=/n&x\\\\y 'q'\"",
+  "  replaces = \"path=/a/b&c\\\\\\\\d 'q'\"",
+  "lineInFile \"/opt/fettle-rep/sshd.conf\"",
+  "  line = \"UsePAM yes\"",
+  "  replaces = \"UsePAM .*\"",
+  "  present = false",
+  "lineInFile \"/opt/fettle-rep/other.conf\"",
+  "  line = \"x\"",
+  s"  replaces = \"$pattern\""
+]
+
+// `replaces` on the target `alias`, whose `awk` is mawk or BusyBox's: the first matching line
+// replaced and the rest removed, lines of one path applied in order, `/`, `&`, `\` and `'` intact, a
+// CRLF line matched, nothing to do the second time; and a pattern the host's `awk` refuses cannot be
+// planned.
+private replacesOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val fresh = [
+    "rm -rf /opt/fettle-rep",
+    "mkdir -p /opt/fettle-rep",
+    "printf '#Port 22\\nPermitRootLogin yes\\nUsePAM yes\\n#PermitRootLogin prohibit-password\\npath=/a/b&c\\\\d %sq%s\\nPort 2200\\r\\nUsePAM no\\nPermitRootLogin no' \"'\" \"'\" >/opt/fettle-rep/sshd.conf",
+    "printf 'x\\n' >/opt/fettle-rep/other.conf"
+  ].mkString("\n")
+  assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
+  val conf = "cat /opt/fettle-rep/sshd.conf"
+  assertEq(
+    outOf(root, conf),
+    "#Port 22\nPermitRootLogin yes\nUsePAM yes\n#PermitRootLogin prohibit-password\npath=/a/b&c\\d 'q'\nPort 2200\r\nUsePAM no\nPermitRootLogin no"
+  )
+
+  writeProject(dir, target, "Sudo", replacesBody("y+"))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, conf), "Port 2222\nPermitRootLogin no\npath=/n&x\\y 'q'\n")
+  assertEq(outOf(root, "cat /opt/fettle-rep/other.conf"), "x\n")
+  assertEq(outOf(root, "ls -A /opt/fettle-rep | tr '\\n' ' '"), "other.conf sshd.conf ")
+
+  // Nothing is left to do.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, conf), "Port 2222\nPermitRootLogin no\npath=/n&x\\y 'q'\n")
+
+  // A class name neither mawk nor BusyBox knows: the plan fails, and the apply changes nothing.
+  writeProject(dir, target, "Sudo", replacesBody("[[:nope:]]"))
+  assertEq(planCommand(args), 1)
+  assertEq(applyCommand(args ++ ["--yes"]), 1)
+  assertEq(outOf(root, "cat /opt/fettle-rep/other.conf"), "x\n")
+  assertEq(outOf(root, conf), "Port 2222\nPermitRootLogin no\npath=/n&x\\y 'q'\n")
+  _ = root.run("rm -rf /opt/fettle-rep", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on debian12 (mawk)")
+replacesDebian() = replacesOn("fettle-debian12")
+
+@test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on alpine3 (BusyBox awk)")
+replacesAlpine() = replacesOn("fettle-alpine3")
+
 // An archive kept at `/opt/fettle-archive/<name>`, uploaded from the local file `source` (so no
 // test needs the network), pinned to its SHA-256 and unpacked into `/opt/fettle-archive/tree`.
 private archiveBody(name: string, source: string) -> Vector[string] = [
