@@ -7,9 +7,9 @@ import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, pendingRecord
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{gather}
 import dev.avinlang.fettle.project.{Project, checkProject}
-import dev.avinlang.fettle.report.{applyStatus, planStatus, progressLine, showApplied, showPlan}
+import dev.avinlang.fettle.report.{Unplanned, progressLine, runApplyStatus, runPlanStatus, showRunApplied, showRunPlan}
 import dev.avinlang.fettle.syntax.{GroupD}
-import dev.avinlang.fettle.hosts.{Reach, reachOf as inventoryReach}
+import dev.avinlang.fettle.hosts.{Reach, reachOf as inventoryReach, selectedHosts, selectionTerms}
 
 import dev.avinlang.fettle.transport.{
   BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Transport, TransportError,
@@ -19,17 +19,18 @@ import dev.avinlang.fettle.transport.{
 import dev.avinlang.ssh
 import dev.avinlang.fettle.vault.{Sources, Vaults}
 
-// `fettle plan` and `fettle apply`: the project checked, each target host's facts gathered and the
-// program evaluated for it, its plan printed, and for `apply` the plan applied after a confirmation.
+// `fettle plan` and `fettle apply`: the project checked, the hosts the target selection names taken
+// one after another in the inventory's order, each one's facts gathered and the program evaluated for
+// it, the plans printed, and for `apply` the plans applied after one confirmation.
 
 @sysl("sysl.posix.tty.is_tty")
 private isTerminal(fd: int) -> bool
 
 // What `plan` or `apply` was asked to do: run against this machine (`local`) as the inventory's host
-// `host` (empty: the inventory's only host), or against the inventory's host `host` over SSH; without
-// asking (`yes`); for the project in `dir`. For a remote host, `sshConfig` is read in place of
-// `~/.ssh/config`, `knownHosts` is the known-hosts file, and `acceptNew` records a host key no file
-// lists yet.
+// `host` (empty: the inventory's only host), or against the inventory's hosts the target selection
+// `selection` names (its words, as written), over SSH; without asking (`yes`); for the project in
+// `dir`. For remote hosts, `sshConfig` is read in place of `~/.ssh/config`, `knownHosts` is the
+// known-hosts file, and `acceptNew` records a host key no file lists yet.
 data RunArgs(
     local: bool,
     host: string,
@@ -37,15 +38,14 @@ data RunArgs(
     dir: string,
     sshConfig: Option[string] = None,
     knownHosts: Option[string] = None,
-    acceptNew: bool = false
+    acceptNew: bool = false,
+    selection: Vector[string] = []
 )
 
-// Whether `word` is written as more than one host: a list (`web,db`) or a pattern (`web:!web2`).
-private several(word: string) -> bool = word.exists(c -> c == ',' || c == ':' || c == '!')
-
 // The arguments of `plan` (`yes` not allowed) or `apply`, or the message refusing them. Without
-// `--local` the one word is the host and the project's directory is `--dir`'s; with it, the word is
-// the directory, as is `--dir`'s value, and `--host` says which host this machine is.
+// `--local` the words are the target selection and the project's directory is `--dir`'s; with it,
+// the word is the directory, as is `--dir`'s value, and `--host` says which host this machine is. A
+// selection is checked for its form here (`selectionTerms`) and against the inventory by `targets`.
 runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
   val command = if apply then "apply" else "plan"
   var local = false
@@ -88,11 +88,11 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
       s"fettle: --host says which host this machine is, with --local; a remote host is an argument: `fettle $command $n`\n${hint(command)}"
     )
     None -> ()
-  if words.isEmpty then return Err(s"fettle: $command needs a host, or --local\n${hint(command)}")
-  if words.length > 1 || several(words(0)) then return Err(
-    s"fettle: `${words.mkString(" ")}` names several hosts, and $command reaches one host a run: several hosts, groups and patterns are not implemented yet"
-  )
-  Ok(RunArgs(false, words(0), yes, dir.getOrElse("."), sshConfig, knownHosts, acceptNew))
+  if words.isEmpty then return Err(s"fettle: $command needs hosts or groups, or --local\n${hint(command)}")
+  selectionTerms(words.toVector) match
+    Err(e) -> return Err(s"$e\n${hint(command)}")
+    Ok(_) -> ()
+  Ok(RunArgs(false, "", yes, dir.getOrElse("."), sshConfig, knownHosts, acceptNew, words.toVector))
 
 // The inventory's host names, in the order they are declared.
 inventoryHosts(p: Project) -> Vector[string]
@@ -124,10 +124,23 @@ groupHosts(p: Project, name: string) -> Option[Vector[string]]
 // this machine.
 data Target(name: string, remote: Option[Reach])
 
+// The inventory's hosts the target selection of `a` names, in the inventory's order, each once; or
+// the message refusing it: an inventory with no host, or the word of the selection that names a host
+// or group the inventory lacks, selects no host, or excludes every host (`selectedHosts`).
+selected(a: RunArgs, p: Project) -> Result[Vector[string], string]
+  val hosts = inventoryHosts(p)
+  if hosts.isEmpty then return Err(s"fettle: the inventory in `${a.dir}` declares no host")
+  val terms = selectionTerms(a.selection)?
+  for t in terms
+    if !hosts.contains(t.name) && groupHosts(p, t.name).isEmpty
+      val hint = if fs.isDir(t.name) then "; the project's directory is given with --dir" else ""
+      return Err(s"fettle: the inventory has no host or group `${t.name}`$hint")
+  selectedHosts(terms, hosts, name -> groupHosts(p, name))
+
 // The hosts to run against. With `--local` it is this machine, as the host `--host` names or the
-// inventory's only host. Otherwise it is the inventory host named, reached as its `connect` settings
-// say, the command line's known-hosts file and `--accept-new` going over them; a connection's vault
-// secrets are read through `vault`. A group is refused: one host is reached a run.
+// inventory's only host. Otherwise they are the inventory hosts the selection names (`selected`), in
+// the inventory's order, each reached as its `connect` settings say, the command line's known-hosts
+// file and `--accept-new` going over them; a connection's vault secrets are read through `vault`.
 targets(
     a: RunArgs,
     p: Project,
@@ -143,32 +156,33 @@ targets(
       else if hosts.isEmpty then return Err(s"fettle: the inventory in `${a.dir}` declares no host")
       else return Err(s"fettle: name the host to apply here with --host (one of ${hosts.mkString(", ")})")
     return Ok([Target(name, None)])
-  if !hosts.contains(a.host)
-    groupHosts(p, a.host) match
-      Some(members) -> return Err(
-        s"fettle: `${a.host}` is a group, and one host is reached a run: groups are not implemented yet; name one of its hosts (${members.mkString(", ")})"
-      )
-      None -> ()
-    if hosts.isEmpty then return Err(s"fettle: the inventory in `${a.dir}` declares no host")
-    val hint = if fs.isDir(a.host) then "; the project's directory is given with --dir" else ""
-    return Err(s"fettle: the inventory has no host `${a.host}`$hint")
-  val reach = inventoryReach(p.files, a.host, vault).mapErr(e -> s"fettle: $e")?
-  val target = reach.target with {
-    knownHosts = a.knownHosts.orElse(reach.target.knownHosts),
-    acceptNew = a.acceptNew || reach.target.acceptNew
-  }
-  Ok([Target(a.host, Some(reach with {target = target}))])
+  val out = Buffer[Target]()
+  for name in selected(a, p)?
+    val reach = inventoryReach(p.files, name, vault).mapErr(e -> s"fettle: $e")?
+    val target = reach.target with {
+      knownHosts = a.knownHosts.orElse(reach.target.knownHosts),
+      acceptNew = a.acceptNew || reach.target.acceptNew
+    }
+    out += Target(name, Some(reach with {target = target}))
+  Ok(out.toVector)
 
-// Why the host `name` could not be used, by the kind of trouble: not reached, its key not trusted,
-// the login refused, or becoming root refused.
-reachFailure(name: string, e: TransportError) -> string
+// Why a host could not be used, by the kind of trouble: not reached, its key not trusted, the login
+// refused, or becoming root refused; and the transport's reason.
+reachWhy(e: TransportError) -> string
   val what = e.failure match
     Unreachable -> "unreachable"
     HostKeyRefused -> "its host key is not trusted"
     LoginRefused -> "the login was refused"
     BecomeRefused -> "its scripts cannot run as root"
     Broken -> "the connection failed"
-  s"fettle: $name: $what: ${e.reason}"
+  s"$what: ${e.reason}"
+
+// Why the host `name` could not be used, as a line of its own.
+reachFailure(name: string, e: TransportError) -> string = s"fettle: $name: ${reachWhy(e)}"
+
+// The host `name`, which could not be used for `e`: unreachable unless the connection was made and
+// only becoming root was refused, which is the host's failure, not the network's.
+unusable(name: string, e: TransportError) -> Unplanned = Unplanned(name, e.failure != BecomeRefused, reachWhy(e))
 
 // A transport to the host `reach` describes, every script run as root the way its `become` says, on
 // a terminal where sudo wants one.
@@ -179,22 +193,25 @@ private connected(reach: Reach, config: ssh.SshConfig) -> Result[Transport, Tran
 // `t`, once an empty script has run over it, so that a host that refuses to run anything (sudo
 // wanting a password, a session that broke) is reported as that before its facts are asked for. A
 // transport that fails is closed.
-ready(name: string, t: Transport) -> Result[Transport, string] = t.run(":", Array.empty[byte]()) match
+ready(name: string, t: Transport) -> Result[Transport, string] = readied(t).mapErr(e -> reachFailure(name, e))
+
+// `t` once an empty script has run over it, or why it could not run one, `t` closed.
+private readied(t: Transport) -> Result[Transport, TransportError] = t.run(":", Array.empty[byte]()) match
   Ok(_) -> Ok(t)
   Err(e) ->
     _ = t.close()
-    Err(reachFailure(name, e))
+    Err(e)
 
-// The transport a run against `t` uses: this machine, or the host over SSH, connected, logged in and
-// able to run a script. The SSH configuration is `sshConfig`, else the user's.
-private transportOf(t: Target, sshConfig: Option[string]) -> Result[Transport, string] = t.remote match
-  None -> Ok(LocalTransport())
-  Some(reach) ->
-    val config = configOf(sshConfig)?
-    ready(t.name, connected(reach, config).mapErr(e -> reachFailure(t.name, e))?)
+// The transport a run against `t` uses: this machine, or the host over SSH under the SSH
+// configuration `config` (a run with a remote host has one), connected, logged in and able to run a
+// script; or the host as unusable.
+private transportOf(t: Target, config: Option[ssh.SshConfig]) -> Result[Transport, Unplanned] = (t.remote, config) match
+  (Some(reach), Some(c)) -> connected(reach, c).flatMap(x -> readied(x)).mapErr(e -> unusable(t.name, e))
+  _ -> Ok(LocalTransport())
 
-// A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made.
-// `progress` hears each resource's outcome when the plan is applied.
+// A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made; or
+// why there is none, in words under the host's name. `progress` hears each resource's outcome when the
+// plan is applied.
 private planned(
     p: Project,
     vaults: Vaults,
@@ -202,9 +219,11 @@ private planned(
     t: Transport,
     progress: bool
 ) -> Result[(Engine, Plan), string]
-  val facts = gather(t).mapErr(e -> s"fettle: $name: $e")?
+  val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
   val e = evaluate(p.files, name, facts, x -> p.read(x), p.templates, x -> vaults.names(x))
-  if report(p, e.diagnostics) > 0 then return Err("")
+  if report(p, e.diagnostics) > 0 then return Err(
+    "the program cannot be evaluated for it; its errors are reported above"
+  )
   val ctx = Context(
     facts.root,
     file -> fs.readBytes(file).mapErr(x -> x.message),
@@ -216,29 +235,49 @@ private planned(
     pendingRecord(facts.root),
     listener = (node, action, outcome) -> if progress then print(progressLine(name, node, action, outcome))
   )
-  val plan = engine.plan(name, facts, e.graph).mapErr(x -> s"fettle: $name: $x")?
+  val plan = engine.plan(name, facts, e.graph)?
   Ok((engine, plan))
 
-// The engines and plans of every target, or the message of the first that fails, empty where it was
-// reported already. Vaults are opened with the passphrase from `sources`, asked for at the terminal
-// when needed. A target whose plan cannot be made has its transport closed.
-plans(a: RunArgs, sources: Sources, progress: bool) -> Result[Vector[(Engine, Plan)], string]
+// Why a run could not start: the message, empty where it was reported already, and the exit status,
+// 2 for a target selection the inventory cannot satisfy (a usage error), else 1.
+data Refused(message: string, status: int = 1)
+
+// A host of a run: its engine and plan, or why it has none.
+type HostRun = Result[(Engine, Plan), Unplanned]
+
+// Each target's engine and plan, or why it has none, the targets taken one after another in the
+// inventory's order; or why the run could not start, before any host was reached. Vaults are opened
+// with the passphrase from `sources`, asked for at the terminal when needed. A target whose plan cannot
+// be made has its transport closed; one that was not reached does not stop the others.
+plans(a: RunArgs, sources: Sources, progress: bool) -> Result[Vector[HostRun], Refused]
   val p = loaded(a.dir) match
     Some(x) -> x
-    None -> return Err("")
+    None -> return Err(Refused(""))
   val vaults = Vaults(a.dir, sources, true)
-  if report(p, checkProject(p, x -> vaults.names(x))) > 0 then return Err("")
-  val out = Buffer[(Engine, Plan)]()
-  for t in targets(a, p, (file, secret) -> vaults.secret(file, secret))?
-    val transport = transportOf(t, a.sshConfig)?
-    planned(p, vaults, t.name, transport, progress) match
-      Ok(x) -> out += x
-      Err(e) ->
-        _ = transport.close()
-        for (engine, _) in out
-          _ = engine.transport.close()
-        return Err(e)
+  if report(p, checkProject(p, x -> vaults.names(x))) > 0 then return Err(Refused(""))
+  if !a.local
+    selected(a, p) match
+      Err(e) -> return Err(Refused(e, if inventoryHosts(p).isEmpty then 1 else 2))
+      Ok(_) -> ()
+  val ts = targets(a, p, (file, secret) -> vaults.secret(file, secret)).mapErr(e -> Refused(e))?
+  val config = if a.local then None else Some(configOf(a.sshConfig).mapErr(e -> Refused(e))?)
+  val out = Buffer[HostRun]()
+  for t in ts
+    out += transportOf(t, config) match
+      Err(u) -> Err(u)
+      Ok(transport) -> planned(p, vaults, t.name, transport, progress) match
+        Ok(x) -> Ok(x)
+        Err(why) ->
+          _ = transport.close()
+          Err(Unplanned(t.name, false, why))
   Ok(out.toVector)
+
+// Closes the transport of every host of `made` that was reached.
+private closeAll(made: Vector[HostRun])
+  for h in made
+    h match
+      Ok((engine, _)) -> _ = engine.transport.close()
+      Err(_) -> ()
 
 // The vault options of `args` and the arguments of `plan` or `apply` after them, or the exit status
 // of refusing them, the message printed.
@@ -259,46 +298,61 @@ private failed(message: string) -> int
   if message.nonEmpty then eprintln(message)
   1
 
-// `fettle plan <host> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]`:
-// the plan of the program for the inventory's host, reached over SSH. `fettle plan --local [--host
-// <name>] [<vault options>] [dir]`: the plan for this machine. Exit status 0 when nothing would
-// change, 2 when something would, 1 on an error.
+// Prints why the run of `command` could not start, a usage error with the line naming the command's
+// help, and gives its exit status.
+private notStarted(r: Refused, command: string) -> int
+  if r.status == 2
+    eprintln(s"${r.message}\n${hint(command)}")
+    return 2
+  failed(r.message)
+
+// The plans of a run's hosts, or why each has none.
+private planOf(made: Vector[HostRun]) -> Vector[Result[Plan, Unplanned]] = made.map(h -> h.map((_, p) -> p))
+
+// `fettle plan <targets> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault
+// options>]`: the plan of the program for each inventory host the targets name, reached over SSH one
+// after another. `fettle plan --local [--host <name>] [<vault options>] [dir]`: the plan for this
+// machine. Exit status 0 when nothing would change, 2 when something would, 1 on an error, a host
+// not reached among them; 2 also for a usage error.
 plan(args: Vector[string]) -> int
   val (sources, a) = parsed(args, false) match
     Ok(x) -> x
     Err(code) -> return code
   val made = plans(a, sources, false) match
     Ok(x) -> x
-    Err(e) -> return failed(e)
-  for (engine, _) in made
-    _ = engine.transport.close()
-  val ps = made.map((_, p) -> p)
-  print(showPlan(ps))
-  planStatus(ps)
+    Err(r) -> return notStarted(r, "plan")
+  closeAll(made)
+  val ps = planOf(made)
+  print(showRunPlan(ps))
+  runPlanStatus(ps)
 
-// `fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault
-// options>]`, or `fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]`: the plan
-// printed and, once confirmed at a terminal (or with `--yes`), applied, each changed or failed resource
-// printed as it ends, then the summary. Exit status 0 when everything applied, 1 when anything failed
-// or on an error.
+// `fettle apply <targets> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
+// [<vault options>]`, or `fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]`: the
+// plans printed and, once confirmed at a terminal (or with `--yes`), applied host after host, each
+// changed or failed resource printed as it ends, then the summary. Exit status 0 when everything
+// applied, 1 when anything failed, a host was not reached or not applied, or on an error; 2 for a
+// usage error.
 apply(args: Vector[string]) -> int
   val (sources, a) = parsed(args, true) match
     Ok(x) -> x
     Err(code) -> return code
   val made = plans(a, sources, true) match
     Ok(x) -> x
-    Err(e) -> return failed(e)
+    Err(r) -> return notStarted(r, "apply")
   val status = applied(made, a.yes)
-  for (engine, _) in made
-    _ = engine.transport.close()
+  closeAll(made)
   status
 
-// The plans of `made` printed and, once confirmed, applied by their engines; the exit status.
-private applied(made: Vector[(Engine, Plan)], yes: bool) -> int
-  val ps = made.map((_, p) -> p)
-  print(showPlan(ps))
-  if planStatus(ps) == 1 then return 1
-  if !ps.exists(p -> p.hasWork)
+// The plans of `made` printed and, once confirmed, applied by their engines one host after another;
+// the exit status. A host whose plan has a resource that cannot be planned is not applied, and
+// neither is one with no plan; the others are.
+private applied(made: Vector[HostRun], yes: bool) -> int
+  val ps = planOf(made)
+  print(showRunPlan(ps))
+  val troubled = runPlanStatus(ps) == 1
+  val runnable = (h: HostRun) -> h.exists((_, p) -> p.errors == 0)
+  if !made.exists(h -> runnable(h) && h.exists((_, p) -> p.hasWork))
+    if troubled then return 1
     println("Nothing to apply.")
     return 0
   if !yes
@@ -311,6 +365,9 @@ private applied(made: Vector[(Engine, Plan)], yes: bool) -> int
       println("Nothing applied.")
       return 1
   val start = time.monotonic()
-  val results = made.map((engine, p) -> engine.apply(p))
-  print(showApplied(results, (time.monotonic() - start).toSeconds))
-  applyStatus(results)
+  val results = made.map(h -> h match
+    Ok((engine, p)) if p.errors == 0 -> Ok(engine.apply(p))
+    Ok((_, p)) -> Err(Unplanned(p.host, false, "a resource cannot be planned"))
+    Err(u) -> Err(u))
+  print(showRunApplied(results, (time.monotonic() - start).toSeconds))
+  runApplyStatus(results)

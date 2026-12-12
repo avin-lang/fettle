@@ -84,3 +84,66 @@ adHoc(spec: string) -> Result[SshTarget, string]
       _ -> return Err(s"`$spec`: `$t` is not a TCP port")
     None -> None
   Ok(SshTarget(host, port = port, user = user))
+
+// One term of a target selection: the host or group `name`, taken out of the selection where
+// `exclude`, and the word of the command line it was written in.
+data Term(name: string, exclude: bool, word: string)
+
+// The terms of the target selection `words` write: each word is a list of names separated by commas
+// (`web,db`), a name written `!name` is an exclusion, and exclusions may also follow a `:`
+// (`web:!web2`). Or the message refusing a word: an empty name, or a name after `:` that is not an
+// exclusion.
+selectionTerms(words: Vector[string]) -> Result[Vector[Term], string]
+  val out = Buffer[Term]()
+  for word in words
+    if word.isEmpty || word.endsWith(",") || word.endsWith(":") then return Err(
+      s"fettle: `$word` names an empty host or group"
+    )
+    for item in word.split(',')
+      var first = true
+      for piece in item.split(':')
+        val exclude = piece.startsWith("!")
+        val name = if exclude then piece.drop(1) else piece
+        if name.isEmpty then return Err(s"fettle: `$word` names an empty host or group")
+        if !first && !exclude then return Err(
+          s"fettle: `$word`: what follows `:` is an exclusion, `:!$name`; a list is written with commas, `,$name`"
+        )
+        out += Term(name, exclude, word)
+        first = false
+  Ok(out.toVector)
+
+// The hosts a target selection names, in the order of `hosts` (the inventory's), each once: the
+// hosts of every term that is not an exclusion, less the hosts of every exclusion, wherever it is
+// written. A name is a host of `hosts` or a group, whose hosts `group` gives (`all` among them). Or
+// the message naming the word that cannot be used: a name the inventory does not have, a selection
+// of exclusions only, groups that hold no host, or the exclusion that leaves no host.
+selectedHosts(
+    terms: Vector[Term],
+    hosts: Vector[string],
+    group: string -> Option[Vector[string]]
+) -> Result[Vector[string], string]
+  val membersOf = (t: Term) -> if hosts.contains(t.name) then Some([t.name]) else group(t.name)
+  val chosen = Buffer[string]()
+  for t in terms
+    val members = membersOf(t) match
+      Some(m) -> m
+      None -> return Err(s"fettle: the inventory has no host or group `${t.name}`")
+    if !t.exclude
+      for h in members
+        if !chosen.contains(h) then chosen += h
+  val includes = terms.filter(t -> !t.exclude)
+  if terms.isEmpty then return Err("fettle: no host or group is named")
+  if includes.isEmpty then return Err(
+    s"fettle: `${terms(0).word}` only excludes: name the hosts or groups to take `${terms(0).name}` out of, `all` for every host"
+  )
+  val empty = if includes.length == 1 then "the group is empty" else "the groups are empty"
+  if chosen.isEmpty then return Err(s"fettle: `${includes.map(t -> t.name).mkString(",")}` selects no host: $empty")
+  val excluded = Buffer[string]()
+  for t in terms
+    if t.exclude
+      for h in membersOf(t).getOrElse([])
+        if !excluded.contains(h) then excluded += h
+      if !chosen.exists(h -> !excluded.contains(h)) then return Err(
+        s"fettle: `${t.word}` selects no host: `!${t.name}` excludes the last of them"
+      )
+  Ok(hosts.filter(h -> chosen.contains(h) && !excluded.contains(h)))

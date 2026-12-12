@@ -8,9 +8,9 @@ a plan, and changes only that.
 The design is [`docs/design.md`](docs/design.md). The front end exists: the lexer, the parser, the
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
 machine through a local transport, the engine that plans and applies every phase 1 kind, and the
-SSH transport with `become`. `plan` and `apply` run against one host of the inventory over SSH, or
-against this machine with `--local`; several hosts in one run (lists, groups, patterns, batches)
-are not reached yet and are refused.
+SSH transport with `become`. `plan` and `apply` run against the hosts and groups of the inventory
+named on the command line over SSH, one host after another, or against this machine with `--local`;
+running hosts in parallel and in rollout batches is not built yet.
 
 ```
 fettle check [<vault options>] [dir]
@@ -19,9 +19,9 @@ fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
 fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]
-fettle plan <host> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle plan <targets> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle plan --local [--host <name>] [<vault options>] [dir]
-fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle apply <targets> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 fettle help [<command>]
@@ -58,8 +58,13 @@ fettle --version
 - `trust <host>` shows the fingerprint of a host key the known-hosts file does not list and, once
   confirmed (`--yes` confirms at once), records it. A key that changed is refused; remove the old
   line with `ssh-keygen -R` first.
-- `plan <host>` and `apply <host>` plan and apply the program for one host of the inventory in
-  `--dir` over SSH; with `--local` they do it on this machine (below).
+- `plan <targets>` and `apply <targets>` plan and apply the program for the hosts of the inventory
+  in `--dir` that the targets name, over SSH; with `--local` they do it on this machine (below).
+  Targets are hosts and groups by name (`all` is every host): several words, comma lists (`web,db`),
+  and exclusions written `!name`, alone or after a `:` (`web:!web2`, `all !db1`). The hosts run one
+  after another in the order the inventory declares them, each once. A name the inventory does not
+  have, a group with no host, or a selection that excludes every host is a usage error naming the
+  word.
 
 ## Reaching a host
 
@@ -99,26 +104,37 @@ The modules under the front end:
 - `transport`: the `Transport` trait (run a script with bytes on its standard input, close),
   `LocalTransport`, which runs `/bin/sh` here, `SshTransport`, and `BecomeTransport`, which runs every
   script of the transport under it as another user.
-- `hosts`: how a host named on the command line is reached, from the inventory or ad hoc.
+- `hosts`: how a host named on the command line is reached, from the inventory or ad hoc, and which
+  hosts a target selection names.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
   implements, the `file`, `directory`, `symlink`, `lineInFile`, `user`, `group`, `command`, `download`,
   `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
 
 ## Plan and apply
 
-`fettle plan <host>` connects to a host of the inventory as its `connect` settings say, gathers its
-facts, evaluates the program for it, probes every resource in one round trip, and prints what would
-change. Every script, the facts' among them, runs as root the way the host's `become` says, or as
-the login user where it has none. The host is one host of the inventory by name: a list (`web,db`),
-a group or a pattern is refused, as is a name the inventory does not have. A host that cannot be used
-ends the run with exit status 1 and one line saying which trouble it is:
+`fettle plan <targets>` connects to each host the targets name as its `connect` settings say,
+gathers its facts, evaluates the program for it, probes every resource in one round trip, and prints
+what would change, under the host's heading, one host after another; one summary line covers the
+run. Every script, the facts' among them, runs as root the way the host's `become` says, or as the
+login user where it has none. A host that cannot be used does not stop the others: under its name
+is one line saying which trouble it is, the summary counts it, and the exit status is 1:
 
 ```
-fettle: web1: unreachable: ssh deploy@10.0.0.11:22: …
-fettle: web1: its host key is not trusted: ssh deploy@10.0.0.11:22: …; if that is its key, record it with `fettle trust`
-fettle: web1: the login was refused: ssh deploy@10.0.0.11:22: …
-fettle: web1: its scripts cannot run as root: become root: sudo needs a password to run as `root`, …
+web1
+  unreachable: ssh deploy@10.0.0.11:22: …
+web2
+  its host key is not trusted: ssh deploy@10.0.0.12:22: …; if that is its key, record it with `fettle trust`
+db1
+  the login was refused: ssh deploy@10.0.0.13:22: …
+db2
+  its scripts cannot run as root: become root: sudo needs a password to run as `root`, …
+
+Plan: 4 hosts; 0 to create, 0 to change, 0 to remove, 0 actions. 3 hosts unreachable. 1 host not planned.
 ```
+
+A host is `unreachable` when it was not connected to, its key is not trusted, its login was refused
+or its session broke; `not planned` when its scripts cannot run as root, its facts cannot be
+gathered, the program has errors for it, or its plan cannot be made.
 
 `fettle plan --local` does the same on this machine, with no connection: the program of one host of
 the inventory (`--host`, or the only one) against this machine's facts:
@@ -206,17 +222,28 @@ attributes may share its path, and the line comes after it. Replacing a line tha
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs
 every time, `x` is a resource that cannot be planned. A secret is shown as
 `(secret)`, never its content. `plan` exits 0 when nothing would change, 2 when something would, 1 on
-an error.
+an error, a host not reached or not planned among them, whatever the other hosts would change.
 
-`fettle apply <host>` (or `fettle apply --local`) prints the plan, asks at a terminal (`--yes` skips the question; away from a
-terminal it is required), then applies each resource in order: probed again, changed, and probed once
+`fettle apply <targets>` (or `fettle apply --local`) prints the plan of every host, asks once for the
+whole run at a terminal (`--yes` skips the question; away from a terminal it is required), then
+applies host after host; a host not reached, or whose plan has a resource that cannot be planned, is
+not applied, and the others are. Each host's line ends the run, `unreachable` or `not applied` in
+place of the counts for one that was not, and one summary names every host:
+
+```
+web1  [3/3]  changed 3
+db1   unreachable
+web1, db1: done in 4 s. 3 changed, 0 failed, 1 unreachable.
+```
+
+On each host, every resource is applied in order: probed again, changed, and probed once
 more to verify it. A resource that fails skips only what depends on it. A file's content travels on
 standard input to a temporary file beside the target, is checked by `validate` (`%s` names the staged
 file) and moved into place, so a file that does not validate never replaces a working one. Before a
 change that triggers an action, the action is written to the host's pending record
 (`/var/lib/fettle/pending`, or `~/.local/state/fettle/pending` for a non-root login), and it is
 cleared once the action has run, so an action a failed run left behind runs on the next one. `apply`
-exits 0 when everything applied and 1 when anything failed.
+exits 0 when everything applied and 1 when anything failed or a host was not reached or not applied.
 
 ## Secrets in a vault
 

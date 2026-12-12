@@ -653,12 +653,13 @@ private boxArgs(dir: string, kh: string) -> Vector[string] = [
 
 // What a run against `box` fails with before it has a plan, or `planned` where it has one.
 private runRefusal(dir: string, kh: string, acceptNew: bool) -> string =
-  runPlans(RunArgs(false, "box", true, dir, Some("/dev/null"), Some(kh), acceptNew), noVaults(), false) match
-    Ok(made) ->
-      for (engine, _) in made
+  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), acceptNew, ["box"]), noVaults(), false) match
+    Ok(made) -> made(0) match
+      Ok((engine, _)) ->
         _ = engine.transport.close()
-      "planned"
-    Err(e) -> e
+        "planned"
+      Err(u) -> s"fettle: ${u.host}: ${u.why}"
+    Err(r) -> r.message
 
 // Passphrase sources with nothing in them: these projects hold no vault.
 private noVaults() -> Sources = Sources(
@@ -990,6 +991,83 @@ applyHostKeyAndLogin()
   val missing = runRefusal(dir, kh, false)
   assertEq(missing.startsWith("fettle: box: the login was refused: "), true)
   assertEq(missing.contains("no such file"), true)
+  _ = fs.removeDirAll(dir)
+
+// Writes into `dir` a project whose group `it` holds `one` and `two` (the targets `first` and
+// `second`, each with its own address, port, user and key) and whose group `gone` holds `dead`, at
+// 127.0.0.1's port 1, where nothing listens; every host writes `/root/fettle-it-multi`.
+private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
+  val host = (name: string, t: SshTarget) -> [
+    s"  host $name at \"${t.host}\"",
+    s"    port = ${t.port.get}",
+    s"    user = \"${t.user.get}\"",
+    s"    key = \"${t.keys(0)}\""
+  ]
+  val lines = ["role r()", "  file \"/root/fettle-it-multi\"", "    content = \"multi\\n\"", "", "connect all", "  become = Sudo", "", "group it"] ++ host("one", first) ++ host("two", second) ++ [
+    "",
+    "group gone",
+    "  host dead at \"127.0.0.1\"",
+    "    port = 1",
+    "    user = \"nobody\"",
+    "",
+    "apply it -> r()",
+    "apply gone -> r()",
+    ""
+  ]
+  _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
+
+// The hosts a run against the selection `words` plans, as `name: planned` or `name: unreachable`.
+private multiOutcomes(dir: string, kh: string, words: Vector[string]) -> Vector[string] =
+  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, words), noVaults(), false) match
+    Ok(made) -> made.map(h -> h match
+      Ok((engine, p)) ->
+        _ = engine.transport.close()
+        s"${p.host}: planned"
+      Err(u) -> s"${u.host}: ${if u.unreachable then "unreachable" else "not planned"}")
+    Err(r) -> [r.message]
+
+@test("ssh target: plan and apply two targets in one run, in the inventory's order, one unreachable host beside them")
+applySeveralHosts()
+  val t1 = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val t2 = onTarget("fettle-alpine3") match
+    Some(x) -> x
+    None ->
+      _ = t1.close()
+      return
+  val roots = [BecomeTransport(t1, Sudo), BecomeTransport(t2, Sudo)]
+  val (dir, kh) = scratchKnownHosts()
+  writeMultiProject(dir, direct("fettle-debian12", kh).get, direct("fettle-alpine3", kh).get)
+  val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
+  val clear = () ->
+    for r in roots
+      _ = r.run("rm -f /root/fettle-it-multi", Array.empty[byte]())
+  val made = () -> roots.map(r -> outOf(r, "cat /root/fettle-it-multi 2>/dev/null || echo absent"))
+  clear()
+  // Both targets of a group, in the inventory's order whatever the words' order.
+  assertEq(multiOutcomes(dir, kh, ["two", "one"]), ["one: planned", "two: planned"])
+  assertEq(multiOutcomes(dir, kh, ["it"]), ["one: planned", "two: planned"])
+  assertEq(planCommand(["it"] ++ options), 2)
+  assertEq(applyCommand(["it", "--yes"] ++ options), 0)
+  assertEq(made(), ["multi\n", "multi\n"])
+  assertEq(planCommand(["one,two"] ++ options), 0)
+  // An exclusion leaves the host out: only `one` is changed.
+  clear()
+  assertEq(applyCommand(["all:!two", "!gone", "--yes"] ++ options), 0)
+  assertEq(made(), ["multi\n", "absent\n"])
+  // An unreachable host is reported, the others still run, and the run fails.
+  clear()
+  assertEq(multiOutcomes(dir, kh, ["all"]), ["one: planned", "two: planned", "dead: unreachable"])
+  assertEq(planCommand(["all"] ++ options), 1)
+  assertEq(applyCommand(["dead", "two", "--yes"] ++ options), 1)
+  assertEq(made(), ["absent\n", "multi\n"])
+  assertEq(applyCommand(["all", "--yes"] ++ options), 1)
+  assertEq(made(), ["multi\n", "multi\n"])
+  assertEq(planCommand(["it"] ++ options), 0)
+  clear()
+  _ = t1.close()
+  _ = t2.close()
   _ = fs.removeDirAll(dir)
 
 // A role of `lineInFile`s under `/opt/fettle-line`: `line` added to `app.conf` under a `validate`
