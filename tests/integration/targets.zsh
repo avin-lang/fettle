@@ -47,7 +47,7 @@ state_dir() {
 stdir=$(state_dir)
 profile=${FETTLE_COLIMA_PROFILE:-fettle}
 ctx=${FETTLE_DOCKER_CONTEXT:-colima-$profile}
-all_targets=(debian12 ubuntu2404 alpine3)
+all_targets=(debian12 ubuntu2404 ubuntu2604 alpine3)
 prefix=fettle-target-
 
 dk() { docker --context $ctx "$@" }

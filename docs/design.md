@@ -1412,3 +1412,14 @@ user.
     they would apply to every line under them, the user's own among them (where BusyBox crond reads
     such a line at all), so the two hosts could not be made to mean the same. Left for the user to
     decide. Review with the user.
+110. **A fourth integration target, `ubuntu2604`** (`ubuntu:26.04`, systemd 259, OpenSSH 10), stands
+    for the Ubuntu servers fettle manages: its `sudo` is sudo-rs, as a 26.04 server installs it, so
+    the become transport is tested against both sudos. `systemd-modules-load` is masked in it, which
+    cannot load modules in a container and would leave the system `degraded`. The per-target tests
+    of facts, become (with and without a password, a wrong one), package, service, files, cron,
+    lineInFile and user/group run on it. Review with the user.
+111. **sudo-rs's refusals are read beside classic sudo's** (decision 26's become transport): `sudo -n`
+    wanting a password says `interactive authentication is required` (needs a password), a wrong
+    `-S` password `Authentication failed` (refused the password), and a user with no rule `I'm afraid
+    I can't do that` (not permitted). sudo-rs knows no `Defaults requiretty` (it warns about the
+    setting and ignores it), so the terminal path is never taken on it. Review with the user.

@@ -10,8 +10,8 @@ failures=0
 checked=0
 
 declare -A expected_id expected_init
-expected_id=(debian12 debian ubuntu2404 ubuntu alpine3 alpine)
-expected_init=(debian12 systemd ubuntu2404 systemd alpine3 openrc)
+expected_id=(debian12 debian ubuntu2404 ubuntu ubuntu2604 ubuntu alpine3 alpine)
+expected_init=(debian12 systemd ubuntu2404 systemd ubuntu2604 systemd alpine3 openrc)
 
 fail() { print "  FAIL: $*"; failures=$(( failures + 1 )) }
 ok() { print "  ok: $*" }
@@ -25,7 +25,7 @@ on() {
   ssh -F $cfg $host "$@"
 }
 
-for n in debian12 ubuntu2404 alpine3; do
+for n in debian12 ubuntu2404 ubuntu2604 alpine3; do
   grep -q "^Host fettle-$n\$" $cfg || continue
   checked=$(( checked + 1 ))
   print "== $n"

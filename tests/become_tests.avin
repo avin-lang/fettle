@@ -154,6 +154,36 @@ refusals()
   assertEq(refusalOf(failedWith(1, "")), OtherRefusal)
   assertEq(refusalOf(Ran(KilledBy(9), Array.empty[byte](), Array.empty[byte]())), OtherRefusal)
 
+@test("why sudo-rs refused, read from what it printed (Ubuntu 26.04's sudo, as recorded there)")
+sudoRsRefusals()
+  // `sudo -n` where a password is needed.
+  assertEq(refusalOf(failedWith(1, "sudo: interactive authentication is required\n")), NeedsPassword)
+  // `sudo -S` given a wrong password, then the end of its input.
+  assertEq(
+    refusalOf(
+      failedWith(1, "sudo: Authentication failed, try again.\nsudo: Authentication required but not attempted\n")
+    ),
+    WrongPassword
+  )
+  assertEq(refusalOf(failedWith(1, "sudo: Authentication failed, try again.\n")), WrongPassword)
+  // `sudo -S` given no password at all is not a wrong one.
+  assertEq(refusalOf(failedWith(1, "sudo: Authentication required but not attempted\n")), NeedsPassword)
+  // A user with no sudoers rule, or none for this command or target user.
+  assertEq(refusalOf(failedWith(1, "sudo: I'm sorry bob. I'm afraid I can't do that\n")), NotPermitted)
+  // A target user the host does not have says only that.
+  assertEq(refusalOf(failedWith(1, "sudo: user 'no-such-user' not found\n")), OtherRefusal)
+  // sudo-rs knows no `requiretty`: it warns about the setting and runs, so nothing here is a terminal
+  // refusal.
+  assertEq(
+    refusalOf(
+      failedWith(
+        1,
+        "/etc/sudoers.d/x:2:18: unknown setting: 'requiretty'\nsudo: I'm sorry bob. I'm afraid I can't do that\n"
+      )
+    ),
+    NotPermitted
+  )
+
 @test("a refusal's message says what to do about it")
 refusalMessages()
   val r = failedWith(1, "sudo: a password is required\n")
