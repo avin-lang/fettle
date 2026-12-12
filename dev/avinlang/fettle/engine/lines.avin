@@ -91,9 +91,14 @@ private missingFileError(path: string) -> string =
   s"there is no file `$path` on the host, and a `lineInFile` does not create one"
 
 // Whether a resource ordered before `node`, directly or through others, may still make its file in
-// this run: a `file` of its path, or a `package`, `command` or `archive`, none of them declared
-// absent, that the plan being made found still to apply (decision 148).
-private madeBefore(node: Node, ctx: Context) -> bool = ctx.graph match
+// this run: a `file` of its path, or a `package`, `command`, `archive` or a `gitCheckout` above the
+// path, none of them declared absent, that the plan being made found still to apply (decision 148).
+private madeBefore(node: Node, ctx: Context) -> bool = appliesBefore(node, ctx, n -> makes(n, node.id.title))
+
+// Whether a resource `which` accepts, ordered before `node` directly or through others, is one the
+// plan being made found still to apply: while a host is planned, what it would still change before
+// `node` (decisions 148 and 173).
+appliesBefore(node: Node, ctx: Context, which: (Node) -> bool) -> bool = ctx.graph match
   Some(g) ->
     val at = g.nodes.indexWhere(n -> n.id == node.id)
     if at < 0 then return false
@@ -108,7 +113,7 @@ private madeBefore(node: Node, ctx: Context) -> bool = ctx.graph match
     while k >= 0 && !found
       if before(k)
         val n = g.nodes(k)
-        if k < at && makes(n, node.id.title) && ctx.toApply.contains(n.id) then found = true
+        if k < at && which(n) && ctx.toApply.contains(n.id) then found = true
         for e in g.edges
           if g.later(e) == k && g.earlier(e) < k then before(g.earlier(e)) = true
       k -= 1
@@ -124,6 +129,7 @@ private makes(n: Node, path: string) -> bool =
       "package" -> true
       "command" -> true
       "archive" -> true
+      "gitCheckout" -> path.startsWith(n.id.title + "/")
       _ -> false
 
 // The command that reports `node`'s changes to `"$p"`: the file as the `lineInFile`s of its path

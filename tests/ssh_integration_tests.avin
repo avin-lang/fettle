@@ -1917,8 +1917,105 @@ runNamesAreUnique()
     acctUser,
     acctGroup,
     ttyUser("a"),
-    ttyPwUser("b")
+    ttyPwUser("b"),
+    gitDir,
+    gitAccount
   ]
     assertEq(mine.contains(token()), true)
   assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
   assertEq(idOf(4242, 1700000) != idOf(4243, 1700000), true)
+
+// The directory of the gitCheckout tests and the account its checkout belongs to: this run's own.
+private val gitDir: string = named("/srv/fettle-git")
+private val gitAccount: string = account("fettlegit")
+
+// A checkout of `gitDir/app` from the bare repository `gitDir/origin.git` on the target itself (no
+// network for the repository), at `revision`, one commit deep, owned by `gitAccount`, after the
+// package `git`.
+private gitBody(revision: string, present: bool = true) -> Vector[string] = [
+  "package \"git\"",
+  s"gitCheckout \"$gitDir/app\"",
+  s"  repo = \"$gitDir/origin.git\"",
+  s"  revision = \"$revision\"",
+  s"  owner = \"$gitAccount\"",
+  s"  group = \"$gitAccount\"",
+  "  depth = 1",
+  s"  present = $present"
+]
+
+// A gitCheckout's life on the target `alias`: with git removed, planned after the package still to
+// install and checked out as its owner; left alone; moved; refused while a tracked file is changed,
+// which stays; and removed once clean.
+private gitCheckoutOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val asOwner = (script: string) -> s"su -s /bin/sh $gitAccount -c ${sq(script)}"
+  val gitCfg = "git -c user.name=t -c user.email=t@example.com"
+  val setup = [
+    "set -e",
+    s"rm -rf $gitDir",
+    s"id $gitAccount >/dev/null 2>&1 || useradd -m -s /bin/sh $gitAccount 2>/dev/null || adduser -D -s /bin/sh $gitAccount",
+    "command -v git >/dev/null 2>&1 || { if command -v apk >/dev/null; then apk add -q git; else apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends git >/dev/null; fi; }",
+    s"mkdir $gitDir",
+    s"install -d -o $gitAccount $gitDir/src $gitDir/origin.git",
+    asOwner(
+      s"set -e; cd $gitDir; git init -q --bare origin.git; cd src; git init -q; " + s"for i in 1 2; do echo v$$i >f; git add f; $gitCfg commit -q -m c$$i; git rev-parse HEAD >>commits; done; "
+        + "git push -q ../origin.git HEAD:refs/heads/main"
+    ),
+    "if command -v apk >/dev/null; then apk del -q git; else apt-get remove -y -q git >/dev/null; fi"
+  ].mkString("\n")
+  assertEq(root.run(setup, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+  val commits = outOf(root, s"cat $gitDir/src/commits").trim.split('\n')
+  val head = s"git -c safe.directory='*' -C $gitDir/app rev-parse HEAD"
+  val owners = s"cd $gitDir/app && stat -c '%U:%G' . f .git/HEAD"
+
+  // git is not on the host: the package before the checkout installs it, and git runs as the owner.
+  assertEq(outOf(root, "command -v git || echo none"), "none\n")
+  writeProject(dir, target, "Sudo", gitBody(commits(0)))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, head), commits(0) + "\n")
+  assertEq(outOf(root, owners), s"$gitAccount:$gitAccount\n".repeat(3))
+  assertEq(outOf(root, s"cat $gitDir/app/f; ls -A $gitDir | grep -c fettle || true"), "v1\n0\n")
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+
+  // A new revision moves it.
+  writeProject(dir, target, "Sudo", gitBody(commits(1)))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, head), commits(1) + "\n")
+  assertEq(outOf(root, owners), s"$gitAccount:$gitAccount\n".repeat(3))
+  assertEq(planCommand(args), 0)
+
+  // A changed tracked file cannot be planned, and the apply leaves it.
+  _ = root.run(asOwner(s"echo mine >$gitDir/app/f"), Array.empty[byte]())
+  writeProject(dir, target, "Sudo", gitBody(commits(0)))
+  assertEq(planCommand(args), 1)
+  assertEq(applyCommand(args ++ ["--yes"]), 1)
+  assertEq(outOf(root, s"cat $gitDir/app/f; $head"), s"mine\n${commits(1)}\n")
+
+  // Clean again, declared absent, it is removed.
+  _ = root.run(asOwner(s"git -C $gitDir/app checkout -q -- f"), Array.empty[byte]())
+  writeProject(dir, target, "Sudo", gitBody(commits(1), false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"test -e $gitDir/app && echo there || echo gone"), "gone\n")
+  assertEq(planCommand(args), 0)
+  _ = root.run(
+    s"rm -rf $gitDir; id $gitAccount >/dev/null 2>&1 && { userdel -r $gitAccount 2>/dev/null || deluser --remove-home $gitAccount; }; true",
+    Array.empty[byte]()
+  )
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a gitCheckout on debian12: after git's package, as its owner, moved, refused while changed, removed")
+gitCheckoutDebian() = gitCheckoutOn("fettle-debian12")
+
+@test("ssh target: a gitCheckout on alpine3: after git's package, as its owner, moved, refused while changed, removed")
+gitCheckoutAlpine() = gitCheckoutOn("fettle-alpine3")

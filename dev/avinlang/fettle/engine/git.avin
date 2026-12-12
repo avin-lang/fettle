@@ -1,0 +1,351 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{IntV, Node, removal}
+import dev.avinlang.fettle.kinds.{gitRevisionError}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `gitCheckout`: a git working tree at its path, checked out at the commit its
+// `revision` names by its full SHA-1, fetched from `repo` (decisions 169 to 174).
+//
+// The probe runs as the login and changes nothing: git reads the checkout with `safe.directory`
+// open to it, `core.fsmonitor` off and optional locks off, so planning never writes the index of a
+// checkout another account owns, nor runs a program its configuration names. It prints `git=` (the
+// host has `git`), `login=`, `type=` (`absent`, `empty`, `repo`, `dir`, `file` or `link`), `owner=`
+// (the top directory's `user:group`) and, for a checkout git reads, `checkout=yes`, `head=` (the
+// commit checked out), `origin=` (the URL of the remote `origin`), `changed=` (tracked files changed),
+// `untracked=`, `local=` (a commit of HEAD that no remote-tracking ref, tag or fettle's record holds),
+// `unpushed=` (the same for any branch) and `stash=`.
+//
+// A checkout is made by `git init`, the remote `origin` set to `repo`, the commit fetched by its SHA-1
+// (`depth` commits deep when declared) and checked out detached. A server that does not give a commit
+// by its SHA-1 is fetched from whole, its branches and tags, and the commit looked for there. The
+// commit checked out is recorded as `refs/fettle/revision`, which also keeps it from git's garbage
+// collection. A new checkout is made in a directory of its own beside the path and moved there once
+// checked out, so a failure leaves nothing at the path; an empty directory at the path is made a
+// checkout where it stands. Nothing a checkout holds that git does not have is ever discarded: changed
+// tracked files, and commits nothing but HEAD holds, cannot be planned, and the apply checks again.
+
+// The probe of the path `d`: what is there and, for a checkout, its state.
+private gitProbe(d: string) -> Result[Command, string]
+  val out = StringWriter()
+  out.write(s"d=${quote(d)?}\n")
+  out.write("if command -v git >/dev/null 2>&1; then echo git=yes; else echo git=no; fi\n")
+  out.write("printf 'login=%s\\n' \"$(id -un 2>/dev/null)\"\n")
+  out.write("if [ -L \"$d\" ]; then echo type=link\n")
+  out.write("elif [ -d \"$d\" ]; then\n")
+  out.write("  if [ -e \"$d/.git\" ] || [ -L \"$d/.git\" ]; then echo type=repo\n")
+  out.write("  elif [ -n \"$(ls -A \"$d\" 2>/dev/null | head -n 1)\" ]; then echo type=dir\n")
+  out.write("  else echo type=empty; fi\n")
+  out.write(
+    "  printf 'owner=%s\\n' \"$(stat -c '%U:%G' \"$d\" 2>/dev/null || stat -f '%Su:%Sg' \"$d\" 2>/dev/null)\"\n"
+  )
+  out.write("elif [ -e \"$d\" ]; then echo type=file\n")
+  out.write("else echo type=absent; fi\n")
+  out.write("if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -e \"$d/.git\" ] && command -v git >/dev/null 2>&1; then\n")
+  out.write("  g() { GIT_OPTIONAL_LOCKS=0 git -c safe.directory='*' -c core.fsmonitor=false -C \"$d\" \"$@\"; }\n")
+  out.write(
+    "  if [ \"$(g rev-parse --is-inside-work-tree 2>/dev/null)\" = true ] && [ -z \"$(g rev-parse --show-cdup 2>/dev/null)\" ]; then\n"
+  )
+  out.write("    echo checkout=yes\n")
+  out.write("    printf 'head=%s\\n' \"$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)\"\n")
+  out.write("    printf 'origin=%s\\n' \"$(g config --get remote.origin.url 2>/dev/null)\"\n")
+  out.write("    if s=$(g status --porcelain --untracked-files=normal 2>/dev/null); then\n")
+  out.write("      printf 'changed=%s\\n' \"$(printf '%s\\n' \"$s\" | grep -c -v -e '^??' -e '^$')\"\n")
+  out.write("      printf 'untracked=%s\\n' \"$(printf '%s\\n' \"$s\" | grep -c '^??')\"\n")
+  out.write("    else echo 'changed=?'; fi\n")
+  out.write(s"    printf 'local=%s\\n' \"$$(g rev-list -n 1 HEAD $notHeld 2>/dev/null)\"\n")
+  out.write(s"    printf 'unpushed=%s\\n' \"$$(g rev-list -n 1 --branches $notHeld 2>/dev/null)\"\n")
+  out.write("    if g rev-parse -q --verify refs/stash >/dev/null 2>&1; then echo stash=yes; else echo stash=no; fi\n")
+  out.write("  else echo checkout=no; fi\n")
+  out.write("fi")
+  Ok(Shell(out.text))
+
+// The refs whose commits are not a checkout's own: every remote-tracking ref, every tag and fettle's
+// record of the revision it checked out, as `git rev-list` excludes them.
+private val notHeld: string = "--not --remotes --tags --glob='refs/fettle/*'"
+
+// The `repo` of `node`, checked: a URL or path git reads, on one line, not taken for an option.
+private repoOf(node: Node) -> Result[string, string]
+  val u = text(node, "repo").getOrElse("")
+  if u.isEmpty then return Err("a `gitCheckout` needs a `repo`")
+  if u.exists(c -> int(c) <= 32 || int(c) == 127) then return Err(s"the repo `$u` holds a space or a control character")
+  if u.startsWith("-") then return Err(s"the repo `$u` begins with `-`, which git would read as an option")
+  Ok(u)
+
+// The `revision` of `node`, checked as a commit's full SHA-1 and written in lower case.
+private revisionOf(node: Node) -> Result[string, string]
+  val r = text(node, "revision").getOrElse("")
+  gitRevisionError(r) match
+    Some(e) -> Err(e)
+    None -> Ok(r.toLower)
+
+// The `depth` of `node`: 1 or more, or none for the whole history.
+private depthOf(node: Node) -> Result[Option[long], string] = node.field("depth") match
+  Some(IntV(n)) if n >= 1 -> Ok(Some(n))
+  Some(IntV(n)) -> Err(s"`depth` is 1 or more, not $n")
+  _ -> Ok(None)
+
+// What a checkout declares, checked.
+private data GitSpec(repo: string, revision: string, depth: Option[long])
+
+private gitSpecOf(node: Node) -> Result[GitSpec, string] = Ok(GitSpec(repoOf(node)?, revisionOf(node)?, depthOf(node)?))
+
+// The first twelve digits of a commit's SHA-1, or `none` for a checkout with no commit.
+private shortCommit(c: string) -> string = if c.isEmpty then "none" else shortHash(c)
+
+// Why a checkout cannot go on without `git` on the host (decision 173).
+private val noGitError: string =
+  "the host has no `git`: declare `package \"git\"` (a checkout comes after it), or order the package that brings it before this checkout"
+
+// Whether a package ordered before `node` is still to apply in this run, which may bring `git`.
+private gitBefore(node: Node, ctx: Context) -> bool =
+  appliesBefore(node, ctx, n -> n.id.kind == "package" && !removal(n))
+
+// The account git runs as for `node`, given the login the probe found: the declared owner when it is
+// another account than the login (which needs a root login), else none, for the login itself.
+private runAs(node: Node, login: string, ctx: Context) -> Result[Option[string], string] = text(node, "owner") match
+  Some(o) if o != login ->
+    if !ctx.root then return Err(
+      s"running git as the owner `$o` needs a root login, and the login is `$login`"
+    )
+    Ok(Some(accountName(o)?))
+  _ -> Ok(None)
+
+// The declared owner and group that differ from the top directory's `user:group` in `found`.
+private ownerChanges(node: Node, found: string) -> Vector[FieldChange]
+  val colon = found.indexOf(":")
+  val (user, group) = if colon < 0 then (found, "") else (
+    found.slice(0, colon),
+    found.slice(colon + 1, found.byteLength)
+  )
+  val out = Buffer[FieldChange]()
+  text(node, "owner") match
+    Some(o) if o != user -> out += FieldChange("owner", user, o)
+    _ -> ()
+  text(node, "group") match
+    Some(g) if g != group -> out += FieldChange("group", group, g)
+    _ -> ()
+  out.toVector
+
+class GitCheckoutProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    _ = gitSpecOf(node)?
+    Ok([gitProbe(node.id.title)?])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val spec = gitSpecOf(node)?
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(o.stdout)
+    val d = node.id.title
+    val kind = p.value("type")
+    val hasGit = p.value("git") == "yes"
+    val note = if hasGit then "" else " (git is not installed yet)"
+    // Without `git`, the checkout goes on only when a package still to apply comes before it.
+    val gitMissing = () -> if hasGit || gitBefore(node, ctx) then Ok(()) else Err(noGitError)
+    if present(node) || kind == "repo" then _ = runAs(node, p.value("login"), ctx)?
+    kind match
+      "absent" ->
+        if !present(node) then return Ok(Delta(InSync, "", [], None, p))
+        gitMissing()?
+        val owned = declaredAttributes(node)
+        val more = if owned.isEmpty then "" else s", ${owned.mkString(", ")}"
+        Ok(Delta(Create, s"from ${spec.repo} at ${shortCommit(spec.revision)}$more$note", [], None, p))
+      "empty" ->
+        if !present(node) then return Err(
+          s"$d is an empty directory, not a checkout, and fettle removes only a checkout"
+        )
+        gitMissing()?
+        val changes = [FieldChange("revision", "", spec.revision)] ++ ownerChanges(node, p.value("owner"))
+        Ok(
+          Delta(
+            Modify,
+            s"check out ${spec.repo} at ${shortCommit(spec.revision)} into the empty directory$note",
+            changes,
+            None,
+            p
+          )
+        )
+      "repo" ->
+        if !hasGit
+          gitMissing()?
+          if !present(node) then return Ok(
+            Delta(Remove, s"at an unknown commit$note", [FieldChange("present", "true", "false")], None, p)
+          )
+          val changes = [FieldChange("revision", "?", spec.revision)] ++ ownerChanges(node, p.value("owner"))
+          return Ok(Delta(Modify, s"revision ? -> ${shortCommit(spec.revision)}$note", changes, None, p))
+        if p.value("checkout") != "yes" then return Err(
+          s"$d holds a `.git` that git does not read as the top of a checkout"
+        )
+        gitRepoDelta(node, spec, p)
+      "dir" -> Err(s"$d holds files and is not a git checkout; fettle never checks out over them")
+      "file" -> Err(s"$d is a file, not a git checkout")
+      "link" -> Err(s"$d is a symlink, and a `gitCheckout` does not follow one")
+      _ -> Err("the probe printed no type")
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val spec = gitSpecOf(node)?
+    val p = delta.current
+    val d = node.id.title
+    val q = quote(d)?
+    val user = runAs(node, p.value("login"), ctx)?
+    val body = StringWriter()
+    body.write(s"d=$q\n")
+    body.write(
+      s"if ! command -v git >/dev/null 2>&1; then printf '%s\\n' ${quote(noGitError)?} >&2; exit 1; fi\n"
+    )
+    val ownerFixed = ownerChanges(node, p.value("owner")).exists(c -> c.field == "owner")
+    if delta.op == Remove
+      body.write(asAccount(user, s"w=$q\n" + safeToRemoveLines())?)
+      body.write("rm -rf \"$d\"\n")
+      return Ok([Step(script(body.text), Array.empty[byte](), s"remove the checkout $q")])
+    val kind = p.value("type")
+    if kind == "absent"
+      // A new checkout is made beside its path, given to its owner, and moved there once checked out.
+      body.write(s"p=${quote(parentOf(d))?}\n")
+      body.write(
+        "if [ ! -d \"$p\" ]; then printf 'fettle: there is no directory %s to check out into\\n' \"$p\" >&2; exit 1; fi\n"
+      )
+      body.write("t=$(mktemp -d \"$p/.fettle.XXXXXX\")\n")
+      body.write("trap 'rm -rf \"$t\"' EXIT\n")
+      body.write("chmod \"$(umask -S)\" \"$t\"\n")
+      body.write(ownerTreeLines(node, "", "\"$t\"", user.isDefined)?)
+      body.write("cd \"$t\"\n")
+      body.write(asAccount(user, "w=$(pwd)\ngit init -q \"$w\"\n" + checkoutLines(spec, false)?)?)
+      body.write("cd /\n")
+      body.write(groupTreeLines(node, "\"$t\"")?)
+      body.write("mv \"$t\" \"$d\"\n")
+      body.write("trap - EXIT\n")
+      return Ok(
+        [Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} at ${spec.revision} into $q")]
+      )
+    // A checkout there, or an empty directory: given to its owner first when it is another's, then
+    // moved by git as the owner.
+    if ownerFixed then body.write(ownerTreeLines(node, "-hR ", "\"$d\"", true)?)
+    val start = if kind == "empty" then "git init -q \"$w\"\n" else ""
+    body.write(asAccount(user, s"w=$q\n" + start + checkoutLines(spec, kind != "empty")?)?)
+    body.write(groupTreeLines(node, "\"$d\"")?)
+    Ok([Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} at ${spec.revision} in $q")])
+
+// What a checkout git reads needs, from the probe `p`.
+private gitRepoDelta(node: Node, spec: GitSpec, p: Probed) -> Result[Delta, string]
+  val d = node.id.title
+  val head = p.value("head")
+  val changed = p.value("changed")
+  if changed == "?" then return Err(s"git cannot read the state of $d")
+  if changed != "0" && changed.nonEmpty then return Err(localChangesError(d))
+  if !present(node)
+    if p.value("untracked") != "0" && p.value("untracked").nonEmpty then return Err(
+      s"$d holds untracked files, which removing the checkout would discard; fettle never discards them"
+    )
+    if p.value("local").nonEmpty then return Err(localCommitsError(d, p.value("local")))
+    if p.value("unpushed").nonEmpty then return Err(
+      s"$d has a branch with commits (${shortHash(p.value("unpushed"))}) that no remote-tracking ref, tag or fettle's record holds, which removing the checkout would discard"
+    )
+    if p.value("stash") == "yes" then return Err(s"$d has stashed changes, which removing the checkout would discard")
+    return Ok(Delta(Remove, s"at ${shortCommit(head)}", [FieldChange("present", "true", "false")], None, p))
+  val changes = Buffer[FieldChange]()
+  val words = Buffer[string]()
+  if head != spec.revision
+    if p.value("local").nonEmpty then return Err(localCommitsError(d, p.value("local")))
+    changes += FieldChange("revision", head, spec.revision)
+    words += s"revision ${shortCommit(head)} -> ${shortCommit(spec.revision)}"
+  val origin = p.value("origin")
+  if origin != spec.repo
+    changes += FieldChange("repo", origin, spec.repo)
+    words += s"repo ${if origin.isEmpty then "none" else origin} -> ${spec.repo}"
+  val owned = ownerChanges(node, p.value("owner"))
+  changes ++= owned
+  if owned.nonEmpty then words += changesText(owned)
+  if changes.isEmpty then Ok(Delta(InSync, "", [], None, p))
+  else Ok(Delta(Modify, words.mkString(", "), changes.toVector, None, p))
+
+// Why a checkout with changed tracked files cannot go on.
+private localChangesError(d: string) -> string =
+  s"$d has local changes to tracked files, which fettle never discards: commit, stash or undo them"
+
+// Why a checkout whose HEAD holds commits of its own cannot be moved.
+private localCommitsError(d: string, commit: string) -> string =
+  s"$d has commits (${shortHash(commit)}) that no remote-tracking ref, tag or fettle's record holds, which checking out another commit would leave behind: push them or move them to a branch"
+
+// The script lines that run `lines` as `user` (through `su`, as a script of its own, in the current
+// directory), or as the login in a subshell. git never asks for a password or a host key: it fails.
+private asAccount(user: Option[string], lines: string) -> Result[string, string]
+  val inner = "GIT_TERMINAL_PROMPT=0\nexport GIT_TERMINAL_PROMPT\n"
+    + "GIT_SSH_COMMAND='ssh -o BatchMode=yes'\nexport GIT_SSH_COMMAND\n"
+    + lines
+  user match
+    Some(u) -> Ok(s"su -s /bin/sh ${quote(u)?} -c ${quote("set -e\n" + inner)?}\n")
+    None -> Ok(s"(\n$inner)\n")
+
+// The lines, run as the checkout's account with its work tree in `"$w"`, that refuse a checkout with
+// changed tracked files, or commits of its own when HEAD is to move, set `origin`, fetch the commit
+// `"$r"` when it is not there yet, record it and check it out. `existing` says the work tree was a
+// checkout before, whose state is checked again.
+private checkoutLines(spec: GitSpec, existing: bool) -> Result[string, string]
+  val out = StringWriter()
+  out.write(s"r=${spec.revision}\n")
+  out.write(s"u=${quote(spec.repo)?}\n")
+  out.write("g() { git -c safe.directory='*' -C \"$w\" \"$@\"; }\n")
+  if existing
+    out.write("if [ -n \"$(g status --porcelain --untracked-files=no)\" ]; then\n")
+    out.write(
+      "  printf 'fettle: %s has local changes to tracked files, which fettle never discards: commit, stash or undo them\\n' \"$w\" >&2\n"
+    )
+    out.write("  exit 1\nfi\n")
+    out.write(
+      s"if [ \"$$(g rev-parse -q --verify 'HEAD^{commit}' || true)\" != \"$$r\" ] && [ -n \"$$(g rev-list -n 1 HEAD $notHeld 2>/dev/null || true)\" ]; then\n"
+    )
+    out.write(
+      "  printf 'fettle: %s has commits that no remote-tracking ref, tag or fettle record holds, which checking out another commit would leave behind\\n' \"$w\" >&2\n"
+    )
+    out.write("  exit 1\nfi\n")
+  out.write("if [ \"$(g config --get remote.origin.url || true)\" != \"$u\" ]; then\n")
+  out.write(
+    "  if g config --get remote.origin.url >/dev/null; then g remote set-url origin \"$u\"; else g remote add origin \"$u\"; fi\n"
+  )
+  out.write("fi\n")
+  val depth = spec.depth match
+    Some(n) -> s" --depth $n"
+    None -> ""
+  out.write("if ! g cat-file -e \"$r^{commit}\" 2>/dev/null; then\n")
+  out.write(s"  if ! g fetch -q$depth origin \"$$r\" 2>/dev/null; then\n")
+  out.write("    if [ -f \"$(g rev-parse --absolute-git-dir)/shallow\" ]; then s=--unshallow; else s=; fi\n")
+  out.write("    g fetch -q $s origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'\n")
+  out.write("  fi\n")
+  out.write("  if ! g cat-file -e \"$r^{commit}\" 2>/dev/null; then\n")
+  out.write("    printf 'fettle: %s has no commit %s\\n' \"$u\" \"$r\" >&2\n")
+  out.write("    exit 1\n  fi\nfi\n")
+  out.write("g update-ref refs/fettle/revision \"$r\"\n")
+  out.write("g -c advice.detachedHead=false checkout -q --detach \"$r\"\n")
+  Ok(out.text)
+
+// The lines, run as the checkout's account with its work tree in `"$w"`, that refuse to remove a
+// checkout holding anything git does not have elsewhere: changed or untracked files, commits of its
+// own on HEAD or a branch, or a stash. Ignored files go with it.
+private safeToRemoveLines() -> string
+  "g() { git -c safe.directory='*' -C \"$w\" \"$@\"; }\n"
+    + "if [ -n \"$(g status --porcelain --untracked-files=normal)\" ]; then\n"
+    + "  printf 'fettle: %s has changed or untracked files, which removing the checkout would discard\\n' \"$w\" >&2\n"
+    + "  exit 1\nfi\n"
+    + s"if [ -n \"$$(g rev-list -n 1 HEAD $notHeld 2>/dev/null || true)\" ] || [ -n \"$$(g rev-list -n 1 --branches $notHeld 2>/dev/null || true)\" ]; then\n"
+    + "  printf 'fettle: %s has commits that no remote-tracking ref, tag or fettle record holds, which removing the checkout would discard\\n' \"$w\" >&2\n"
+    + "  exit 1\nfi\n"
+    + "if g rev-parse -q --verify refs/stash >/dev/null 2>&1; then\n"
+    + "  printf 'fettle: %s has stashed changes, which removing the checkout would discard\\n' \"$w\" >&2\n"
+    + "  exit 1\nfi\n"
+
+// The line giving `target` the declared owner (with the group when declared), with `flags`, when
+// `needed`; nothing otherwise or without a declared owner.
+private ownerTreeLines(node: Node, flags: string, target: string, needed: bool) -> Result[string, string] =
+  (text(node, "owner"), text(node, "group")) match
+    (Some(o), Some(g)) if needed -> Ok(s"chown $flags${quote(s"$o:$g")?} $target\n")
+    (Some(o), None) if needed -> Ok(s"chown $flags${quote(o)?} $target\n")
+    _ -> Ok("")
+
+// The line giving everything in `target` the declared group, which files git made as the owner do
+// not have when it is not the owner's own group; nothing without a declared group.
+private groupTreeLines(node: Node, target: string) -> Result[string, string] = text(node, "group") match
+  Some(g) -> Ok(s"chgrp -hR ${quote(g)?} $target\n")
+  None -> Ok("")

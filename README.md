@@ -124,7 +124,8 @@ The modules under the front end:
   hosts a target selection names.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
   implements, the `file`, `directory`, `symlink`, `lineInFile`, `user`, `group`, `command`, `download`,
-  `archive`, `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
+  `archive`, `package`, `service`, `aptRepository`, `cron` and `gitCheckout` providers, and the
+  pending-trigger record.
 
 ## Plan and apply
 
@@ -183,6 +184,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`Map[string, string]`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
 
 An `archive` is titled by where the archive is kept on the host; its format is that path's suffix
 (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`):
@@ -213,6 +215,35 @@ field, or a strip, unpacks through a scratch directory beside `into`, so an acco
 or a strip deeper than the archive, fails before `into` is touched. Changing `owner`, `group` or
 `stripComponents` unpacks the kept archive again without fetching it; a strip other than 0 is
 recorded in a file beside the kept archive, `<path>.unpacked`.
+
+A `gitCheckout` is a git working tree pinned to one commit:
+
+```
+package "git"
+
+gitCheckout "/srv/app"
+  repo = "https://github.com/example/app.git"
+  revision = "9fceb02d0ae598e95dc970b74767f19372d61af8"
+  owner = "app"
+  depth = 1
+```
+
+`revision` is the commit's full 40-digit SHA-1, never a branch or a tag, so every run checks out
+the same tree; anything else is `E0265` at `fettle check`. The plan shows a move as `revision
+<old> -> <new>`. A new checkout is fetched beside its path and moved there once checked out (an
+empty directory at the path is used where it stands); the commit is checked out detached, recorded
+as `refs/fettle/revision`, and fetched by its SHA-1, `depth` commits deep when declared (1 or more,
+`E0266`); a server that will not give a commit by its SHA-1 is fetched from whole. A changed `repo`
+sets `origin`'s URL. fettle never discards work in a checkout: changed tracked files, or commits on
+HEAD that no remote-tracking ref, tag or fettle's record holds, cannot be planned; untracked files
+stay. `present = false` removes a checkout only when it holds no changed or untracked file, no
+commit of its own on any branch and no stash. A path holding anything else — files, a file, a
+symlink — cannot be planned. With `owner` (and a root login), git runs as the owner, and `group` is
+given to the whole tree after every change. A host without `git` cannot be planned unless a package
+still to apply comes before the checkout; a checkout comes after a `package "git"` by itself, and
+after the directory of its path or above it. git never prompts: a private repository uses the
+owner's own SSH key and `known_hosts` (declare them as `file`s, the key a `secret`), and fettle
+forwards no agent.
 
 A scheduled job is a `cron`, known by its name, so applying it again changes that one job and never
 adds a second:
