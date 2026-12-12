@@ -1,8 +1,8 @@
 module tests
 
 import avin.fs
-import dev.avinlang.fettle.engine.{Applied, LineInFileProvider, Modify, Plan, lineLimit}
-import dev.avinlang.fettle.graph.{BoolV, CommandV, Graph, GraphBuilder, ModeV, Node, StrV, Value}
+import dev.avinlang.fettle.engine.{Applied, Failed, LineInFileProvider, Modify, Plan, lineLimit}
+import dev.avinlang.fettle.graph.{After, BoolV, CommandV, Graph, GraphBuilder, ModeV, Node, PathV, StrV, Value}
 import dev.avinlang.fettle.shell.{Output}
 
 // The `lineInFile` kind on a stub host: the line added, left alone and removed, in files that end
@@ -112,14 +112,18 @@ lineRemovedEdges()
   assertEq(edited(dir, f, [noLine(f, "only")]), "")
   _ = fs.removeDirAll(dir)
 
-@test("a file that is not there: the line plans as added, the apply fails, and no file is made")
+@test("a file that is not there, with nothing before the line to make it, cannot be planned, and no file is made")
 lineFileMissing()
   val dir = stubHost("line-missing")
   val f = s"$dir/etc-conf"
   val g = graphOf([lif(f, "x")])
-  assertEq(lineShown(dir, g), " ~ lineInFile /T/etc-conf \"x\" 1 line added (no such file yet)")
+  assertEq(
+    lineShown(dir, g),
+    " x lineInFile /T/etc-conf \"x\" cannot be planned: there is no file `/T/etc-conf` on the host, and a `lineInFile` does not create one"
+  )
   val a = lineApply(dir, g)
   assertEq(outcomesOf(a), "failed")
+  assertEq(whyFailed(a, 0), s"there is no file `$f` on the host, and a `lineInFile` does not create one")
   assertEq(fs.exists(f), false)
   // Absent from a file that is not there is as declared.
   assertEq(linePlan(dir, graphOf([noLine(f, "x")])).hasWork, false)
@@ -132,10 +136,147 @@ lineAfterItsFile()
   val dir = stubHost("line-after-file")
   val f = s"$dir/made.conf"
   val g = graphOf([node("file", f, 1, [("mode", ModeV(0o600))]), lif(f, "x = 1", 2)])
+  assertEq(lineShown(dir, g).lines.last, " ~ lineInFile /T/made.conf \"x = 1\" 1 line added (no such file yet)")
   assertEq(outcomesOf(lineApply(dir, g)), "changed changed")
   assertEq(textAt(f), "x = 1\n")
   assertEq(modeOf(f), "600")
   assertEq(linePlan(dir, g).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+// Why the resource at `i` of `a` failed: its error output when a command failed, else the reason.
+whyFailed(a: Applied, i: int) -> string = a.outcomes(i) match
+  Failed(f) -> if f.stderr.isEmpty then f.reason else f.stderr.mkString("\n")
+  _ -> "it did not fail"
+
+// The words a missing file `file` is reported in.
+noFile(file: string) -> string = s"there is no file `$file` on the host, and a `lineInFile` does not create one"
+
+// A graph of `first`, then the line `x` of `file` ordered after it.
+lineAfter(first: Node, file: string) -> Graph
+  val b = GraphBuilder()
+  val k = b.add(first)
+  val l = b.add(lif(file, "x", 2))
+  b.order(k, l, After, at(2))
+  b.finish()
+
+@test(
+  "a line ordered after a command still to run plans against its missing file; still missing at apply, it fails in the plan's words"
+)
+lineAfterCommand()
+  val dir = stubHost("line-after-command")
+  val f = s"$dir/made.conf"
+  val makes = lineAfter(command("make", [("run", shc(s"touch ${sq(f)}")), ("creates", PathV(f))]), f)
+  assertEq(lineShown(dir, makes).lines.last, " ~ lineInFile /T/made.conf \"x\" 1 line added (no such file yet)")
+  assertEq(outcomesOf(lineApply(dir, makes)), "changed changed")
+  assertEq(textAt(f), "x\n")
+  assertEq(linePlan(dir, makes).hasWork, false)
+  // A command that runs but does not make the file: the line fails at apply, saying the same.
+  val g = s"$dir/other.conf"
+  val idle = lineAfter(command("idle", [("run", shc("true")), ("always", BoolV(true))]), g)
+  assertEq(lineShown(dir, idle).lines.last, " ~ lineInFile /T/other.conf \"x\" 1 line added (no such file yet)")
+  val a = lineApply(dir, idle)
+  assertEq(outcomesOf(a), "changed failed")
+  assertEq(whyFailed(a, 1), noFile(g))
+  assertEq(fs.exists(g), false)
+  _ = fs.removeDirAll(dir)
+
+@test("a line after a command already as declared, or after a resource that makes no file, cannot be planned")
+lineAfterNothingToMake()
+  val dir = stubHost("line-after-nothing")
+  val flag = s"$dir/flag"
+  _ = fs.writeText(flag, "")
+  val f = s"$dir/missing.conf"
+  val done = lineAfter(command("done", [("run", shc(s"touch ${sq(f)}")), ("creates", PathV(flag))]), f)
+  assertEq(
+    lineShown(dir, done),
+    s" x lineInFile /T/missing.conf \"x\" cannot be planned: ${noFile("/T/missing.conf")}"
+  )
+  val d = lineAfter(node("directory", s"$dir/made", 1), f)
+  assertEq(
+    lineShown(dir, d).lines.last,
+    s" x lineInFile /T/missing.conf \"x\" cannot be planned: ${noFile("/T/missing.conf")}"
+  )
+  assertEq(outcomesOf(lineApply(dir, d)), "changed failed")
+  assertEq(fs.exists(f), false)
+  _ = fs.removeDirAll(dir)
+
+@test("what comes before a line counts through the resources between them")
+lineAfterTransitively()
+  val dir = stubHost("line-after-through")
+  val flag = s"$dir/flag"
+  _ = fs.writeText(flag, "")
+  val f = s"$dir/made.conf"
+  val b = GraphBuilder()
+  val first = b.add(command("make", [("run", shc(s"touch ${sq(f)}")), ("always", BoolV(true))]))
+  val between = b.add(command("between", [("run", shc("true")), ("creates", PathV(flag))]))
+  val l = b.add(lif(f, "x", 3))
+  b.order(first, between, After, at(2))
+  b.order(between, l, After, at(3))
+  val g = b.finish()
+  assertEq(lineShown(dir, g).lines.last, " ~ lineInFile /T/made.conf \"x\" 1 line added (no such file yet)")
+  assertEq(outcomesOf(lineApply(dir, g)), "changed ok changed")
+  assertEq(textAt(f), "x\n")
+  _ = fs.removeDirAll(dir)
+
+@test("only a package, command or archive still to apply, or a `file` of the path, may make a line's file")
+lineMadeBefore()
+  val p = LineInFileProvider()
+  val absent = [printed("type=absent\n")]
+  for (kind, title, fields, defers) in [
+    ("package", "nginx", [], true),
+    ("package", "nginx", [("present", BoolV(false))], false),
+    ("command", "make", [("run", shc("true"))], true),
+    ("archive", "/opt/app", [("source", StrV("/tmp/a.tgz"))], true),
+    ("file", "/etc/conf", [("mode", ModeV(0o600))], true),
+    ("file", "/etc/other", [("mode", ModeV(0o600))], false),
+    ("directory", "/etc/made", [], false),
+    ("user", "app", [], false)
+  ]
+    val g = lineAfter(node(kind, title, 1, fields.toList), "/etc/conf")
+    val line = g.nodes.find(n -> n.id.kind == "lineInFile").get
+    val other = g.nodes.find(n -> n.id.kind != "lineInFile").get
+    val ctx = contextOn("debian12", g)
+    // Planned as already as declared, nothing before the line is still to apply.
+    assertEq(planned(deltaOf(p, line, absent, ctx)), s"error: ${noFile("/etc/conf")}")
+    ctx.toApply += other.id
+    val expected = if defers then "~ 1 line added (no such file yet)" else s"error: ${noFile("/etc/conf")}"
+    assertEq(planned(deltaOf(p, line, absent, ctx)), expected)
+    // Once applying, everything before the line has had its turn: a missing file is an error.
+    ctx.toApply.clear()
+    assertEq(planned(deltaOf(p, line, absent, ctx)), s"error: ${noFile("/etc/conf")}")
+
+@test("several lines of one missing file each cannot be planned, and an absent line of it plans as declared")
+lineSeveralMissing()
+  val dir = stubHost("line-several-missing")
+  val f = s"$dir/etc-conf"
+  val g = graphOf([lif(f, "a"), lif(f, "b", 2), noLine(f, "c", 3)])
+  assertEq(
+    planText(linePlan(dir, g), dir).lines.filter(l -> l.startsWith(" x")).mkString("\n"),
+    s" x lineInFile /T/etc-conf \"a\" cannot be planned: ${noFile("/T/etc-conf")}\n" + s" x lineInFile /T/etc-conf \"b\" cannot be planned: ${noFile("/T/etc-conf")}"
+  )
+  assertEq(
+    planText(linePlan(dir, g), dir).lines.last,
+    "Plan: 1 host; 0 to create, 0 to change, 0 to remove, 0 actions. 2 resources cannot be planned."
+  )
+  // The lines after the first on the path are ordered after it, so its failure skips them.
+  assertEq(outcomesOf(lineApply(dir, g)), "failed skipped skipped")
+  assertEq(fs.exists(f), false)
+  _ = fs.removeDirAll(dir)
+
+@test("a directory or a special file at the path cannot be planned, whether the line is present or absent")
+lineNotAFile()
+  val dir = stubHost("line-not-a-file")
+  _ = shOut(s"cd ${sq(dir)} && mkdir d && mkfifo p")
+  for n in [lif(s"$dir/d", "x"), noLine(s"$dir/d", "x")]
+    assertEq(
+      lineShown(dir, graphOf([n])),
+      s" x lineInFile /T/d \"x\" cannot be planned: the path is a directory, not a file"
+    )
+  for n in [lif(s"$dir/p", "x"), noLine(s"$dir/p", "x")]
+    assertEq(
+      lineShown(dir, graphOf([n])),
+      " x lineInFile /T/p \"x\" cannot be planned: the path is a special file (a device, a pipe or a socket), not a file"
+    )
   _ = fs.removeDirAll(dir)
 
 @test("a file whose last line has no end gets one before the line added")
@@ -475,7 +616,10 @@ lineDelta()
   val n = resourceOf("lineInFile", "/etc/conf", [("line", StrV("a: b"))])
   assertEq(planned(deltaOf(p, n, [printed("type=file\n--\n")])), "=")
   assertEq(planned(deltaOf(p, n, [printed("type=file\n")])), "=")
-  assertEq(planned(deltaOf(p, n, [printed("type=absent\n")])), "~ 1 line added (no such file yet)")
+  assertEq(
+    planned(deltaOf(p, n, [printed("type=absent\n")])),
+    "error: there is no file `/etc/conf` on the host, and a `lineInFile` does not create one"
+  )
   assertEq(
     planned(deltaOf(p, n, [printed("type=other\n")])),
     "error: the path is a special file (a device, a pipe or a socket), not a file"

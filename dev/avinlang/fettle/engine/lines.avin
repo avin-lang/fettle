@@ -1,6 +1,6 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{Node}
+import dev.avinlang.fettle.graph.{Node, removal}
 import dev.avinlang.fettle.kinds.{linePatternError}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
@@ -85,6 +85,46 @@ private earlierLines(node: Node, ctx: Context) -> Vector[Node] = ctx.graph match
     if at < 0 then []
     else g.nodes.slice(0, at).filter(n -> n.id.kind == "lineInFile" && n.id.title == node.id.title).toVector
   None -> []
+
+// Why a `lineInFile` of `path` cannot go on: there is no file there to edit (decision 148).
+private missingFileError(path: string) -> string =
+  s"there is no file `$path` on the host, and a `lineInFile` does not create one"
+
+// Whether a resource ordered before `node`, directly or through others, may still make its file in
+// this run: a `file` of its path, or a `package`, `command` or `archive`, none of them declared
+// absent, that the plan being made found still to apply (decision 148).
+private madeBefore(node: Node, ctx: Context) -> bool = ctx.graph match
+  Some(g) ->
+    val at = g.nodes.indexWhere(n -> n.id == node.id)
+    if at < 0 then return false
+    // The graph's order puts every resource after those it is ordered after, so one pass from `node`
+    // back to the first resource marks everything before it.
+    val before = Buffer[bool]()
+    for _ in 0 ..< at + 1
+      before += false
+    before(at) = true
+    var k = at
+    var found = false
+    while k >= 0 && !found
+      if before(k)
+        val n = g.nodes(k)
+        if k < at && makes(n, node.id.title) && ctx.toApply.contains(n.id) then found = true
+        for e in g.edges
+          if g.later(e) == k && g.earlier(e) < k then before(g.earlier(e)) = true
+      k -= 1
+    found
+  None -> false
+
+// Whether applying `n` may make the file `path`.
+private makes(n: Node, path: string) -> bool =
+  if removal(n) then false
+  else
+    n.id.kind match
+      "file" -> n.id.title == path
+      "package" -> true
+      "command" -> true
+      "archive" -> true
+      _ -> false
 
 // The command that reports `node`'s changes to `"$p"`: the file as the `lineInFile`s of its path
 // before `node` leave it, each writing what the next reads, so that a plan shows each one's changes
@@ -234,6 +274,7 @@ class LineInFileProvider(): Provider
         Ok(Delta(Modify, words.mkString(", "), fields, None, probed, lineHunks(changes, line)))
       "absent" ->
         if !present(node) then Ok(Delta(InSync, "", [], None, probed))
+        else if !madeBefore(node, ctx) then Err(missingFileError(node.id.title))
         else Ok(Delta(Modify, "1 line added (no such file yet)", [FieldChange("line", "", line)], None, probed))
       "pattern" ->
         val said = probed.rest.getOrElse("").trim.lines.find(l -> l.trim.nonEmpty).getOrElse("").trim
@@ -247,6 +288,9 @@ class LineInFileProvider(): Provider
     val p = quote(path)?
     val body = StringWriter()
     body.write(s"p=$p\n")
+    body.write(
+      s"if [ ! -e \"$$p\" ] && [ ! -L \"$$p\" ]; then printf '%s\\n' ${quote(missingFileError(path))?} >&2; exit 1; fi\n"
+    )
     body.write(
       "if [ -L \"$p\" ] || [ ! -f \"$p\" ]; then echo 'lineInFile: there is no such regular file' >&2; exit 1; fi\n"
     )

@@ -267,9 +267,14 @@ The file is as declared when any of its lines is the line, compared whole and by
 carriage return at a line's end set aside, so a CRLF file is matched); otherwise the line is added at
 the end, ending as the file's last line does. `present = false` removes every line that is the line.
 The changed file is staged beside the file with its owner, group and mode, checked by `validate`, and
-moved into place. The file is never created or removed: a line for a file that is not there plans as
-`1 line added (no such file yet)`, for a file a package brings in the same run, and fails at apply if
-it is still not there. A symlink is not edited through.
+moved into place. The file is never created or removed: a line for a file that is not there cannot
+be planned (``there is no file `…` on the host, and a `lineInFile` does not create one``), unless
+something ordered before the line may still make it in the same run — a `file` of that path, or a
+`package`, `command` or `archive` the plan finds still to apply, ordered before the line directly or
+through other resources (`after` a reference to the package). Then the line plans as `1 line added (no such
+file yet)` and fails at apply, in the same words, if the file is still not there. `present = false`
+with no file is as declared. A symlink is not edited through, and a directory or special file at
+the path cannot be planned.
 
 `replaces` is a pattern for the lines the line takes the place of:
 

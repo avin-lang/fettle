@@ -209,12 +209,16 @@ class Engine(
     if !outputs(0).succeeded then return Err(s"the pending record cannot be read: ${outputs(0).stderr.trim}")
     val recorded = readPending(outputs(0).stdout)
     val entries = Buffer[Entry]()
+    ctx.toApply.clear()
     var i = 0
     for node in graph.nodes
       val delta = slots(i) match
         Ok(at) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
         Err(e) -> Err(e)
       entries += Entry(node, delta)
+      delta match
+        Ok(d) if d.inSync -> ()
+        _ -> ctx.toApply += node.id
       i += 1
     val declared = recorded.filter(r -> graph.nodes.exists(n -> n.id == r.id))
     val dropped = recorded.filter(r -> !graph.nodes.exists(n -> n.id == r.id))
@@ -314,6 +318,7 @@ class Engine(
     // The providers read the host's facts and graph from the plan, whichever engine made it.
     ctx.facts = Some(plan.facts)
     ctx.graph = Some(plan.graph)
+    ctx.toApply.clear()
     val g = plan.graph
     val outcomes = Buffer[Outcome]()
     for _ in 0 ..< g.nodes.length

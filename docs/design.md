@@ -1395,7 +1395,9 @@ user.
     into place. A file that is not there plans as `1 line added (no such file yet)`, as a service
     whose package comes in the same run does (54), and fails at apply if it is still missing;
     `present = false` with no file is as declared. A symlink at the path is not edited through (as
-    44) and cannot be planned; a directory or special file is an error. Review with the user.
+    44) and cannot be planned; a directory or special file is an error. Superseded in part by 148:
+    a missing file plans as `no such file yet` only when something before the line may make it.
+    Review with the user.
 84. **One `lineInFile` a path, and no line of a path declared whole.** Identity is kind plus title
     (4.5), so two different lines for one path are one resource declared twice (`E0218` in a role,
     `E0401` across roles). A `lineInFile` whose path a `file` with `content`, `source` or
@@ -1866,3 +1868,33 @@ user.
     line begins with one). The other choice was to spell a `#` in the line some other way
     (`$(printf '\043')`), which a value could take but a command, being the program's own shell,
     could not without fettle rewriting it. Review with the user.
+148. **A `lineInFile` whose file is not on the host cannot be planned** (the user's decision of
+    2026-12-12; supersedes 83's `no such file yet` for every missing file): the plan says `there is
+    no file `<path>` on the host, and a `lineInFile` does not create one` under the host's heading,
+    at the resource, so host, resource and path are all named, and nothing is created. The one
+    exception is a file something in the same run may still make: a resource ordered before the
+    line, by any edge (a reference, `after`, the `file` its lines edit) directly or through other
+    resources, that is a `file` of exactly that path, or a `package`, `command` or `archive`, none
+    declared absent, which the plan found still to apply or could not plan. Those are what can make
+    a file fettle cannot see in advance: a `file` makes its path; a package, a command and an
+    archive make files no declaration names. A `directory`, `user`, `group`, `download` (whose path
+    a line cannot share, 84), `symlink`, `service`, `cron` or another `lineInFile` makes no file a
+    line can edit, so it defers nothing, and neither does a resource already as declared, which
+    will not run. Only ordering counts, as for every other resource: a package declared but not
+    ordered before the line may apply after it, so it does not defer the check. A deferred line
+    plans as `1 line added (no such file yet)`; at apply it is probed again once the host has
+    changed, and a file still missing fails it in the same words (its edit step says them too,
+    should the file go between the probe and the step). `present = false` on a missing file stays
+    as declared: the state it declares, the line not being in the file, holds, and a removal that
+    failed on hosts lacking the file would make cleanup roles unusable across a mixed inventory.
+    A directory or special file at the path stays the error it was, in its own words (`the path is
+    a directory, not a file`), present or absent. The error is a plan error, and plan errors carry
+    no diagnostic code (13 gives codes to the checker, evaluation and graph, which see only the
+    program), so none is given. Review with the user.
+149. **Several lines of one missing file each cannot be planned**, one error a line rather than one
+    a path: each line is its own resource with its own outcome in the plan and the apply, the count
+    `N resources cannot be planned` stays a count of resources, and each line is judged by what is
+    ordered before it (a line with `after` a package defers itself and, through the order of a
+    path's lines, 133, the lines declared after it, but not those before it). Absent lines
+    of the path plan as declared, as in 148; at apply they are skipped once a line ordered before
+    them has failed, as any resource is. Review with the user.
