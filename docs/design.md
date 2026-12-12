@@ -1455,6 +1455,54 @@ user.
     planned**, even when other hosts have changes: 5.2's error outranks its 2, so a script never takes
     a partly unreachable run for a complete one. Review with the user.
 
+100. **An `archive`'s title is where the archive is kept on the host, and `into` is required.** 4.2
+    gives the title as a path beside a field `into`, so the path is the archive file (as a
+    `download`'s) and `into` the directory it is unpacked into. 4.2 marks only `sha256` required;
+    `into` is required too (`E0245`), since the only default (the kept archive's directory) would
+    spill a tree beside a file nobody asked to unpack there. `url` is checked as a `download`'s
+    (`https`, `http`, `ftp`, `file`, one line); `source` is a local file uploaded on the command
+    channel's standard input, as a `file`'s `source`. Exactly one of them: neither is `E0245` at
+    `fettle check`, both an error when the host is planned. Review with the user.
+101. **The kept archive is the record of the unpacking.** It is fetched (or uploaded) into a
+    `mktemp` file beside its path, its SHA-256 checked, unpacked, and only then moved to its path, so
+    a file at the path with the pinned SHA-256 says this archive was unpacked, and a failure at any
+    point leaves the next apply to start over. A `source` whose SHA-256 differs is refused when the
+    host is planned, before anything is sent; a fetched file is checked on the host, before anything
+    is unpacked. No marker of fettle's own is written: the design names the kept archive and
+    `creates`, and they suffice. The kept archive is mode 0644 when new (a `download`'s default) and
+    keeps the owner and mode of a file it replaces. Review with the user.
+102. **Without fetching, an archive is unpacked again when its tree is gone**: when `into` is
+    missing or holds nothing, or when a declared `creates` path is missing. The probe reads only
+    `into`'s first entry and the `creates` path, never the archive's listing (which would read the
+    whole archive on every plan). A tree edited inside, or an `into` changed to a directory that
+    already holds something, is not seen unless `creates` names a path the archive makes; a
+    `creates` the archive does not make fails the apply as not converged. Review with the user.
+103. **A new SHA-256 unpacks over what is there; files the old archive left that the new one does
+    not hold stay**, as Ansible's `unarchive` leaves them. Removing them would need the old listing
+    (gone with the old archive) or an empty `into` (which would take files fettle did not put there).
+    A program that wants a clean tree unpacks each version into its own directory (`into =
+    "/opt/app-${version}"`) and points a `symlink` at it. Review with the user.
+104. **The format is the kept path's suffix**, in any case: `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`,
+    `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`; any other is an error when the host is planned. A
+    compressed tarball is decompressed by `gzip -dc`, `xzcat` or `bzip2 -dc` into `tar -xf -`, which
+    GNU and BusyBox have alike (BusyBox's `xz` is only `unxz`/`xzcat`), with the decompressor's
+    status carried out of the pipeline, since POSIX `sh` has no `pipefail`; a zip is `unzip -o -q`.
+    `tar` keeps the owners the archive records when it runs as root, as both tars do by default.
+    Review with the user.
+105. **A missing tool is said, not provided**, as cron's daemon is (90): the plan shows `(xzcat is not
+    installed yet)`, since a `package` may install it in the same run, and the apply stops before
+    fetching, naming the tool and the package to install (`xz-utils` on Debian and Ubuntu, `xz` on
+    Alpine, Fedora and RHEL; `gzip`, `bzip2`, `tar`, `unzip` by their names). A missing fetcher is an
+    error when planned, as a `download`'s is. Review with the user.
+106. **`into` is made when it is missing, one level** (`mkdir`, its parent must exist, as a `file`
+    needs its directory); anything there that is not a directory is an error. An archive is ordered
+    after the managed directory its path is in, and after the managed `directory` it unpacks into or
+    the nearest managed one above it (4.4's known relationships). Review with the user.
+107. **`archive` has no `owner`, `group`, `mode` or strip-components field**: 4.2 names none. Owners
+    and modes are the archive's (as root) or the login's; a tree whose top directory should go is
+    unpacked as it is. Whether to add Ansible's `owner`/`group` (applied recursively) and
+    `extra_opts`-style stripping is left for the user to decide. Review with the user.
+
 108. **The walk that finds a project's files does not go through a symbolic link to a directory.**
     A link to a directory, inside the project or out of it, is not gone into: the walk never leaves
     the project's tree, a link back up it (`ln -s .. loop`) is no loop, and a directory linked beside
