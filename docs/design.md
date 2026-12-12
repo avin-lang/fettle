@@ -494,6 +494,7 @@ preview, the per-resource probe is the truth.
 | `directory` | path | `owner`, `group`, `mode`, `present`, `purge` (remove unmanaged entries, off by default) |
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
+| `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
@@ -557,7 +558,8 @@ with its source span and why it exists.
 ### 4.5 Identity and duplicates
 
 A resource's identity is kind plus title per host (`package nginx`); a `lineInFile`'s is its path
-plus its line, so one path holds several (decision 133). Two declarations of one identity
+plus its line, so one path holds several (decision 133), and a `blockInFile`'s its path plus its
+name (decision 157). Two declarations of one identity
 with **identical** fields merge (two roles may both want `package "git"`); with any difference they
 are an error that shows both positions and the differing fields.
 
@@ -1898,3 +1900,76 @@ user.
     path's lines, 133, the lines declared after it, but not those before it). Absent lines
     of the path plan as declared, as in 148; at apply they are skipped once a line ordered before
     them has failed, as any resource is. Review with the user.
+157. **`blockInFile`, Ansible's `blockinfile`: a block of lines between two marker lines** in a file
+    whose other lines are not the program's. The title is the path; the fields are `name` (a
+    `string`, required), `block` (a `string`, so `render(…)` makes one from a template; never a
+    secret, since the plan shows its lines), `comment` (`"#"`), `commentEnd` (empty), `insertAfter`,
+    `insertBefore`, `atStart` (`false`), `validate` and `present`. A block is its path plus its
+    `name` (as 133 for a line: the `ResourceId`'s key), so a path holds several blocks; the same
+    name twice with different fields is `E0218` in a role or `E0401` across roles, and its name in
+    messages is `blockInFile <path> "<name>"`. A present block needs `block` (`E0245` unless
+    `present` is written; a computed `present = true` without it cannot be planned); an absent one
+    does not. `block`'s lines are its text split at line breaks, one at its very end ending the last
+    line rather than beginning another: `"a\n"` and `"a"` are one line, `"\n"` one empty line, and
+    `""` none, the markers alone (Ansible removes the block for an empty `block`; here only
+    `present = false` removes, so an empty `block` is a block of no lines). Review with the user.
+158. **A block's markers are `<comment> BEGIN fettle <name>` and `<comment> END fettle <name>`**, each
+    followed by a space and `commentEnd` when it is not empty (`<!--` and `-->` for XML, `//` for a
+    C-like file). A marker is a whole line, compared as bytes with a carriage return at its end set
+    aside, as a `lineInFile`'s line is (82): an indented marker or one with a space after it is
+    another line. So `name` and `comment` are not empty, and no part holds a line break or a
+    carriage return; `fettle check` refuses one written out (`E0261`) and the plan a computed one.
+    A file's markers must pair up: a begin marker, later its end marker, no begin marker between
+    them, and no end marker without a begin marker before it; a file where they do not cannot be
+    planned, present or absent (`the markers of this block in the file do not pair up: line 3
+    begins the block, and no line after it ends it`), and the step refuses it too, should it change
+    after the plan, writing nothing. Ansible takes the last begin and the last end marker, which
+    can swallow the lines between two half blocks. Changing `name` or `comment` makes another
+    block: the old markers are no longer this block's and stay in the file, as Ansible leaves a
+    block whose `marker` changed. Review with the user.
+159. **A new block is placed by `insertAfter`, `insertBefore` or `atStart`, at most one of them**: after
+    the last line matching `insertAfter`, before the last line matching `insertBefore` (Ansible's
+    rule, last match for both), at the start of the file with `atStart = true`, and otherwise, or
+    when no line matches, at the end. The patterns are `replaces`' (131): POSIX extended regular
+    expressions read by the host's `awk`, matched against whole lines, so `.*Port.*` finds a line
+    holding `Port`; `fettle check` refuses one written out that it can see is not whole (`E0256`,
+    naming the field), and the probe compiles it with the host's `awk` before it reads the file.
+    Two placements written out are `E0262`; computed ones (`atStart = top`) cannot be planned when
+    more than one is given. `atStart` stands in for Ansible's `insertbefore: BOF`, since no pattern
+    can be a word that is not a pattern. A block already in the file is never moved, whatever its
+    placement says: only its lines change. Review with the user.
+160. **A block is edited as a line is (81), by one `awk` program** that both reports (the probe) and
+    writes (the step), the block and markers in its environment. It reads the whole file before it
+    decides, since a new block's place is the last matching line, so a file is held in the host's
+    memory once. Present: the first block's lines become `block`'s, each written line ending as the
+    file's last line does (82); a later block of the same markers is removed whole; with no block,
+    the markers and lines go where 159 says. Absent: every block of the markers goes with its
+    markers. The probe's records are `=<added> <changed> <removed>`, `-<number>:<text>` and
+    `+<after>:<text>` (the line put after the file's line `<after>`, 0 for its start), or `!<what>`
+    for markers that do not pair up. The plan says `block added`, `block changed`, `1 repeated block
+    removed`, `block removed` or `2 blocks removed`, and its hunks show a changed block's old lines
+    removed and the new ones put in their place, all of them, not a line diff of the two. The
+    `lineInFile`s and `blockInFile`s of one path apply in the order declared, one chain across both
+    kinds (133's edge, `both edit that file, in the order declared`), and each one's probe pipes the
+    file through the writing `awk` of those before it. `E0403` refuses a block of a path a `file`
+    with content, a `download`, a `symlink`, a `directory` or an archive declares (`edits a block of
+    a path that … declares whole`); a `file` declaring only attributes is edited after. `E0404` (134)
+    also refuses a `lineInFile` that, as written, would undo a present block of its path on every
+    run: one declared absent whose line is a line or a marker of the block, or one whose `replaces`,
+    with no special character, is such a line and is not its own line. Not detected: a pattern with a
+    special character matching a block's line, and a block whose lines are another block's markers.
+    Review with the user.
+161. **A block whose file is not on the host cannot be planned**, by 148's and 149's rule word for word
+    (`there is no file `<path>` on the host, and a `blockInFile` does not create one`), unless
+    something ordered before it may make the file, when it plans as `block added (no such file yet)`;
+    absent with no file is as declared. A `blockInFile`, like a `lineInFile`, makes no file, so
+    neither defers the other. A symlink at the path is not edited through, and a directory or
+    special file is an error, as for a line (83). The changed file is staged beside the file with its
+    owner (as root) and mode, checked by `validate` (`staged` or `%s` naming the staged file, as 80),
+    and moved into place. Review with the user.
+162. **A block's limits**: `block` is at most 64 KiB, as a line is (81), since it travels in `awk`'s
+    environment; a line of it ending with a carriage return, or a line that is the block's own begin
+    or end marker (it would end or begin the block inside it), cannot be planned. A CRLF file's
+    lines are matched without their carriage return and the lines written end in one; a last line
+    with no end gets one when the file is rewritten; an unchanged file is never rewritten. Review
+    with the user.

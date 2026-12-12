@@ -1,6 +1,6 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{Node, removal}
+import dev.avinlang.fettle.graph.{Node, editsLines, removal}
 import dev.avinlang.fettle.kinds.{linePatternError}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
@@ -77,18 +77,23 @@ private lineCommand(node: Node, write: bool, input: string) -> Result[string, st
   val from = if input.isEmpty then "" else s" $input"
   Ok(s"L=$l R=$r P=$p W=$w LC_ALL=C awk '$lineProgram'$from")
 
-// The `lineInFile`s of `node`'s path that the graph `ctx` holds before it, in the order they apply:
-// what each writes is what the next one reads.
-private earlierLines(node: Node, ctx: Context) -> Vector[Node] = ctx.graph match
+// The `lineInFile`s and `blockInFile`s of `node`'s path that the graph `ctx` holds before it, in the
+// order they apply: what each writes is what the next one reads.
+private earlierEdits(node: Node, ctx: Context) -> Vector[Node] = ctx.graph match
   Some(g) ->
     val at = g.nodes.indexWhere(n -> n.id == node.id)
     if at < 0 then []
-    else g.nodes.slice(0, at).filter(n -> n.id.kind == "lineInFile" && n.id.title == node.id.title).toVector
+    else g.nodes.slice(0, at).filter(n -> editsLines(n.id.kind) && n.id.title == node.id.title).toVector
   None -> []
 
-// Why a `lineInFile` of `path` cannot go on: there is no file there to edit (decision 148).
-private missingFileError(path: string) -> string =
-  s"there is no file `$path` on the host, and a `lineInFile` does not create one"
+// The `awk` command that edits the file as `node`, a `lineInFile` or a `blockInFile`, declares.
+private editCommand(node: Node, write: bool, input: string) -> Result[string, string] =
+  if node.id.kind == "blockInFile" then blockCommand(node, write, input) else lineCommand(node, write, input)
+
+// Why a `lineInFile` or `blockInFile` (`kind`) of `path` cannot go on: there is no file there to
+// edit (decisions 148 and 161).
+private missingFileError(kind: string, path: string) -> string =
+  s"there is no file `$path` on the host, and a `$kind` does not create one"
 
 // Whether a resource ordered before `node`, directly or through others, may still make its file in
 // this run: a `file` of its path, or a `package`, `command` or `archive`, none of them declared
@@ -126,17 +131,103 @@ private makes(n: Node, path: string) -> bool =
       "archive" -> true
       _ -> false
 
-// The command that reports `node`'s changes to `"$p"`: the file as the `lineInFile`s of its path
-// before `node` leave it, each writing what the next reads, so that a plan shows each one's changes
-// to the file the one before it makes.
+// The command that reports `node`'s changes to `"$p"`: the file as the `lineInFile`s and
+// `blockInFile`s of its path before `node` leave it, each writing what the next reads, so that a plan
+// shows each one's changes to the file the one before it makes.
 private reportCommand(node: Node, ctx: Context) -> Result[string, string]
   val stages = Buffer[string]()
-  for e in earlierLines(node, ctx)
-    lineCommand(e, true, if stages.isEmpty then "\"$p\"" else "") match
+  for e in earlierEdits(node, ctx)
+    editCommand(e, true, if stages.isEmpty then "\"$p\"" else "") match
       Ok(c) -> stages += c
       Err(_) -> return Err(s"`${e.id.shown}`, before it on this path, cannot be planned")
-  stages += lineCommand(node, false, if stages.isEmpty then "\"$p\"" else "")?
+  stages += editCommand(node, false, if stages.isEmpty then "\"$p\"" else "")?
   Ok(stages.mkString(" | "))
+
+// The probe of `node`, a `lineInFile` or a `blockInFile`: the type of its path and, for a regular
+// file, the records of `reportCommand`; `pattern`, when not empty, is first compiled by the host's
+// `awk`, and one it refuses is reported before the file is looked at.
+private editProbe(node: Node, ctx: Context, pattern: string) -> Result[Vector[Command], string]
+  val p = quote(node.id.title)?
+  val report = reportCommand(node, ctx)?
+  val first =
+    if pattern.isEmpty then "if"
+    else
+      s"if ! e=$$(R=${quote(pattern)?} LC_ALL=C awk '$patternProgram' 2>&1 </dev/null); then\n"
+        + "  echo type=pattern\n"
+        + "  echo --\n"
+        + "  printf '%s\\n' \"$e\"\n"
+        + "elif"
+  Ok(
+    [
+      Shell(
+        s"p=$p\n" + s"$first [ -L \"$$p\" ]; then\n"
+          + "  echo type=link\n"
+          + "elif [ -d \"$p\" ]; then\n"
+          + "  echo type=dir\n"
+          + "elif [ -f \"$p\" ]; then\n"
+          + "  echo type=file\n"
+          + "  echo --\n"
+          + s"  $report\n"
+          + "elif [ -e \"$p\" ]; then\n"
+          + "  echo type=other\n"
+          + "else\n"
+          + "  echo type=absent\n"
+          + "fi"
+      )
+    ]
+  )
+
+// What a probe of `node` that found no regular file to edit means: the path absent, as declared
+// when `node` is absent, a change when something ordered before it may make the file (described by
+// `deferred` and `changes`), and an error otherwise; or the pattern of the field `field` refused,
+// or a link, a directory or a special file at the path.
+private editTrouble(
+    node: Node,
+    ctx: Context,
+    probed: Probed,
+    field: string,
+    deferred: string,
+    changes: Vector[FieldChange]
+) -> Result[Delta, string] = probed.value("type") match
+  "absent" ->
+    if !present(node) then Ok(Delta(InSync, "", [], None, probed))
+    else if !madeBefore(node, ctx) then Err(missingFileError(node.id.kind, node.id.title))
+    else Ok(Delta(Modify, deferred, changes, None, probed))
+  "pattern" ->
+    val said = probed.rest.getOrElse("").trim.lines.find(l -> l.trim.nonEmpty).getOrElse("").trim
+    Err(s"the host's `awk` refuses the pattern of `$field`: $said")
+  "link" -> Err(s"the path is a symlink, and a `${node.id.kind}` does not edit through one")
+  "" -> Err("the probe printed no type")
+  k -> Err(s"the path is ${kindWords(k)}, not a file")
+
+// The step that edits `node`'s file, a `lineInFile` or a `blockInFile`: the file, which must still
+// be a regular file, staged beside itself through the writing `awk`, given its owner (as root) and
+// mode, checked by `validate` and moved into place.
+private editStep(node: Node, ctx: Context) -> Result[Vector[Step], string]
+  val path = node.id.title
+  val kind = node.id.kind
+  val p = quote(path)?
+  val body = StringWriter()
+  body.write(s"p=$p\n")
+  body.write(
+    s"if [ ! -e \"$$p\" ] && [ ! -L \"$$p\" ]; then printf '%s\\n' ${quote(missingFileError(kind, path))?} >&2; exit 1; fi\n"
+  )
+  body.write(
+    s"if [ -L \"$$p\" ] || [ ! -f \"$$p\" ]; then echo '$kind: there is no such regular file' >&2; exit 1; fi\n"
+  )
+  // The owner, group and mode of the file, which the staged file is given: `uid:gid mode`.
+  body.write("a=$(stat -c '%u:%g %a' \"$p\" 2>/dev/null || stat -f '%u:%g %Mp%Lp' \"$p\")\n")
+  body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
+  body.write("trap 'rm -f \"$t\"' EXIT\n")
+  body.write(editCommand(node, true, "\"$p\"")? + " >\"$t\"\n")
+  if ctx.root then body.write("chown \"${a% *}\" \"$t\"\n")
+  body.write("chmod \"${a#* }\" \"$t\"\n")
+  validateLine(node)? match
+    Some(v) -> body.write(v + "\n")
+    None -> ()
+  body.write("mv -f \"$t\" \"$p\"\n")
+  body.write("trap - EXIT\n")
+  Ok([Step(script(body.text), Array.empty[byte](), s"edit $p")])
 
 // One change the probe reported: the number of the line removed and its text, the number of the
 // line replaced by the line and its text, or, for the line added, the number of lines the file has.
@@ -214,38 +305,7 @@ private numberOf(c: LineChange) -> int = c match
 private linesWord(n: int) -> string = if n == 1 then "1 line" else s"$n lines"
 
 class LineInFileProvider(): Provider
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
-    val p = quote(node.id.title)?
-    val report = reportCommand(node, ctx)?
-    val pattern = patternOf(node)?
-    // A pattern the host's `awk` refuses is reported before the file is looked at.
-    val first =
-      if pattern.isEmpty then "if"
-      else
-        s"if ! e=$$(R=${quote(pattern)?} LC_ALL=C awk '$patternProgram' 2>&1 </dev/null); then\n"
-          + "  echo type=pattern\n"
-          + "  echo --\n"
-          + "  printf '%s\\n' \"$e\"\n"
-          + "elif"
-    Ok(
-      [
-        Shell(
-          s"p=$p\n" + s"$first [ -L \"$$p\" ]; then\n"
-            + "  echo type=link\n"
-            + "elif [ -d \"$p\" ]; then\n"
-            + "  echo type=dir\n"
-            + "elif [ -f \"$p\" ]; then\n"
-            + "  echo type=file\n"
-            + "  echo --\n"
-            + s"  $report\n"
-            + "elif [ -e \"$p\" ]; then\n"
-            + "  echo type=other\n"
-            + "else\n"
-            + "  echo type=absent\n"
-            + "fi"
-        )
-      ]
-    )
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = editProbe(node, ctx, patternOf(node)?)
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     if outputs.length != 1 then return Err("the probe gave no output")
@@ -272,41 +332,16 @@ class LineInFileProvider(): Provider
             Added(_) -> FieldChange("line", "", line)
         )
         Ok(Delta(Modify, words.mkString(", "), fields, None, probed, lineHunks(changes, line)))
-      "absent" ->
-        if !present(node) then Ok(Delta(InSync, "", [], None, probed))
-        else if !madeBefore(node, ctx) then Err(missingFileError(node.id.title))
-        else Ok(Delta(Modify, "1 line added (no such file yet)", [FieldChange("line", "", line)], None, probed))
-      "pattern" ->
-        val said = probed.rest.getOrElse("").trim.lines.find(l -> l.trim.nonEmpty).getOrElse("").trim
-        Err(s"the host's `awk` refuses the pattern of `replaces`: $said")
-      "link" -> Err("the path is a symlink, and a `lineInFile` does not edit through one")
-      "" -> Err("the probe printed no type")
-      k -> Err(s"the path is ${kindWords(k)}, not a file")
+      _ -> editTrouble(
+        node,
+        ctx,
+        probed,
+        "replaces",
+        "1 line added (no such file yet)",
+        [FieldChange("line", "", line)]
+      )
 
-  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
-    val path = node.id.title
-    val p = quote(path)?
-    val body = StringWriter()
-    body.write(s"p=$p\n")
-    body.write(
-      s"if [ ! -e \"$$p\" ] && [ ! -L \"$$p\" ]; then printf '%s\\n' ${quote(missingFileError(path))?} >&2; exit 1; fi\n"
-    )
-    body.write(
-      "if [ -L \"$p\" ] || [ ! -f \"$p\" ]; then echo 'lineInFile: there is no such regular file' >&2; exit 1; fi\n"
-    )
-    // The owner, group and mode of the file, which the staged file is given: `uid:gid mode`.
-    body.write("a=$(stat -c '%u:%g %a' \"$p\" 2>/dev/null || stat -f '%u:%g %Mp%Lp' \"$p\")\n")
-    body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
-    body.write("trap 'rm -f \"$t\"' EXIT\n")
-    body.write(lineCommand(node, true, "\"$p\"")? + " >\"$t\"\n")
-    if ctx.root then body.write("chown \"${a% *}\" \"$t\"\n")
-    body.write("chmod \"${a#* }\" \"$t\"\n")
-    validateLine(node)? match
-      Some(v) -> body.write(v + "\n")
-      None -> ()
-    body.write("mv -f \"$t\" \"$p\"\n")
-    body.write("trap - EXIT\n")
-    Ok([Step(script(body.text), Array.empty[byte](), s"edit $p")])
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = editStep(node, ctx)
 
 // Whether `c` is the line added.
 private isAdded(c: LineChange) -> bool = c match

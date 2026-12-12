@@ -123,7 +123,7 @@ The modules under the front end:
 - `hosts`: how a host named on the command line is reached, from the inventory or ad hoc, and which
   hosts a target selection names.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
-  implements, the `file`, `directory`, `symlink`, `lineInFile`, `user`, `group`, `command`, `download`,
+  implements, the `file`, `directory`, `symlink`, `lineInFile`, `blockInFile`, `user`, `group`, `command`, `download`,
   `archive`, `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
 
 ## Plan and apply
@@ -174,6 +174,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `directory` | path | `owner`, `group`, `mode`, `present` | POSIX shell |
 | `symlink` | path | `target`, `present` | POSIX shell |
 | `lineInFile` | path and line | `line` (required), `replaces`, `validate`, `present` | POSIX shell and `awk` |
+| `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
@@ -300,6 +301,37 @@ removal runs, and the plan shows each one's changes to the file as the ones befo
 `content` or `source`, a `download`, a `symlink`, a `directory` or an `archive` (its kept file)
 declares is an error (`E0403`); a `file` that declares only attributes may share its path, and the
 line comes after it.
+
+A `blockInFile` is a block of lines between two marker lines, Ansible's `blockinfile`:
+
+```
+val sftp = blockInFile "/etc/ssh/sshd_config"
+  name = "sftp"
+  block = "Match Group sftp\n  ChrootDirectory %h\n  ForceCommand internal-sftp\n"
+  validate = cmd("sshd", "-t", "-f", staged)
+
+service "ssh"
+  on sftp -> reload
+```
+
+Its markers are `# BEGIN fettle sftp` and `# END fettle sftp`: `comment` (`"#"`) begins them and
+`commentEnd`, when given, ends them after a space (`comment = "<!--"`, `commentEnd = "-->"` in an
+XML file). A marker is a whole line, compared as a line is. `block` is a string, so `render(…)` makes
+one from a template; a line break at its end ends its last line, and `""` is the markers alone. The
+first block of the markers takes `block`'s lines and any later one is removed; with none, the markers
+and lines are put after the last line matching `insertAfter`, before the last line matching
+`insertBefore`, at the start with `atStart = true`, or (by default, or when no line matches) at the
+end. A block already there is never moved. The patterns are `replaces`' kind (`E0256`), and one
+placement at most is given (`E0262`). `present = false` removes every block of the markers with its
+markers. A file whose markers do not pair up (a begin marker with no end marker after it, an end
+marker with none before it, two begin markers in a row) cannot be planned. `name` and `comment` are
+not empty, and no marker part holds a line break or carriage return (`E0261`). A block is its path
+and its name, so a path holds several blocks, which apply with its `lineInFile`s in the order
+declared; a `lineInFile` that would undo a present block's line or marker on every run is `E0404`, and
+a block of a path declared whole `E0403`. The rest is a `lineInFile`'s: the host compares the lines
+with `awk`, a missing file cannot be planned unless something before the block may make it, the
+plan shows the hunks of a diff (`block added`, `block changed`, `block removed`), and `validate`
+checks the staged file.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs

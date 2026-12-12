@@ -1917,8 +1917,97 @@ runNamesAreUnique()
     acctUser,
     acctGroup,
     ttyUser("a"),
-    ttyPwUser("b")
+    ttyPwUser("b"),
+    blockDir
   ]
     assertEq(mine.contains(token()), true)
   assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
   assertEq(idOf(4242, 1700000) != idOf(4243, 1700000), true)
+
+// `blockInFile`s under `blockDir`: in `sshd.conf` one block before the last `Match` line under a
+// `validate`, one at the start whose lines are `top`, and a line after them; one in an XML file with
+// XML comments for markers, after a pattern; and one removed from `drop.conf`.
+private val blockDir: string = named("/opt/fettle-block")
+
+private blocksBody(top: string) -> Vector[string] = [
+  s"blockInFile \"$blockDir/sshd.conf\"",
+  "  name = \"sftp\"",
+  "  block = \"Match Group sftp\\n  ChrootDirectory %h\\n\"",
+  "  insertBefore = \"Match .*\"",
+  "  validate = cmd(\"grep\", \"-q\", \"^Port\", staged)",
+  s"blockInFile \"$blockDir/sshd.conf\"",
+  "  name = \"top\"",
+  s"  block = \"$top\"",
+  "  atStart = true",
+  s"lineInFile \"$blockDir/sshd.conf\"",
+  "  line = \"UsePAM yes\"",
+  s"blockInFile \"$blockDir/a.xml\"",
+  "  name = \"u\"",
+  "  block = \"  <u n='it&apos;s $x \\\\ /'/>\"",
+  "  comment = \"<!--\"",
+  "  commentEnd = \"-->\"",
+  "  insertAfter = \"<c>\"",
+  s"blockInFile \"$blockDir/drop.conf\"",
+  "  name = \"gone\"",
+  "  present = false"
+]
+
+// `blockInFile` on the target `alias`, whose `awk` is mawk or BusyBox's: blocks added where they are
+// placed, in order with a line of the same file, owner and mode kept, quotes, `$`, `&` and `\` intact,
+// a CRLF block changed in place and kept in CRLF, a block removed, nothing to do the second time, a
+// changed block changed where it is; and markers that do not pair up cannot be planned.
+private blocksOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val fresh = [
+    s"rm -rf $blockDir",
+    s"mkdir -p $blockDir",
+    s"printf 'Port 22\\nMatch User a\\n  X yes\\n' >$blockDir/sshd.conf",
+    s"chmod 640 $blockDir/sshd.conf",
+    s"printf '<c>\\r\\n<!-- BEGIN fettle u -->\\r\\nold\\r\\n<!-- END fettle u -->\\r\\n</c>\\r\\n' >$blockDir/a.xml",
+    s"printf 'a\\n# BEGIN fettle gone\\nx\\n# END fettle gone\\nb\\n' >$blockDir/drop.conf"
+  ].mkString("\n")
+  assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
+  val conf = s"cat $blockDir/sshd.conf"
+  val applied = "# BEGIN fettle top\n# managed\n# END fettle top\nPort 22\n# BEGIN fettle sftp\nMatch Group sftp\n  ChrootDirectory %h\n# END fettle sftp\nMatch User a\n  X yes\nUsePAM yes\n"
+  val xml = "<c>\r\n<!-- BEGIN fettle u -->\r\n  <u n='it&apos;s $x \\ /'/>\r\n<!-- END fettle u -->\r\n</c>\r\n"
+
+  writeProject(dir, target, "Sudo", blocksBody("# managed"))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, conf), applied)
+  assertEq(outOf(root, s"stat -c %a $blockDir/sshd.conf").trim, "640")
+  assertEq(outOf(root, s"cat $blockDir/a.xml"), xml)
+  assertEq(outOf(root, s"cat $blockDir/drop.conf"), "a\nb\n")
+  assertEq(outOf(root, s"ls -A $blockDir | tr '\\n' ' '"), "a.xml drop.conf sshd.conf ")
+
+  // Nothing is left to do.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, conf), applied)
+
+  // A changed block is changed where it is.
+  writeProject(dir, target, "Sudo", blocksBody("# managed\\n# by fettle"))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, conf), applied.replace("# managed\n", "# managed\n# by fettle\n"))
+
+  // Markers that do not pair up: the plan fails, and the apply changes nothing.
+  _ = root.run(s"printf '<c>\\n<!-- BEGIN fettle u -->\\n</c>\\n' >$blockDir/a.xml", Array.empty[byte]())
+  assertEq(planCommand(args), 1)
+  assertEq(applyCommand(args ++ ["--yes"]), 1)
+  assertEq(outOf(root, s"cat $blockDir/a.xml"), "<c>\n<!-- BEGIN fettle u -->\n</c>\n")
+  _ = root.run(s"rm -rf $blockDir", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on debian12 (mawk)")
+blocksDebian() = blocksOn("fettle-debian12")
+
+@test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on alpine3 (BusyBox awk)")
+blocksAlpine() = blocksOn("fettle-alpine3")
