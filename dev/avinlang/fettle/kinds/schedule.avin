@@ -1,0 +1,100 @@
+module dev.avinlang.fettle.kinds
+
+// What a `cron` resource's title and `schedule` may be, as both the checker (for what a program
+// writes out) and the provider (for what it computes) hold them to.
+
+// The schedules written as one word, which Vixie cron, cronie and BusyBox crond all read.
+val cronSpecials: List[string] = [
+  "@reboot", "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"
+]
+
+// One of a schedule's five fields: what it is called, the numbers it takes, and the names that
+// stand for them, the first for `low`.
+private data TimeField(name: string, low: long, high: long, names: List[string])
+
+private val timeFields: List[TimeField] = [
+  TimeField("minute", 0, 59, []),
+  TimeField("hour", 0, 23, []),
+  TimeField("day of the month", 1, 31, []),
+  TimeField("month", 1, 12, ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]),
+  TimeField("weekday", 0, 7, ["sun", "mon", "tue", "wed", "thu", "fri", "sat"])
+]
+
+// Why `name` cannot be a cron job's name, if it cannot: the job is the file `/etc/cron.d/<name>`,
+// and cron passes over a file there whose name holds anything but letters, digits, `_` and `-`.
+cronNameError(name: string) -> Option[string]
+  val chars = name.forall(c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '_' || c == '-')
+  if name.nonEmpty && chars && !name.startsWith("-") then None
+  else Some(s"`$name` is not a cron job's name: letters, digits, `_` and `-`, as cron reads the files of `/etc/cron.d`")
+
+// The words of `text` between its spaces and tabs.
+cronWords(text: string) -> Vector[string] = text.replace("\t", " ").split(' ').filter(w -> w.nonEmpty).toVector
+
+// A schedule as it is written to the host: its words, one space between them.
+cronSchedule(text: string) -> string = cronWords(text).mkString(" ")
+
+// The number `text` stands for in the field `f`: one or two digits, or one of the field's names.
+private timeValue(text: string, f: TimeField) -> Option[long]
+  if text.nonEmpty && text.byteLength <= 2 && text.forall(c -> '0' <= c <= '9') then return text.toLongOption()
+  val word = text.toLower
+  var at = f.low
+  for n in f.names
+    if n == word then return Some(at)
+    at += 1
+  None
+
+// What `text` is called where it is not a value of the field `f`.
+private notA(text: string, f: TimeField) -> string = s"`$text` cannot be the ${f.name} (${f.low} to ${f.high})"
+
+// Why `item`, one entry of the list in the field `f`, cannot stand there, if it cannot: `*`, a
+// value or a range `a-b`, and after `*` or a range a step `/n`.
+private timeItemError(item: string, f: TimeField) -> Option[string]
+  val slash = item.indexOf("/")
+  val base = if slash < 0 then item else item.slice(0, slash)
+  val dash = base.indexOf("-")
+  if slash >= 0
+    val step = item.slice(slash + 1, item.byteLength)
+    val n = if step.nonEmpty && step.byteLength <= 2 && step.forall(
+      c -> '0' <= c <= '9'
+    ) then step.toLongOption() else None
+    n match
+      Some(s) if 1 <= s <= f.high -> ()
+      _ -> return Some(s"`$step` cannot be a step of the ${f.name} (1 to ${f.high})")
+    if base != "*" && dash < 0 then return Some(s"the step of `$item` follows `*` or a range, not one ${f.name}")
+  if base == "*" then return None
+  if dash < 0
+    return timeValue(base, f) match
+      Some(v) if f.low <= v <= f.high -> None
+      _ -> Some(notA(base, f))
+  val from = base.slice(0, dash)
+  val to = base.slice(dash + 1, base.byteLength)
+  (timeValue(from, f), timeValue(to, f)) match
+    (Some(a), _) if !(f.low <= a <= f.high) -> Some(notA(from, f))
+    (None, _) -> Some(notA(from, f))
+    (_, Some(b)) if !(f.low <= b <= f.high) -> Some(notA(to, f))
+    (_, None) -> Some(notA(to, f))
+    (Some(a), Some(b)) if a > b -> Some(s"the range `$base` of the ${f.name} runs backwards")
+    _ -> None
+
+// Why `text` cannot be a cron job's schedule, if it cannot: one of `cronSpecials`, or the five
+// fields minute, hour, day of the month, month and weekday, each a list of items between commas.
+cronScheduleError(text: string) -> Option[string]
+  val words = cronWords(text)
+  if words.length == 1 && words(0).startsWith("@")
+    return if cronSpecials.contains(words(0)) then None else Some(
+      s"`${words(0)}` is not a schedule cron knows (${cronSpecials.mkString(", ")})"
+    )
+  if words.length != 5
+    val count = if words.length == 1 then "1 field" else s"${words.length} fields"
+    return Some(
+      s"a schedule is five fields (minute, hour, day of the month, month, weekday) or a word such as `@daily`, and this has $count"
+    )
+  var i = 0
+  for f in timeFields
+    for item in words(i).split(',')
+      if item.isEmpty then return Some(s"the ${f.name} `${words(i)}` has an empty entry")
+      timeItemError(item, f) match
+        Some(e) -> return Some(e)
+        None -> ()
+    i += 1
+  None

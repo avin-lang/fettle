@@ -754,6 +754,100 @@ applyDebian() = appliesTo("fettle-debian12")
 @test("ssh target: plan and apply a package, directory, files, service and triggers on alpine3")
 applyAlpine() = appliesTo("fettle-alpine3")
 
+// Two cron jobs, one root's on `schedule` and one the login user's, each present or not; `first`
+// lines come before them (the package that brings cron).
+private cronBody(first: Vector[string], schedule: string, present: bool) -> Vector[string] = first ++ [
+  "cron \"fettle-it\"",
+  s"  schedule = \"$schedule\"",
+  "  command = sh\"echo 'it''s 50%' \\\"a  b\\\" >/dev/null\"",
+  s"  present = $present",
+  "cron \"fettle-it-2\"",
+  "  schedule = \"@daily\"",
+  "  user = \"fettle\"",
+  "  command = cmd(\"true\")",
+  s"  present = $present"
+]
+
+// The command of the job `fettle-it`, as `cronBody` writes it.
+private val cronItCommand: string = "echo 'it''s 50%' \"a  b\" >/dev/null"
+
+// What the host holds of both jobs once applied with `schedule`: the two files and the first's mode
+// and owner, or the two lines of each crontab.
+private cronWanted(files: bool, schedule: string) -> string =
+  if files then "# Managed by fettle (cron fettle-it): changes made here are overwritten.\n"
+    + s"$schedule root ${cronItCommand.replace("%", "\\%")}\n"
+    + "# Managed by fettle (cron fettle-it-2): changes made here are overwritten.\n"
+    + "@daily fettle true\n644 root\n"
+  else s"# fettle: cron fettle-it\n$schedule $cronItCommand\n# fettle: cron fettle-it-2\n@daily true\n"
+
+// Cron jobs through the commands on the target `alias`: applied, applied again with nothing to do,
+// changed, and removed, with everything else the host's cron reads left as it was. `files` says the
+// host keeps jobs as files in `/etc/cron.d` (its cron installed by the same program); otherwise its
+// cron is BusyBox crond and they are lines of the users' crontabs.
+private cronOn(alias: string, files: bool)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  // A host with neither job, and for the package a package index to install from.
+  val fresh =
+    if files then "rm -f /etc/cron.d/fettle-it /etc/cron.d/fettle-it-2; apt-get update >/dev/null 2>&1"
+    else "for u in root fettle; do f=/etc/crontabs/$u; [ -f \"$f\" ] && sed -i '/^# fettle: cron fettle-it/,+1d' \"$f\"; done; [ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle"
+  if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
+    _ = t.close()
+    _ = fs.removeDirAll(dir)
+    skipping(s"$alias has no package index (no network?)")
+    return
+  val first: Vector[string] = if files then ["package \"cron\""] else []
+  val others = if files then "ls /etc/cron.d | grep -v '^fettle-it'" else "cat /etc/crontabs/root"
+  val before = outOf(root, others)
+  val show =
+    if files then "cat /etc/cron.d/fettle-it /etc/cron.d/fettle-it-2; stat -c '%a %U' /etc/cron.d/fettle-it"
+    else "crontab -u root -l | tail -n 2; crontab -u fettle -l"
+
+  // The first apply makes both jobs; root's goes under the lines its crontab had.
+  writeProject(dir, target, "Sudo", cronBody(first, "*/5 * * * *", true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), cronWanted(files, "*/5 * * * *"))
+  val withJob = if files then before else before + s"# fettle: cron fettle-it\n*/5 * * * * $cronItCommand\n"
+  assertEq(outOf(root, others), withJob)
+
+  // Nothing is left to do: the plan is empty and a second apply changes nothing.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), cronWanted(files, "*/5 * * * *"))
+
+  // A changed schedule changes the one job where it stands.
+  writeProject(dir, target, "Sudo", cronBody(first, "0 4 * * 1-5", true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), cronWanted(files, "0 4 * * 1-5"))
+  assertEq(planCommand(args), 0)
+
+  // Declared absent, both jobs go and what else was there is as it was.
+  writeProject(dir, target, "Sudo", cronBody(first, "0 4 * * 1-5", false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, others), before)
+  assertEq(
+    outOf(root, if files then "ls /etc/cron.d | grep -c '^fettle-it'" else "grep -c 'fettle-it' /etc/crontabs/fettle"),
+    "0\n"
+  )
+  assertEq(planCommand(args), 0)
+  if !files then _ = root.run("[ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: cron jobs as files in /etc/cron.d on debian12: applied, unchanged, changed, removed")
+cronDebian() = cronOn("fettle-debian12", true)
+
+@test("ssh target: cron jobs in BusyBox crond's crontabs on alpine3: applied, unchanged, changed, removed")
+cronAlpine() = cronOn("fettle-alpine3", false)
+
 @test("ssh target: apply as a user whose sudo needs a password, and what a wrong or missing one says")
 applySudoPassword()
   for alias in ["fettle-debian12-pw", "fettle-alpine3-pw"]

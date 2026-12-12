@@ -1,7 +1,7 @@
 module dev.avinlang.fettle.check
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.kinds.{KindSpec, builtinKinds, kindNamed}
+import dev.avinlang.fettle.kinds.{KindSpec, builtinKinds, cronNameError, cronScheduleError, kindNamed}
 import dev.avinlang.fettle.fmt.{showExpr}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
@@ -774,7 +774,27 @@ class Checker(
     for f in spec.fields
       if f.required && !set.contains(f.name)
         error("E0245", s"a `${r.kind}` needs the field `${f.name}`", r.span, s"no `${f.name}`")
+    if r.kind == "cron" then cronJob(r, set.toVector)
     RefTy(r.kind)
+
+  // What a `cron` owes beyond its fields' types: a name cron reads, a schedule cron reads (both
+  // checked where they are written out, without interpolation), and `schedule` and `command` unless
+  // it says `present`, which may remove it.
+  private cronJob(r: ResourceDecl, set: Vector[string])
+    r.title match
+      StrE([TextP(name)], _, sp) -> cronNameError(name) match
+        Some(e) -> error("E0254", e, sp, "not a job's name")
+        None -> ()
+      _ -> ()
+    for s in r.body
+      s match
+        FieldS("schedule", StrE([TextP(text)], _, sp), _) -> cronScheduleError(text) match
+          Some(e) -> error("E0255", s"this is not a cron schedule: $e", sp, "not a schedule")
+          None -> ()
+        _ -> ()
+    if !set.contains("present")
+      for f in ["schedule", "command"]
+        if !set.contains(f) then error("E0245", s"a `cron` needs the field `$f`", r.span, s"no `$f`")
 
   // An expression `on` or `after` names: a resource reference, or for `after` a role's group.
   private refExpr(e: Expr, env: List[Local], what: string)
@@ -1230,7 +1250,7 @@ class Checker(
         return l.ty
       None -> ()
     if n == "staged"
-      error("E0212", "`staged` exists only inside a file's `validate`", s, "outside `validate`")
+      error("E0212", "`staged` exists only inside a `validate`", s, "outside `validate`")
       return ErrTy
     if n == "host" then return HostTy(DataTy(""))
     if n == "none" then return NothingTy

@@ -1368,3 +1368,47 @@ user.
     (`E0403`), whichever is declared first. A `file` that declares only attributes may share the
     path, and the line is ordered after it, and after its nearest managed directory. Review with the
     user.
+85. **`cron`'s fields** are those of 4.2, `schedule`, `user` (`root` when unset) and `command`, and
+    `present` (4.6). `command` is a `Command` like every other command of the language: the text of
+    an `sh"…"`, or a `cmd(…)` written as its quoted words; it is one line and takes no standard
+    input. The job is the file `/etc/cron.d/<name>`, mode 0644, written to a temporary file beside it
+    and moved into place: a comment saying fettle manages it and one line, `<schedule> <user>
+    <command>`. The whole file is fettle's, so anything else in it is overwritten; no other file of
+    the directory is read or written. A job declared `present = false` needs no `schedule` and no
+    `command`, so the schema requires neither and the checker asks for both (`E0245`) only where
+    `present` is not set. Review with the user.
+86. **A cron job's name** is letters, digits, `_` and `-`, not starting with `-`: Debian's cron
+    passes over a file of `/etc/cron.d` whose name holds anything else (a `.` among them), so a job
+    named otherwise would be written and never run. A name written out is checked by `fettle check`
+    (`E0254`), a computed one when the host is planned. Review with the user.
+87. **A schedule** is five fields (minute 0–59, hour 0–23, day of the month 1–31, month 1–12 or
+    `jan`–`dec`, weekday 0–7 or `sun`–`sat`), each a list between commas of `*`, a value or a range
+    `a-b` (not backwards), with a step `/n` after `*` or a range only; or one of `@reboot`,
+    `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`. That is what
+    Vixie cron, cronie and BusyBox crond all read, so a schedule one of them takes and another does
+    not is refused. A schedule written out is checked by `fettle check` (`E0255`), a computed one
+    when the host is planned; it is written with one space between its fields. Review with the user.
+88. **A `%` in a cron job's command is the character itself.** Vixie cron and cronie read a bare `%`
+    as a line end, so in a job file it is written `\%`; BusyBox crond does not, so in a crontab it is
+    written bare. A program therefore never writes `\%` itself. Review with the user.
+89. **BusyBox crond, which 4.2 does not speak of, reads no `/etc/cron.d`** (Alpine as installed), so
+    there a job is two lines of its user's crontab: the comment `# fettle: cron <name>` and under it
+    `<schedule> <command>`. They are changed where they stand, added at the end when new, and every
+    other line is kept in its order; a job whose `user` changes is taken out of the crontab it was
+    in. The crontab is read from `/var/spool/cron/crontabs` and written with `crontab -u <user> -`.
+    Which of the two a host has is the probe's to say, not the facts': crontabs where `crond`
+    resolves to `busybox`, job files otherwise (Alpine with cronie installed among them), as account
+    tools are chosen (42). A BusyBox host with no `crontab` command cannot be planned, and says so.
+    The other choice was to refuse `cron` on such a host until cronie is installed. Review with the
+    user.
+90. **What a cron job needs of the host is said, not provided.** A host with no `crond` or `cron`
+    plans the job with `(cron is not installed yet)`, since the package may install in the same run,
+    and applying it without one fails saying to install it; the same for a `user` the host does not
+    have (`(no user … yet)`). fettle neither installs nor starts the daemon: that is a `package` and
+    a `service` of the program. A cron job is ordered after the `user` resource its `user` names
+    (4.4's known relationships), and after nothing else. Review with the user.
+91. **`cron` has no field for a job's environment** (`PATH`, `MAILTO`): 4.2 lists none, and no kind
+    has a map-typed field yet. In a job file such lines would be the file's own; in a BusyBox crontab
+    they would apply to every line under them, the user's own among them (where BusyBox crond reads
+    such a line at all), so the two hosts could not be made to mean the same. Left for the user to
+    decide. Review with the user.
