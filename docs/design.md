@@ -1753,7 +1753,11 @@ user.
     that run after it because of an edge, in the run's direction (a user that cannot be removed skips
     its group's removal). An ordering that only the reversal makes circular is E0402 like any cycle,
     each reversed edge shown as `removed after`, and the graph keeps the creating order. `fettle
-    graph` marks a reversed edge (`; removed, so <a> goes after <b>`). Review with the user.
+    graph` marks a reversed edge (`; removed, so <a> goes after <b>`). The lines of one path (133)
+    are no exception, their edge between each line and the next being one like any other: the
+    present ones apply in the order declared, then those declared absent in the reverse of it, and
+    each one's probe reads the file as the lines before it in that run order leave it. A line's
+    `timeout` (124) is one of its fields, never part of its identity. Review with the user.
 136. **A removal never needs to run before a creation for a path to change type, so none does.** A
     path declared absent as one kind and present as another (`directory /x` absent, `file /x`
     present) cannot be planned: the plan probes everything before anything runs, finds a directory

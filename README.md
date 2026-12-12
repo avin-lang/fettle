@@ -267,8 +267,8 @@ complete (`E0256`); one the host's `awk` refuses cannot be planned, saying what 
 
 A `lineInFile` is its path and its line, so a path takes several with different lines; the same
 line twice with different fields is an error (`E0218` in a role, `E0401` across roles). They apply in
-the order declared, and the plan shows each one's changes to the file as the ones before it leave
-it. One whose `replaces`, as written with no special character, is another's line is an error
+the order declared, those with `present = false` after the rest and in the reverse of it, as every
+removal runs, and the plan shows each one's changes to the file as the ones before it leave it. One whose `replaces`, as written with no special character, is another's line is an error
 (`E0404`): the two would undo each other on every run. A `lineInFile` whose path a `file` with
 `content` or `source`, a `download`, a `symlink`, a `directory` or an `archive` (its kept file)
 declares is an error (`E0403`); a `file` that declares only attributes may share its path, and the

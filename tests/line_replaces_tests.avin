@@ -1,8 +1,8 @@
 module tests
 
 import avin.fs
-import dev.avinlang.fettle.engine.{LineInFileProvider}
-import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, Node, StrV, showGraph}
+import dev.avinlang.fettle.engine.{LineInFileProvider, resourceTimeout}
+import dev.avinlang.fettle.graph.{BoolV, DurationV, GraphBuilder, Node, ResourceId, StrV, showGraph}
 import dev.avinlang.fettle.kinds.{linePatternError}
 
 // A `lineInFile`'s `replaces` on a stub host, whose `sh` and `awk` are the Mac's: the first line
@@ -99,7 +99,9 @@ replacesFileEdges()
   assertEq(edited(dir, f, [rep(f, "x = 1", "x = .*")]), "a\r\nx = 1\r\nb\n")
   _ = fs.removeDirAll(dir)
 
-@test("several lines of one path apply in the order declared, each planned against the file before it")
+@test(
+  "several lines of one path apply in run order, those declared absent after the rest and in reverse, each planned against the file before it"
+)
 replacesSeveralPerPath()
   val (dir, f) = lineHost("rep-several", "c\nlisten 8080\na = 0\n")
   val nodes = [
@@ -114,7 +116,8 @@ replacesSeveralPerPath()
       + " ~ lineInFile /T/etc/conf \"b = 2\" 1 line added\n @@ -3,0 +4 @@\n +b = 2\n"
       + " ~ lineInFile /T/etc/conf \"c\" 1 line removed\n @@ -1 +0,0 @@\n -c"
   )
-  assertEq(outcomesOf(lineApply(dir, g)), "changed changed changed changed ok")
+  // Run order: the three present lines as declared, then `listen 8080` (nothing left to remove), then `c`.
+  assertEq(outcomesOf(lineApply(dir, g)), "changed changed changed ok changed")
   assertEq(textAt(f), "listen 80\na = 1\nb = 2\n")
   assertEq(linePlan(dir, g).hasWork, false)
   _ = fs.removeDirAll(dir)
@@ -311,4 +314,28 @@ replacesInLanguage()
   assertEq(
     graphText(cases(4)),
     "main.fettle:2:3 E0401 `lineInFile /etc/conf \"a\"` is declared twice with different fields"
+  )
+
+@test("a line's `timeout` is a field like any other, never part of its identity")
+lineTimeoutNotIdentity()
+  val timed = lif("/etc/conf", "a", 1, [("timeout", DurationV(5000))])
+  assertEq(timed.id, ResourceId("lineInFile", "/etc/conf", Some("a")))
+  assertEq(resourceTimeout(timed), 5000)
+  val b = GraphBuilder()
+  b.add(timed)
+  b.add(lif("/etc/conf", "a", 2))
+  assertEq(errorsOf(b), "2 E0401 `lineInFile /etc/conf \"a\"` is declared twice with different fields")
+  val cases = [
+    [
+      "role r()", "  lineInFile \"/etc/conf\"", "    line = \"a\"", "    timeout = 5s", "  lineInFile \"/etc/conf\"",
+      "    line = \"b\""
+    ],
+    [
+      "role r()", "  lineInFile \"/etc/conf\"", "    line = \"a\"", "    timeout = 5s", "  lineInFile \"/etc/conf\"",
+      "    line = \"a\""
+    ]
+  ]
+  assertEq(
+    cases.map(c -> errorsIn(c)),
+    ["", "main.fettle:5:3 E0218 `lineInFile /etc/conf \"a\"` is declared twice in this role with different fields"]
   )

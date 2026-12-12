@@ -3,12 +3,13 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  Context, Create, Delta, InSync, Modify, Op, Probed, Provider, Remove, Step
+  Context, Create, Delta, Engine, InSync, Modify, Op, Probed, Provider, Remove, Step
 }
 
-import dev.avinlang.fettle.graph.{After, BoolV, GraphBuilder, ListV, Node, StrV, Value, removal, showGraph}
+import dev.avinlang.fettle.graph.{After, BoolV, DurationV, GraphBuilder, ListV, Node, StrV, Value, removal, showGraph}
 import dev.avinlang.fettle.report.{outcomeWord}
 import dev.avinlang.fettle.shell.{Command, Output, Shell}
+import dev.avinlang.fettle.transport.{LocalTransport}
 
 // The order resources declared absent are applied in (section 4.4, decision 135): after everything
 // created or changed, and in the reverse of the order that creates them.
@@ -238,3 +239,70 @@ typeChangeRefused()
     [" x file /T/x cannot be planned: the path is a directory, not a file", " - directory /T/x"]
   )
   _ = fs.removeDirAll(dir)
+
+@test(
+  "lines of one path: the present ones keep their declared order, those declared absent follow in reverse, each planned against the file before it"
+)
+linesOfOnePath()
+  val b = GraphBuilder()
+  b.add(noLine("/etc/conf", "old1", 1))
+  b.add(lif("/etc/conf", "new", 2))
+  b.add(noLine("/etc/conf", "old2", 3))
+  b.add(lif("/etc/conf", "tail", 4))
+  b.add(lif("/etc/conf", "last", 5))
+  assertEq(errorsOf(b), "")
+  assertEq(
+    orderOf(b),
+    "lineInFile /etc/conf \"new\", lineInFile /etc/conf \"tail\", lineInFile /etc/conf \"last\", lineInFile /etc/conf \"old2\", lineInFile /etc/conf \"old1\""
+  )
+  val (dir, f) = lineHost("removal-lines", "keep\nold1\nold2\n")
+  val g = graphOf([noLine(f, "old1", 1), lif(f, "new", 2), noLine(f, "old2", 3), lif(f, "tail", 4)])
+  assertEq(outcomesOf(lineApply(dir, g)), "changed changed changed changed")
+  assertEq(textAt(f), "keep\nnew\ntail\n")
+  assertEq(linePlan(dir, g).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+// What applying the graph `b` builds writes to the log, and the outcomes, on an engine that stops the
+// host at its first failure (`--stop-on-failure`).
+private stoppedRanOf(b: GraphBuilder, failing: Vector[string]) -> (string, string)
+  val dir = scratchDir("removal-stop")
+  val log = s"$dir/log"
+  val e = Engine(LocalTransport(), testContext(), pendingIn(dir), recording(log, failing), (_, _, _) -> (), true)
+  val a = e.apply(planWith(engineIn(dir, providers = recording(log)), b.finish()))
+  val ran = textAt(log).trim.replace("\n", "; ")
+  _ = fs.removeDirAll(dir)
+  (ran, a.outcomes.map(o -> outcomeWord(o)).mkString(" "))
+
+// Run order: package git, then the removals: file /etc/x, user ana, group staff, package old.
+private stoppable() -> GraphBuilder
+  val b = GraphBuilder()
+  b.add(node("package", "old", 1, [absent]))
+  b.add(node("package", "git", 2))
+  b.add(node("group", "staff", 3, [absent]))
+  b.add(node("user", "ana", 4, [("group", StrV("staff")), absent]))
+  b.add(node("file", "/etc/x", 5, [absent]))
+  b
+
+@test("--stop-on-failure: a failed removal skips every resource after it in run order, and none before")
+stoppedRemoval()
+  assertEq(orderOf(stoppable()), "package git, file /etc/x, user ana, group staff, package old")
+  assertEq(
+    ranOf(stoppable(), ["ana"]),
+    ("package git create; file /etc/x remove; package old remove", "changed changed failed skipped changed")
+  )
+  assertEq(
+    stoppedRanOf(stoppable(), ["ana"]),
+    ("package git create; file /etc/x remove", "changed changed failed skipped skipped")
+  )
+  assertEq(stoppedRanOf(stoppable(), ["/etc/x"]), ("package git create", "changed failed skipped skipped skipped"))
+
+@test("a removal that runs longer than its timeout skips every resource after it in run order, and none before")
+timedOutRemoval()
+  val b = GraphBuilder()
+  b.add(node("group", "staff", 1, [absent]))
+  b.add(node("user", "ana", 2, [("group", StrV("staff")), absent]))
+  b.add(node("package", "old", 3, [absent, ("timeout", DurationV(0))]))
+  b.add(node("package", "git", 4))
+  b.add(node("package", "tool", 5, [absent]))
+  assertEq(orderOf(b), "package git, package tool, package old, user ana, group staff")
+  assertEq(ranOf(b), ("package git create; package tool remove", "changed changed timed out skipped skipped"))
