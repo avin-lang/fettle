@@ -5,7 +5,7 @@
 setopt no_unset
 
 here=${0:A:h}
-stdir=$here/.state
+stdir=$($here/targets.zsh state-dir)
 failures=0
 checked=0
 

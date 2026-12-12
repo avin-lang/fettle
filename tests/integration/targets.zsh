@@ -7,13 +7,44 @@
 #   targets.zsh ssh-config        print a ~/.ssh/config block for the running targets
 #   targets.zsh reset <name>      recreate a target fresh
 #
+#   targets.zsh state-dir         print the directory holding the keypair, known_hosts and ssh_config
+#
 # Environment: FETTLE_COLIMA_PROFILE (default fettle), FETTLE_DOCKER_CONTEXT (default
 # colima-$FETTLE_COLIMA_PROFILE). The `default` docker context is never used.
+# FETTLE_INTEGRATION_STATE names the state directory. The containers are one set for the machine
+# and accept only the key they were built with, so by default the state is one directory for every
+# worktree of the repository: `fettle-integration` under its common git directory. A checkout that
+# is not a git repository keeps it in `.state` beside this script.
 
 setopt err_exit no_unset pipe_fail
 
 here=${0:A:h}
-stdir=$here/.state
+
+# The state directory: the one named by the environment, or the repository's shared one. Where the
+# shared one does not exist yet and the main worktree holds a keypair in its own `.state` (where the
+# state was once kept), that keypair is copied, so that containers built with it still answer; the
+# old directory is left as it is.
+state_dir() {
+  local common legacy
+  if [[ -n ${FETTLE_INTEGRATION_STATE:-} ]]; then
+    print -r -- ${FETTLE_INTEGRATION_STATE:A}
+    return 0
+  fi
+  common=$(git -C $here rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+    print -r -- $here/.state
+    return 0
+  }
+  legacy=${common:h}/tests/integration/.state
+  if [[ ! -e $common/fettle-integration && -f $legacy/id_ed25519 ]]; then
+    # Only the keypair: the old config names files by their old place, and the old known_hosts may
+    # hold the keys of containers another worktree has since recreated; both are made anew.
+    mkdir -p $common/fettle-integration
+    cp -p $legacy/id_ed25519 $legacy/id_ed25519.pub $common/fettle-integration/
+  fi
+  print -r -- $common/fettle-integration
+}
+
+stdir=$(state_dir)
 profile=${FETTLE_COLIMA_PROFILE:-fettle}
 ctx=${FETTLE_DOCKER_CONTEXT:-colima-$profile}
 all_targets=(debian12 ubuntu2404 alpine3)
@@ -184,5 +215,6 @@ case $cmd in
   status) cmd_status ;;
   ssh-config) cmd_ssh_config ;;
   reset) cmd_reset "$@" ;;
-  *) print -u2 "usage: targets.zsh up [names...] | down | status | ssh-config | reset <name>"; exit 2 ;;
+  state-dir) print -r -- $stdir ;;
+  *) print -u2 "usage: targets.zsh up [names...] | down | status | ssh-config | reset <name> | state-dir"; exit 2 ;;
 esac

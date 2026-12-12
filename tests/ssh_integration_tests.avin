@@ -1,7 +1,7 @@
 module tests
 
 // Integration tests against the containers of `tests/integration/` (its README). Each needs the
-// targets up (`tests/integration/targets.zsh up`), which writes `tests/integration/.state/ssh_config`;
+// targets up (`tests/integration/targets.zsh up`), which writes `ssh_config` in its state directory;
 // where that file is missing or a target does not answer, the test says it is skipped and passes, so
 // `avin test .` stays green on a machine without them. `tests/integration/run.zsh` brings the targets
 // up and runs only these with `FETTLE_INTEGRATION=required`, under which a skip is a failure.
@@ -29,7 +29,17 @@ import dev.avinlang.fettle.transport.{
 
 import dev.avinlang.ssh
 
-private val targetsConfig = "tests/integration/.state/ssh_config"
+// The directory `tests/integration/targets.zsh` keeps its keypair and `ssh_config` in: the one
+// `FETTLE_INTEGRATION_STATE` names, or `fettle-integration` under the repository's common git
+// directory, which every worktree shares as they share the containers; `tests/integration/.state`
+// where the checkout is not a git repository.
+integrationState() -> string = process.env("FETTLE_INTEGRATION_STATE") match
+  Some(d) if d.nonEmpty -> d
+  _ -> process.Command("git", "rev-parse", "--path-format=absolute", "--git-common-dir").output() match
+    Ok(out) if out.trim.nonEmpty -> out.trim + "/fettle-integration"
+    _ -> "tests/integration/.state"
+
+private val targetsConfig = integrationState() + "/ssh_config"
 
 // The targets' SSH configuration, or `None`, saying the test is skipped, where they are not up.
 targetConfig() -> Option[ssh.SshConfig]
@@ -1036,7 +1046,7 @@ private linesOn(alias: string)
   assertEq(outOf(root, "cat /opt/fettle-line/crlf.conf"), "a\r\nb\r\nc\r\n")
   assertEq(outOf(root, "cat /opt/fettle-line/drop.conf"), "keep\nolder\nlast\n")
   assertEq(outOf(root, attrs), "640 12345:54321\n604 0:0\n")
-  assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log \n")
+  assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log ")
   assertEq(logLines(), "1")
 
   // Nothing is left to do, and the trigger does not fire again.
@@ -1050,7 +1060,7 @@ private linesOn(alias: string)
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
-  assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log \n")
+  assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log ")
   assertEq(outOf(root, attrs), "640 12345:54321\n604 0:0\n")
   assertEq(logLines(), "1")
 

@@ -37,22 +37,33 @@ dynamic port on `127.0.0.1`, which `status` and `ssh-config` report.
 
 ## How tests use them
 
+The keypair, the known_hosts file and the generated config live in the state directory, which
+`./targets.zsh state-dir` prints. The containers are one set for the machine and accept only the
+key they were built with, so the state is one directory for every worktree of the repository:
+`fettle-integration` under its common git directory (`git rev-parse --git-common-dir`), or the
+directory `FETTLE_INTEGRATION_STATE` names. Where the shared directory does not exist yet and the
+main worktree has a keypair in `tests/integration/.state` (where the state was once kept), that
+keypair is copied, so containers built with it still answer; known_hosts starts empty. A checkout that is not a git repository
+keeps its state in `tests/integration/.state`.
+
 `ssh-config` prints a `~/.ssh/config`-style block per running target, and `up` also writes it to
-`.state/ssh_config`:
+`ssh_config` in the state directory:
 
     Host fettle-debian12            user fettle, passwordless sudo
     Host fettle-debian12-pw         user fettlepw, sudo with a password
 
 (and likewise `fettle-ubuntu2404`, `fettle-alpine3`). Each block names the mapped port, the test
-private key, `StrictHostKeyChecking accept-new`, and a known_hosts file in `.state/`. A test run
-reads the file, or runs `ssh -F .state/ssh_config fettle-debian12 ...`, and uses `reset <name>` to
+private key, `StrictHostKeyChecking accept-new`, and a known_hosts file in the state directory. A test run
+reads the file, or runs `ssh -F "$(./targets.zsh state-dir)/ssh_config" fettle-debian12 ...`, and
+uses `reset <name>` to
 get a pristine machine. A recreated container has a new host key; `up` and `reset` drop the old
 known_hosts entry for the port.
 
-`.state/` (keypair, known_hosts, generated config) is git-ignored; no private key is committed.
+The state directory is inside the git directory, and `.state/` is git-ignored; no private key is
+committed.
 
 fettle's own SSH tests (`tests/ssh_integration_tests.avin`, every test named `ssh target: …`) read
-`.state/ssh_config`. Without it, or with a target that does not answer, each says it is skipped and
+the state directory's `ssh_config`, finding it as `targets.zsh` does. Without it, or with a target that does not answer, each says it is skipped and
 passes. To run them for real, from the repository root:
 
     tests/integration/run.zsh             up, then `avin test . "ssh target"`, a skip failing

@@ -5,6 +5,8 @@
 #
 #   tests/integration/run.zsh [filter]
 #
+# The tests find the targets' ssh_config in the state directory `targets.zsh state-dir` prints (the
+# repository's shared one, or FETTLE_INTEGRATION_STATE), as `targets.zsh up` writes it.
 # The targets are left running; `targets.zsh down` and `colima stop fettle` tear them down.
 
 setopt err_exit no_unset pipe_fail
