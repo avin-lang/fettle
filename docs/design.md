@@ -494,7 +494,7 @@ preview, the per-resource probe is the truth.
 | `directory` | path | `owner`, `group`, `mode`, `present`, `purge` (remove unmanaged entries, off by default) |
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
-| `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates` |
+| `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `cron` | name | `schedule`, `user`, `command`; one file in `/etc/cron.d` per job |
 | `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
 
@@ -540,7 +540,7 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
 
 1. **References.** A field that names a resource (`tls.path`, `on conf`, `after svc`) orders after it.
 2. **Known relationships** (Puppet's autorequire): a path after its parent `directory`; a file's
-   `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
+   or an archive's `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
    `symlink` after its target if managed.
 3. **Declaration order** for everything else, as Puppet does since 3.3: the program runs in the order a
    reader sees it. This removes almost every `after` from real programs and makes output stable.
@@ -1503,8 +1503,8 @@ user.
     a file at the path with the pinned SHA-256 says this archive was unpacked, and a failure at any
     point leaves the next apply to start over. A `source` whose SHA-256 differs is refused when the
     host is planned, before anything is sent; a fetched file is checked on the host, before anything
-    is unpacked. No marker of fettle's own is written: the design names the kept archive and
-    `creates`, and they suffice. The kept archive is mode 0644 when new (a `download`'s default) and
+    is unpacked. No marker of fettle's own is written but the one a `stripComponents` other than 0
+    needs (138): the design names the kept archive and `creates`, and they suffice. The kept archive is mode 0644 when new (a `download`'s default) and
     keeps the owner and mode of a file it replaces. Review with the user.
 102. **Without fetching, an archive is unpacked again when its tree is gone**: when `into` is
     missing or holds nothing, or when a declared `creates` path is missing. The probe reads only
@@ -1533,10 +1533,9 @@ user.
     needs its directory); anything there that is not a directory is an error. An archive is ordered
     after the managed directory its path is in, and after the managed `directory` it unpacks into or
     the nearest managed one above it (4.4's known relationships). Review with the user.
-107. **`archive` has no `owner`, `group`, `mode` or strip-components field**: 4.2 names none. Owners
-    and modes are the archive's (as root) or the login's; a tree whose top directory should go is
-    unpacked as it is. Whether to add Ansible's `owner`/`group` (applied recursively) and
-    `extra_opts`-style stripping is left for the user to decide. Review with the user.
+107. **`archive` has no `mode` field**; its `owner`, `group` and `stripComponents` are decisions
+    137 and 138 (the user, 2026-12-12). Modes are the archive's (as root) or the login's umask's.
+    Review with the user.
 
 108. **The walk that finds a project's files does not go through a symbolic link to a directory.**
     A link to a directory, inside the project or out of it, is not gone into: the walk never leaves
@@ -1765,6 +1764,44 @@ user.
     before this ordering. Replacing one kind with another at a path is a change of one resource
     (`~ replace the symlink with a file`, a file replaced by a symlink, an archive replacing a
     symlink), which runs in the creating order. Review with the user.
+137. **An `archive`'s `owner` and `group` are given to every entry it unpacks, and to nothing else**
+    (the user, 2026-12-12). They are a `file`'s fields: optional strings, either without the other
+    (`chown app`, `chgrp apps`), and an archive is ordered after the `user` and the `group` they name
+    (4.4). An archive that declares either (or a `stripComponents`, 138) is unpacked into a
+    `mktemp -d` directory beside `into`, given them there with `chown -hR` (a symlink is changed,
+    never followed), and only then are its entries moved into `into`, or copied with `cp -a` over an
+    entry already there, which unpacks over a tree as tar does (103). So an account the host lacks
+    fails the apply with `chown`'s own error before `into` is touched (and nothing is kept), what
+    `into` holds that is not the archive's keeps its owner (an `into` of `/usr/local` is not taken
+    over), and `into` itself is not given them even when fettle makes it, since a later change could
+    not tell whether it did (a `directory` declares `into`'s owner). The kept archive is given them last, after
+    the tree, which makes it the record: the probe already prints its owner and group, and one that
+    differs from the declared is planned `unpack into /opt/app again (owner root -> app)` and applied
+    by unpacking the kept archive again, without fetching. The record is chosen over a recursive
+    `find ! -user` probe, which reads the whole tree on every plan and, with an `into` shared with
+    other files, sees files that are not the archive's; its cost, as 102 says of a tree's content,
+    is that an owner changed by hand inside the tree is not seen. An owner no longer declared changes
+    nothing, as with a file. Review with the user.
+138. **`stripComponents` (an `int`, 0 by default) removes that many leading path components from
+    every entry, as `tar --strip-components` does, for every format alike.** GNU tar and BusyBox tar
+    (1.36, alpine3) both have `--strip-components`, but `unzip` has nothing like it, and tar's option
+    unpacks nothing, without a word, when the archive is shallower. So the archive is unpacked into
+    the directory of 137 and the entries at depth `stripComponents + 1` are moved into `into`; the
+    shallower ones are dropped, as tar drops them. One that leaves nothing fails the apply with
+    `fettle: <path> holds nothing below its first 3 path components (stripComponents = 3)` before
+    `into` is made or touched, keeping nothing. A negative literal is `E0257` at `fettle check`, a
+    computed one an error when the host is planned. Since neither the kept archive nor the tree shows
+    the strip, a marker beside the kept archive, `<path>.unpacked`, holds it: written when it is
+    above 0, removed when it goes back to 0, and absent otherwise, so an archive unpacked before the
+    field existed plans in sync and the usual archive has no second file. A recorded strip that
+    differs is planned `unpack into /opt/app again (stripComponents 1 -> 2)` and unpacked again from
+    the kept archive, without fetching, over what is there (103's rule: the old layout's files stay).
+    Review with the user.
+139. **A message chooses `a` or `an` by the first sound of the name it puts after it**, for kinds and
+    types alike: `an` before `a`, `e`, `i` and `o` (`an `archive``, `an `int``, `an `Option``); before
+    `u`, `a` when a consonant and then a vowel follow it, which sound "you" (`a `user``, `a `uri``),
+    and `an` otherwise (`an `update``); `a` before anything else. Custom kinds get the same choice.
+    Review with the user.
 142. **A template's block lines** are `@for p in xs`, `@if c`, `@else if c`, `@else` and `@end`, each
     alone on its line after any blanks (spaces or tabs). The whole directive line writes nothing —
     its indentation, the directive and its line end — and every other line is written as it stands,

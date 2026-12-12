@@ -2,7 +2,7 @@ module dev.avinlang.fettle.engine
 
 import avin.crypto
 import avin.encoding
-import dev.avinlang.fettle.graph.{Node, PathV}
+import dev.avinlang.fettle.graph.{IntV, Node, PathV}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The provider of `archive`: a tar or zip archive, fetched from a `url` or uploaded from a local
@@ -19,8 +19,16 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 // `.tbz2` or `.tbz`, `.tar`, `.zip`. Unpacking uses the host's `tar` with `gzip`, `xzcat` or `bzip2`
 // in front of it, or `unzip`, as GNU and BusyBox have them alike. The probe prints what is at the
 // path (as `file`'s does), then `into=` (`dir`, `empty`, `absent` or `other`), `creates=` when it is
-// declared, `missing=` (the tools the format needs that the host lacks), and with a `url` which of
+// declared, `strip=` (the `stripComponents` the marker beside the kept archive records, 0 without
+// one), `missing=` (the tools the format needs that the host lacks), and with a `url` which of
 // `curl` and `wget` the host fetches with.
+//
+// An archive that strips leading path components or declares an owner or a group is unpacked
+// through a directory of its own beside `into` (`stagedSteps`), so the same script serves GNU tar,
+// BusyBox tar and unzip, a strip that leaves nothing fails before `into` is touched, and only the
+// archive's entries are given the owner. The kept archive is given the owner last, so its owner
+// and group say what the tree was given: a change of only those unpacks the kept archive again,
+// without fetching.
 
 // What an archive is unpacked from: a URL the host fetches, or a local file uploaded to it.
 private data Origin
@@ -87,23 +95,44 @@ private intoOf(node: Node) -> Result[string, string] = text(node, "into") match
   Some(d) -> Ok(d)
   None -> Err("an archive needs `into`, the directory it is unpacked into")
 
-// What an archive declares, checked: its origin, SHA-256, format and the directory it unpacks into.
-private data ArchiveSpec(origin: Origin, sha256: string, format: string, into: string)
+// The leading path components `node` strips from each entry it unpacks: 0 or more.
+private stripOf(node: Node) -> Result[long, string] = node.field("stripComponents") match
+  Some(IntV(n)) if n >= 0 -> Ok(n)
+  Some(IntV(n)) -> Err(s"`stripComponents` is 0 or more, not $n")
+  _ -> Ok(0)
+
+// What an archive declares, checked: its origin, SHA-256, format, the directory it unpacks into and
+// the leading path components it strips.
+private data ArchiveSpec(origin: Origin, sha256: string, format: string, into: string, strip: long)
 
 private archiveSpecOf(node: Node, ctx: Context) -> Result[ArchiveSpec, string]
   val format = archiveFormat(node.id.title)?
   val origin = originOf(node, ctx)?
   val sha = sha256Of(node)?
   val into = intoOf(node)?
+  val strip = stripOf(node)?
   origin match
     FromSource(f, bytes) ->
       val h = encoding.toHex(crypto.sha256(bytes.toVector))
       if h != sha then return Err(s"the source `$f` has the SHA-256 $h, not the declared $sha")
     FromUrl(_) -> ()
-  Ok(ArchiveSpec(origin, sha, format, into))
+  Ok(ArchiveSpec(origin, sha, format, into, strip))
 
-// The probe of what `into` and `creates` are and which of `tools` the host lacks.
-private archiveStateProbe(into: string, creates: Option[string], tools: Vector[string]) -> Result[Command, string]
+// The file beside the kept archive at `path` that records a `stripComponents` other than 0, the one
+// thing about an unpacking that neither the kept archive nor the tree shows. It holds the number.
+private stripMarkerOf(path: string) -> string = path + ".unpacked"
+
+// The `stripComponents` the probe found recorded: the marker's number, 0 without one.
+private recordedStrip(probed: string) -> long = probed.trim.toLongOption().getOrElse(0)
+
+// The probe of what `into` and `creates` are, the `stripComponents` recorded in `marker`, and which
+// of `tools` the host lacks.
+private archiveStateProbe(
+    into: string,
+    creates: Option[string],
+    marker: string,
+    tools: Vector[string]
+) -> Result[Command, string]
   val out = StringWriter()
   out.write(s"d=${quote(into)?}\n")
   out.write("if [ -d \"$d\" ]; then\n")
@@ -115,6 +144,8 @@ private archiveStateProbe(into: string, creates: Option[string], tools: Vector[s
       val q = quote(c)?
       out.write(s"if [ -e $q ] || [ -h $q ]; then echo creates=yes; else echo creates=no; fi\n")
     None -> ()
+  val m = quote(marker)?
+  out.write(s"if [ -f $m ]; then printf 'strip=%s\\n' \"$$(cat $m)\"; else echo strip=0; fi\n")
   out.write("m=\n")
   for t in tools
     out.write(s"command -v $t >/dev/null 2>&1 || m=\"$$m $t\"\n")
@@ -153,7 +184,7 @@ class ArchiveProvider(): Provider
     val spec = archiveSpecOf(node, ctx)?
     val out = Buffer[Command]()
     out += pathProbe(node.id.title, None)?
-    out += archiveStateProbe(spec.into, text(node, "creates"), toolsOf(spec.format))?
+    out += archiveStateProbe(spec.into, text(node, "creates"), stripMarkerOf(node.id.title), toolsOf(spec.format))?
     spec.origin match
       FromUrl(_) -> out += Shell(fetcherProbe)
       FromSource(_, _) -> ()
@@ -174,8 +205,15 @@ class ArchiveProvider(): Provider
     val into = state.value("into")
     val creates = state.value("creates")
     val missing = state.value("missing").split(' ').filter(w -> w.nonEmpty)
+    val strip = recordedStrip(state.value("strip"))
     val p = Probed(
-      probed.entries ++ [("into", into), ("creates", creates), ("missing", missing.mkString(" ")), ("fetcher", fetcher)],
+      probed.entries++ [
+        ("into", into),
+        ("creates", creates),
+        ("strip", s"$strip"),
+        ("missing", missing.mkString(" ")),
+        ("fetcher", fetcher)
+      ],
       None
     )
     if into == "other" then return Err(s"`into` ${spec.into} is not a directory")
@@ -209,29 +247,33 @@ class ArchiveProvider(): Provider
               p
             )
           )
-        else if into == "absent" || into == "empty"
-          val why = if into == "absent" then "is missing" else "is empty"
-          Ok(
+        else
+          // The kept archive is this one: what is left to see is whether its tree is there, was
+          // unpacked with this `stripComponents`, and has the declared owner and group, which the
+          // kept archive, given them last, records.
+          val changes = Buffer[FieldChange]()
+          val why = Buffer[string]()
+          if into == "absent" || into == "empty"
+            changes += FieldChange("into", into, "unpacked")
+            why += s"${spec.into} ${if into == "absent" then "is missing" else "is empty"}"
+          else if creates == "no"
+            changes += FieldChange("creates", "absent", "present")
+            why += s"${text(node, "creates").getOrElse("")} is missing"
+          val more = Buffer[FieldChange]()
+          if strip != spec.strip then more += FieldChange("stripComponents", s"$strip", s"${spec.strip}")
+          more ++= attributeChanges(node, f)
+          if more.nonEmpty then why += changesText(more.toVector)
+          changes ++= more
+          if changes.isEmpty then Ok(Delta(InSync, "", [], None, p))
+          else Ok(
             Delta(
               Modify,
-              s"unpack into ${spec.into} again (${spec.into} $why)$note",
-              [FieldChange("into", into, "unpacked")],
+              s"unpack into ${spec.into} again (${why.toVector.mkString(", ")})$note",
+              changes.toVector,
               None,
               p
             )
           )
-        else if creates == "no"
-          val c = text(node, "creates").getOrElse("")
-          Ok(
-            Delta(
-              Modify,
-              s"unpack into ${spec.into} again ($c is missing)$note",
-              [FieldChange("creates", "absent", "present")],
-              None,
-              p
-            )
-          )
-        else Ok(Delta(InSync, "", [], None, p))
       k -> Err(s"the path is ${kindWords(k)}, not a file")
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
@@ -240,34 +282,125 @@ class ArchiveProvider(): Provider
     val a = quote(path)?
     val f = foundIn(delta.current)?
     val fetch = delta.op == Create || f.kind == "link" || delta.changes.exists(c -> c.field == "sha256")
+    val staged = spec.strip > 0 || text(node, "owner").isDefined || text(node, "group").isDefined
+    val marker = markerLines(path, spec.strip, recordedStrip(delta.current.value("strip")))?
+    val fetcher = delta.current.value("fetcher")
+    if staged then return stagedSteps(node, spec, fetch, fetcher, f, marker, ctx)
     val body = StringWriter()
     body.write(toolLines(spec.format))
     body.write(s"d=${quote(spec.into)?}\n")
     if !fetch
       if delta.current.value("into") == "absent" then body.write("mkdir \"$d\"\n")
       body.write(unpackLines(spec.format, a, a))
+      body.write(marker)
       return Ok([Step(script(body.text), Array.empty[byte](), s"unpack $a into ${quote(spec.into)?}")])
-    body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
-    body.write("trap 'rm -f \"$t\"' EXIT\n")
-    val (input, origin, shown) = spec.origin match
-      FromUrl(u) -> (Array.empty[byte](), quote(u)?, s"fetch ${quote(u)?} to $a")
-      FromSource(file, bytes) -> (bytes, quote(file)?, s"upload ${quote(file)?} to $a")
-    body.write(
-      spec.origin match
-        FromUrl(_) ->
-          if delta.current.value("fetcher") == "curl" then s"curl -fsSL -o \"$$t\" $origin\n"
-          else s"wget -q -O \"$$t\" $origin\n"
-        FromSource(_, _) -> "cat >\"$t\"\n"
-    )
-    body.write(hashLines("cat \"$t\""))
-    body.write(s"if [ \"$$h\" != ${spec.sha256} ]; then\n")
-    body.write(s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $origin \"$$h\" ${spec.sha256} >&2\n")
-    body.write("  exit 1\nfi\n")
+    val (input, shown) = fetchLines(spec, fetcher, path, body)?
     if delta.current.value("into") == "absent" then body.write("mkdir \"$d\"\n")
     body.write(unpackLines(spec.format, "\"$t\"", a))
-    val existing = if f.kind == "file" then Some(f) else None
-    body.write(attributeLines(node, "\"$t\"", existing, 420, ctx.root)?)
-    if f.kind == "link" then body.write(s"rm -f $a\n")
-    body.write(s"mv -f \"$$t\" $a\n")
+    body.write(marker)
+    body.write(keepLines(node, f, a, ctx)?)
     body.write("trap - EXIT\n")
     Ok([Step(script(body.text), input, s"$shown and unpack it into ${quote(spec.into)?}")])
+
+// The steps of an archive unpacked through a directory of its own beside `into`: one that strips
+// leading path components or is given an owner or a group. The archive is unpacked there, given the
+// owner and group, and checked to hold something below the stripped components; only then is
+// `into` made when missing and each entry at the depth left moved into it (or copied over what is
+// there already, which keeps unpacking over a tree as tar does). Anything that fails leaves `into`
+// as it was. Only the archive's own entries are given the owner: `into` itself and what else it
+// holds are not touched (a `directory` declares `into`'s own owner). Without fetching, the kept archive is unpacked again and given the owner, as the record
+// of it.
+private stagedSteps(
+    node: Node,
+    spec: ArchiveSpec,
+    fetch: bool,
+    fetcher: string,
+    f: Found,
+    marker: string,
+    ctx: Context
+) -> Result[Vector[Step], string]
+  val path = node.id.title
+  val a = quote(path)?
+  val i = quote(spec.into)?
+  val body = StringWriter()
+  body.write(toolLines(spec.format))
+  body.write(s"i=$i\n")
+  val (input, shown) = if fetch then fetchLines(spec, fetcher, path, body)? else (Array.empty[byte](), s"unpack $a")
+  body.write(s"d=$$(mktemp -d ${quote(parentOf(spec.into) + "/.fettle.XXXXXX")?})\n")
+  body.write(if fetch then "trap 'rm -f \"$t\"; rm -rf \"$d\"' EXIT\n" else "trap 'rm -rf \"$d\"' EXIT\n")
+  body.write(unpackLines(spec.format, if fetch then "\"$t\"" else a, a))
+  body.write(ownerLines(node, "-hR ", "\"$d\"")?)
+  val depth = spec.strip + 1
+  val entries = s"find \"$$d\" -mindepth $depth -maxdepth $depth"
+  if spec.strip > 0
+    body.write(s"if [ -z \"$$($entries | head -n 1)\" ]; then\n")
+    body.write(
+      s"  printf 'fettle: %s holds nothing below its first %s path components (stripComponents = %s)\\n' $a ${spec.strip} ${spec.strip} >&2\n"
+    )
+    body.write("  exit 1\nfi\n")
+  body.write("if [ ! -d \"$i\" ]; then mkdir \"$i\"; fi\n")
+  body.write(
+    s"$entries -exec sh -ec 'i=$$1; shift; for e; do n=$${e##*/}; " + "if [ -e \"$i/$n\" ] || [ -h \"$i/$n\" ]; then cp -a \"$e\" \"$i/\"; else mv \"$e\" \"$i/\"; fi; done' "
+      + "sh \"$i\" {} +\n"
+  )
+  body.write(marker)
+  body.write(if fetch then keepLines(node, f, a, ctx)? else ownerLines(node, "", a)?)
+  body.write("rm -rf \"$d\"\ntrap - EXIT\n")
+  val what = if fetch then s"$shown and unpack it" else shown
+  Ok([Step(script(body.text), input, s"$what into $i")])
+
+// Writes to `body` the lines that fetch the archive with `fetcher` (or take its upload on standard
+// input) into the temporary file `"$t"` beside `path`, removed by a trap if the script stops, and
+// check its SHA-256 before anything is unpacked. Answers the step's input and how it names the
+// fetch.
+private fetchLines(
+    spec: ArchiveSpec,
+    fetcher: string,
+    path: string,
+    body: StringWriter
+) -> Result[(Array[byte], string), string]
+  val a = quote(path)?
+  body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
+  body.write("trap 'rm -f \"$t\"' EXIT\n")
+  val (input, origin, shown) = spec.origin match
+    FromUrl(u) -> (Array.empty[byte](), quote(u)?, s"fetch ${quote(u)?} to $a")
+    FromSource(file, bytes) -> (bytes, quote(file)?, s"upload ${quote(file)?} to $a")
+  body.write(
+    spec.origin match
+      FromUrl(_) ->
+        if fetcher == "curl" then s"curl -fsSL -o \"$$t\" $origin\n"
+        else s"wget -q -O \"$$t\" $origin\n"
+      FromSource(_, _) -> "cat >\"$t\"\n"
+  )
+  body.write(hashLines("cat \"$t\""))
+  body.write(s"if [ \"$$h\" != ${spec.sha256} ]; then\n")
+  body.write(s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $origin \"$$h\" ${spec.sha256} >&2\n")
+  body.write("  exit 1\nfi\n")
+  Ok((input, shown))
+
+// The lines that give the fetched archive `"$t"` its owner, group and mode (those of the file `f`
+// it replaces where not declared) and move it to its path `a`, replacing a symlink there.
+private keepLines(node: Node, f: Found, a: string, ctx: Context) -> Result[string, string]
+  val existing = if f.kind == "file" then Some(f) else None
+  val out = StringWriter()
+  out.write(attributeLines(node, "\"$t\"", existing, 420, ctx.root)?)
+  if f.kind == "link" then out.write(s"rm -f $a\n")
+  out.write(s"mv -f \"$$t\" $a\n")
+  Ok(out.text)
+
+// The line that gives `target` the owner and group `node` declares, with `flags` (`-hR ` for a
+// tree, whose symlinks are changed and never followed), or nothing when it declares neither.
+private ownerLines(node: Node, flags: string, target: string) -> Result[string, string] =
+  (text(node, "owner"), text(node, "group")) match
+    (Some(o), Some(g)) -> Ok(s"chown $flags${quote(s"$o:$g")?} $target\n")
+    (Some(o), None) -> Ok(s"chown $flags${quote(o)?} $target\n")
+    (None, Some(g)) -> Ok(s"chgrp $flags${quote(g)?} $target\n")
+    (None, None) -> Ok("")
+
+// The lines that record `strip` in the marker beside the kept archive at `path`, or remove the
+// marker when `strip` is 0 and `recorded` was not; nothing when there is nothing to change.
+private markerLines(path: string, strip: long, recorded: long) -> Result[string, string]
+  val m = quote(stripMarkerOf(path))?
+  if strip > 0 then Ok(s"echo $strip >$m\n")
+  else if recorded != 0 then Ok(s"rm -f $m\n")
+  else Ok("")

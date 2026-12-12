@@ -1496,6 +1496,102 @@ archiveDebian() = archiveOn("fettle-debian12", ["tar", "tgz"], ["zip", "tar.xz"]
 @test("ssh target: archives on alpine3 with BusyBox tar, unzip, bzip2 and xzcat")
 archiveAlpine() = archiveOn("fettle-alpine3", ["tar", "tgz", "tar.bz2", "tar.xz", "zip"], [])
 
+@test("ssh target: archives on ubuntu2604: unpacked, unchanged, unpacked again, replaced; no unzip refused")
+archiveUbuntu2604() = archiveOn("fettle-ubuntu2604", ["tar", "tgz"], ["zip", "tar.xz"])
+
+// The script that removes the user `fettlearch` and its group where they are.
+private val archiveAccountsGone: string =
+  "id fettlearch >/dev/null 2>&1 && { userdel fettlearch 2>/dev/null || deluser fettlearch; }; "
+    + "grep -q '^fettlearch:' /etc/group && { groupdel fettlearch 2>/dev/null || delgroup fettlearch; }; true"
+
+// An archive kept at `/opt/fettle-archive/<name>`, uploaded from `source`, stripped of `strip` leading
+// path components and owned by `fettlearch` and `group`, declared before the user and the group its
+// owner names, which the plan orders first.
+private archiveFieldsBody(name: string, source: string, strip: int, group: string) -> Vector[string] = [
+  s"archive \"/opt/fettle-archive/$name\"",
+  s"  source = \"$source\"",
+  s"  sha256 = \"${fileSha(source)}\"",
+  "  into = \"/opt/fettle-archive/tree\"",
+  "  owner = \"fettlearch\"",
+  s"  group = \"$group\"",
+  s"  stripComponents = $strip",
+  "group \"fettlearch\"",
+  "  gid = 2611",
+  "user \"fettlearch\"",
+  "  uid = 2611",
+  "  group = \"fettlearch\""
+]
+
+// An archive's `owner`, `group` and `stripComponents` on the target `alias`, for each of `formats`:
+// unpacked stripped and owned after the account is made, left alone, given another group and
+// unpacked whole again without fetching, and failing, keeping nothing, when it strips everything.
+private archiveFieldsOn(alias: string, formats: Vector[string])
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  _ = root.run(archiveAccountsGone, Array.empty[byte]())
+  for format in formats
+    _ = root.run("rm -rf /opt/fettle-archive; mkdir /opt/fettle-archive", Array.empty[byte]())
+    val a = packed(dir, s"a.$format", [("app-1.0/bin/run", s"$format\n"), ("app-1.0/README", "v1\n")])
+    val name = s"app.$format"
+    // `into` itself (`tree`) is fettle's own and stays root's; the archive's entries and the kept
+    // archive are given the owner.
+    val owners = s"cd /opt/fettle-archive && stat -c '%U:%G' tree tree/bin tree/bin/run tree/README $name"
+    val body = (strip: int, group: string) -> archiveFieldsBody(name, a, strip, group)
+
+    // The first apply makes the group and the user, then unpacks the archive without its top
+    // directory, owned by them, and records the strip beside the kept archive.
+    writeProject(dir, target, "Sudo", body(1, "fettlearch"))
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(
+      outOf(root, "cat /opt/fettle-archive/tree/bin/run; ls /opt/fettle-archive/tree"),
+      s"$format\nREADME\nbin\n"
+    )
+    assertEq(outOf(root, owners), "root:root\n" + "fettlearch:fettlearch\n".repeat(4))
+    assertEq(
+      outOf(root, s"cat /opt/fettle-archive/$name.unpacked; ls -A /opt/fettle-archive"),
+      s"1\n$name\n$name.unpacked\ntree\n"
+    )
+    assertEq(planCommand(args), 0)
+
+    // Another group: the kept archive is unpacked again and everything it holds given the group.
+    writeProject(dir, target, "Sudo", body(1, "root"))
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(outOf(root, owners), "root:root\n" + "fettlearch:root\n".repeat(4))
+    assertEq(planCommand(args), 0)
+
+    // No strip: the tree is unpacked whole into the same directory and the record goes.
+    writeProject(dir, target, "Sudo", body(0, "fettlearch"))
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(outOf(root, "cat /opt/fettle-archive/tree/app-1.0/bin/run"), s"$format\n")
+    assertEq(outOf(root, "ls -A /opt/fettle-archive"), s"$name\ntree\n")
+    assertEq(planCommand(args), 0)
+
+    // A strip deeper than the archive fails before `into` is made, and keeps nothing.
+    _ = root.run("rm -rf /opt/fettle-archive/*", Array.empty[byte]())
+    writeProject(dir, target, "Sudo", body(3, "fettlearch"))
+    assertEq(applyCommand(args ++ ["--yes"]), 1)
+    assertEq(outOf(root, "ls -A /opt/fettle-archive"), "")
+  _ = root.run("rm -rf /opt/fettle-archive; " + archiveAccountsGone, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: an archive's owner, group and stripComponents on debian12 with GNU tar")
+archiveFieldsDebian() = archiveFieldsOn("fettle-debian12", ["tgz"])
+
+@test("ssh target: an archive's owner, group and stripComponents on ubuntu2604 with GNU tar")
+archiveFieldsUbuntu2604() = archiveFieldsOn("fettle-ubuntu2604", ["tar", "tgz"])
+
+@test("ssh target: an archive's owner, group and stripComponents on alpine3 with BusyBox tar and unzip")
+archiveFieldsAlpine() = archiveFieldsOn("fettle-alpine3", ["tar", "tgz", "zip"])
+
 @test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on ubuntu2604")
 linesUbuntu2604() = linesOn("fettle-ubuntu2604")
 

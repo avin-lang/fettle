@@ -178,7 +178,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
-| `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates` | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
+| `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
@@ -192,7 +192,10 @@ archive "/srv/dl/app-1.2.tar.gz"
   url = "https://example.com/app-1.2.tar.gz"
   sha256 = "…"
   into = "/opt/app"
-  creates = "/opt/app/app-1.2/bin/app"
+  creates = "/opt/app/bin/app"
+  owner = "app"
+  group = "app"
+  stripComponents = 1
 ```
 
 The archive is fetched (or, with `source`, uploaded from this machine) beside its path, checked
@@ -201,6 +204,15 @@ kept at its path, which is how a second apply knows there is nothing to do. When
 `creates` is missing it is unpacked again from the kept archive, without fetching; a new `sha256`
 unpacks over the tree, and files the old archive left stay. A host without the tool a format needs
 plans the archive with `(unzip is not installed yet)` and the apply stops naming the package.
+
+`stripComponents` drops that many leading path components from every entry, as tar's
+`--strip-components` does, for zip archives too: above, `app-1.2/bin/app` lands at `/opt/app/bin/app`.
+`owner` and `group` are given to everything the archive unpacks, never to `into` itself (a
+`directory` declares its owner) or to other files in it; the archive comes after the `user` and `group` they name. Either
+field, or a strip, unpacks through a scratch directory beside `into`, so an account the host lacks,
+or a strip deeper than the archive, fails before `into` is touched. Changing `owner`, `group` or
+`stripComponents` unpacks the kept archive again without fetching it; a strip other than 0 is
+recorded in a file beside the kept archive, `<path>.unpacked`.
 
 A scheduled job is a `cron`, known by its name, so applying it again changes that one job and never
 adds a second:
