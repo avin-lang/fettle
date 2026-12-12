@@ -1,11 +1,14 @@
 module dev.avinlang.fettle.graph
 
 import avin.collections.mutable.{Map as Table}
+import dev.avinlang.fettle.localfile.{TreeEntry}
 import dev.avinlang.fettle.syntax.{Diagnostic, Span}
 
 // One resource of a host's desired state: its identity, its fields in the order its kind declares
-// them, where it was declared, and the user it runs as (`as "postgres"`), empty for the default.
-data Node(id: ResourceId, fields: List[(string, Value)], span: Span, user: string)
+// them, where it was declared, the user it runs as (`as "postgres"`), empty for the default, and the
+// path of the `directory` whose `source` or `purge` made it, empty for a resource declared itself
+// (decisions 163 and 166).
+data Node(id: ResourceId, fields: List[(string, Value)], span: Span, user: string, tree: string = "")
 
 impl Node
   // The field `name`, if the resource sets it.
@@ -35,6 +38,8 @@ data Why
   After
   // `on from -> action` in `to`'s declaration.
   Trigger(action: string)
+  // `from` is the directory whose undeclared entries the `purge` `to` removes.
+  Purges
 
 // `to` comes after `from`, because of `why`, as written at `span`.
 data Edge(from: int, to: int, why: Why, span: Span)
@@ -58,10 +63,9 @@ impl Graph
   // The resource `e` makes wait for `earlier(e)`.
   later(e: Edge) -> int = if reversed(e) then e.from else e.to
 
-// Whether `n` is declared absent (`present = false`), so applying it removes it.
-removal(n: Node) -> bool = n.field("present") match
-  Some(BoolV(false)) -> true
-  _ -> false
+// Whether applying `n` removes: it is declared absent (`present = false`), or it is a directory's
+// `purge` (decision 168).
+removal(n: Node) -> bool = n.id.kind == "purge" || n.field("present") == Some(BoolV(false))
 
 // Whether an edge out of `from` runs the other way round: what must exist before a resource to create
 // it is removed after it, so an edge out of a resource being removed is reversed, unless `from` is a
@@ -81,6 +85,7 @@ impl Why
     Unpacked -> "it unpacks into that directory"
     After -> "`after` says so"
     Trigger(a) -> s"it triggers `$a`"
+    Purges -> "it removes what that directory holds undeclared"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
 // it, then the edges and the triggers.
@@ -89,7 +94,8 @@ showGraph(g: Graph) -> string
   var i = 0
   for n in g.nodes
     val who = if n.user.isEmpty then "" else s" as ${quote(n.user)}"
-    out.write(s"${i + 1}. ${n.id.kind} ${quote(n.id.title)}$who\n")
+    val from = if n.tree.isEmpty then "" else s" (from directory ${quote(n.tree)})"
+    out.write(s"${i + 1}. ${n.id.kind} ${quote(n.id.title)}$who$from\n")
     for (k, v) in n.fields
       out.write(s"     $k = ${v.shown}\n")
     i += 1
@@ -112,6 +118,8 @@ class GraphBuilder
   private val index = Table[ResourceId, int]()
   private val edges = Buffer[Edge]()
   private val triggers = Buffer[TriggerEdge]()
+  // The resources a directory's `source` and `purge` made, by the index of that directory.
+  private val made = Table[int, Vector[int]]()
   val diagnostics = Buffer[Diagnostic]()
 
   // Adds a resource, merging it with an identical earlier declaration of the same identity; one
@@ -156,15 +164,90 @@ class GraphBuilder
     for s in sources
       order(s, target, Trigger(action), span)
 
+  // Every declared `directory` with a `source`, copied: each entry of the local tree `list` finds a
+  // `directory` or a `file` of its own, made by that directory (decisions 163 to 165), unless a
+  // resource declared itself stands at its path, or above it inside the tree as anything but a
+  // directory without a `source`; and every declared `directory` with `purge` given the `purge`
+  // resource that removes what it holds undeclared (decision 166). What the directory's declaration
+  // made comes right after it in declaration order, and what is ordered after the directory, or is
+  // triggered by it, is ordered after or triggered by each of them too. A tree that cannot be listed
+  // makes nothing: the plan finds the directory's `source` cannot be copied.
+  expandTrees(list: (string) -> Result[Vector[TreeEntry], string])
+    val declared = nodes.length
+    val claimed = Table[string, Node]()
+    for k in 0 ..< declared
+      val node = nodes(k)
+      if pathKinds.contains(node.id.kind) then claimed(node.id.title) = node
+    for k in 0 ..< declared
+      val root = nodes(k)
+      if root.id.kind != "directory" || removal(root) then continue
+      val fresh = Buffer[int]()
+      root.field("source") match
+        Some(PathV(source)) -> list(source) match
+          Ok(entries) -> for entry in entries
+            val path = if root.id.title == "/" then s"/${entry.rel}" else s"${root.id.title}/${entry.rel}"
+            if !standsElsewhere(path, root.id.title, claimed)
+              fresh += add(copied(root, s"$source/${entry.rel}", path, entry))
+          Err(_) -> ()
+        _ -> ()
+      if root.field("purge") == Some(BoolV(true))
+        val timeout = root.field("timeout").map(v -> [("timeout", v)]).getOrElse([])
+        val purge = add(Node(ResourceId("purge", root.id.title), timeout.toList, root.span, root.user, root.id.title))
+        order(k, purge, Purges, root.span)
+        fresh += purge
+      if fresh.isEmpty then continue
+      made(k) = fresh.toVector
+      for e in edges.toVector
+        if e.from == k && followsTree(e.why) && !fresh.contains(e.to)
+          for m in fresh
+            if nodes(m).id.kind != "purge" then order(m, e.to, e.why, e.span)
+      for t in 0 ..< triggers.length
+        val tr = triggers(t)
+        if tr.sources.contains(k)
+          triggers(t) = TriggerEdge(tr.sources ++ fresh.toList, tr.target, tr.action, tr.span)
+          for m in fresh
+            order(m, tr.target, Trigger(tr.action), tr.span)
+
+  // The resource a tree's `entry`, read from the local `source`, makes at `path`: a `directory` with
+  // the tree's `mode`, or a `file` with its `fileMode`, either the local entry's permission bits when
+  // the tree declares none, and the tree's `owner`, `group` and `timeout` (decision 164).
+  private copied(root: Node, source: string, path: string, entry: TreeEntry) -> Node
+    val mode = root.field(if entry.dir then "mode" else "fileMode").getOrElse(ModeV(entry.mode))
+    val shared = ["owner", "group"].flatMap(f -> root.field(f).map(v -> [(f, v)]).getOrElse([]))
+    val timeout = root.field("timeout").map(v -> [("timeout", v)]).getOrElse([])
+    val fields = (
+      if entry.dir then shared ++ [("mode", mode)] ++ timeout else [
+        ("source", PathV(source))
+      ] ++ shared ++ [("mode", mode)] ++ timeout
+    ).toList
+    val kind = if entry.dir then "directory" else "file"
+    Node(identityOf(kind, path, fields), fields, root.span, root.user, root.id.title)
+
   // The graph: known relationships added, every resource ordered after what it needs and otherwise
-  // in declaration order, the resources declared absent after the rest and in the reverse of that
-  // order, and every ordering cycle reported with each of its edges.
+  // in declaration order (what a directory's declaration made right after it), the resources
+  // declared absent after the rest and in the reverse of that order, and every ordering cycle
+  // reported with each of its edges.
   finish() -> Graph
     addKnownRelationships()
     val n = nodes.length
     val reported = diagnostics.length
+    // Where each resource stands in declaration order.
+    val declaredAt = Buffer[int]()
+    for _ in 0 ..< n
+      declaredAt += 0
+    val placed = Table[int, bool]()
+    var d = 0
+    for k in 0 ..< n
+      if !placed.contains(k)
+        declaredAt(k) = d
+        placed(k) = true
+        d += 1
+        for m in made.get(k).getOrElse([])
+          declaredAt(m) = d
+          placed(m) = true
+          d += 1
     // The order that creates everything: each resource after what it needs, else as declared.
-    val forward = arrange(edges.map(e -> (e, false)).toVector, k -> k)
+    val forward = arrange(edges.map(e -> (e, false)).toVector, k -> declaredAt(k))
     val order = if diagnostics.length > reported then forward else removalsReversed(forward)
     // Renumber everything by the order.
     val position = Buffer[int]()
@@ -408,6 +491,34 @@ class GraphBuilder
         Some(i) -> return Some(i)
         None -> ()
     None
+
+// The kinds whose title is a path on the host that the resource declares whole, so a tree's entry at
+// that path is the resource's and not the tree's (decision 163).
+private val pathKinds: List[string] = ["file", "directory", "symlink", "download", "archive"]
+
+// Whether a resource declared itself stands at `path`, an entry of the tree copied to `top`, or at a
+// directory between them as anything but a `directory` without a `source`, which owns what is below
+// it: then the entry is that resource's, not the tree's.
+private standsElsewhere(path: string, top: string, claimed: Table[string, Node]) -> bool
+  if claimed.contains(path) then return true
+  var dir = path
+  while true
+    val slash = dir.lastIndexOf("/")
+    if slash <= 0 then return false
+    dir = dir.slice(0, slash)
+    if dir == top || dir.byteLength < top.byteLength then return false
+    claimed.get(dir) match
+      Some(n) if n.id.kind != "directory" || n.field("source").isDefined -> return true
+      _ -> ()
+  false
+
+// Whether an edge out of a tree's directory, of the kind `why`, holds for every resource the tree
+// made too: one the program wrote (a reference, an `after`, a trigger), not a known relationship.
+private followsTree(why: Why) -> bool = why match
+  Reference(_) -> true
+  After -> true
+  Trigger(_) -> true
+  _ -> false
 
 // Whether the `file` `n` declares only attributes: present, with neither `content` nor `source`, so
 // its lines are not the program's and a `lineInFile` may edit them.

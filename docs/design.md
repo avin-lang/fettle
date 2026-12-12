@@ -491,7 +491,7 @@ preview, the per-resource probe is the truth.
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
-| `directory` | path | `owner`, `group`, `mode`, `present`, `purge` (remove unmanaged entries, off by default) |
+| `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168) |
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
@@ -1117,7 +1117,7 @@ user.
 37. **A symlink is set with `ln -sfn`**, which is not atomic but is the portable way to replace a
     link to a directory; it replaces a regular file, refuses a directory. Removal (`present = false`)
     is `rm -f` for a file or symlink and `rmdir` for a directory, so a directory that is not empty
-    fails rather than being emptied; `directory.purge` cannot be planned yet. Review with the user.
+    fails rather than being emptied; `directory.purge` is decisions 166–168. Review with the user.
 38. **The plan's lines**: a resource's text starts at column 48 past its mark (two spaces after a
     longer name); a title that is empty or holds a control character is shown quoted. A new file shows
     `N lines` for text under 256 KiB, its size otherwise, `(secret)` for a secret; a changed one a
@@ -1898,3 +1898,83 @@ user.
     path's lines, 133, the lines declared after it, but not those before it). Absent lines
     of the path plan as declared, as in 148; at apply they are skipped once a line ordered before
     them has failed, as any resource is. Review with the user.
+
+163. **A directory tree is copied by a `directory`'s `source`, a local directory, and each of its
+    entries becomes a resource of its own when the program is evaluated** (Ansible's `copy` of a
+    directory). `source` is a field and not a kind, as `file` already has one: `directory
+    "/srv/site" { source = "/home/me/site" }` is the directory, and evaluation adds, right after it
+    in declaration order, a `directory` for every subdirectory and a `file` (whose `source` is the
+    local file) for every file of the tree, titled by its path on the host. Each plans, applies, is
+    identified and is ordered as if written out (a path after its parent `directory`, an owner
+    after its `user`), so a tree of a thousand files is a thousand `file`s. What the program writes
+    about the tree's directory holds for everything the tree made: `on site -> reload` runs when
+    any entry changes, and `after site`, or a field referring to `site`, orders after every entry.
+    Templates are not rendered in a tree, whose files go byte for byte: a file to render is declared
+    itself, `file "/srv/site/index.html" { content = render(...) }`, and a resource declared itself
+    at a path in the tree (a `file`, `directory`, `symlink`, `download` or `archive`, whatever the
+    order of the declarations) replaces the tree's entry there; one declared at a directory of the
+    tree as anything but a plain `directory` (a `file`, a `symlink`, a `directory` with a `source`
+    of its own) also takes what the tree holds below it, so the nearest tree wins and two trees
+    never declare one path. A plain `directory` declared at a subdirectory only gives it its own
+    attributes. Two `directory`s of one path with different `source`s disagree as any two
+    declarations do (E0218 within a role, E0401 across roles). `fettle graph` shows an entry as `file "/srv/site/a.css" (from directory
+    "/srv/site")`. A `lineInFile` of a tree's file is E0403, the file being declared whole. Review
+    with the user.
+164. **A tree's `owner` and `group` are given to every entry; `mode` to every subdirectory and
+    `fileMode` to every file; a mode left out is the local entry's** (as `cp -p` and `rsync -p`
+    copy it, so a script stays executable). The directory itself takes `owner`, `group` and `mode`
+    as any `directory` (35: a mode left out keeps the existing one, else 0755). `fileMode` without
+    a `source` is E0263 at `fettle check`. The tree's `timeout` is each entry's. A local permission
+    bit set beyond 0777 (setuid, setgid, sticky) is copied with the rest. Review with the user.
+165. **A tree holds directories and files, and anything else stops it.** A link to a file in the
+    tree is the file it names, copied under the link's name with that file's permission bits, as
+    the project's walk reads one (108). A link to a directory, a link that names nothing, a FIFO,
+    a socket, a device, or a subdirectory that cannot be listed, stops the copy: the tree adds no
+    entries, and its `directory` cannot be planned, `the source `/home/me/site` cannot be copied:
+    `/home/me/site/cache` is a link to a directory, which a copied tree does not follow` (and `the
+    source ... cannot be copied: `/x` does not exist` or `is a file, not a directory` for a
+    `source` that is no directory). This differs on purpose from 108, where a link to a directory or
+    a dangling link is passed over without a word: a copied tree is content, and an entry left out
+    silently would be purged from the host (166) or missing from it, so, as 109 and 118 reason for a
+    project's roles, every entry is copied or nothing is. Hidden names (`.htaccess`, `.well-known/`)
+    are copied, unlike 109's, for the same reason. The tree's root may itself be a link to a
+    directory. The tree is listed when the host is evaluated and again when it is planned, so a
+    tree that cannot be listed is named in the plan. Review with the user.
+166. **`purge = true` removes what the directory holds on the host that no resource declares**: in
+    the directory itself and in every subdirectory its `source` tree made, each entry no resource
+    of the host declares is removed, a directory with all it holds (`rm -rf`, which removes a link,
+    never what it points at). An entry is declared when a resource of the host's graph, from any
+    role, has its path or a path below it: the title of a `file`, `directory`, `symlink`,
+    `download`, `archive` or `lineInFile`, an archive's `into` or `creates`, or a command's
+    `creates`. So a `file "/srv/site/a/b/c"` keeps `/srv/site/a` whole, a resource declared absent
+    keeps its entry for itself to remove, and a `directory` declared itself below the purged one
+    (`/srv/site/uploads`, no `source`) is kept with all it holds, its content left to its own
+    `purge`; a purge never goes below a directory it does not empty, and never outside its own.
+    An archive unpacking into the purged directory, into one of the tree's subdirectories, or into
+    a directory above them, cannot be planned with it (`` `archive /opt/a.tgz` unpacks into `/srv`,
+    whose entries `purge` cannot tell from undeclared ones``), since the archive's entries are
+    named nowhere. A plain `directory` with `purge` and no `source` empties itself of what no
+    resource declares. The plan lists every removal under one line, `- purge /srv/site  remove 2
+    undeclared entries` followed by `- /srv/site/old.html` and `- /srv/site/img/ (and all it
+    holds)` indented; the entries come from one probe of the directories listed, hidden names
+    included, each path in hexadecimal so any byte survives, and an entry the probe prints outside
+    those directories is refused rather than removed. Review with the user.
+167. **`purge` refuses `/`, every directory directly under it, each `/home/<name>`, and the shared
+    hierarchies `/usr/{bin,include,lib,lib32,lib64,libexec,local,sbin,share,src}` and
+    `/var/{cache,lib,local,lock,log,mail,opt,run,spool,tmp}`**, where a slip would empty a system
+    or a user's home: E0264 at `fettle check` where the title is written out, and a resource that
+    cannot be planned (`` `purge` refuses `/etc`, which holds what the system or its users need``)
+    where it is computed; deeper paths (`/etc/nginx/conf.d`, `/var/www/site`) are purged. A
+    directory declared `present = false` takes neither `source` nor `purge = true`: E0263 at `fettle
+    check` where `present = false` is written out, and a directory that cannot be planned (`a
+    directory declared absent takes neither `source` nor `purge``) where it is computed. Review
+    with the user.
+168. **A purge is a resource of its own, `purge <path>`, which runs with the removals** (135): it is
+    made with the directory, ordered after it, and stands among what is removed, after everything
+    created or changed and in the reverse order, so a tree's new files are in place before its old
+    ones go. It counts as one resource to remove in the plan's summary however many entries
+    it removes, applies as one `rm -rf -- <entries>` step, and probes again after it to verify that
+    nothing undeclared is left. It is a source of every trigger on its directory, so a purge that
+    removed something runs `on site -> reload`, and, as 135's exception says, it then goes before
+    the resource the action runs on. It is never a kind the program can write. Review with the
+    user.

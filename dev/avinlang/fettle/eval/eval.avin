@@ -8,7 +8,8 @@ import dev.avinlang.fettle.check.{
   Names, Unopened, Unreadable, VaultNames, builtinData, connectionFields, templatePath, vaultPath
 }
 
-import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed}
+import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
+import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
 
 import dev.avinlang.fettle.graph.{
   After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, identityOf, ListV, MapV, ModeV, Node, NoneV,
@@ -24,24 +25,25 @@ import dev.avinlang.fettle.syntax.{
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
-// desired-state graph. Evaluation is pure: its only inputs are the program, the files `local` reads
-// and the facts. An error stops evaluation for the host, at the span of the expression at fault.
+// desired-state graph. Evaluation is pure: its only inputs are the program, the files `local` reads,
+// the local trees a `directory`'s `source` lists, and the facts. An error stops evaluation for the host, at the span of the expression at fault.
 
 // What evaluating for one host gave: the graph, and every error (evaluation's and the graph's).
 data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic])
 
 // Evaluates `files` for the host `hostName` of the inventory, with `facts`; `readLocal` reads a file
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
-// for `secret.vault(…)`.
+// for `secret.vault(…)`; `listTree` lists the local tree a `directory`'s `source` copies.
 evaluate(
     files: List[SourceFile],
     hostName: string,
     facts: Facts,
     readLocal: (string) -> Option[string] = _ -> None,
     templates: List[Template] = [],
-    vaults: (string) -> VaultNames = _ -> Unopened
+    vaults: (string) -> VaultNames = _ -> Unopened,
+    listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree
 ) -> Evaluated
-  val e = Evaluator(files, readLocal, templates, vaults)
+  val e = Evaluator(files, readLocal, templates, vaults, listTree)
   e.run(hostName, facts)
 
 private val maxLong: long = 9223372036854775807
@@ -55,7 +57,8 @@ class Evaluator(
     val files: List[SourceFile],
     val readLocal: (string) -> Option[string],
     val templates: List[Template],
-    val vaults: (string) -> VaultNames
+    val vaults: (string) -> VaultNames,
+    val listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree
 )
   private val diagnostics = Buffer[Diagnostic]()
   private val builder = GraphBuilder()
@@ -101,6 +104,7 @@ class Evaluator(
               for c in a.calls
                 callStatement(c, env, "")
           _ -> ()
+    if !stopped then builder.expandTrees(listTree)
     val g = builder.finish()
     diagnostics ++= builder.diagnostics
     Evaluated(g, diagnostics.toVector)
@@ -369,11 +373,7 @@ class Evaluator(
     if !p.startsWith("/")
       error("E0313", s"`$p` is not an absolute path", at, "relative path")
       return p
-    val parts = Buffer[string]()
-    for seg in p.split("/")
-      if seg == ".." && !parts.isEmpty then parts.remove(parts.length - 1)
-      else if !(seg.isEmpty || seg == "." || seg == "..") then parts += seg
-    s"/${parts.mkString("/")}"
+    normalAbsolute(p)
 
   // --- Expressions -----------------------------------------------------------------------------
 
