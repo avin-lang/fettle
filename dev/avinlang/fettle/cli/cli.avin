@@ -78,6 +78,15 @@ val commands: Vector[Command] = [
     true
   ),
   Command(
+    "run",
+    [
+      "fettle run <targets> [--become] [--parallel n] [--max-failures n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>] -- <command> [args…]",
+      "fettle run --local [--host <name>] [--host-timeout d] [<vault options>] [dir] -- <command> [args…]"
+    ],
+    "Runs one command on every host the targets name (as for plan), reached the same way, as the login\nuser or with --become as root the way each host's `become` says; with --local, on this machine as\nfettle's own user. The words after `--` are the program and its arguments, each passed to the host's\nshell as one quoted word: nothing in them is expanded, so a pipe or a variable is written\n`-- sh -c '…'`. The command reads nothing on its standard input. Up to --parallel hosts (32 by\ndefault) run at once; each host's part is printed whole, in the inventory's order, as --parallel 1\nprints it: a line with the host and how its command ended, then its standard output, each line\nafter `  | `, and its standard error on standard error, each line after `  ! `; then a summary line.\nThe inventory's rollout and --max-failures start the hosts as for apply. Reaching a host, and running\nthe command, each have --host-timeout (`30s`, `10m`; none by default). Nothing is planned or recorded:\nthe command is not a resource. Exit status 0 when the command exited with status 0 on every host,\n1 when it did not on any, a host was not reached, timed out or not run, or on an error.",
+    true
+  ),
+  Command(
     "vault",
     ["fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>"],
     "Makes, edits, shows, encrypts, decrypts or re-keys a vault file.",
@@ -127,8 +136,8 @@ private isHelp(a: string) -> bool = a == "--help" || a == "-h"
 
 // What `args` are answered without running a command: the usage for none (a usage error) and for
 // `--help`, `-h` and `help`; a command's own for `help <command>` and for `--help` or `-h` among its
-// arguments; the version for `--version`; a refusal of a command there is none of. `None` for a
-// command to run.
+// arguments before a `--` (what follows one is `run`'s command, whose own `--help` is not fettle's);
+// the version for `--version`; a refusal of a command there is none of. `None` for a command to run.
 answer(args: Vector[string]) -> Option[Answer]
   if args.isEmpty then return Some(Answer(2, "", usage()))
   val word = args(0)
@@ -140,7 +149,7 @@ answer(args: Vector[string]) -> Option[Answer]
     None -> unknown(rest(0)))
   if word == "help" || isHelp(word) then return Some(Answer(0, usage()))
   commandOf(word) match
-    Some(c) -> if rest.exists(a -> isHelp(a)) then Some(Answer(0, helpOf(c))) else None
+    Some(c) -> if beforeCommand(rest).exists(a -> isHelp(a)) then Some(Answer(0, helpOf(c))) else None
     None -> Some(unknown(word))
 
 // Runs the command `args` names, answering the exit status.
@@ -157,6 +166,7 @@ main(args: Vector[string]) -> int
     "trust" -> trust(rest)
     "plan" -> plan(rest)
     "apply" -> apply(rest)
+    "run" -> runCommand(rest)
     _ -> vaultCommand(rest)
 
 // `ds` rendered against the project's texts, and the number of errors among them.

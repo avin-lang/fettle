@@ -14,6 +14,10 @@ import avin.time.{Duration, now, seconds}
 import dev.avinlang.fettle.cli.{
   RunArgs,
   apply as applyCommand,
+  commandRuns,
+  commandScript,
+  ranStatus,
+  runCommand,
   factsText,
   plan as planCommand,
   plans as runPlans,
@@ -1922,3 +1926,75 @@ runNamesAreUnique()
     assertEq(mine.contains(token()), true)
   assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
   assertEq(idOf(4242, 1700000) != idOf(4243, 1700000), true)
+
+// What `fettle run` of `argv` with `a` printed, `E ` before a piece on standard error and `O ` before
+// one on standard output, and its exit status; or why it could not start.
+private adHocOverSsh(a: RunArgs, argv: Vector[string]) -> Result[(string, int), string]
+  val t = AdHocText()
+  val r = commandRuns(
+    a,
+    commandScript(argv).ok.get,
+    noVaults(),
+    (err, text) -> t.printed.with(b -> b += (if err then "E " else "O ") + text)
+  )
+  r.map(hs -> (t.text, ranStatus(hs))).mapErr(e -> e.message)
+
+@test(
+  "ssh target: fettle run runs one command on each host in the inventory's order, as the login user or with --become as root"
+)
+adHocRunOverSsh()
+  val (dir, kh) = scratchKnownHosts()
+  val hosts = [("deb", "fettle-debian12"), ("alp", "fettle-alpine3"), ("pw", "fettle-debian12-pw")]
+  val lines = Buffer[string]()
+  val users = Buffer[string]()
+  for (name, alias) in hosts
+    val t = direct(alias, kh) match
+      Some(x) -> x
+      None ->
+        _ = fs.removeDirAll(dir)
+        skipping("the targets are not up")
+        return
+    users += t.user.get
+    lines += s"  host $name at \"${t.host}\""
+    lines += s"    port = ${t.port.get}"
+    lines += s"    user = \"${t.user.get}\""
+    lines += s"    key = \"${t.keys(0)}\""
+    lines += "    become = Sudo"
+  _ = fs.writeText(dir + "/main.fettle", (["group fleet"] ++ lines.toVector).mkString("\n") + "\n")
+  val a = RunArgs(false, "", false, dir, Some("/dev/null"), Some(kh), true, ["fleet"])
+  // As the login user on every host, sudo wanting a password or not.
+  val names = ["deb", "alp", "pw"]
+  val asLogin = (0 ..< 3).map(i -> s"O ${names(i)}  exited with status 0\nO   | ${users(i)}\n").mkString("")
+  assertEq(adHocOverSsh(a, ["id", "-un"]), Ok((asLogin, 0)))
+  // The same, byte for byte, one host at a time.
+  assertEq(adHocOverSsh(a with {parallel = 1}, ["id", "-un"]), Ok((asLogin, 0)))
+  // With --become, as root where sudo lets the login user; the host whose sudo wants a password fails.
+  adHocOverSsh(a with {become = true}, ["id", "-un"]) match
+    Ok((text, code)) ->
+      assertEq(code, 1)
+      assertEq(
+        text.lines.take(4),
+        ["O deb  exited with status 0", "O   | root", "O alp  exited with status 0", "O   | root"]
+      )
+      assertEq(text.lines(4).startsWith("O pw  its scripts cannot run as root: "), true)
+    Err(e) -> assertEq(e, "ran")
+  // The words arrive as written, nothing expanded by the host's shell; the two streams apart.
+  val one = a with {selection = ["deb"]}
+  assertEq(
+    adHocOverSsh(one, ["printf", "[%s]\\n", "a b", "$HOME", "*", "it's", ""]),
+    Ok(("O deb  exited with status 0\nO   | [a b]\nO   | [$HOME]\nO   | [*]\nO   | [it's]\nO   | []\n", 0))
+  )
+  assertEq(
+    adHocOverSsh(one, ["sh", "-c", "echo out; echo err >&2; exit 3"]),
+    Ok(("O deb  exited with status 3\nO   | out\nE   ! err\n", 1))
+  )
+  // The command line: exit statuses, and a host past --max-failures not run.
+  val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
+  assertEq(runCommand(["fleet"] ++ options ++ ["--", "true"]), 0)
+  assertEq(runCommand(["fleet", "--become"] ++ options ++ ["--", "true"]), 1)
+  assertEq(runCommand(["deb,alp", "--become"] ++ options ++ ["--", "true"]), 0)
+  assertEq(
+    adHocOverSsh(a with {parallel = 1, maxFailures = Some(0), selection = ["deb", "alp"]}, ["false"]),
+    Ok(("O deb  exited with status 1\nO alp  not run: more hosts failed than the run allows\n", 1))
+  )
+  _ = fs.removeDirAll(dir)
