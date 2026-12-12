@@ -70,6 +70,13 @@ class Module(val name: string)
   val groups = Table[string, GroupDecl]()
   // Each declared name with where it is declared, to report a second declaration.
   val declared = Table[string, Span]()
+  // Each host of the module's groups with where it is first named. A host may stand in several
+  // groups, so naming one again is no second declaration.
+  val hosts = Table[string, Span]()
+  // What each name was first declared as, as a message says it: "a role".
+  val kinds = Table[string, string]()
+
+  kindOf(name: string) -> string = kinds.getOrElse(name, "a name")
 
 // What a statement may hold where it stands.
 data Where(role: string, inKind: string)
@@ -235,30 +242,55 @@ class Checker(
       ApplyD(x) -> ("", x.span)
       ConnectD(x) -> ("", x.span)
     if name.isEmpty then return
-    m.declared.get(name) match
-      Some(first) ->
-        error(
-          "E0230",
-          s"`$name` is declared twice in module `${moduleLabel(m.name)}`",
-          span,
-          "declared again here",
-          "",
-          [],
-          [(first, "first declared here")]
-        )
-        return
-      None -> m.declared(name) = span
+    // A second declaration is reported once, here. It is still kept where the name is not yet
+    // declared as its kind of thing, so each use of the name finds the one it asks for and is not
+    // reported in its turn.
+    m.declared.get(name).orElse(m.hosts.get(name)) match
+      Some(first) -> alreadyDeclared(name, m.kindOf(name), first, span)
+      None ->
+        m.declared(name) = span
+        m.kinds(name) = d match
+          DataD(_) -> "a type"
+          FnD(_) -> "a function"
+          RoleD(_) -> "a role"
+          ValD(_) -> "a value"
+          _ -> "a group"
     d match
       DataD(x) ->
-        m.datas(name) = x
-        registerData(x)
-      FnD(x) -> m.fns(name) = x
-      RoleD(x) -> m.roles(name) = x
-      ValD(x) -> m.vals(name) = x
-      GroupD(x) -> m.groups(name) = x
+        if !m.datas.contains(name)
+          m.datas(name) = x
+          registerData(x)
+      FnD(x) -> if !m.fns.contains(name) then m.fns(name) = x
+      RoleD(x) -> if !m.roles.contains(name) then m.roles(name) = x
+      ValD(x) -> if !m.vals.contains(name) then m.vals(name) = x
+      GroupD(x) ->
+        if !m.groups.contains(name) then m.groups(name) = x
+        for h in x.hosts
+          m.declared.get(h.name) match
+            Some(first) -> alreadyDeclared(h.name, m.kindOf(h.name), first, h.span)
+            None ->
+              if !m.hosts.contains(h.name)
+                m.hosts(h.name) = h.span
+                m.kinds(h.name) = "a host"
       _ -> ()
 
-  private moduleLabel(name: string) -> string = if name.isEmpty then "(root)" else name
+  // Every top-level name of a module is in one namespace with the names its files import, so a
+  // name stands for one thing. Reports the declaration at `second` of a name that is already
+  // `what` at `first`.
+  private alreadyDeclared(name: string, what: string, first: Span, second: Span)
+    error(
+      "E0230",
+      s"`$name` is already $what (${placeFrom(first, second)})",
+      second,
+      "declared again here",
+      "",
+      [],
+      [(first, "first declared here")]
+    )
+
+  // Where `first` is, as a message at `at` says it: its line, with its file when that is another.
+  private placeFrom(first: Span, at: Span) -> string =
+    if first.file == at.file then s"line ${first.start.line}" else s"${first.file}:${first.start.line}"
 
   private resolveImports(f: SourceFile)
     for i in f.imports
@@ -283,30 +315,89 @@ class Checker(
             else if isPrivate(m, n)
               error("E0232", s"`$n` is private to module `${i.moduleName}`", s, "private")
             else
-              imported(n) = i.moduleName
-              importUses(n) = (s, false)
+              imported.get(n) match
+                Some(other) ->
+                  val (first, _) = importUses(n)
+                  alreadyDeclared(n, s"imported from module `$other`", first, s)
+                None ->
+                  imported(n) = i.moduleName
+                  // An import whose name the module declares too is reported once, where the later
+                  // of the two in this file stands, and counts as used: each use of the name then
+                  // finds whichever of the two is the kind of thing it asks for.
+                  current.declared.get(n).orElse(current.hosts.get(n)) match
+                    Some(local) ->
+                      val what = m.kindOf(n).replace("a ", "an imported ")
+                      if local.file == s.file && local.start.offset > s.start.offset
+                        alreadyDeclared(n, what, s, local)
+                      else
+                        alreadyDeclared(n, current.kindOf(n), local, s)
+                      importUses(n) = (s, true)
+                    None -> importUses(n) = (s, false)
 
   private isPrivate(m: Module, n: string) -> bool = m.roles.get(n).exists(r -> r.isPrivate)
 
-  // The module declaring `name` as the current file sees it: its own, or the one it imports it from.
-  private moduleOf(name: string) -> Option[Module]
-    if current.declared.contains(name) then return Some(current)
-    imported.get(name) match
-      Some(mn) ->
-        importUses.get(name) match
-          Some((s, _)) -> importUses(name) = (s, true)
-          None -> ()
-        modules.get(mn)
-      None -> None
+  // What `pick` finds of `name` as the current file sees it: in its own module, or else in the one
+  // it imports the name from, which uses the import.
+  private find[T](name: string, pick: (Module) -> Option[T]) -> Option[T]
+    pick(current) match
+      Some(x) -> Some(x)
+      None -> imported.get(name) match
+        Some(mn) ->
+          importUses.get(name) match
+            Some((s, _)) -> importUses(name) = (s, true)
+            None -> ()
+          modules.get(mn).flatMap(pick)
+        None -> None
 
   private findData(name: string) -> Option[DataDecl]
-    moduleOf(name).flatMap(m -> m.datas.get(name)) match
+    find(name, m -> m.datas.get(name)) match
       Some(d) -> Some(d)
       None -> builtinData.find(d -> d.name == name)
 
-  private findFn(name: string) -> Option[FnDecl] = moduleOf(name).flatMap(m -> m.fns.get(name))
+  private findFn(name: string) -> Option[FnDecl] = find(name, m -> m.fns.get(name))
 
-  private findRole(name: string) -> Option[RoleDecl] = moduleOf(name).flatMap(m -> m.roles.get(name))
+  private findRole(name: string) -> Option[RoleDecl] = find(name, m -> m.roles.get(name))
+
+  // What the top-level name `name` is as the current file sees it, and where it is declared or
+  // imported.
+  private topLevel(name: string) -> Option[(string, Span)]
+    current.declared.get(name).orElse(current.hosts.get(name)) match
+      Some(s) -> Some((current.kindOf(name), s))
+      None -> imported.get(name) match
+        Some(mn) ->
+          val what = modules.get(mn).map(m -> m.kindOf(name)).getOrElse("a name").replace("a ", "an imported ")
+          Some((what, importUses(name).0))
+        None -> None
+
+  // The bindings `bound` added to those around them, `env`. Nothing shadows: a binding whose name is
+  // already bound around it, or is a top-level name the file sees, is refused where it is made.
+  private scoped(bound: List[Local], env: List[Local]) -> List[Local]
+    for l in bound
+      if l.name == "_" then continue
+      lookupLocal(l.name, env) match
+        Some(outer) ->
+          error(
+            "E0246",
+            s"`${l.name}` is already bound here (${placeFrom(outer.span, l.span)})",
+            l.span,
+            "bound again here",
+            "give it another name",
+            [],
+            [(outer.span, "first bound here")]
+          )
+        None -> topLevel(l.name) match
+          Some((what, first)) ->
+            error(
+              "E0246",
+              s"`${l.name}` is already $what (${placeFrom(first, l.span)})",
+              l.span,
+              "bound here",
+              "give it another name",
+              [],
+              [(first, "declared here")]
+            )
+          None -> ()
+    bound ++ env
 
   // Every name visible at the top level, for "did you mean".
   private visibleNames() -> Vector[string]
@@ -396,11 +487,11 @@ class Checker(
         valType(n)
         ()
       p ->
-        bindPattern(p, expr(x.value, [], None), false)
+        scoped(bindPattern(p, expr(x.value, [], None), false), [])
         ()
     ApplyD(x) ->
       val vars = targetVars(x.target, x.span)
-      val env: List[Local] = if x.alias.isEmpty then [] else [Local(x.alias, HostTy(vars), x.span, false)]
+      val env: List[Local] = if x.alias.isEmpty then [] else scoped([Local(x.alias, HostTy(vars), x.span, false)], [])
       for c in x.calls
         roleCall(c, env, x.span)
     GroupD(x) -> checkGroup(x.name, x.varsType, x.fields, x.hosts, x.span)
@@ -420,7 +511,7 @@ class Checker(
   private bindParams(params: List[Param]) -> List[Local]
     var env: List[Local] = []
     for p in params
-      env = Local(p.name, resolveType(p.declared), p.span, false) :: env
+      env = scoped([Local(p.name, resolveType(p.declared), p.span, false)], env)
     env
 
   // The type of a top-level `val`, worked out on first use.
@@ -429,7 +520,7 @@ class Checker(
       Some(t) -> return t
       None -> ()
     if computing.contains(name) then return ErrTy
-    val decl = current.vals.get(name).orElse(moduleOf(name).flatMap(m -> m.vals.get(name)))
+    val decl = find(name, m -> m.vals.get(name))
     decl match
       Some(v) ->
         computing += name
@@ -448,7 +539,7 @@ class Checker(
   // The vars type of the hosts `target` names: a group's, or an empty record for `all`.
   private targetVars(target: string, s: Span) -> Ty
     if target == "all" then return DataTy("")
-    moduleOf(target).flatMap(m -> m.groups.get(target)) match
+    find(target, m -> m.groups.get(target)) match
       Some(g) -> if g.varsType.isEmpty then DataTy("") else DataTy(g.varsType)
       None ->
         if hostNamed(target) then return DataTy("")
@@ -541,9 +632,8 @@ class Checker(
     val mine = Buffer[Local]()
     for s in stmts
       val bound = stmt(s, env, where)
-      for l in bound
-        env = l :: env
-        mine += l
+      env = scoped(bound, env)
+      mine ++= bound
     for l in mine
       if !l.used && l.warnUnused
         warn("W0216", s"`${l.name}` is never used", l.span, "unused value", "remove it, or name it `_`")
@@ -570,14 +660,14 @@ class Checker(
       []
     ForS(p, over, body, _) ->
       val element = forElement(over, env)
-      block(body, bindPattern(p, element, false) ++ env, where)
+      block(body, scoped(bindPattern(p, element, false), env), where)
       []
     MatchS(scrutinee, arms, sp) ->
       val t = expr(scrutinee, env, None)
       val patterns = arms.map(a -> a.pattern)
       exhaustive(t, patterns, sp)
       for a in arms
-        block(a.body, bindPattern(a.pattern, t, false) ++ env, where)
+        block(a.body, scoped(bindPattern(a.pattern, t, false), env), where)
       []
     AsS(user, body, _) ->
       mismatch(expr(user, env, Some(StrTy)), StrTy, user, "`as`")
@@ -712,7 +802,7 @@ class Checker(
           noteCall(n, ns)
           checkArgs(n, r.params, args, env, cs)
         None ->
-          if findFn(n).isDefined || findData(n).isDefined
+          if topLevel(n).isDefined || findData(n).isDefined
             error("E0236", s"`$n` is not a role, so it cannot be applied", ns, "not a role")
           else
             error(
@@ -997,7 +1087,7 @@ class Checker(
       for a in arms
         val bt = expr(
           a.body,
-          bindPattern(a.pattern, t, false) ++ env,
+          scoped(bindPattern(a.pattern, t, false), env),
           expected.orElse(if result == NothingTy then None else Some(result))
         )
         if result == NothingTy || result == ErrTy then result = bt
@@ -1011,7 +1101,7 @@ class Checker(
       result
     ForE(p, over, filter, body, _) ->
       val element = forElement(over, env)
-      val inner = bindPattern(p, element, false) ++ env
+      val inner = scoped(bindPattern(p, element, false), env)
       filter match
         Some(c) -> mismatch(expr(c, inner, Some(BoolTy)), BoolTy, c, "a `for` filter")
         None -> ()
@@ -1151,7 +1241,7 @@ class Checker(
           error("E0237", s"`$n` has fields: write `$n(…)`", s, "needs fields")
         return DataTy(owner)
       None -> ()
-    if moduleOf(n).exists(m -> m.vals.contains(n)) then return valType(n)
+    if find(n, m -> m.vals.get(n)).isDefined then return valType(n)
     if findRole(n).isDefined || findFn(n).isDefined
       error("E0239", s"`$n` is a function value only when called: `$n(…)`", s, "not called")
       return ErrTy
@@ -1457,7 +1547,7 @@ class Checker(
   // The result type of a one-parameter lambda passed to a collection function, its parameter of type
   // `element`.
   private lambda(args: List[Arg], element: Ty, env: List[Local], s: Span) -> Ty = args match
-    [Arg(_, LambdaE([p], body, ls), _)] -> expr(body, Local(p, element, ls, false) :: env, None)
+    [Arg(_, LambdaE([p], body, ls), _)] -> expr(body, scoped([Local(p, element, ls, false)], env), None)
     _ ->
       error("E0239", "this function takes one function of one parameter, as `x -> …`", s, "needs a function")
       ErrTy

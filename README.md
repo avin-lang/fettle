@@ -27,7 +27,9 @@ fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 ```
 
 - `check` parses and checks every `.fettle` file and `.tmpl` template of the project in `dir`, and
-  renders each diagnostic with its source excerpt.
+  renders each diagnostic with its source excerpt. A name stands for one thing: a module's types,
+  functions, roles, values, groups and hosts and the names a file imports share one namespace, and
+  no binding shadows another. A name is letters, digits and `_`; it holds no `-`.
 - `fmt` writes each file in its canonical form; `--check` only names the files that are not in it.
 - `graph` evaluates the program for one host against a fact fixture and prints the resource graph.
 - `facts --local` runs the facts script on this machine and prints its facts; `--json` prints them
