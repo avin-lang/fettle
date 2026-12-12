@@ -56,11 +56,165 @@ parseTemplate(file: string, moduleName: string, text: string) -> ParsedTemplate
         "a template begins with `@params(name: Type, …)`"
       )
       []
-  for p in lexed.body
-    p match
-      Hole(ts, _) -> holeErrors(file, [StringLit([p], true, start)], out)
-      _ -> ()
-  ParsedTemplate(Template(file, moduleName, params, strParts(lexed.body), start), out.toVector)
+  for item in lexed.body
+    item match
+      TextT(ps) ->
+        for p in ps
+          p match
+            Hole(ts, _) -> holeErrors(file, [StringLit([p], true, start)], out)
+            _ -> ()
+      DirectiveT(ts, _) -> holeErrors(file, ts.toList, out)
+  val parts = TemplateBlocks(file, lexed.body.toVector, out).run()
+  ParsedTemplate(Template(file, moduleName, params, parts, start), out.toVector)
+
+// A template directive as parsed, without its span.
+private data DirectiveForm
+  ForF(pattern: Pattern, over: Expr)
+  IfF(cond: Expr)
+  ElseIfF(cond: Expr)
+  ElseF
+  EndF
+  // A directive that does not parse, its error reported: `word` is its directive word.
+  BadF(word: string)
+
+// A template directive line and where it stands.
+private data Directive(form: DirectiveForm, span: Span)
+
+// The directive word of a directive line's tokens: the word after its `@`.
+private directiveWord(ts: Vector[Token]) -> string
+  if ts.length < 2 then return ""
+  ts(1) match
+    Word(w, _) -> w
+    _ -> ""
+
+// A directive's tokens end at the end of its line.
+private lineEnd(msg: string) -> string = msg.replace("the end of the file", "the end of the line")
+
+// The position of the last of `ts`, which ends a directive's tokens.
+private endOf(ts: Vector[Token]) -> Position
+  val s = ts.last.extent.start
+  Position(s.offset, s.line, s.column)
+
+// Reads a template body's items into its parts, each `@for` and `@if` block one interpolation of the
+// expression it stands for: `@for p in xs` with its body `b` is `${(for p in xs yield "b").mkString()}`
+// and `@if c` with `b`, `@else` and `e` is `${if c then "b" else "e"}`, so the checker and the
+// evaluator read a block as the expression it is. Each mistake in the block structure is reported,
+// and reading carries on past it.
+private class TemplateBlocks(val file: string, val items: Vector[TemplateItem], val out: Buffer[Diagnostic])
+  private var i = 0
+
+  run() -> List[StrPart]
+    val parts = Buffer[StrPart]()
+    while true
+      val (ps, close) = body()
+      parts ++= ps
+      close match
+        None -> break
+        Some(Directive(BadF(_), _)) -> ()
+        Some(Directive(EndF, s)) -> structure("E0153", "`@end` closes no block", s, "nothing to close", "")
+        Some(Directive(_, s)) -> structure(
+          "E0155",
+          "`@else` is outside an `@if`",
+          s,
+          "no `@if` open",
+          "an `@else` follows an `@if` or an `@else if`, before its `@end`"
+        )
+    parts.toList
+
+  // The parts up to the next `@else`, `@else if` or `@end` outside a nested block, with that
+  // directive; none at the end of the template.
+  private body() -> (List[StrPart], Option[Directive])
+    val parts = Buffer[StrPart]()
+    while i < items.length
+      val item = items(i)
+      i += 1
+      item match
+        TextT(ps) -> parts ++= strParts(ps)
+        DirectiveT(ts, s) ->
+          val form = directive(ts)
+          form match
+            ForF(p, over) -> parts += ExprP(forBlock(p, over, s))
+            IfF(c) -> parts += ExprP(ifBlock(c, s))
+            BadF(w) ->
+              // The block of a block directive that does not parse is read, so its `@end` closes it.
+              if w == "for" || w == "if"
+                _ = ifBlock(BoolE(false, s), s)
+              else
+                return (parts.toList, Some(Directive(form, s)))
+            _ -> return (parts.toList, Some(Directive(form, s)))
+    (parts.toList, None)
+
+  private forBlock(p: Pattern, over: Expr, s: Span) -> Expr
+    val parts = Buffer[StrPart]()
+    while true
+      val (ps, close) = body()
+      parts ++= ps
+      close match
+        Some(Directive(EndF, _)) -> break
+        Some(Directive(BadF("end"), _)) -> break
+        Some(Directive(BadF(_), _)) -> ()
+        None ->
+          unclosed("@for", s)
+          break
+        Some(Directive(_, e)) -> structure(
+          "E0155",
+          "`@else` belongs to an `@if`, and this is in a `@for`",
+          e,
+          "in a `@for`",
+          "close the `@for` with `@end`"
+        )
+    val text = StrE(parts.toList, true, s)
+    CallE(FieldE(ForE(p, over, None, text, s), "mkString", s), [], s)
+
+  private ifBlock(c: Expr, s: Span) -> Expr
+    val (thenParts, close) = body()
+    val elseE: Expr = close match
+      Some(Directive(ElseIfF(c2), s2)) -> ifBlock(c2, s2)
+      Some(Directive(ElseF, s2)) -> elseBlock(s, s2)
+      Some(Directive(BadF("else"), s2)) -> elseBlock(s, s2)
+      Some(Directive(_, _)) -> StrE([], true, s)
+      None ->
+        unclosed("@if", s)
+        StrE([], true, s)
+    IfE(c, StrE(thenParts, true, s), elseE, s)
+
+  // The `@else` part of the `@if` at `s`, its `@else` at `e`, up to the block's `@end`.
+  private elseBlock(s: Span, e: Span) -> Expr
+    val parts = Buffer[StrPart]()
+    while true
+      val (ps, close) = body()
+      parts ++= ps
+      close match
+        Some(Directive(EndF, _)) -> break
+        Some(Directive(BadF("end"), _)) -> break
+        Some(Directive(BadF(_), _)) -> ()
+        None ->
+          unclosed("@if", s)
+          break
+        Some(Directive(_, x)) -> structure(
+          "E0155",
+          "an `@if`'s `@else` comes last, and this follows it",
+          x,
+          "after `@else`",
+          "close the block with `@end`"
+        )
+    StrE(parts.toList, true, e)
+
+  private unclosed(word: string, s: Span)
+    structure("E0154", s"this `$word` is never closed", s, "opened here", "close it with `@end`")
+
+  private structure(code: string, message: string, s: Span, label: string, help: string)
+    out += Diagnostic(code, message, s, label, [], help)
+
+  // The directive the line's tokens `ts` hold, or `BadF` with its syntax error reported.
+  private directive(ts: Vector[Token]) -> DirectiveForm = Grammar.parse(Grammar.templateDirective, ts, endOf(ts)) match
+    Success(f, _) -> f
+    Failure(msg, next) ->
+      out += syntaxError(file, ParseError(lineEnd(msg), next.pos(), false), ts)
+      BadF(directiveWord(ts))
+    Error(msg, next) ->
+      out += syntaxError(file, ParseError(lineEnd(msg), next.pos(), true), ts)
+      BadF(directiveWord(ts))
 
 // The position just past the end of `text`.
 private endOfText(text: string) -> Position
@@ -613,3 +767,21 @@ object Grammar: TokenParsers[Token]
 
   // A template's first line: `@params(name: Type, …)`.
   lazy val templateHeader: P[List[Param]] = sym("@") ~> kw("params") ~> params <~ eof
+
+  // A template's directive line: `@for p in xs`, `@if c`, `@else if c`, `@else` or `@end`, and nothing
+  // after it on the line.
+  lazy val templateDirective: P[DirectiveForm] = sym("@") ~> (
+    forDirective | ifDirective | elseDirective | endDirective
+  ) <~ eof
+
+  lazy val forDirective: P[DirectiveForm] = kw("for") ~! (pattern ~ (kw("in") ~> expr)) ^^ (
+    match (_, (p, over)) -> ForF(p, over)
+  )
+
+  lazy val ifDirective: P[DirectiveForm] = kw("if") ~! expr ^^ (match (_, c) -> IfF(c))
+
+  lazy val elseDirective: P[DirectiveForm] = kw("else") ~! opt(kw("if") ~! expr) ^^ (match (_, c) -> c match
+    Some((_, e)) -> ElseIfF(e)
+    None -> ElseF)
+
+  lazy val endDirective: P[DirectiveForm] = kw("end") ^^ (_ -> EndF)
