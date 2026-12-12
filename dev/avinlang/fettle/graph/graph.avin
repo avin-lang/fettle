@@ -31,6 +31,10 @@ data Why
   Repository
   // `from` is the directory the archive `to` unpacks into, or the nearest managed one above it.
   Unpacked
+  // `from` is the directory the git checkout `to` is made in, or the nearest managed one above it.
+  CheckedOut
+  // `from` is the package `git`, whose program the git checkout `to` runs.
+  Tool
   // `after from` in `to`'s declaration.
   After
   // `on from -> action` in `to`'s declaration.
@@ -79,6 +83,8 @@ impl Why
     SameFile -> "both edit that file, in the order declared"
     Repository -> "packages come after apt repositories"
     Unpacked -> "it unpacks into that directory"
+    CheckedOut -> "it checks out into that directory"
+    Tool -> "it runs the program that package installs"
     After -> "`after` says so"
     Trigger(a) -> s"it triggers `$a`"
 
@@ -289,7 +295,8 @@ class GraphBuilder
   // Puppet's autorequire: a path after its parent directory, an owner (a path's or an archive's)
   // after its user and group, a
   // user after its groups, a cron job after the user it runs as, a symlink after its managed target,
-  // an archive after the directory it unpacks into; and a package after every apt repository.
+  // an archive after the directory it unpacks into, a git checkout after the directory at or above
+  // its path and the package `git`; and a package after every apt repository.
   private addKnownRelationships()
     var k = 0
     for node in nodes
@@ -303,7 +310,7 @@ class GraphBuilder
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)
           None -> ()
-      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive"
+      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive" || kind == "gitCheckout"
         for f in ["owner", "group"]
           node.field(f) match
             Some(StrV(name)) ->
@@ -321,6 +328,13 @@ class GraphBuilder
             Some(i) -> order(i, k, Unpacked, node.span)
             None -> ()
           _ -> ()
+      if kind == "gitCheckout"
+        parentDirectory(node.id.title + "/.") match
+          Some(i) -> order(i, k, CheckedOut, node.span)
+          None -> ()
+        find(ResourceId("package", "git")) match
+          Some(i) -> order(i, k, Tool, node.span)
+          None -> ()
       if kind == "lineInFile"
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)

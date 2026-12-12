@@ -496,6 +496,7 @@ preview, the per-resource probe is the truth.
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
+| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
 | `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
 
 `render(template, args…)` makes a `file`'s `content`. Templates are text files whose first line
@@ -541,7 +542,8 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
 1. **References.** A field that names a resource (`tls.path`, `on conf`, `after svc`) orders after it.
 2. **Known relationships** (Puppet's autorequire): a path after its parent `directory`; a file's
    or an archive's `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
-   `symlink` after its target if managed.
+   `symlink` after its target if managed; a `gitCheckout` after the `directory` of its path or the
+   nearest one above it, its `owner`/`group`, and a `package "git"` (decision 173).
 3. **Declaration order** for everything else, as Puppet does since 3.3: the program runs in the order a
    reader sees it. This removes almost every `after` from real programs and makes output stable.
 4. **`after a, b`** where nothing above says it.
@@ -1956,3 +1958,81 @@ user.
     `… running the command in …`, its transport closed, and the other hosts go on. With no
     `--host-timeout` a command may run as long as it likes; it has no resource `timeout` (124), as it
     is not a resource. Review with the user.
+
+169. **`gitCheckout`: a git working tree pinned to one commit**, Ansible's `git` without a moving
+    target. Its title is the checkout's path; `repo` (a URL or path git reads: `https://`, `ssh://`,
+    `git@host:path`, `file://`, an absolute path) and `revision` are required (`E0245`); `owner`,
+    `group`, `depth` and `present` (`true`) are optional. `revision` is a commit's full SHA-1, 40
+    hexadecimal digits in either case (read in lower case), never a branch, a tag or an abbreviated
+    SHA-1 (the user's decision of 2026-12-12): a branch or a tag moves under the program, and a
+    short SHA-1 can become ambiguous, so two runs of one program could check out different trees. A
+    revision written out that is not one is `E0265` at `fettle check`; a computed one cannot be
+    planned, in the same words. `repo` is checked when the host is planned: one line, no blank, and
+    not beginning with `-` (git would read it as an option). Submodules and Git LFS objects are
+    not fetched: the checkout is the commit's own tree. Review with the user.
+170. **How a checkout is made and moved.** A new checkout is `git init` in a directory of its own
+    beside the path (`mktemp -d`, given the login's umask as its mode), the remote `origin` set to
+    `repo`, the commit fetched by its SHA-1, checked out detached, and only then moved to the path,
+    so a failure (an unreachable server, a commit the repository lacks) leaves nothing there; an
+    empty directory at the path (a `directory` may declare it, and a checkout comes after a
+    `directory` of its path or above it) is made the checkout where it stands. A commit already in
+    the checkout is not fetched again. Fetching by SHA-1 is what protocol version 2 servers give
+    (git 2.18 and later, GitHub, GitLab); a server that refuses (protocol 0 without
+    `uploadpack.allowAnySHA1InWant`) is fetched from whole — its branches and tags, unshallowing a
+    shallow checkout — and the commit looked for there, which fails the apply naming `repo` and
+    the commit when it is not. `depth` (1 or more, `E0266` for a literal below 1) fetches that many
+    commits deep; the fallback ignores it, as a commit at no branch's tip cannot be fetched
+    shallowly from such a server. The commit checked out is recorded as `refs/fettle/revision`,
+    which keeps it from git's garbage collection and is what tells fettle's commits from the
+    checkout's own (171). A `repo` that differs from `origin`'s URL sets it (`git remote set-url`,
+    or adds `origin`), shown as `repo <old> -> <new>`. The plan shows a move as `revision <old> ->
+    <new>`, each the commit's first twelve digits (`none` for a checkout with no commit yet), and
+    a new checkout as `from <repo> at <commit>`. Review with the user.
+171. **A checkout's own work is never discarded.** A checkout with changed tracked files (staged
+    or not) cannot be planned, at the declared commit too (it is not the declared tree, and
+    making it one would discard them). One whose HEAD holds commits that no remote-tracking ref,
+    tag or `refs/fettle/revision` holds cannot be planned when it is to move (a detached HEAD
+    moved off them would leave them to the reflog); a checkout already at the declared commit is
+    as declared whatever holds it. A HEAD moved by hand to an older commit fettle fetched (so no
+    longer under the record) counts as the checkout's own until a remote-tracking ref holds it;
+    keeping a record per commit was the other choice, refs piling up for every deploy. Untracked
+    files stay through a move; one the new commit would overwrite fails the apply in git's words
+    and stays too. `present = false` removes the checkout (`rm -rf`) only when it holds nothing
+    git lacks elsewhere: no changed or untracked files, no commit of its own on HEAD or any branch,
+    no stash; ignored files (build output) go with it. Anything at the path that is not a
+    checkout (a file, a symlink, a directory holding files, an empty one when declared absent, a
+    `.git` that is not a checkout's top) cannot be planned: fettle neither clones over files nor
+    removes what it did not check out. The apply checks the tracked files and HEAD's commits
+    again, should they change between the plan and the step. Review with the user.
+172. **A checkout's owner runs git.** With `owner` declared and another account than the login, the
+    steps run git as the owner (`su -s /bin/sh <owner>`, as a `command`'s `as`, so a root login is
+    needed, a plan error otherwise), so every file git writes is the owner's and the owner's own
+    `~/.ssh` and git configuration apply; a new checkout's directory is given to the owner first,
+    and an existing one owned by another is given to it (`chown -hR`) before git runs. `group` is
+    given to the whole tree (`chgrp -hR`) after every change, since files git makes carry the
+    owner's own group. The top directory's owner and group are the record compared, as a
+    directory's are. The probe runs as the login and changes nothing: git reads the checkout with
+    `safe.directory` open to it (else git refuses another account's checkout), `core.fsmonitor`
+    off and optional locks off, so a plan never rewrites the index of a checkout another account
+    owns nor runs a program a checkout's configuration names. Review with the user.
+173. **Without `git` on the host, a checkout cannot be planned**, saying to declare `package "git"`,
+    unless a `package` still to apply is ordered before it, by decision 148's rule (directly or
+    through other resources, not declared absent, found by the plan still to apply): then it plans
+    with `(git is not installed yet)` and a checkout's revision as `?`, and the apply, which
+    probes again, fails in the same words if git is still missing (its step checks too). Any
+    package counts, as distributions name it differently (`git`, `git-core`); a `command` does not,
+    being too wide a guess for a tool. A checkout comes after a `package "git"` declared in the
+    same program without `after`, as a package comes after an `aptRepository`, and after the
+    `user` and `group` its `owner` and `group` name. A `lineInFile` of a path inside a checkout
+    still to apply defers its missing-file check as 148 lets a package do. Review with the user.
+174. **Credentials are the account's own; fettle ships no key and forwards no agent.** git runs with
+    `GIT_TERMINAL_PROMPT=0` and `GIT_SSH_COMMAND='ssh -o BatchMode=yes'`, so a missing credential
+    or an unknown host key fails the apply at once instead of waiting for an answer that cannot
+    come. A private repository over SSH uses the key and `known_hosts` of the account git runs as
+    (the owner's, 172), which the program declares with `file` resources — a deploy key's
+    `content` a `secret`, so the vault machinery carries it — ordered before the checkout; over
+    HTTPS, the account's git credential configuration. fettle's SSH connection forwards no agent,
+    so the operator's keys never reach the host. A field for a key was the other choice: it would
+    duplicate what a `file` with a secret does and fix one place for a key that several checkouts
+    may share. `GIT_SSH_COMMAND` takes the place of a `core.sshCommand` the account configures.
+    Review with the user.
