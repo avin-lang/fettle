@@ -3,10 +3,25 @@ module dev.avinlang.fettle.eval
 import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
-import dev.avinlang.fettle.check.{Names, Unopened, Unreadable, VaultNames, builtinData, connectionFields, templatePath, vaultPath}
+
+import dev.avinlang.fettle.check.{
+  Names, Unopened, Unreadable, VaultNames, builtinData, connectionFields, templatePath, vaultPath
+}
+
 import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed}
-import dev.avinlang.fettle.graph.{After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, ListV, MapV, ModeV, Node, NoneV, PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV}
-import dev.avinlang.fettle.syntax.{AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NoneE, OnS, Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE}
+
+import dev.avinlang.fettle.graph.{
+  After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, ListV, MapV, ModeV, Node, NoneV, PathV, RecordV,
+  RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV
+}
+
+import dev.avinlang.fettle.syntax.{
+  AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic,
+  DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE,
+  IfS, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NoneE, OnS, Param, Pattern, Pos, ResourceDecl,
+  ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
+  UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+}
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
 // desired-state graph. Evaluation is pure: its only inputs are the program, the files `local` reads
@@ -18,7 +33,14 @@ data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic])
 // Evaluates `files` for the host `hostName` of the inventory, with `facts`; `readLocal` reads a file
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
 // for `secret.vault(…)`.
-evaluate(files: List[SourceFile], hostName: string, facts: Facts, readLocal: (string) -> Option[string] = _ -> None, templates: List[Template] = [], vaults: (string) -> VaultNames = _ -> Unopened) -> Evaluated
+evaluate(
+    files: List[SourceFile],
+    hostName: string,
+    facts: Facts,
+    readLocal: (string) -> Option[string] = _ -> None,
+    templates: List[Template] = [],
+    vaults: (string) -> VaultNames = _ -> Unopened
+) -> Evaluated
   val e = Evaluator(files, readLocal, templates, vaults)
   e.run(hostName, facts)
 
@@ -29,7 +51,12 @@ private val minLong: long = -maxLong - 1
 // Evaluation stops past this many steps, so a pathological program ends with an error, not slowly.
 val stepBudget: int = 1000000
 
-class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[string], val templates: List[Template], val vaults: (string) -> VaultNames)
+class Evaluator(
+    val files: List[SourceFile],
+    val readLocal: (string) -> Option[string],
+    val templates: List[Template],
+    val vaults: (string) -> VaultNames
+)
   private val diagnostics = Buffer[Diagnostic]()
   private val builder = GraphBuilder()
   private val roles = Table[string, RoleDecl]()
@@ -51,7 +78,12 @@ class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[s
     declare()
     val memberships = groups.filter(g -> g.hosts.exists(h -> h.name == hostName))
     if memberships.isEmpty
-      diagnostics += Diagnostic("E0310", s"no group of the inventory holds a host `$hostName`", files.headOption.map(f -> spanOfFile(f)).getOrElse(Span("", builtinPos, builtinPos)), "unknown host")
+      diagnostics += Diagnostic(
+        "E0310",
+        s"no group of the inventory holds a host `$hostName`",
+        files.headOption.map(f -> spanOfFile(f)).getOrElse(Span("", builtinPos, builtinPos)),
+        "unknown host"
+      )
       return Evaluated(builder.finish(), diagnostics.toVector)
     for f in files
       for d in f.decls
@@ -159,7 +191,10 @@ class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[s
         FieldS(n, v, _) -> given(n) = expr(v, [])
         _ -> ()
     val vars: Value = if all || g.varsType.isEmpty then RecordV("", []) else datas.get(g.varsType) match
-      Some(d) -> RecordV(d.name, d.params.map(p -> (p.name, given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV))))
+      Some(d) -> RecordV(
+        d.name,
+        d.params.map(p -> (p.name, given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV)))
+      )
       None -> RecordV("", [])
     val version: Value = facts.distro match
       "Debian" | "Fedora" | "Rhel" -> IntV(facts.version.toLongOption().getOrElse(0))
@@ -168,12 +203,23 @@ class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[s
       "Arch" -> VariantV("Distro", "Arch", [])
       "Other" -> VariantV("Distro", "Other", [("id", StrV(facts.version))])
       d -> VariantV("Distro", d, [("version", version)])
-    RecordV("Host", [
-      ("name", StrV(name)), ("address", expr(h.address, [])), ("vars", vars),
-      ("os", VariantV("Os", facts.os, [])), ("distro", distro), ("arch", VariantV("Cpu", facts.arch, [])),
-      ("init", VariantV("Init", facts.init, [])), ("cpus", IntV(facts.cpus)), ("memory", SizeV(facts.memory)),
-      ("hostname", StrV(facts.hostname)), ("user", StrV(facts.user)), ("root", BoolV(facts.root))
-    ])
+    RecordV(
+      "Host",
+      [
+        ("name", StrV(name)),
+        ("address", expr(h.address, [])),
+        ("vars", vars),
+        ("os", VariantV("Os", facts.os, [])),
+        ("distro", distro),
+        ("arch", VariantV("Cpu", facts.arch, [])),
+        ("init", VariantV("Init", facts.init, [])),
+        ("cpus", IntV(facts.cpus)),
+        ("memory", SizeV(facts.memory)),
+        ("hostname", StrV(facts.hostname)),
+        ("user", StrV(facts.user)),
+        ("root", BoolV(facts.root))
+      ]
+    )
 
   // --- Statements ------------------------------------------------------------------------------
 
@@ -388,7 +434,12 @@ class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[s
         NoneV
 
   // A record field's value after `with`: the new one where `fields` sets it.
-  private updated(k: string, v: Value, fields: List[FieldInit], env: List[(string, Value)]) -> Value = fields.find(f -> f.name == k) match
+  private updated(
+      k: string,
+      v: Value,
+      fields: List[FieldInit],
+      env: List[(string, Value)]
+  ) -> Value = fields.find(f -> f.name == k) match
     Some(f) -> expr(f.value, env)
     None -> v
 
@@ -601,7 +652,13 @@ class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[s
           NoneV
     _ -> NoneV
 
-  private methodCall(target: Value, method: string, args: List[Arg], s: Span, env: List[(string, Value)]) -> Value = (target, method) match
+  private methodCall(
+      target: Value,
+      method: string,
+      args: List[Arg],
+      s: Span,
+      env: List[(string, Value)]
+  ) -> Value = (target, method) match
     (CommandV(p, a, _, sh), "stdin") -> CommandV(p, a, args.headOption.map(x -> expr(x.value, env)), sh)
     (StrV(t), "trim") -> StrV(t.trim)
     (StrV(t), "toLower") -> StrV(t.toLower)
@@ -616,7 +673,9 @@ class Evaluator(val files: List[SourceFile], val readLocal: (string) -> Option[s
     (MapV(es), "values") -> ListV(es.map((_, v) -> v))
     (ListV(xs), "map") -> ListV(xs.map(x -> apply1(args, x, env)))
     (ListV(xs), "filter") -> ListV(xs.filter(x -> truth(apply1(args, x, env))))
-    (ListV(xs), "mkString") -> StrV(xs.map(x -> text(x)).mkString(args.headOption.map(a -> text(expr(a.value, env))).getOrElse("")))
+    (ListV(xs), "mkString") -> StrV(
+      xs.map(x -> text(x)).mkString(args.headOption.map(a -> text(expr(a.value, env))).getOrElse(""))
+    )
     _ -> NoneV
 
   private apply1(args: List[Arg], x: Value, env: List[(string, Value)]) -> Value = args match

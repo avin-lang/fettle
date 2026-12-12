@@ -4,7 +4,14 @@ import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.kinds.{KindSpec, builtinKinds, kindNamed}
 import dev.avinlang.fettle.fmt.{showExpr}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
-import dev.avinlang.fettle.syntax.{AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE}
+
+import dev.avinlang.fettle.syntax.{
+  AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, FnDecl,
+  GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS,
+  GroupD, IfE, IfS, Import, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS,
+  OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart,
+  Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE
+}
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
 // checking carried on past each.
@@ -31,7 +38,12 @@ vaultPath(from: string, file: string) -> string = templatePath(from, file)
 // Checks `files` and `templates`, answering every diagnostic in the order found. `exists` says
 // whether a file next to the program exists, for `local(…)` and `secret.vault(…)`; `vaults` what a
 // vault holds, by its path relative to the project.
-check(files: List[SourceFile], exists: (string) -> bool = _ -> true, templates: List[Template] = [], vaults: (string) -> VaultNames = _ -> Unopened) -> Vector[Diagnostic]
+check(
+    files: List[SourceFile],
+    exists: (string) -> bool = _ -> true,
+    templates: List[Template] = [],
+    vaults: (string) -> VaultNames = _ -> Unopened
+) -> Vector[Diagnostic]
   val c = Checker(files, exists, templates, vaults)
   c.run()
   c.diagnostics.toVector
@@ -62,7 +74,12 @@ class Module(val name: string)
 // What a statement may hold where it stands.
 data Where(role: string, inKind: string)
 
-class Checker(val files: List[SourceFile], val exists: (string) -> bool, val templates: List[Template], val vaults: (string) -> VaultNames)
+class Checker(
+    val files: List[SourceFile],
+    val exists: (string) -> bool,
+    val templates: List[Template],
+    val vaults: (string) -> VaultNames
+)
   val diagnostics = Buffer[Diagnostic]()
   // The path of the file being checked, for `render`.
   private var currentFile = ""
@@ -88,7 +105,15 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
 
   // --- Reporting ----------------------------------------------------------------------------
 
-  private error(code: string, message: string, span: Span, label: string = "", help: string = "", notes: List[string] = [], secondary: List[(Span, string)] = [])
+  private error(
+      code: string,
+      message: string,
+      span: Span,
+      label: string = "",
+      help: string = "",
+      notes: List[string] = [],
+      secondary: List[(Span, string)] = []
+  )
     diagnostics += Diagnostic(code, message, span, label, notes, help, false, secondary)
 
   private warn(code: string, message: string, span: Span, label: string = "", help: string = "")
@@ -105,7 +130,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       [Arg("", StrE([TextP(file)], _, fs), _), Arg("", StrE([TextP(name)], _, _), _)] ->
         val path = vaultPath(currentFile, file)
         if !exists(path)
-          error("E0250", s"`secret.vault` reads `$path`, which does not exist", fs, "no such vault", "a vault is read relative to the file that names it; `fettle vault create` makes one")
+          error(
+            "E0250",
+            s"`secret.vault` reads `$path`, which does not exist",
+            fs,
+            "no such vault",
+            "a vault is read relative to the file that names it; `fettle vault create` makes one"
+          )
           return
         vaults(path) match
           Names(ns) if !ns.contains(name) ->
@@ -117,7 +148,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         mismatch(expr(a.value, env, Some(StrTy)), StrTy, a.value, "`secret.vault`'s file")
         mismatch(expr(b.value, env, Some(StrTy)), StrTy, b.value, "`secret.vault`'s name")
       _ ->
-        error("E0253", s"`secret.vault` takes a vault's file and a secret's name, and this gives ${args.length} arguments", s, "secret.vault", "write `secret.vault(\"secrets.vault\", \"name\")`")
+        error(
+          "E0253",
+          s"`secret.vault` takes a vault's file and a secret's name, and this gives ${args.length} arguments",
+          s,
+          "secret.vault",
+          "write `secret.vault(\"secrets.vault\", \"name\")`"
+        )
 
   // --- Declarations -------------------------------------------------------------------------
 
@@ -200,7 +237,15 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     if name.isEmpty then return
     m.declared.get(name) match
       Some(first) ->
-        error("E0230", s"`$name` is declared twice in module `${moduleLabel(m.name)}`", span, "declared again here", "", [], [(first, "first declared here")])
+        error(
+          "E0230",
+          s"`$name` is declared twice in module `${moduleLabel(m.name)}`",
+          span,
+          "declared again here",
+          "",
+          [],
+          [(first, "first declared here")]
+        )
         return
       None -> m.declared(name) = span
     d match
@@ -218,11 +263,23 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
   private resolveImports(f: SourceFile)
     for i in f.imports
       modules.get(i.moduleName) match
-        None -> error("E0231", s"there is no module `${i.moduleName}`", i.span, "unknown module", didYouMean(i.moduleName, modules.keysIterator().toVector))
+        None -> error(
+          "E0231",
+          s"there is no module `${i.moduleName}`",
+          i.span,
+          "unknown module",
+          didYouMean(i.moduleName, modules.keysIterator().toVector)
+        )
         Some(m) ->
           for (n, s) in i.names
             if !m.declared.contains(n)
-              error("E0201", s"module `${i.moduleName}` declares no `$n`", s, "not declared there", didYouMean(n, m.declared.keysIterator().toVector))
+              error(
+                "E0201",
+                s"module `${i.moduleName}` declares no `$n`",
+                s,
+                "not declared there",
+                didYouMean(n, m.declared.keysIterator().toVector)
+              )
             else if isPrivate(m, n)
               error("E0232", s"`$n` is private to module `${i.moduleName}`", s, "private")
             else
@@ -286,7 +343,12 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         ("Resource", []) -> RefTy("")
         _ ->
           if !args.isEmpty && (n == "List" || n == "Set" || n == "Map" || n == "Host")
-            error("E0233", s"`$n` takes ${if n == "Map" then 2 else 1} type arguments, not ${args.length}", s, "type arguments")
+            error(
+              "E0233",
+              s"`$n` takes ${if n == "Map" then 2 else 1} type arguments, not ${args.length}",
+              s,
+              "type arguments"
+            )
             return ErrTy
           builtinKinds.find(k -> refName(k.name) == n) match
             Some(k) -> return RefTy(k.name)
@@ -295,7 +357,18 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           inScopeOf(s.file, () -> findData(n)) match
             Some(d) -> DataTy(d.name)
             None ->
-              error("E0201", s"there is no type `$n`", s, "unknown type", didYouMean(n, ["string", "int", "bool", "path", "mode", "duration", "size", "secret", "List", "Map", "Set"] ++ allData.keysIterator().toVector))
+              error(
+                "E0201",
+                s"there is no type `$n`",
+                s,
+                "unknown type",
+                didYouMean(
+                  n,
+                  [
+                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "List", "Map", "Set"
+                  ] ++ allData.keysIterator().toVector
+                )
+              )
               ErrTy
 
   // --- Declarations -------------------------------------------------------------------------
@@ -368,7 +441,9 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
 
   // --- Inventory ----------------------------------------------------------------------------
 
-  private hostNamed(name: string) -> bool = current.groups.valuesIterator().exists(g -> g.hosts.exists(h -> h.name == name))
+  private hostNamed(name: string) -> bool = current.groups.valuesIterator().exists(
+    g -> g.hosts.exists(h -> h.name == name)
+  )
 
   // The vars type of the hosts `target` names: a group's, or an empty record for `all`.
   private targetVars(target: string, s: Span) -> Ty
@@ -377,7 +452,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       Some(g) -> if g.varsType.isEmpty then DataTy("") else DataTy(g.varsType)
       None ->
         if hostNamed(target) then return DataTy("")
-        error("E0201", s"there is no group or host `$target`", s, "unknown target", didYouMean(target, current.groups.keysIterator().toVector ++ ["all"]))
+        error(
+          "E0201",
+          s"there is no group or host `$target`",
+          s,
+          "unknown target",
+          didYouMean(target, current.groups.keysIterator().toVector ++ ["all"])
+        )
         ErrTy
 
   private connectionField(f: Stmt, vars: Option[DataDecl]) -> Option[string] = f match
@@ -396,7 +477,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
             known ++= connectionFields.map((n, _) -> n)
             for d in vars.toList
               known ++= d.params.map(p -> p.name)
-            error("E0202", s"`$name` is not a connection setting${vars.map(d -> s" or a field of `${d.name}`").getOrElse("")}", s, "unknown field", didYouMean(name, known))
+            error(
+              "E0202",
+              s"`$name` is not a connection setting${vars.map(d -> s" or a field of `${d.name}`").getOrElse("")}",
+              s,
+              "unknown field",
+              didYouMean(name, known)
+            )
             None
     _ ->
       error("E0234", "only settings `name = value` may stand here", stmtSpan(f), "not a setting")
@@ -420,9 +507,18 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           None -> ()
       vars match
         Some(d) ->
-          val missing = d.params.filter(p -> p.default.isEmpty && !given.contains(p.name) && !mine.contains(p.name)).map(p -> p.name)
+          val missing = d.params.filter(
+            p -> p.default.isEmpty && !given.contains(p.name) && !mine.contains(p.name)
+          ).map(p -> p.name)
           if !missing.isEmpty
-            error("E0208", s"host `${h.name}` of group `$name` sets no ${missing.map(m -> s"`$m`").mkString(", ")}", h.span, "missing vars", s"give it ${missing.map(m -> s"`$m = …`").mkString(", ")} under the host or the group", [s"`$varsType` has no default for ${missing.mkString(", ")}"])
+            error(
+              "E0208",
+              s"host `${h.name}` of group `$name` sets no ${missing.map(m -> s"`$m`").mkString(", ")}",
+              h.span,
+              "missing vars",
+              s"give it ${missing.map(m -> s"`$m = …`").mkString(", ")} under the host or the group",
+              [s"`$varsType` has no default for ${missing.mkString(", ")}"]
+            )
         None -> ()
 
   // --- Statements ---------------------------------------------------------------------------
@@ -504,7 +600,12 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     MapTy(k, v) -> TupleTy([k, v])
     ErrTy -> ErrTy
     t ->
-      error("E0219", s"`for` ranges over a list, a set, a map or a range of ints, not a `${t.shown}`", over.extent, s"a ${t.shown}")
+      error(
+        "E0219",
+        s"`for` ranges over a list, a set, a map or a range of ints, not a `${t.shown}`",
+        over.extent,
+        s"a ${t.shown}"
+      )
       ErrTy
 
   // Checks a resource declaration, answering its reference type.
@@ -512,7 +613,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     val spec = kindNamed(r.kind) match
       Some(k) -> k
       None ->
-        error("E0201", s"there is no resource kind `${r.kind}`", r.span, "unknown kind", didYouMean(r.kind, builtinKinds.map(k -> k.name)))
+        error(
+          "E0201",
+          s"there is no resource kind `${r.kind}`",
+          r.span,
+          "unknown kind",
+          didYouMean(r.kind, builtinKinds.map(k -> k.name))
+        )
         return ErrTy
     val titleTy = fieldTy(spec.title)
     mismatch(expr(r.title, env, Some(titleTy)), titleTy, r.title, s"a `${r.kind}`'s title")
@@ -525,13 +632,25 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
             error("E0235", s"`$name` is set twice", sp, "set again here")
           set += name
           spec.field(name) match
-            None -> error("E0202", s"`${r.kind}` has no field `$name`", sp, "unknown field", didYouMean(name, spec.fields.map(f -> f.name)))
+            None -> error(
+              "E0202",
+              s"`${r.kind}` has no field `$name`",
+              sp,
+              "unknown field",
+              didYouMean(name, spec.fields.map(f -> f.name))
+            )
             Some(f) ->
               val wanted = fieldTy(f.kind)
               val inner = if name == "validate" then Local("staged", PathTy, sp, false) :: env else env
               val t = expr(value, inner, Some(wanted))
               if t == SecretTy && !f.secret
-                error("E0209", s"a secret cannot be the field `$name` of `${r.kind}`", value.extent, "a secret", "only a field that may hold a secret, such as `file.content`, takes one")
+                error(
+                  "E0209",
+                  s"a secret cannot be the field `$name` of `${r.kind}`",
+                  value.extent,
+                  "a secret",
+                  "only a field that may hold a secret, such as `file.content`, takes one"
+                )
               else
                 fieldMismatch(t, wanted, value, r.kind, name)
         OnS(sources, action, sp) ->
@@ -540,13 +659,28 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
             refExpr(src, env, "on")
           if !spec.hasAction(action)
             val offered = if spec.actions.isEmpty then s"`${r.kind}` offers no actions" else s"`${r.kind}` offers ${spec.actions.map(a -> s"`$a`").mkString(", ")}"
-            error("E0214", s"`${r.kind}` has no action `$action`", sp, "unknown action", didYouMean(action, spec.actions), [offered])
+            error(
+              "E0214",
+              s"`${r.kind}` has no action `$action`",
+              sp,
+              "unknown action",
+              didYouMean(action, spec.actions),
+              [offered]
+            )
         AfterS(refs, _) ->
           for a in refs
             refExpr(a, env, "after")
         other -> stmt(other, env, Where(where.role, r.kind))
-    if r.kind == "command" && !triggered && !set.contains("creates") && !set.contains("unless") && !set.contains("onlyIf") && !set.contains("always")
-      error("E0222", "a `command` with no guard runs on every apply", r.span, "no guard", "give it `creates`, `unless`, `onlyIf` or `on … -> run`, or say `always = true`")
+    if r.kind == "command" && !triggered && !set.contains(
+      "creates"
+    ) && !set.contains("unless") && !set.contains("onlyIf") && !set.contains("always")
+      error(
+        "E0222",
+        "a `command` with no guard runs on every apply",
+        r.span,
+        "no guard",
+        "give it `creates`, `unless`, `onlyIf` or `on … -> run`, or say `always = true`"
+      )
     for f in spec.fields
       if f.required && !set.contains(f.name)
         error("E0245", s"a `${r.kind}` needs the field `${f.name}`", r.span, s"no `${f.name}`")
@@ -556,8 +690,19 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
   private refExpr(e: Expr, env: List[Local], what: string)
     expr(e, env, None) match
       RefTy(_) | ErrTy -> ()
-      GroupTy -> if what == "on" then error("E0213", "`on` names resources, and this is a role's group", e.extent, "a group")
-      t -> error("E0213", s"`$what` names resources, and this is a `${t.shown}`", e.extent, s"a ${t.shown}", "bind the resource with `val name = kind …` and name it")
+      GroupTy -> if what == "on" then error(
+        "E0213",
+        "`on` names resources, and this is a role's group",
+        e.extent,
+        "a group"
+      )
+      t -> error(
+        "E0213",
+        s"`$what` names resources, and this is a `${t.shown}`",
+        e.extent,
+        s"a ${t.shown}",
+        "bind the resource with `val name = kind …` and name it"
+      )
 
   // A role call: the callee must be a role, its arguments its parameters.
   private roleCall(call: Expr, env: List[Local], s: Span) = call match
@@ -570,7 +715,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           if findFn(n).isDefined || findData(n).isDefined
             error("E0236", s"`$n` is not a role, so it cannot be applied", ns, "not a role")
           else
-            error("E0201", s"there is no role `$n`", ns, "unknown role", didYouMean(n, current.roles.keysIterator().toVector ++ imported.keysIterator().toVector))
+            error(
+              "E0201",
+              s"there is no role `$n`",
+              ns,
+              "unknown role",
+              didYouMean(n, current.roles.keysIterator().toVector ++ imported.keysIterator().toVector)
+            )
     other ->
       error("E0236", "only a call of a role may stand here", other.extent, "not a role call")
 
@@ -589,7 +740,15 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
             seen.get(key) match
               Some(first) ->
                 if declText(first) != declText(r)
-                  error("E0218", s"`$key` is declared twice in this role with different fields", r.span, "declared again here", "declare it once, or make both the same", [], [(first.span, "first declared here")])
+                  error(
+                    "E0218",
+                    s"`$key` is declared twice in this role with different fields",
+                    r.span,
+                    "declared again here",
+                    "declare it once, or make both the same",
+                    [],
+                    [(first.span, "first declared here")]
+                  )
               None -> seen(key) = r
           _ -> ()
         _ -> ()
@@ -608,20 +767,33 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     BindP(n, s) ->
       if variantOf.contains(n) && enumOf(t) == variantOf(n).0 then [] else [Local(n, t, s, warnUnused)]
     TupleP(items, s) -> t match
-      TupleTy(ts) if ts.length == items.length -> items.zip(ts).toList.flatMap((i, it) -> bindPattern(i, it, warnUnused))
+      TupleTy(ts) if ts.length == items.length -> items.zip(ts).toList.flatMap(
+        (i, it) -> bindPattern(i, it, warnUnused)
+      )
       ErrTy -> items.flatMap(i -> bindPattern(i, ErrTy, warnUnused))
       _ ->
         error("E0203", s"a pattern of ${items.length} values cannot match a `${t.shown}`", s, "tuple pattern")
         items.flatMap(i -> bindPattern(i, ErrTy, warnUnused))
     VariantP(n, fields, s) -> variantOf.get(n) match
       None ->
-        error("E0201", s"there is no variant `$n`", s, "unknown variant", didYouMean(n, variantOf.keysIterator().toVector))
+        error(
+          "E0201",
+          s"there is no variant `$n`",
+          s,
+          "unknown variant",
+          didYouMean(n, variantOf.keysIterator().toVector)
+        )
         fields.flatMap(f -> bindPattern(f, ErrTy, warnUnused))
       Some((owner, v)) ->
         if t != ErrTy && enumOf(t) != owner
           error("E0203", s"`$n` is a variant of `$owner`, and this matches a `${t.shown}`", s, "wrong variant")
         if fields.length != v.params.length
-          error("E0237", s"`$n` has ${v.params.length} fields, and this pattern gives ${fields.length}", s, "field count")
+          error(
+            "E0237",
+            s"`$n` has ${v.params.length} fields, and this pattern gives ${fields.length}",
+            s,
+            "field count"
+          )
         fields.zip(v.params).toList.flatMap((f, prm) -> bindPattern(f, resolveType(prm.declared), warnUnused))
     LitP(e, _) ->
       mismatch(expr(e, [], Some(t)), t, e, "a pattern")
@@ -629,7 +801,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     AltP(alts, s) ->
       val bound = alts.flatMap(a -> bindPattern(a, t, warnUnused))
       if !bound.isEmpty
-        error("E0238", "a pattern with `|` cannot bind names", s, "binds names", "match each alternative in its own arm")
+        error(
+          "E0238",
+          "a pattern with `|` cannot bind names",
+          s,
+          "binds names",
+          "match each alternative in its own arm"
+        )
       []
 
   private enumOf(t: Ty) -> string = t match
@@ -647,7 +825,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     var all = false
     for p in patterns
       if all
-        error("E0205", "this arm is never reached: the arms before it cover every value", p.extent, "unreachable", "remove it")
+        error(
+          "E0205",
+          "this arm is never reached: the arms before it cover every value",
+          p.extent,
+          "unreachable",
+          "remove it"
+        )
         continue
       val names = coveredBy(p, t)
       if names.contains("*")
@@ -655,16 +839,36 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       else
         val fresh = names.filter(n -> !covered.contains(n))
         if fresh.isEmpty && !names.isEmpty
-          error("E0205", "this arm is never reached: the arms before it cover its variants", p.extent, "unreachable", "remove it")
+          error(
+            "E0205",
+            "this arm is never reached: the arms before it cover its variants",
+            p.extent,
+            "unreachable",
+            "remove it"
+          )
         covered ++= fresh
         if !variants.isEmpty && variants.forall(v -> covered.contains(v.name)) then all = true
         if t == BoolTy && covered.contains("true") && covered.contains("false") then all = true
     if !all && t != ErrTy
       if variants.isEmpty
-        error("E0204", s"this `match` on a `${t.shown}` does not cover every value", span, "not exhaustive", "add an arm `_ -> …`")
+        error(
+          "E0204",
+          s"this `match` on a `${t.shown}` does not cover every value",
+          span,
+          "not exhaustive",
+          "add an arm `_ -> …`"
+        )
       else
-        val missing = variants.filter(v -> !covered.contains(v.name)).map(v -> if v.params.isEmpty then s"`${v.name}`" else s"`${v.name}(${v.params.map(_ -> "_").mkString(", ")})`")
-        error("E0204", s"this `match` does not cover ${missing.mkString(", ")}", span, "not exhaustive", "add an arm for each, or `other -> …`")
+        val missing = variants.filter(v -> !covered.contains(v.name)).map(
+          v -> if v.params.isEmpty then s"`${v.name}`" else s"`${v.name}(${v.params.map(_ -> "_").mkString(", ")})`"
+        )
+        error(
+          "E0204",
+          s"this `match` does not cover ${missing.mkString(", ")}",
+          span,
+          "not exhaustive",
+          "add an arm for each, or `other -> …`"
+        )
 
   // The variants a pattern covers whatever their fields hold: `*` for every value.
   private coveredBy(p: Pattern, t: Ty) -> List[string] = p match
@@ -696,7 +900,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       (ModeTy, IntE(v, _)) -> s"a mode is written in octal: `0o…`"
       (PathTy, _) -> "a path is written as a string literal beginning with `/`"
       _ -> ""
-    error("E0207", s"the field `$field` of `$kind` is a `${expected.shown}`, but this is a `${actual.shown}`", e.extent, s"a ${actual.shown}", help)
+    error(
+      "E0207",
+      s"the field `$field` of `$kind` is a `${expected.shown}`, but this is a `${actual.shown}`",
+      e.extent,
+      s"a ${actual.shown}",
+      help
+    )
 
   private lookupLocal(name: string, env: List[Local]) -> Option[Local] = env.find(l -> l.name == name)
 
@@ -741,7 +951,12 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         if element == NothingTy || element == ErrTy
           element = t
         else if !fits(t, element)
-          error("E0203", s"a list's items are all one type: this is a `${t.shown}` in a list of `${element.shown}`", i.extent, s"a ${t.shown}")
+          error(
+            "E0203",
+            s"a list's items are all one type: this is a `${t.shown}` in a list of `${element.shown}`",
+            i.extent,
+            s"a ${t.shown}"
+          )
       expected match
         Some(SetTy(_)) -> SetTy(element)
         _ -> ListTy(element)
@@ -768,17 +983,31 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       val a = expr(t, env, expected)
       val b = expr(f, env, expected.orElse(Some(a)))
       if fits(b, a) then (if a == NothingTy then b else a) else if fits(a, b) then b else
-        error("E0203", s"the branches of an `if` are one type: `${a.shown}` and `${b.shown}`", f.extent, s"a ${b.shown}")
+        error(
+          "E0203",
+          s"the branches of an `if` are one type: `${a.shown}` and `${b.shown}`",
+          f.extent,
+          s"a ${b.shown}"
+        )
         ErrTy
     MatchE(scrutinee, arms, s) ->
       val t = expr(scrutinee, env, None)
       exhaustive(t, arms.map(a -> a.pattern), s)
       var result: Ty = NothingTy
       for a in arms
-        val bt = expr(a.body, bindPattern(a.pattern, t, false) ++ env, expected.orElse(if result == NothingTy then None else Some(result)))
+        val bt = expr(
+          a.body,
+          bindPattern(a.pattern, t, false) ++ env,
+          expected.orElse(if result == NothingTy then None else Some(result))
+        )
         if result == NothingTy || result == ErrTy then result = bt
         else if !fits(bt, result)
-          error("E0203", s"the arms of a `match` are one type: this is a `${bt.shown}` among `${result.shown}`", a.body.extent, s"a ${bt.shown}")
+          error(
+            "E0203",
+            s"the arms of a `match` are one type: this is a `${bt.shown}` among `${result.shown}`",
+            a.body.extent,
+            s"a ${bt.shown}"
+          )
       result
     ForE(p, over, filter, body, _) ->
       val element = forElement(over, env)
@@ -797,13 +1026,29 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
                 Some(p) ->
                   val pt = resolveType(p.declared)
                   mismatch(expr(f.value, env, Some(pt)), pt, f.value, s"the field `${f.name}` of `$n`")
-                None -> error("E0202", s"`$n` has no field `${f.name}`", f.span, "unknown field", didYouMean(f.name, d.params.map(p -> p.name)))
+                None -> error(
+                  "E0202",
+                  s"`$n` has no field `${f.name}`",
+                  f.span,
+                  "unknown field",
+                  didYouMean(f.name, d.params.map(p -> p.name))
+                )
           _ -> error("E0203", s"`with` copies a record, and `$n` is not one", s, "not a record")
         ErrTy -> ()
-        other -> error("E0203", s"`with` copies a record, and this is a `${other.shown}`", target.extent, s"a ${other.shown}")
+        other -> error(
+          "E0203",
+          s"`with` copies a record, and this is a `${other.shown}`",
+          target.extent,
+          s"a ${other.shown}"
+        )
       t
     LambdaE(_, _, s) ->
-      error("E0239", "a function is a value only as an argument of a collection function such as `map`", s, "function value")
+      error(
+        "E0239",
+        "a function is a value only as an argument of a collection function such as `map`",
+        s,
+        "function value"
+      )
       ErrTy
     FailE(m, _) ->
       mismatch(expr(m, env, Some(StrTy)), StrTy, m, "`fail`'s message")
@@ -827,9 +1072,21 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         TextP(t) -> context = contextAfter(context, t)
         ExprP(x) ->
           if context == InSingle
-            error("E0244", "an interpolation cannot stand inside single quotes in shell text, where no escaping is possible", x.extent, "inside '…'", "close the single quotes before it and open them after, or interpolate it outside any quotes or inside double quotes")
+            error(
+              "E0244",
+              "an interpolation cannot stand inside single quotes in shell text, where no escaping is possible",
+              x.extent,
+              "inside '…'",
+              "close the single quotes before it and open them after, or interpolate it outside any quotes or inside double quotes"
+            )
           else if context == EscapedBare || context == EscapedDouble
-            error("E0244", "an interpolation cannot follow a backslash in shell text, where the backslash would escape its quoting", x.extent, "after `\\`", "remove the backslash, or put the interpolation inside double quotes")
+            error(
+              "E0244",
+              "an interpolation cannot follow a backslash in shell text, where the backslash would escape its quoting",
+              x.extent,
+              "after `\\`",
+              "remove the backslash, or put the interpolation inside double quotes"
+            )
           context = if context == EscapedDouble then InDouble else if context == EscapedBare then Bare else context
 
   // The text of a string with no interpolation in it.
@@ -845,10 +1102,34 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         ExprP(x) ->
           val t = expr(x, env, None)
           if holdsSecret(t) && inCommand
-            error("E0209", "a secret cannot be in a command's argument list", x.extent, "a secret", "pass it on standard input: `sh\"…\".stdin(secret)`")
+            error(
+              "E0209",
+              "a secret cannot be in a command's argument list",
+              x.extent,
+              "a secret",
+              "pass it on standard input: `sh\"…\".stdin(secret)`"
+            )
           else if holdsSecret(t)
-            error("E0210", "a secret cannot be interpolated into a string", x.extent, "a secret", "pass it as a field that takes a secret, or on a command's standard input with `.stdin(…)`; `secret.concat` joins text to a secret")
-          else if !(t == StrTy || t == IntTy || t == PathTy || t == BoolTy || t == ModeTy || t == DurationTy || t == SizeTy || t == ErrTy || t == NothingTy || t == RefTy("") || t.isData)
+            error(
+              "E0210",
+              "a secret cannot be interpolated into a string",
+              x.extent,
+              "a secret",
+              "pass it as a field that takes a secret, or on a command's standard input with `.stdin(…)`; `secret.concat` joins text to a secret"
+            )
+          else if !(
+            t == StrTy
+              || t == IntTy
+              || t == PathTy
+              || t == BoolTy
+              || t == ModeTy
+              || t == DurationTy
+              || t == SizeTy
+              || t == ErrTy
+              || t == NothingTy
+              || t == RefTy("")
+              || t.isData
+          )
             error("E0203", s"a `${t.shown}` cannot be interpolated into a string", x.extent, s"a ${t.shown}")
         TextP(_) -> ()
 
@@ -874,7 +1155,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
     if findRole(n).isDefined || findFn(n).isDefined
       error("E0239", s"`$n` is a function value only when called: `$n(…)`", s, "not called")
       return ErrTy
-    error("E0201", s"there is no value `$n`", s, "unknown name", didYouMean(n, env.map(l -> l.name).toVector ++ visibleNames()))
+    error(
+      "E0201",
+      s"there is no value `$n`",
+      s,
+      "unknown name",
+      didYouMean(n, env.map(l -> l.name).toVector ++ visibleNames())
+    )
     ErrTy
 
   // The type of `target.field`.
@@ -891,7 +1178,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         Some(d) if d.variants.isEmpty -> d.params.find(p -> p.name == field) match
           Some(p) -> resolveType(p.declared)
           None ->
-            error("E0202", s"`$n` has no field `$field`", s, "unknown field", didYouMean(field, d.params.map(p -> p.name)))
+            error(
+              "E0202",
+              s"`$n` has no field `$field`",
+              s,
+              "unknown field",
+              didYouMean(field, d.params.map(p -> p.name))
+            )
             ErrTy
         _ ->
           error("E0202", s"`$n` has variants, so its fields are reached by `match`", s, "enum")
@@ -901,7 +1194,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         hostFields.find((n, _) -> n == field) match
           Some((_, ft)) -> ft
           None ->
-            error("E0202", s"a host has no field `$field`", s, "unknown field", didYouMean(field, hostFields.map((n, _) -> n) ++ ["vars"]))
+            error(
+              "E0202",
+              s"a host has no field `$field`",
+              s,
+              "unknown field",
+              didYouMean(field, hostFields.map((n, _) -> n) ++ ["vars"])
+            )
             ErrTy
       RefTy(k) -> kindNamed(k) match
         Some(spec) ->
@@ -910,7 +1209,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           spec.field(field) match
             Some(f) -> fieldTy(f.kind)
             None ->
-              error("E0202", s"`$k` has no field `$field`", s, "unknown field", didYouMean(field, titleName :: spec.fields.map(f -> f.name)))
+              error(
+                "E0202",
+                s"`$k` has no field `$field`",
+                s,
+                "unknown field",
+                didYouMean(field, titleName :: spec.fields.map(f -> f.name))
+              )
               ErrTy
         None -> ErrTy
       CommandTy -> if field == "stdout" || field == "stderr" then StrTy else
@@ -923,7 +1228,9 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
   private binary(op: string, l: Expr, r: Expr, s: Span, env: List[Local]) -> Ty
     val a = expr(l, env, None)
     val b = expr(r, env, Some(a))
-    if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") && (holdsSecret(a) || holdsSecret(b))
+    if (
+      op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+    ) && (holdsSecret(a) || holdsSecret(b))
       error("E0210", "a secret cannot be compared", s, "secret comparison")
       return BoolTy
     op match
@@ -937,7 +1244,12 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         BoolTy
       "<" | "<=" | ">" | ">=" ->
         if !(fits(a, IntTy) || fits(a, DurationTy) || fits(a, SizeTy) || fits(a, StrTy)) || !fits(b, a)
-          error("E0203", s"`$op` orders ints, durations, sizes or strings, not `${a.shown}` and `${b.shown}`", s, "not ordered")
+          error(
+            "E0203",
+            s"`$op` orders ints, durations, sizes or strings, not `${a.shown}` and `${b.shown}`",
+            s,
+            "not ordered"
+          )
         BoolTy
       ".." | "..<" ->
         mismatch(a, IntTy, l, "a range's start")
@@ -955,7 +1267,12 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
               ErrTy
             _ ->
               if a != ErrTy && b != ErrTy
-                error("E0203", s"`+` adds ints, durations or sizes, or joins strings or lists, not `${a.shown}` and `${b.shown}`", s, "cannot add")
+                error(
+                  "E0203",
+                  s"`+` adds ints, durations or sizes, or joins strings or lists, not `${a.shown}` and `${b.shown}`",
+                  s,
+                  "cannot add"
+                )
               ErrTy
       _ ->
         mismatch(a, IntTy, l, s"`$op`")
@@ -970,9 +1287,20 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       for a in args
         val t = expr(a.value, env, None)
         if holdsSecret(t)
-          error("E0209", "a secret cannot be in a command's argument list", a.value.extent, "a secret", "pass it on standard input: `cmd(…).stdin(secret)`")
+          error(
+            "E0209",
+            "a secret cannot be in a command's argument list",
+            a.value.extent,
+            "a secret",
+            "pass it on standard input: `cmd(…).stdin(secret)`"
+          )
         else if !(t == StrTy || t == PathTy || t == IntTy || t == ErrTy)
-          error("E0203", s"a command's arguments are strings or paths, not `${t.shown}`", a.value.extent, s"a ${t.shown}")
+          error(
+            "E0203",
+            s"a command's arguments are strings or paths, not `${t.shown}`",
+            a.value.extent,
+            s"a ${t.shown}"
+          )
       CommandTy
     NameE("lines", _) ->
       for a in args
@@ -982,7 +1310,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
       args match
         [Arg(_, StrE([TextP(file)], _, fs), _)] ->
           if !exists(file)
-            error("E0211", s"`local` reads `$file`, which does not exist", fs, "no such file", "local files are read relative to the project")
+            error(
+              "E0211",
+              s"`local` reads `$file`, which does not exist",
+              fs,
+              "no such file",
+              "local files are read relative to the project"
+            )
         _ -> for a in args
           mismatch(expr(a.value, env, Some(StrTy)), StrTy, a.value, "`local`'s file")
       StrTy
@@ -994,7 +1328,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           val wanted = templatePath(currentFile, file)
           val t = templates.find(x -> x.path == wanted)
           if t.isEmpty
-            error("E0243", s"there is no template `$wanted`", fs, "no such template", "a template is read relative to the file that renders it")
+            error(
+              "E0243",
+              s"there is no template `$wanted`",
+              fs,
+              "no such template",
+              "a template is read relative to the file that renders it"
+            )
           t.map(x -> (x, rest))
         _ ->
           error("E0243", "`render` takes a template's file name, written as a string, then its arguments", rs, "render")
@@ -1016,13 +1356,24 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           for a in args
             val t = expr(a.value, env, None)
             if !(t == StrTy || t == SecretTy || t == ErrTy)
-              error("E0203", s"`secret.concat` joins strings and secrets, not a `${t.shown}`", a.value.extent, s"a ${t.shown}")
+              error(
+                "E0203",
+                s"`secret.concat` joins strings and secrets, not a `${t.shown}`",
+                a.value.extent,
+                s"a ${t.shown}"
+              )
           SecretTy
         "vault" ->
           checkVault(args, env, s)
           SecretTy
         _ ->
-          error("E0202", s"`secret` has no function `$fn`", fs, "unknown function", didYouMean(fn, ["env", "file", "command", "literal", "concat", "vault"]))
+          error(
+            "E0202",
+            s"`secret` has no function `$fn`",
+            fs,
+            "unknown function",
+            didYouMean(fn, ["env", "file", "command", "literal", "concat", "vault"])
+          )
           ErrTy
     FieldE(target, method, ms) -> methodCall(target, method, args, ms, env)
     NameE(n, ns) ->
@@ -1069,7 +1420,12 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
         for a in args
           val at = expr(a.value, env, None)
           if !(at == StrTy || at == SecretTy || at == ErrTy)
-            error("E0203", s"a command's standard input is a `string` or a `secret`, not a `${at.shown}`", a.value.extent, s"a ${at.shown}")
+            error(
+              "E0203",
+              s"a command's standard input is a `string` or a `secret`, not a `${at.shown}`",
+              a.value.extent,
+              s"a ${at.shown}"
+            )
         CommandTy
       (StrTy, "trim") | (StrTy, "toLower") | (StrTy, "toUpper") -> StrTy
       (StrTy, "length") -> IntTy
@@ -1135,7 +1491,13 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
             mismatch(expr(a.value, env, Some(pt)), pt, a.value, s"`$n`'s `${p.name}`")
             given += p.name
           None ->
-            error("E0202", s"`$n` has no parameter `${a.name}`", a.span, "unknown parameter", didYouMean(a.name, params.map(p -> p.name)))
+            error(
+              "E0202",
+              s"`$n` has no parameter `${a.name}`",
+              a.span,
+              "unknown parameter",
+              didYouMean(a.name, params.map(p -> p.name))
+            )
             expr(a.value, env, None)
     val missing = params.filter(p -> p.default.isEmpty && !given.contains(p.name)).map(p -> s"`${p.name}`")
     if !missing.isEmpty
@@ -1154,10 +1516,23 @@ class Checker(val files: List[SourceFile], val exists: (string) -> bool, val tem
           if !reported.contains(key)
             reported += key
             val names = (start :: cycle.map((n, _) -> n)).mkString(" -> ")
-            error("E0215", s"these calls form a cycle, and fettle programs do not recurse: $names", cycle(0).1, "the cycle begins here", "compute it without recursion, or move it into a command on the host", [], cycle.drop(1).map((n, sp) -> (sp, s"calls `$n`")))
+            error(
+              "E0215",
+              s"these calls form a cycle, and fettle programs do not recurse: $names",
+              cycle(0).1,
+              "the cycle begins here",
+              "compute it without recursion, or move it into a command on the host",
+              [],
+              cycle.drop(1).map((n, sp) -> (sp, s"calls `$n`"))
+            )
         None -> ()
 
-  private findCycle(start: string, at: string, path: Buffer[(string, Span)], visited: Buffer[string]) -> Option[List[(string, Span)]]
+  private findCycle(
+      start: string,
+      at: string,
+      path: Buffer[(string, Span)],
+      visited: Buffer[string]
+  ) -> Option[List[(string, Span)]]
     val made: Vector[(string, Span)] = calls.get(at).map(b -> b.toVector).getOrElse(Vector[(string, Span)]())
     for (callee, s) in made
       if callee == start
