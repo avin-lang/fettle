@@ -1079,3 +1079,83 @@ linesDebian() = linesOn("fettle-debian12")
 
 @test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on alpine3")
 linesAlpine() = linesOn("fettle-alpine3")
+
+// An archive kept at `/opt/fettle-archive/<name>`, uploaded from the local file `source` (so no
+// test needs the network), pinned to its SHA-256 and unpacked into `/opt/fettle-archive/tree`.
+private archiveBody(name: string, source: string) -> Vector[string] = [
+  s"archive \"/opt/fettle-archive/$name\"",
+  s"  source = \"$source\"",
+  s"  sha256 = \"${fileSha(source)}\"",
+  "  into = \"/opt/fettle-archive/tree\"",
+  "  creates = \"/opt/fettle-archive/tree/app/bin/run\""
+]
+
+// An archive's life on the target `alias`: unpacked, left alone, unpacked again when its tree goes,
+// replaced by a new archive over the old tree; and each format the host has tools for unpacked,
+// while one it has no tool for fails before anything is kept.
+private archiveOn(alias: string, formats: Vector[string], untooled: Vector[string])
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  _ = root.run("rm -rf /opt/fettle-archive /var/lib/fettle/pending; mkdir /opt/fettle-archive", Array.empty[byte]())
+  val v1 = packed(dir, "v1.tar.gz", [("app/bin/run", "#!/bin/sh\necho v1\n"), ("app/old", "only in v1\n")])
+  val v2 = packed(dir, "v2.tar.gz", [("app/bin/run", "#!/bin/sh\necho v2\n"), ("app/new", "only in v2\n")])
+  val tree = "cat /opt/fettle-archive/tree/app/bin/run; ls /opt/fettle-archive/tree/app | sort"
+  val kept = "sha256sum /opt/fettle-archive/app.tar.gz | cut -d' ' -f1; ls -A /opt/fettle-archive"
+
+  // The first apply makes `into`, unpacks the archive and keeps it, leaving no temporary file.
+  writeProject(dir, target, "Sudo", archiveBody("app.tar.gz", v1))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, tree), "#!/bin/sh\necho v1\nbin\nold\n")
+  assertEq(outOf(root, kept), s"${fileSha(v1)}\napp.tar.gz\ntree\n")
+
+  // Nothing is left to do: the plan is empty and a second apply changes nothing.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+
+  // The tree gone, the kept archive is unpacked again.
+  _ = root.run("rm -rf /opt/fettle-archive/tree/app", Array.empty[byte]())
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, tree), "#!/bin/sh\necho v1\nbin\nold\n")
+  assertEq(planCommand(args), 0)
+
+  // A new archive unpacks over the old tree, whose other files stay, and is kept in its place.
+  writeProject(dir, target, "Sudo", archiveBody("app.tar.gz", v2))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, tree), "#!/bin/sh\necho v2\nbin\nnew\nold\n")
+  assertEq(outOf(root, kept), s"${fileSha(v2)}\napp.tar.gz\ntree\n")
+  assertEq(planCommand(args), 0)
+
+  // Each format the host unpacks, from a fresh tree.
+  for format in formats
+    _ = root.run("rm -rf /opt/fettle-archive/tree /opt/fettle-archive/app.*", Array.empty[byte]())
+    val a = packed(dir, s"a.$format", [("app/bin/run", s"$format\n")])
+    writeProject(dir, target, "Sudo", archiveBody(s"app.$format", a))
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(outOf(root, "cat /opt/fettle-archive/tree/app/bin/run"), s"$format\n")
+    assertEq(planCommand(args), 0)
+
+  // A format whose tool the host lacks plans saying so and fails before anything is kept.
+  for format in untooled
+    _ = root.run("rm -rf /opt/fettle-archive/tree /opt/fettle-archive/app.*", Array.empty[byte]())
+    val a = packed(dir, s"a.$format", [("app/bin/run", s"$format\n")])
+    writeProject(dir, target, "Sudo", archiveBody(s"app.$format", a))
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 1)
+    assertEq(outOf(root, "ls -A /opt/fettle-archive"), "")
+  _ = root.run("rm -rf /opt/fettle-archive", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: archives on debian12: unpacked, unchanged, unpacked again, replaced; no unzip refused")
+archiveDebian() = archiveOn("fettle-debian12", ["tar", "tgz"], ["zip", "tar.xz"])
+
+@test("ssh target: archives on alpine3 with BusyBox tar, unzip, bzip2 and xzcat")
+archiveAlpine() = archiveOn("fettle-alpine3", ["tar", "tgz", "tar.bz2", "tar.xz", "zip"], [])

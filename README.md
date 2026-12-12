@@ -97,7 +97,7 @@ The modules under the front end:
 - `hosts`: how a host named on the command line is reached, from the inventory or ad hoc.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
   implements, the `file`, `directory`, `symlink`, `lineInFile`, `user`, `group`, `command`, `download`,
-  `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
+  `archive`, `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
 
 ## Plan and apply
 
@@ -141,10 +141,29 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
+| `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates` | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+
+An `archive` is titled by where the archive is kept on the host; its format is that path's suffix
+(`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`):
+
+```
+archive "/srv/dl/app-1.2.tar.gz"
+  url = "https://example.com/app-1.2.tar.gz"
+  sha256 = "…"
+  into = "/opt/app"
+  creates = "/opt/app/app-1.2/bin/app"
+```
+
+The archive is fetched (or, with `source`, uploaded from this machine) beside its path, checked
+against `sha256` before anything is unpacked, unpacked into `into` (made if missing), and only then
+kept at its path, which is how a second apply knows there is nothing to do. When `into` is empty or
+`creates` is missing it is unpacked again from the kept archive, without fetching; a new `sha256`
+unpacks over the tree, and files the old archive left stay. A host without the tool a format needs
+plans the archive with `(unzip is not installed yet)` and the apply stops naming the package.
 
 A scheduled job is a `cron`, known by its name, so applying it again changes that one job and never
 adds a second:

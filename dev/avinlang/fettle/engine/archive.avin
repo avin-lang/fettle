@@ -1,0 +1,273 @@
+module dev.avinlang.fettle.engine
+
+import avin.crypto
+import avin.encoding
+import dev.avinlang.fettle.graph.{Node, PathV}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `archive`: a tar or zip archive, fetched from a `url` or uploaded from a local
+// `source`, pinned by its SHA-256, kept at its path and unpacked into the directory `into`.
+//
+// The kept archive is the record of the unpacking: it is fetched into a temporary file beside its
+// path, its SHA-256 checked (a mismatch stops before anything is unpacked), unpacked, and only then
+// moved to its path. An archive at the path with the pinned SHA-256 therefore says this archive was
+// unpacked; `into` holding nothing, or the `creates` path missing, says the tree has gone since and
+// unpacks the kept archive again, without fetching it. A new SHA-256 fetches and unpacks again over
+// what is there: files the old archive left that the new one does not hold stay.
+//
+// The format comes from the path's name: `.tar.gz` or `.tgz`, `.tar.xz` or `.txz`, `.tar.bz2`,
+// `.tbz2` or `.tbz`, `.tar`, `.zip`. Unpacking uses the host's `tar` with `gzip`, `xzcat` or `bzip2`
+// in front of it, or `unzip`, as GNU and BusyBox have them alike. The probe prints what is at the
+// path (as `file`'s does), then `into=` (`dir`, `empty`, `absent` or `other`), `creates=` when it is
+// declared, `missing=` (the tools the format needs that the host lacks), and with a `url` which of
+// `curl` and `wget` the host fetches with.
+
+// What an archive is unpacked from: a URL the host fetches, or a local file uploaded to it.
+private data Origin
+  FromUrl(url: string)
+  FromSource(file: string, bytes: Array[byte])
+
+impl Origin
+  // The origin as the plan names it.
+  shown -> string = self match
+    FromUrl(u) -> u
+    FromSource(f, _) -> f
+
+// The formats fettle unpacks, each with the suffixes that name it.
+private val archiveSuffixes: Vector[(string, string)] = [
+  (".tar.gz", "tar.gz"),
+  (".tgz", "tar.gz"),
+  (".tar.xz", "tar.xz"),
+  (".txz", "tar.xz"),
+  (".tar.bz2", "tar.bz2"),
+  (".tbz2", "tar.bz2"),
+  (".tbz", "tar.bz2"),
+  (".tar", "tar"),
+  (".zip", "zip")
+]
+
+// The format of the archive kept at `path`, from its name's suffix, in any case.
+archiveFormat(path: string) -> Result[string, string]
+  val name = path.toLower
+  archiveSuffixes.find((s, _) -> name.endsWith(s)) match
+    Some((_, f)) -> Ok(f)
+    None -> Err(
+      s"`$path` names no archive fettle unpacks: its name ends in none of ${archiveSuffixes.map((s, _) -> s).mkString(", ")}"
+    )
+
+// The tools unpacking `format` needs.
+private toolsOf(format: string) -> Vector[string] = format match
+  "tar.gz" -> ["tar", "gzip"]
+  "tar.xz" -> ["tar", "xzcat"]
+  "tar.bz2" -> ["tar", "bzip2"]
+  "zip" -> ["unzip"]
+  _ -> ["tar"]
+
+// The package that brings `tool`, in the words of an error.
+private packageOf(tool: string) -> string = tool match
+  "xzcat" -> "`xz-utils` (Debian, Ubuntu) or `xz` (Alpine, Fedora, RHEL)"
+  other -> s"`$other`"
+
+// The origin of the archive `node`: its `url` (checked as a download's) or its `source`.
+private originOf(node: Node, ctx: Context) -> Result[Origin, string] = (text(node, "url"), node.field("source")) match
+  (Some(_), Some(_)) -> Err("an archive takes `url` or `source`, not both")
+  (Some(url), None) ->
+    val schemes = ["https://", "http://", "ftp://", "file://"]
+    if !schemes.exists(s -> url.startsWith(s)) then return Err(s"`$url` is not an https, http, ftp or file URL")
+    if url.exists(c -> int(c) <= 32 || int(c) == 127) then return Err(
+      s"the URL `$url` holds a space or a control character"
+    )
+    Ok(FromUrl(url))
+  (None, Some(PathV(p))) -> Ok(FromSource(p, ctx.bytesOf(p).mapErr(e -> s"the source `$p` cannot be read: $e")?))
+  (None, Some(other)) -> Err(s"an archive's `source` is a local file, not `${other.shown}`")
+  (None, None) -> Err("an archive needs a `url` or a `source`")
+
+// The directory `node` is unpacked into.
+private intoOf(node: Node) -> Result[string, string] = text(node, "into") match
+  Some(d) -> Ok(d)
+  None -> Err("an archive needs `into`, the directory it is unpacked into")
+
+// What an archive declares, checked: its origin, SHA-256, format and the directory it unpacks into.
+private data ArchiveSpec(origin: Origin, sha256: string, format: string, into: string)
+
+private archiveSpecOf(node: Node, ctx: Context) -> Result[ArchiveSpec, string]
+  val format = archiveFormat(node.id.title)?
+  val origin = originOf(node, ctx)?
+  val sha = sha256Of(node)?
+  val into = intoOf(node)?
+  origin match
+    FromSource(f, bytes) ->
+      val h = encoding.toHex(crypto.sha256(bytes.toVector))
+      if h != sha then return Err(s"the source `$f` has the SHA-256 $h, not the declared $sha")
+    FromUrl(_) -> ()
+  Ok(ArchiveSpec(origin, sha, format, into))
+
+// The probe of what `into` and `creates` are and which of `tools` the host lacks.
+private archiveStateProbe(into: string, creates: Option[string], tools: Vector[string]) -> Result[Command, string]
+  val out = StringWriter()
+  out.write(s"d=${quote(into)?}\n")
+  out.write("if [ -d \"$d\" ]; then\n")
+  out.write("  if [ -n \"$(ls -A \"$d\" 2>/dev/null | head -n 1)\" ]; then echo into=dir; else echo into=empty; fi\n")
+  out.write("elif [ -e \"$d\" ] || [ -h \"$d\" ]; then echo into=other\n")
+  out.write("else echo into=absent; fi\n")
+  creates match
+    Some(c) ->
+      val q = quote(c)?
+      out.write(s"if [ -e $q ] || [ -h $q ]; then echo creates=yes; else echo creates=no; fi\n")
+    None -> ()
+  out.write("m=\n")
+  for t in tools
+    out.write(s"command -v $t >/dev/null 2>&1 || m=\"$$m $t\"\n")
+  out.write("echo \"missing=$m\"")
+  Ok(Shell(out.text))
+
+// The lines unpacking the shell word `file`, of `format`, into `"$d"`; `named` is the archive's path
+// as a shell word, for an error. A decompressor's status is
+// passed out of the pipeline on descriptor 3, since POSIX `sh` has no `pipefail`.
+private unpackLines(format: string, file: string, named: string) -> string = format match
+  "tar" -> s"tar -xf $file -C \"$$d\"\n"
+  "zip" -> s"unzip -o -q $file -d \"$$d\"\n"
+  _ ->
+    val z = format match
+      "tar.gz" -> "gzip -dc"
+      "tar.xz" -> "xzcat"
+      _ -> "bzip2 -dc"
+    s"z=$$( { { $z $file; echo $$? >&3; } | tar -xf - -C \"$$d\" >&2; } 3>&1 )\n"
+      + s"if [ \"$$z\" != 0 ]; then\n"
+      + s"  printf 'fettle: %s could not be decompressed with ${z.split(' ')(0)}\\n' $named >&2\n"
+      + "  exit 1\nfi\n"
+
+// The lines that stop the script, naming the package, when the host lacks a tool `format` needs.
+private toolLines(format: string) -> string
+  val out = StringWriter()
+  for t in toolsOf(format)
+    out.write(s"if ! command -v $t >/dev/null 2>&1; then\n")
+    out.write(
+      s"  echo 'fettle: unpacking a .$format archive needs `$t`, which the host does not have: install ${packageOf(t)}' >&2\n"
+    )
+    out.write("  exit 1\nfi\n")
+  out.text
+
+class ArchiveProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val spec = archiveSpecOf(node, ctx)?
+    val out = Buffer[Command]()
+    out += pathProbe(node.id.title, None)?
+    out += archiveStateProbe(spec.into, text(node, "creates"), toolsOf(spec.format))?
+    spec.origin match
+      FromUrl(_) -> out += Shell(fetcherProbe)
+      FromSource(_, _) -> ()
+    Ok(out.toVector)
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val spec = archiveSpecOf(node, ctx)?
+    val url = spec.origin match
+      FromUrl(_) -> true
+      FromSource(_, _) -> false
+    if outputs.length != (if url then 3 else 2) then return Err("the probe gave no output")
+    val (f, probed) = found([outputs(0)])?
+    if !outputs(1).succeeded then return Err(
+      s"the probe failed with status ${outputs(1).code}: ${outputs(1).stderr.trim}"
+    )
+    val state = readProbed(outputs(1).stdout)
+    val fetcher = if url then readProbed(outputs(2).stdout).value("fetcher") else ""
+    val into = state.value("into")
+    val creates = state.value("creates")
+    val missing = state.value("missing").split(' ').filter(w -> w.nonEmpty)
+    val p = Probed(
+      probed.entries ++ [("into", into), ("creates", creates), ("missing", missing.mkString(" ")), ("fetcher", fetcher)],
+      None
+    )
+    if into == "other" then return Err(s"`into` ${spec.into} is not a directory")
+    if into.isEmpty then return Err("the probe printed nothing of `into`")
+    val note = missing.map(t -> s" ($t is not installed yet)").mkString("")
+    val fetch = () -> if url then fetchable(fetcher).map(_ -> ()) else Ok(())
+    f.kind match
+      "absent" ->
+        fetch()?
+        Ok(Delta(Create, s"from ${spec.origin.shown} into ${spec.into}$note", [], None, p))
+      "link" ->
+        fetch()?
+        Ok(
+          Delta(
+            Modify,
+            s"replace the symlink with the archive, unpack into ${spec.into}$note",
+            [FieldChange("type", "symlink", "file")],
+            None,
+            p
+          )
+        )
+      "file" ->
+        if f.sha256 != spec.sha256
+          fetch()?
+          Ok(
+            Delta(
+              Modify,
+              s"from ${spec.origin.shown} (sha256 ${shortHash(f.sha256)} -> ${shortHash(spec.sha256)}) into ${spec.into}$note",
+              [FieldChange("sha256", f.sha256, spec.sha256)],
+              None,
+              p
+            )
+          )
+        else if into == "absent" || into == "empty"
+          val why = if into == "absent" then "is missing" else "is empty"
+          Ok(
+            Delta(
+              Modify,
+              s"unpack into ${spec.into} again (${spec.into} $why)$note",
+              [FieldChange("into", into, "unpacked")],
+              None,
+              p
+            )
+          )
+        else if creates == "no"
+          val c = text(node, "creates").getOrElse("")
+          Ok(
+            Delta(
+              Modify,
+              s"unpack into ${spec.into} again ($c is missing)$note",
+              [FieldChange("creates", "absent", "present")],
+              None,
+              p
+            )
+          )
+        else Ok(Delta(InSync, "", [], None, p))
+      k -> Err(s"the path is ${kindWords(k)}, not a file")
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val spec = archiveSpecOf(node, ctx)?
+    val path = node.id.title
+    val a = quote(path)?
+    val f = foundIn(delta.current)?
+    val fetch = delta.op == Create || f.kind == "link" || delta.changes.exists(c -> c.field == "sha256")
+    val body = StringWriter()
+    body.write(toolLines(spec.format))
+    body.write(s"d=${quote(spec.into)?}\n")
+    if !fetch
+      if delta.current.value("into") == "absent" then body.write("mkdir \"$d\"\n")
+      body.write(unpackLines(spec.format, a, a))
+      return Ok([Step(script(body.text), Array.empty[byte](), s"unpack $a into ${quote(spec.into)?}")])
+    body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
+    body.write("trap 'rm -f \"$t\"' EXIT\n")
+    val (input, origin, shown) = spec.origin match
+      FromUrl(u) -> (Array.empty[byte](), quote(u)?, s"fetch ${quote(u)?} to $a")
+      FromSource(file, bytes) -> (bytes, quote(file)?, s"upload ${quote(file)?} to $a")
+    body.write(
+      spec.origin match
+        FromUrl(_) ->
+          if delta.current.value("fetcher") == "curl" then s"curl -fsSL -o \"$$t\" $origin\n"
+          else s"wget -q -O \"$$t\" $origin\n"
+        FromSource(_, _) -> "cat >\"$t\"\n"
+    )
+    body.write(hashLines("cat \"$t\""))
+    body.write(s"if [ \"$$h\" != ${spec.sha256} ]; then\n")
+    body.write(s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $origin \"$$h\" ${spec.sha256} >&2\n")
+    body.write("  exit 1\nfi\n")
+    if delta.current.value("into") == "absent" then body.write("mkdir \"$d\"\n")
+    body.write(unpackLines(spec.format, "\"$t\"", a))
+    val existing = if f.kind == "file" then Some(f) else None
+    body.write(attributeLines(node, "\"$t\"", existing, 420, ctx.root)?)
+    if f.kind == "link" then body.write(s"rm -f $a\n")
+    body.write(s"mv -f \"$$t\" $a\n")
+    body.write("trap - EXIT\n")
+    Ok([Step(script(body.text), input, s"$shown and unpack it into ${quote(spec.into)?}")])

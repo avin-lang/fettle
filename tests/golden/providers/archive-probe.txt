@@ -1,0 +1,37 @@
+p=/srv/app-1.2.tar.gz
+if [ -L "$p" ]; then
+  echo type=link
+  printf 'target=%s\n' "$(printf '%s' "$(readlink "$p")" | od -An -tx1 | tr -d ' \n')"
+elif [ -d "$p" ]; then
+  echo type=dir
+  printf 'attrs=%s\n' "$(stat -c '%a %U %G' "$p" 2>/dev/null || stat -f '%Mp%Lp %Su %Sg' "$p")"
+elif [ -f "$p" ]; then
+  echo type=file
+  printf 'attrs=%s\n' "$(stat -c '%a %U %G' "$p" 2>/dev/null || stat -f '%Mp%Lp %Su %Sg' "$p")"
+  s=$(wc -c <"$p" | tr -d ' ')
+  printf 'size=%s\n' "$s"
+  if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum <"$p")
+  elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 <"$p")
+  else h=$(openssl dgst -sha256 -r <"$p"); fi
+  h=${h%% *}
+  printf 'sha256=%s\n' "$h"
+elif [ -e "$p" ] || [ -h "$p" ]; then
+  echo type=other
+else
+  echo type=absent
+fi
+----
+d=/opt/app
+if [ -d "$d" ]; then
+  if [ -n "$(ls -A "$d" 2>/dev/null | head -n 1)" ]; then echo into=dir; else echo into=empty; fi
+elif [ -e "$d" ] || [ -h "$d" ]; then echo into=other
+else echo into=absent; fi
+if [ -e /opt/app/bin/app ] || [ -h /opt/app/bin/app ]; then echo creates=yes; else echo creates=no; fi
+m=
+command -v tar >/dev/null 2>&1 || m="$m tar"
+command -v gzip >/dev/null 2>&1 || m="$m gzip"
+echo "missing=$m"
+----
+if command -v curl >/dev/null 2>&1; then echo fetcher=curl
+elif command -v wget >/dev/null 2>&1; then echo fetcher=wget
+else echo fetcher=none; fi
