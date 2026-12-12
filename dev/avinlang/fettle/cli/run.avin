@@ -60,7 +60,7 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
   while i < args.length
     val a = args(i)
     if a == "--host" || a == "--dir" || a == "--ssh-config" || a == "--known-hosts"
-      if i + 1 >= args.length then return Err(s"fettle: `$a` needs a value\n$usage")
+      if i + 1 >= args.length then return Err(s"fettle: `$a` needs a value\n${hint(command)}")
       val v = Some(args(i + 1))
       a match
         "--host" -> named = v
@@ -73,22 +73,22 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
       "--local" -> local = true
       "--yes" if apply -> yes = true
       "--accept-new" -> acceptNew = true
-      _ if a.startsWith("-") -> return Err(s"fettle: unknown argument `$a`\n$usage")
+      _ if a.startsWith("-") -> return Err(s"fettle: unknown argument `$a`\n${hint(command)}")
       _ -> words += a
     i += 1
   if local
     if sshConfig.isDefined || knownHosts.isDefined || acceptNew then return Err(
-      s"fettle: --ssh-config, --known-hosts and --accept-new are for a remote host, and --local reaches none\n$usage"
+      s"fettle: --ssh-config, --known-hosts and --accept-new are for a remote host, and --local reaches none\n${hint(command)}"
     )
     val extra = if dir.isDefined then 0 else 1
-    if words.length > extra then return Err(s"fettle: unexpected argument `${words(extra)}`\n$usage")
+    if words.length > extra then return Err(s"fettle: unexpected argument `${words(extra)}`\n${hint(command)}")
     return Ok(RunArgs(true, named.getOrElse(""), yes, dir.orElse(words.headOption).getOrElse(".")))
   named match
     Some(n) -> return Err(
-      s"fettle: --host says which host this machine is, with --local; a remote host is an argument: `fettle $command $n`\n$usage"
+      s"fettle: --host says which host this machine is, with --local; a remote host is an argument: `fettle $command $n`\n${hint(command)}"
     )
     None -> ()
-  if words.isEmpty then return Err(s"fettle: $command needs a host, or --local\n$usage")
+  if words.isEmpty then return Err(s"fettle: $command needs a host, or --local\n${hint(command)}")
   if words.length > 1 || several(words(0)) then return Err(
     s"fettle: `${words.mkString(" ")}` names several hosts, and $command reaches one host a run: several hosts, groups and patterns are not implemented yet"
   )
@@ -140,7 +140,7 @@ targets(
         if !hosts.contains(a.host) then return Err(s"fettle: the inventory has no host `${a.host}`")
         a.host
       else if hosts.length == 1 then hosts(0)
-      else if hosts.isEmpty then return Err("fettle: the inventory declares no host")
+      else if hosts.isEmpty then return Err(s"fettle: the inventory in `${a.dir}` declares no host")
       else return Err(s"fettle: name the host to apply here with --host (one of ${hosts.mkString(", ")})")
     return Ok([Target(name, None)])
   if !hosts.contains(a.host)
@@ -149,7 +149,7 @@ targets(
         s"fettle: `${a.host}` is a group, and one host is reached a run: groups are not implemented yet; name one of its hosts (${members.mkString(", ")})"
       )
       None -> ()
-    if hosts.isEmpty then return Err("fettle: the inventory declares no host")
+    if hosts.isEmpty then return Err(s"fettle: the inventory in `${a.dir}` declares no host")
     val hint = if fs.isDir(a.host) then "; the project's directory is given with --dir" else ""
     return Err(s"fettle: the inventory has no host `${a.host}`$hint")
   val reach = inventoryReach(p.files, a.host, vault).mapErr(e -> s"fettle: $e")?
@@ -243,9 +243,11 @@ plans(a: RunArgs, sources: Sources, progress: bool) -> Result[Vector[(Engine, Pl
 // The vault options of `args` and the arguments of `plan` or `apply` after them, or the exit status
 // of refusing them, the message printed.
 private parsed(args: Vector[string], apply: bool) -> Result[(Sources, RunArgs), int]
-  val (opts, rest) = vaultOptions(args) match
-    Some(x) -> x
-    None -> return Err(2)
+  val (opts, rest) = vaultOptions(args, if apply then "apply" else "plan") match
+    Ok(x) -> x
+    Err(e) ->
+      eprintln(e)
+      return Err(2)
   runArgs(rest, apply) match
     Ok(a) -> Ok((opts.sources, a))
     Err(e) ->

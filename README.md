@@ -14,7 +14,7 @@ are not reached yet and are refused.
 
 ```
 fettle check [<vault options>] [dir]
-fettle fmt [--check] [files…]
+fettle fmt [--check] [files or directories…]
 fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
@@ -24,11 +24,23 @@ fettle plan --local [--host <name>] [<vault options>] [dir]
 fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
 fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
+fettle help [<command>]
+fettle --version
 ```
 
+- `fettle --help` (or `-h`, or `fettle help`) prints these forms; `fettle <command> --help` (or
+  `fettle help <command>`) prints one command's forms and what it does; `fettle --version` prints the
+  version. A usage error is two lines, the mistake and where the command's help is, and exits 2.
+- A project's directory may be written any way a directory can be: absolute or relative, `.`, `..`,
+  with a trailing slash, through a symbolic link; where a command takes one and none is given it is
+  the current directory. A directory that holds no `.fettle` file is an error that names it.
 - `check` parses and checks every `.fettle` file and `.tmpl` template of the project in `dir`, and
-  renders each diagnostic with its source excerpt.
-- `fmt` writes each file in its canonical form; `--check` only names the files that are not in it.
+  renders each diagnostic with its source excerpt. A clean check ends with one line on standard
+  output saying what was checked, `checked site: 4 files, 1 template, 3 hosts`, and exits 0; with
+  an error it exits 1.
+- `fmt` writes each file in its canonical form; a directory stands for every `.fettle` file under
+  it, and with no argument it is the current directory. `--check` writes nothing: it names the files
+  that are not in their canonical form and exits 1 when there is any.
 - `graph` evaluates the program for one host against a fact fixture and prints the resource graph.
 - `facts --local` runs the facts script on this machine and prints its facts; `--json` prints them
   in the form of a fact fixture, so its output can be passed to `graph --facts`.

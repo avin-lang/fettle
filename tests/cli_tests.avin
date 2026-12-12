@@ -1,0 +1,394 @@
+module tests
+
+import avin.fs
+import avin.process
+import dev.avinlang.fettle.project.{filesUnder, load, under}
+import dev.avinlang.fettle.syntax.{parseSource}
+import dev.avinlang.fettle.fmt.{format}
+
+import dev.avinlang.fettle.cli.{
+  Answer,
+  Remote,
+  RunArgs,
+  answer,
+  checkAnswer,
+  commandOf,
+  commands,
+  factsText,
+  fmtAnswer,
+  helpOf,
+  hint,
+  reachOf,
+  runArgs,
+  targets,
+  usage,
+  version,
+  main as cliMain
+}
+
+// The command line: the directory a command is given however it is written, a directory that is no
+// project, the help and the version, usage errors, what `check` says when it is done, and `fmt` over
+// directories.
+
+// A program of one host, `me`, whose role writes the file `key` in `dir`.
+private program(dir: string) -> string = src(
+  [
+    "role r()",
+    s"  file \"$dir/key\"",
+    "    content = \"x\"",
+    "",
+    "group here",
+    "  host me at \"localhost\"",
+    "",
+    "apply here -> r()"
+  ]
+)
+
+// A scratch directory resolved of links, holding the project `site` (its `main.fettle` holding `text`)
+// and `link`, a symbolic link to it.
+private siteIn(name: string, text: string) -> string
+  val dir = fs.canonicalize(scratchDir(name)).getOrElse("/nonexistent")
+  _ = fs.createDirAll(s"$dir/site/roles")
+  _ = fs.writeText(s"$dir/site/main.fettle", text)
+  _ = fs.symlink(s"$dir/site", s"$dir/link")
+  dir
+
+// Every way of writing the project's directory, each from the directory it is read from: by its
+// absolute path, `.` and nothing from inside it, `..` from a directory of its own, relative from its
+// parent, with a trailing slash, and through a symbolic link. `run` is given the directory's
+// arguments (none for the current directory) and a name for the form.
+private everyForm(dir: string, run: (Vector[string], string) -> unit) -> unit
+  run([s"$dir/site"], "absolute")
+  run([s"$dir/site/"], "absolute with a slash")
+  run([s"$dir/link"], "through a link")
+  run([s"$dir/link/"], "through a link with a slash")
+  _ = process.setCurrentDir(s"$dir/site")
+  run(["."], "dot")
+  run(["./"], "dot slash")
+  run([], "nothing")
+  _ = process.setCurrentDir(s"$dir/site/roles")
+  run([".."], "dot dot")
+  run(["../"], "dot dot slash")
+  _ = process.setCurrentDir(dir)
+  run(["site"], "relative")
+  run(["site/"], "relative with a slash")
+  run(["./site"], "dot relative")
+  run(["link"], "relative through a link")
+  _ = process.setCurrentDir(s"$dir/link")
+  run(["."], "dot inside a link")
+  run([], "nothing inside a link")
+
+@test("check finds a project's errors however its directory is written, the current directory by default")
+checkEveryDirectory()
+  val dir = siteIn("cli-check-bad", "role r(\n")
+  everyForm(dir, (words, form) ->
+    val a = checkAnswer(words)
+    assertEq((form, a.code, a.out), (form, 1, ""))
+    assert(a.err.contains("error[E0104]"))
+    assert(a.err.contains("--> main.fettle:1:7")))
+  _ = fs.removeDirAll(dir)
+
+@test("check says what it checked, in one line, however the directory is written")
+checkedEveryDirectory()
+  val dir = siteIn("cli-check-good", program("/tmp"))
+  everyForm(dir, (words, form) ->
+    val shown = if words.isEmpty then "." else words(0)
+    assertEq((form, checkAnswer(words)), (form, Answer(0, s"checked $shown: 1 file, 1 host\n", ""))))
+  _ = fs.removeDirAll(dir)
+
+@test("check counts files in every module, templates when there are any, and hosts")
+checkedLineCounts()
+  val dir = siteIn("cli-check-counts", "group web\n  host a at \"10.0.0.1\"\n  host b at \"10.0.0.2\"\n")
+  _ = fs.writeText(s"$dir/site/roles/empty.fettle", "")
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 2 hosts\n", ""))
+  _ = fs.writeText(s"$dir/site/motd.tmpl", "@params()\nhello\n")
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 template, 2 hosts\n", ""))
+  _ = fs.writeText(s"$dir/site/main.fettle", "")
+  assertEq(checkAnswer([s"$dir/site"]).out, s"checked $dir/site: 2 files, 1 template, 0 hosts\n")
+  _ = fs.removeDirAll(dir)
+
+@test("graph, plan and apply find the project however its directory is written")
+commandsEveryDirectory()
+  val fixture = fs.absolute("tests/fixtures/debian12.json").getOrElse("")
+  val dir = siteIn("cli-commands", "")
+  _ = fs.writeText(s"$dir/site/main.fettle", program(dir))
+  everyForm(dir, (words, form) ->
+    _ = fs.remove(s"$dir/key")
+    assertEq((form, cliMain(["graph", "--facts", fixture, "--host", "me"] ++ words)), (form, 0))
+    assertEq((form, cliMain(["plan", "--local"] ++ words)), (form, 2))
+    assertEq((form, cliMain(["apply", "--local", "--yes"] ++ words)), (form, 0))
+    assertEq((form, textAt(s"$dir/key")), (form, "x"))
+    val named = if words.isEmpty then [] else ["--dir", words(0)]
+    assertEq((form, cliMain(["plan", "--local"] ++ named)), (form, 0)))
+  _ = fs.removeDirAll(dir)
+
+@test("graph, plan and apply find a project's errors however its directory is written")
+commandsEveryDirectoryErrors()
+  val fixture = fs.absolute("tests/fixtures/debian12.json").getOrElse("")
+  val dir = siteIn("cli-commands-bad", "role r(\n")
+  everyForm(dir, (words, form) ->
+    assertEq((form, cliMain(["graph", "--facts", fixture, "--host", "me"] ++ words)), (form, 1))
+    assertEq((form, cliMain(["plan", "--local"] ++ words)), (form, 1))
+    assertEq((form, cliMain(["apply", "--local", "--yes"] ++ words)), (form, 1)))
+  _ = fs.removeDirAll(dir)
+
+@test("--dir finds the inventory's host however the directory is written")
+dirOptionEveryDirectory()
+  val dir = siteIn("cli-dir", "group web\n  host web1 at \"10.0.0.11\"\n\nconnect web1\n  user = \"deploy\"\n")
+  _ = fs.writeText(s"$dir/config", "")
+  everyForm(dir, (words, form) ->
+    val r =
+      if words.isEmpty then Remote(name = "web1", sshConfig = Some(s"$dir/config"))
+      else Remote(name = "web1", dir = words(0), dirGiven = true, sshConfig = Some(s"$dir/config"))
+    assertEq((form, reachOf(r).map((reach, _) -> (reach.target.host, reach.target.user))), (form, Ok(("10.0.0.11", Some("deploy"))))))
+  _ = fs.removeDirAll(dir)
+
+@test("fmt formats the files of a directory however it is written, the current directory by default")
+fmtEveryDirectory()
+  val loose = "group  here\n  host me  at \"localhost\"\n"
+  val tidy = format(parseSource("main.fettle", loose).file)
+  assert(tidy != loose)
+  val dir = siteIn("cli-fmt", loose)
+  everyForm(dir, (words, form) ->
+    _ = fs.writeText(s"$dir/site/main.fettle", loose)
+    _ = fs.writeText(s"$dir/site/roles/web.fettle", loose)
+    val prefix = if words.isEmpty || words(0) == "." then "" else if words(0).endsWith(
+      "/"
+    ) then words(0) else words(0) + "/"
+    val listed = fmtAnswer(["--check"] ++ words)
+    assertEq((form, listed), (form, Answer(1, s"${prefix}main.fettle\n${prefix}roles/web.fettle\n", "")))
+    assertEq((form, textAt(s"$dir/site/main.fettle")), (form, loose))
+    assertEq((form, fmtAnswer(words)), (form, Answer(0, "", "")))
+    assertEq((form, textAt(s"$dir/site/main.fettle"), textAt(s"$dir/site/roles/web.fettle")), (form, tidy, tidy))
+    assertEq((form, fmtAnswer(words ++ ["--check"])), (form, Answer(0, "", ""))))
+  _ = fs.removeDirAll(dir)
+
+@test("fmt takes files and directories together, and reports a file's errors, a missing file and an unknown option")
+fmtFilesAndDirectories()
+  val loose = "group  here\n  host me  at \"localhost\"\n"
+  val tidy = format(parseSource("main.fettle", loose).file)
+  val dir = siteIn("cli-fmt-mixed", loose)
+  _ = fs.writeText(s"$dir/site/roles/web.fettle", loose)
+  _ = fs.writeText(s"$dir/other.fettle", loose)
+  _ = fs.writeText(s"$dir/site/roles/notes.txt", loose)
+  _ = fs.createDirAll(s"$dir/site/.hidden")
+  _ = fs.writeText(s"$dir/site/.hidden/x.fettle", loose)
+  assertEq(
+    fmtAnswer(["--check", s"$dir/other.fettle", s"$dir/site/roles"]),
+    Answer(1, s"$dir/other.fettle\n$dir/site/roles/web.fettle\n", "")
+  )
+  assertEq(fmtAnswer([s"$dir/site/roles", s"$dir/other.fettle"]), Answer(0, "", ""))
+  assertEq(textAt(s"$dir/other.fettle"), tidy)
+  assertEq(textAt(s"$dir/site/roles/web.fettle"), tidy)
+  assertEq(textAt(s"$dir/site/main.fettle"), loose)
+  assertEq(textAt(s"$dir/site/roles/notes.txt"), loose)
+  assertEq(textAt(s"$dir/site/.hidden/x.fettle"), loose)
+  _ = fs.writeText(s"$dir/site/roles/bad.fettle", "role r(\n")
+  val bad = fmtAnswer(["--check", s"$dir/site"])
+  assertEq((bad.code, bad.out), (1, s"$dir/site/main.fettle\n"))
+  assert(bad.err.contains(s"--> $dir/site/roles/bad.fettle:1:7"))
+  assertEq(textAt(s"$dir/site/roles/bad.fettle"), "role r(\n")
+  val missing = fmtAnswer(["--check", s"$dir/none.fettle"])
+  assertEq((missing.code, missing.out, missing.err.startsWith("fettle: ")), (1, "", true))
+  assertEq(
+    fmtAnswer(["--chek", s"$dir/site"]),
+    Answer(2, "", "fettle: unknown argument `--chek`\nrun `fettle fmt --help` for its usage\n")
+  )
+  assertEq(textAt(s"$dir/site/main.fettle"), loose)
+  _ = fs.removeDirAll(dir)
+
+@test("a directory with no `.fettle` file is an error naming it, for every command")
+noProject()
+  val fixture = fs.absolute("tests/fixtures/debian12.json").getOrElse("")
+  val dir = fs.canonicalize(scratchDir("cli-empty")).getOrElse("/nonexistent")
+  _ = fs.createDirAll(s"$dir/empty/sub")
+  _ = fs.writeText(s"$dir/empty/readme.txt", "nothing\n")
+  _ = fs.writeText(s"$dir/empty/sub/motd.tmpl", "hello\n")
+  _ = fs.writeText(s"$dir/config", "")
+  val none = s"fettle: `$dir/empty` holds no `.fettle` files\n"
+  assertEq(load(s"$dir/empty").map(_ -> ()), Err(s"`$dir/empty` holds no `.fettle` files"))
+  assertEq(load(s"$dir/empty/").map(_ -> ()), Err(s"`$dir/empty/` holds no `.fettle` files"))
+  assertEq(checkAnswer([s"$dir/empty"]), Answer(1, "", none))
+  assertEq(fmtAnswer([s"$dir/empty"]), Answer(1, "", none))
+  assertEq(fmtAnswer(["--check", s"$dir/empty"]), Answer(1, "", none))
+  assertEq(cliMain(["graph", "--facts", fixture, "--host", "me", s"$dir/empty"]), 1)
+  assertEq(cliMain(["plan", "--local", s"$dir/empty"]), 1)
+  assertEq(cliMain(["apply", "--local", "--yes", "--dir", s"$dir/empty"]), 1)
+  val given = Remote(name = "web1", dir = s"$dir/empty", dirGiven = true, sshConfig = Some(s"$dir/config"))
+  assertEq(reachOf(given).map(_ -> ()), Err(none.trim))
+  assertEq(checkAnswer([s"$dir/none"]), Answer(1, "", s"fettle: `$dir/none` is not a directory\n"))
+  assertEq(checkAnswer([s"$dir/config"]), Answer(1, "", s"fettle: `$dir/config` is not a directory\n"))
+  _ = process.setCurrentDir(s"$dir/empty")
+  assertEq(checkAnswer([]), Answer(1, "", none))
+  assertEq(checkAnswer(["."]), Answer(1, "", none))
+  assertEq(fmtAnswer([]), Answer(1, "", "fettle: `.` holds no `.fettle` files\n"))
+  assertEq(cliMain(["plan", "--local"]), 1)
+  // A host that is no inventory's is reached by its name, where no directory was given.
+  val adHoc = Remote(name = "deploy@10.0.0.9", sshConfig = Some(s"$dir/config"))
+  assertEq(reachOf(adHoc).map((reach, _) -> reach.target.host), Ok("10.0.0.9"))
+  assertEq(
+    reachOf(Remote(name = "10.0.0.9", sshConfig = Some(s"$dir/config"))).map((r, _) -> r.target.host),
+    Ok("10.0.0.9")
+  )
+  _ = process.setCurrentDir(dir)
+  _ = fs.removeDirAll(dir)
+
+@test("a project with no inventory checks, and is refused by name where a host is needed")
+noInventory()
+  val dir = siteIn("cli-no-inventory", "role r()\n  file \"/tmp/key\"\n    content = \"x\"\n")
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 1 file, 0 hosts\n", ""))
+  val p = load(s"$dir/site").ok.get
+  assertEq(
+    targets(RunArgs(true, "", false, s"$dir/site"), p).map(_ -> ()),
+    Err(s"fettle: the inventory in `$dir/site` declares no host")
+  )
+  assertEq(
+    targets(RunArgs(false, "web1", false, s"$dir/site"), p).map(_ -> ()),
+    Err(s"fettle: the inventory in `$dir/site` declares no host")
+  )
+  assertEq(cliMain(["plan", "--local", s"$dir/site"]), 1)
+  assertEq(cliMain(["apply", "--local", "--yes", s"$dir/site"]), 1)
+  _ = fs.removeDirAll(dir)
+
+@test("a path under a root: the root for nothing, the current directory's for `.`, one slash between")
+underRoot()
+  assertEq(under(".", ""), ".")
+  assertEq(under("", ""), ".")
+  assertEq(under("site", ""), "site")
+  assertEq(under("site/", ""), "site/")
+  assertEq(under(".", "a/b.fettle"), "a/b.fettle")
+  assertEq(under("", "a.fettle"), "a.fettle")
+  assertEq(under("site", "a.fettle"), "site/a.fettle")
+  assertEq(under("site/", "a.fettle"), "site/a.fettle")
+  assertEq(under("..", "a.fettle"), "../a.fettle")
+  assertEq(under("/", "a.fettle"), "/a.fettle")
+  assertEq(filesUnder("tests/examples/site/", "", ".fettle"), filesUnder("tests/examples/site", "", ".fettle"))
+  assert(filesUnder("tests/examples/site", "", ".fettle").nonEmpty)
+  assert(filesUnder("tests/no-such-dir", "", ".fettle").isEmpty)
+
+@test("--help, -h and help print the usage, and a command's own after the command or `help`")
+helpAnswers()
+  for words in [["--help"], ["-h"], ["help"], ["--help", "check"], ["-h", "--bogus"]]
+    assertEq((words, answer(words)), (words, Some(Answer(0, usage(), ""))))
+  for c in commands
+    val own = Some(Answer(0, helpOf(c), ""))
+    assertEq((c.name, answer([c.name, "--help"])), (c.name, own))
+    assertEq((c.name, answer([c.name, "-h"])), (c.name, own))
+    assertEq((c.name, answer(["help", c.name])), (c.name, own))
+    assertEq((c.name, answer([c.name, "--bogus", "word", "--help"])), (c.name, own))
+    assertEq((c.name, answer([c.name])), (c.name, None))
+    assertEq((c.name, answer([c.name, "help"])), (c.name, None))
+    assert(helpOf(c).startsWith(s"usage: ${c.forms(0)}\n"))
+    assert(helpOf(c).endsWith("\n"))
+    assertEq((c.name, helpOf(c).contains("<vault options> are ")), (c.name, c.vault))
+    for form in c.forms
+      assert(usage().contains(s" $form\n"))
+      assert(helpOf(c).contains(s" $form\n"))
+  assertEq(commands.map(c -> c.name), ["check", "fmt", "graph", "facts", "trust", "plan", "apply", "vault"])
+  assert(helpOf(commandOf("vault").get).contains("--new-vault-password-file"))
+  assert(!helpOf(commandOf("check").get).contains("--new-vault-password-file"))
+  assert(usage().startsWith("usage: fettle check [<vault options>] [dir]\n       fettle fmt "))
+  assert(usage().contains("       fettle help [<command>]\n       fettle --version\n"))
+
+@test("the help and the version exit 0, written by the command itself")
+helpExitStatus()
+  assertEq(cliMain(["--help"]), 0)
+  assertEq(cliMain(["-h"]), 0)
+  assertEq(cliMain(["help"]), 0)
+  assertEq(cliMain(["help", "plan"]), 0)
+  assertEq(cliMain(["--version"]), 0)
+  for c in commands
+    assertEq((c.name, cliMain([c.name, "--help"])), (c.name, 0))
+  assertEq(cliMain(["apply", "--local", "--yes", "--help", "tests/no-such-dir"]), 0)
+  assertEq(cliMain(["help", "frob"]), 2)
+  assertEq(cliMain(["--frob"]), 2)
+
+@test("--version prints the version of the package manifest")
+versionAnswer()
+  assertEq(answer(["--version"]), Some(Answer(0, s"fettle $version\n", "")))
+  val manifest = textAt("avin.hocon")
+  assert(manifest.lines(0).startsWith("package {"))
+  assert(manifest.lines(0).contains(s" version = \"$version\","))
+
+@test("no command prints the usage as a usage error; one there is none of is refused in two lines")
+unknownCommands()
+  assertEq(answer([]), Some(Answer(2, "", usage())))
+  val frob = "fettle: unknown command `frob`\nrun `fettle --help` for the commands\n"
+  assertEq(answer(["frob"]), Some(Answer(2, "", frob)))
+  assertEq(answer(["frob", "--help"]), Some(Answer(2, "", frob)))
+  assertEq(answer(["help", "frob"]), Some(Answer(2, "", frob)))
+  assertEq(
+    answer(["--verson"]),
+    Some(Answer(2, "", "fettle: unknown command `--verson`\nrun `fettle --help` for the commands\n"))
+  )
+  assertEq(answer(["Check"]).map(a -> a.code), Some(2))
+
+// The lines of a usage error.
+private refusedLines(r: Result[RunArgs, string]) -> Vector[string] = r match
+  Ok(_) -> ["accepted"]
+  Err(e) -> e.lines.toVector
+
+@test("a usage error is its message and one line naming the command's help, never the whole usage")
+usageErrors()
+  assertEq(hint(""), "run `fettle --help` for the commands")
+  assertEq(hint("plan"), "run `fettle plan --help` for its usage")
+  val check = "run `fettle check --help` for its usage\n"
+  assertEq(checkAnswer(["--bogus"]), Answer(2, "", s"fettle: unknown argument `--bogus`\n$check"))
+  assertEq(checkAnswer(["a", "b"]), Answer(2, "", s"fettle: one directory at a time, not `a` and `b`\n$check"))
+  assertEq(
+    checkAnswer(["--vault-password-file"]),
+    Answer(2, "", s"fettle: `--vault-password-file` needs a value\n$check")
+  )
+  assertEq(
+    refusedLines(runArgs(["--local", "a", "b"], false)),
+    ["fettle: unexpected argument `b`", "run `fettle plan --help` for its usage"]
+  )
+  assertEq(
+    refusedLines(runArgs(["--bogus"], true)),
+    ["fettle: unknown argument `--bogus`", "run `fettle apply --help` for its usage"]
+  )
+  assertEq(
+    refusedLines(runArgs([], true)),
+    ["fettle: apply needs a host, or --local", "run `fettle apply --help` for its usage"]
+  )
+  assertEq(refusedLines(runArgs(["--host", "web1"], false)).length, 2)
+  assertEq(refusedLines(runArgs(["--local", "--accept-new"], false)).length, 2)
+  assertEq(refusedLines(runArgs(["web1", "--dir"], false)).length, 2)
+  val facts = (words: Vector[string]) -> factsText(words) match
+    Ok(_) -> (0, "")
+    Err(e) -> e
+  val factsHelp = "run `fettle facts --help` for its usage"
+  assertEq(facts([]), (2, s"fettle: facts needs a host, or --local\n$factsHelp"))
+  assertEq(facts(["--bogus"]), (2, s"fettle: unknown argument `--bogus`\n$factsHelp"))
+  assertEq(facts(["web1", "--local"]), (2, s"fettle: --local takes no host, and `web1` was given\n$factsHelp"))
+  assertEq(facts(["a", "b"]), (2, s"fettle: one host at a time, not `a` and `b`\n$factsHelp"))
+
+@test("every usage error exits 2")
+usageErrorStatus()
+  assertEq(cliMain(["check", "--bogus"]), 2)
+  assertEq(cliMain(["check", "a", "b"]), 2)
+  assertEq(cliMain(["fmt", "--bogus"]), 2)
+  assertEq(cliMain(["graph"]), 2)
+  assertEq(cliMain(["graph", "--facts"]), 2)
+  assertEq(cliMain(["graph", "--facts", "f", "--host"]), 2)
+  assertEq(cliMain(["graph", "--facts", "f", "--host", "h", "--bogus"]), 2)
+  assertEq(cliMain(["graph", "--facts", "f", "--host", "h", "a", "b"]), 2)
+  assertEq(cliMain(["facts"]), 2)
+  assertEq(cliMain(["trust"]), 2)
+  assertEq(cliMain(["trust", "--bogus"]), 2)
+  assertEq(cliMain(["plan"]), 2)
+  assertEq(cliMain(["plan", "--local", "--yes"]), 2)
+  assertEq(cliMain(["apply"]), 2)
+  assertEq(cliMain(["apply", "--vault-password-command"]), 2)
+  assertEq(cliMain(["vault"]), 2)
+  assertEq(cliMain(["vault", "view"]), 2)
+  assertEq(cliMain(["vault", "frob", "x.vault"]), 2)
+
+@test("the README lists every form of every command")
+readmeCommands()
+  val readme = textAt("README.md")
+  for c in commands
+    for form in c.forms
+      assertEq((form, readme.contains(s"\n$form\n")), (form, true))
+  assert(readme.contains("\nfettle help [<command>]\n"))
+  assert(readme.contains("\nfettle --version\n"))

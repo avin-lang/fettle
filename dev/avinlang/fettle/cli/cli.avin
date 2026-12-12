@@ -7,7 +7,7 @@ import dev.avinlang.fettle.vault
 import dev.avinlang.fettle.vault.{Editing, Sources, Vaults, editorOf}
 import dev.avinlang.fettle.syntax.{Diagnostic, parseSource}
 import dev.avinlang.fettle.report.{render}
-import dev.avinlang.fettle.project.{Project, checkProject, filesUnder, load}
+import dev.avinlang.fettle.project.{Project, checkProject, filesUnder, load, under}
 import dev.avinlang.fettle.fmt.{format}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{factsJson, gather, readFacts, showFacts}
@@ -20,13 +20,133 @@ import dev.avinlang.fettle.transport.{
 
 import dev.avinlang.ssh
 
-val usage: string = "usage: fettle check [<vault options>] [dir]\n       fettle fmt [--check] [files…]\n       fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]\n       fettle facts --local [--json]\n       fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]\n       fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]\n       fettle plan <host> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]\n       fettle plan --local [--host <name>] [<vault options>] [dir]\n       fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]\n       fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]\n       fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>\n<vault options> are --vault-password-file <file> and --vault-password-command <command>; rekey also\ntakes --new-vault-password-file <file>"
+// The version, the package manifest's.
+val version: string = "0.0.1"
+
+// A command: its name, the forms it is written in, what it does, and whether it takes the vault
+// options.
+data Command(name: string, forms: Vector[string], about: string, vault: bool = false)
+
+val commands: Vector[Command] = [
+  Command(
+    "check",
+    ["fettle check [<vault options>] [dir]"],
+    "Parses and checks every `.fettle` file and `.tmpl` template of the project in `dir` (the current\ndirectory by default) and prints each diagnostic with its source excerpt, then one line saying what\nwas checked. Exit status 0 when there is no error, 1 otherwise.",
+    true
+  ),
+  Command(
+    "fmt",
+    ["fettle fmt [--check] [files or directories…]"],
+    "Writes each file in its canonical form, a directory standing for every `.fettle` file under it (the\ncurrent directory by default). With --check nothing is written: the files that are not in their\ncanonical form are named, and the exit status is 1 when there is any."
+  ),
+  Command(
+    "graph",
+    ["fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]"],
+    "Checks the project in `dir` (the current directory by default), evaluates it for one host against\nthe facts in a fixture, and prints the resource graph.",
+    true
+  ),
+  Command(
+    "facts",
+    [
+      "fettle facts --local [--json]",
+      "fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]"
+    ],
+    "Prints the facts of this machine (--local), or of a host reached over SSH as its login user: a host\nof the inventory in --dir (the current directory by default), or `[user@]host[:port]`. --json prints\nthem as a fact fixture."
+  ),
+  Command(
+    "trust",
+    ["fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]"],
+    "Shows the fingerprint of a host key the known-hosts file does not list and, once confirmed (--yes\nconfirms at once), records it. A key that changed is refused."
+  ),
+  Command(
+    "plan",
+    [
+      "fettle plan <host> [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]",
+      "fettle plan --local [--host <name>] [<vault options>] [dir]"
+    ],
+    "Prints what differs between the program and one host of the inventory in --dir (the current\ndirectory by default), reached over SSH, or with --local this machine as the host --host names.\nExit status 0 when nothing would change, 2 when something would, 1 on an error.",
+    true
+  ),
+  Command(
+    "apply",
+    [
+      "fettle apply <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]",
+      "fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]"
+    ],
+    "Prints the plan and, once confirmed at a terminal (--yes skips the question), applies it. Exit\nstatus 0 when everything applied, 1 when anything failed or on an error.",
+    true
+  ),
+  Command(
+    "vault",
+    ["fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>"],
+    "Makes, edits, shows, encrypts, decrypts or re-keys a vault file.",
+    true
+  )
+]
+
+// The command named `name`.
+commandOf(name: string) -> Option[Command] = commands.find(c -> c.name == name)
+
+private val vaultNote: string =
+  "<vault options> are --vault-password-file <file> and --vault-password-command <command>"
+
+private val rekeyNote: string = "rekey also takes --new-vault-password-file <file>"
+
+// Every command's forms, and how to ask for more.
+usage() -> string =
+  val forms = commands.flatMap(c -> c.forms) ++ ["fettle help [<command>]", "fettle --version"]
+  s"usage: ${forms.mkString("\n       ")}\n$vaultNote; $rekeyNote\n`fettle <command> --help` describes one command\n"
+
+// What `fettle <command> --help` prints: the command's forms and what it does.
+helpOf(c: Command) -> string =
+  val note =
+    if !c.vault then ""
+    else if c.name == "vault" then s"\n$vaultNote; $rekeyNote\n"
+    else s"\n$vaultNote\n"
+  s"usage: ${c.forms.mkString("\n       ")}\n\n${c.about}\n$note"
+
+// The line a usage error ends with: where the usage of `command` is, of `fettle` for an empty one.
+hint(command: string) -> string =
+  if command.isEmpty then "run `fettle --help` for the commands" else s"run `fettle $command --help` for its usage"
+
+// A usage error of `command`: `message` in one line, and one line saying where its usage is.
+refused(command: string, message: string) -> string = s"fettle: $message\n${hint(command)}"
+
+// What a command answers: its exit status, and what it writes on standard output and on standard
+// error.
+data Answer(code: int, out: string = "", err: string = "")
+
+// Writes what `a` holds and answers its exit status.
+private say(a: Answer) -> int
+  print(a.out)
+  eprint(a.err)
+  a.code
+
+private isHelp(a: string) -> bool = a == "--help" || a == "-h"
+
+// What `args` are answered without running a command: the usage for none (a usage error) and for
+// `--help`, `-h` and `help`; a command's own for `help <command>` and for `--help` or `-h` among its
+// arguments; the version for `--version`; a refusal of a command there is none of. `None` for a
+// command to run.
+answer(args: Vector[string]) -> Option[Answer]
+  if args.isEmpty then return Some(Answer(2, "", usage()))
+  val word = args(0)
+  val rest = args.drop(1)
+  if word == "--version" then return Some(Answer(0, s"fettle $version\n"))
+  val unknown = (name: string) -> Answer(2, "", refused("", s"unknown command `$name`") + "\n")
+  if word == "help" && rest.nonEmpty then return Some(commandOf(rest(0)) match
+    Some(c) -> Answer(0, helpOf(c))
+    None -> unknown(rest(0)))
+  if word == "help" || isHelp(word) then return Some(Answer(0, usage()))
+  commandOf(word) match
+    Some(c) -> if rest.exists(a -> isHelp(a)) then Some(Answer(0, helpOf(c))) else None
+    None -> Some(unknown(word))
 
 // Runs the command `args` names, answering the exit status.
 main(args: Vector[string]) -> int
-  if args.isEmpty
-    eprintln(usage)
-    return 2
+  answer(args) match
+    Some(a) -> return say(a)
+    None -> ()
   val rest = args.drop(1)
   args(0) match
     "check" -> check(rest)
@@ -36,17 +156,21 @@ main(args: Vector[string]) -> int
     "trust" -> trust(rest)
     "plan" -> plan(rest)
     "apply" -> apply(rest)
-    "vault" -> vaultCommand(rest)
-    _ ->
-      eprintln(s"fettle: unknown command `${args(0)}`\n$usage")
-      2
+    _ -> vaultCommand(rest)
+
+// `ds` rendered against the project's texts, and the number of errors among them.
+private rendered(p: Project, ds: Iterable[Diagnostic]) -> (string, int)
+  var errors = 0
+  val out = Buffer[string]()
+  for d in ds
+    out += render(d, p.textOf(d.span.file))
+    if !d.warning then errors += 1
+  (out.mkString(""), errors)
 
 // Renders `ds` on standard error against the project's texts, answering the number of errors.
 private report(p: Project, ds: Iterable[Diagnostic]) -> int
-  var errors = 0
-  for d in ds
-    eprint(render(d, p.textOf(d.span.file)))
-    if !d.warning then errors += 1
+  val (text, errors) = rendered(p, ds)
+  eprint(text)
   errors
 
 private loaded(dir: string) -> Option[Project] = load(dir) match
@@ -56,8 +180,8 @@ private loaded(dir: string) -> Option[Project] = load(dir) match
     None
 
 // The vault options of `args` read out of them: the passphrase's sources and the arguments left.
-// `None` where an option has no value.
-private vaultOptions(args: Vector[string]) -> Option[(VaultOptions, Vector[string])]
+// The usage error of the command `asked` where an option has no value.
+private vaultOptions(args: Vector[string], asked: string) -> Result[(VaultOptions, Vector[string]), string]
   var file: Option[string] = None
   var command: Option[string] = None
   var next: Option[string] = None
@@ -67,8 +191,7 @@ private vaultOptions(args: Vector[string]) -> Option[(VaultOptions, Vector[strin
     val a = args(i)
     if a == "--vault-password-file" || a == "--vault-password-command" || a == "--new-vault-password-file"
       if i + 1 >= args.length
-        eprintln(s"fettle: `$a` needs a value\n$usage")
-        return None
+        return Err(refused(asked, s"`$a` needs a value"))
       val v = Some(args(i + 1))
       a match
         "--vault-password-file" -> file = v
@@ -80,7 +203,7 @@ private vaultOptions(args: Vector[string]) -> Option[(VaultOptions, Vector[strin
       i += 1
   val sources = Sources(file, command, process.env("FETTLE_VAULT_PASSWORD"), prompt)
   val nextSources = Sources(next, None, None, prompt)
-  Some((VaultOptions(sources, nextSources), rest.toVector))
+  Ok((VaultOptions(sources, nextSources), rest.toVector))
 
 // The passphrase sources of a run: the one a vault is opened with, and for `rekey` the new one.
 data VaultOptions(sources: Sources, next: Sources)
@@ -89,77 +212,125 @@ data VaultOptions(sources: Sources, next: Sources)
 private prompt(question: string) -> Result[string, string] = io.readSecret(question).mapErr(e -> s"$e")
 
 // `fettle check [<vault options>] [dir]`: every file of the project in `dir` checked, its diagnostics
-// rendered with excerpts. Fails when any is an error. A vault's names are checked when a passphrase is
-// at hand without asking; otherwise they wait for the run that opens it.
-check(args: Vector[string]) -> int
-  val (opts, rest) = vaultOptions(args) match
-    Some(x) -> x
-    None -> return 2
-  val dir = if rest.isEmpty then "." else rest(0)
-  val p = loaded(dir) match
-    Some(x) -> x
-    None -> return 1
-  val vaults = Vaults(dir, opts.sources, false)
-  if report(p, checkProject(p, f -> vaults.names(f))) > 0 then 1 else 0
+// rendered with excerpts, then one line saying what was checked. Fails when any is an error. A vault's
+// names are checked when a passphrase is at hand without asking; otherwise they wait for the run that
+// opens it.
+check(args: Vector[string]) -> int = say(checkAnswer(args))
 
-// `fettle fmt [--check] [files…]`: each file written in its canonical form, or with `--check` only
-// named when it is not in it. With no files, every `.fettle` file under the current directory.
-fmt(args: Vector[string]) -> int
+// What `fettle check` answers for `args`.
+checkAnswer(args: Vector[string]) -> Answer
+  val (opts, rest) = vaultOptions(args, "check") match
+    Ok(x) -> x
+    Err(e) -> return Answer(2, "", e + "\n")
+  rest.find(a -> a.startsWith("-")) match
+    Some(a) -> return Answer(2, "", refused("check", s"unknown argument `$a`") + "\n")
+    None -> ()
+  if rest.length > 1 then return Answer(
+    2,
+    "",
+    refused("check", s"one directory at a time, not `${rest(0)}` and `${rest(1)}`") + "\n"
+  )
+  val dir = if rest.isEmpty then "." else rest(0)
+  val p = load(dir) match
+    Ok(x) -> x
+    Err(e) -> return Answer(1, "", s"fettle: $e\n")
+  val vaults = Vaults(dir, opts.sources, false)
+  val (text, errors) = rendered(p, checkProject(p, f -> vaults.names(f)))
+  if errors > 0 then Answer(1, "", text) else Answer(0, checkedLine(dir, p), text)
+
+private counted(n: int, what: string) -> string = if n == 1 then s"1 $what" else s"$n ${what}s"
+
+// The line a clean check ends with: the directory, and how many files, templates (when it has any)
+// and inventory hosts were checked.
+checkedLine(dir: string, p: Project) -> string
+  val templates = if p.templates.isEmpty then "" else s", ${counted(p.templates.length, "template")}"
+  s"checked $dir: ${counted(p.files.length, "file")}$templates, ${counted(inventoryHosts(p).length, "host")}\n"
+
+// `fettle fmt [--check] [files or directories…]`: each file written in its canonical form, or with
+// `--check` only named when it is not in it. A directory stands for every `.fettle` file under it, and
+// one that holds none is an error; with no argument it is the current directory.
+fmt(args: Vector[string]) -> int = say(fmtAnswer(args))
+
+// What `fettle fmt` answers for `args`.
+fmtAnswer(args: Vector[string]) -> Answer
+  args.find(a -> a.startsWith("-") && a != "--check") match
+    Some(a) -> return Answer(2, "", refused("fmt", s"unknown argument `$a`") + "\n")
+    None -> ()
   val checkOnly = args.contains("--check")
   val given = args.filter(a -> a != "--check")
-  val names: Vector[string] = if given.isEmpty then filesUnder(".", "", ".fettle").toVector else given
-  var status = 0
+  val out = Buffer[string]()
+  val err = Buffer[string]()
+  var code = 0
+  val names = Buffer[string]()
+  for g in (if given.isEmpty then ["."] else given)
+    if fs.isDir(g)
+      val found = filesUnder(g, "", ".fettle")
+      if found.isEmpty
+        err += s"fettle: `$g` holds no `.fettle` files\n"
+        code = 1
+      names ++= found.map(rel -> under(g, rel))
+    else
+      names += g
   for name in names
     val text = fs.readText(name) match
       Ok(t) -> t
       Err(e) ->
-        eprintln(s"fettle: $e")
-        status = 1
+        err += s"fettle: $e\n"
+        code = 1
         continue
     val parsed = parseSource(name, text)
     val errors = parsed.diagnostics.filter(d -> !d.warning)
     if !errors.isEmpty
       for d in errors
-        eprint(render(d, text))
-      status = 1
+        err += render(d, text)
+      code = 1
       continue
     val formatted = format(parsed.file)
     if formatted != text
       if checkOnly
-        println(name)
-        status = 1
+        out += s"$name\n"
+        code = 1
       else
         fs.writeText(name, formatted) match
           Ok(_) -> ()
           Err(e) ->
-            eprintln(s"fettle: $e")
-            status = 1
-  status
+            err += s"fettle: $e\n"
+            code = 1
+  Answer(code, out.mkString(""), err.mkString(""))
 
 // `fettle graph --facts <fixture.json> --host <name> [dir]`: the project checked, then evaluated
 // for one host against the facts in a fixture, and its graph printed.
 graph(given: Vector[string]) -> int
-  val (opts, args) = vaultOptions(given) match
-    Some(x) -> x
-    None -> return 2
+  val (opts, args) = vaultOptions(given, "graph") match
+    Ok(x) -> x
+    Err(e) ->
+      eprintln(e)
+      return 2
   var facts = ""
   var host = ""
-  var dir = "."
+  val dirs = Buffer[string]()
   var i = 0
   while i < args.length
-    args(i) match
-      "--facts" if i + 1 < args.length ->
-        facts = args(i + 1)
-        i += 2
-      "--host" if i + 1 < args.length ->
-        host = args(i + 1)
-        i += 2
-      a ->
-        dir = a
-        i += 1
+    val a = args(i)
+    if a == "--facts" || a == "--host"
+      if i + 1 >= args.length
+        eprintln(refused("graph", s"`$a` needs a value"))
+        return 2
+      if a == "--facts" then facts = args(i + 1) else host = args(i + 1)
+      i += 2
+    else if a.startsWith("-")
+      eprintln(refused("graph", s"unknown argument `$a`"))
+      return 2
+    else
+      dirs += a
+      i += 1
   if facts.isEmpty || host.isEmpty
-    eprintln(usage)
+    eprintln(refused("graph", "graph needs --facts <fixture.json> and --host <name>"))
     return 2
+  if dirs.length > 1
+    eprintln(refused("graph", s"one directory at a time, not `${dirs(0)}` and `${dirs(1)}`"))
+    return 2
+  val dir = if dirs.isEmpty then "." else dirs(0)
   val p = loaded(dir) match
     Some(x) -> x
     None -> return 1
@@ -177,11 +348,13 @@ graph(given: Vector[string]) -> int
 
 // `fettle vault <command> [<vault options>] <file>`.
 vaultCommand(given: Vector[string]) -> int
-  val (opts, args) = vaultOptions(given) match
-    Some(x) -> x
-    None -> return 2
+  val (opts, args) = vaultOptions(given, "vault") match
+    Ok(x) -> x
+    Err(e) ->
+      eprintln(e)
+      return 2
   if args.length != 2
-    eprintln(usage)
+    eprintln(refused("vault", "vault needs a command and one file"))
     return 2
   val file = args(1)
   val editing = Editing(editorOf(n -> process.env(n)), question -> askAgain(question))
@@ -193,7 +366,7 @@ vaultCommand(given: Vector[string]) -> int
     "decrypt" -> vault.decrypt(file, opts.sources)
     "rekey" -> vault.rekey(file, opts.sources, opts.next)
     other ->
-      eprintln(s"fettle: `vault` has no command `$other`\n$usage")
+      eprintln(refused("vault", s"`vault` has no command `$other`"))
       return 2
   done match
     Ok(_) -> 0
@@ -269,11 +442,11 @@ factsText(args: Vector[string]) -> Result[string, (int, string)]
   val r = remoteArgs(
     args,
     ["--local", "--json", "--dir", "--ssh-config", "--known-hosts", "--accept-new"]
-  ).mapErr(e -> (2, s"$e\n$usage"))?
+  ).mapErr(e -> (2, s"$e\n${hint("facts")}"))?
   if r.local && r.name.nonEmpty then return Err(
-    (2, s"fettle: --local takes no host, and `${r.name}` was given\n$usage")
+    (2, refused("facts", s"--local takes no host, and `${r.name}` was given"))
   )
-  if !r.local && r.name.isEmpty then return Err((2, s"fettle: facts needs a host, or --local\n$usage"))
+  if !r.local && r.name.isEmpty then return Err((2, refused("facts", "facts needs a host, or --local")))
   val gathered = if r.local
     val t = LocalTransport()
     val f = gather(t).mapErr(e -> s"fettle: local: $e")
@@ -320,10 +493,10 @@ trust(args: Vector[string]) -> int
   val r = remoteArgs(args, ["--yes", "--dir", "--ssh-config", "--known-hosts"]) match
     Ok(x) -> x
     Err(e) ->
-      eprintln(s"$e\n$usage")
+      eprintln(s"$e\n${hint("trust")}")
       return 2
   if r.name.isEmpty
-    eprintln(s"fettle: trust needs a host\n$usage")
+    eprintln(refused("trust", "trust needs a host"))
     return 2
   val (reach, config) = reachOf(r) match
     Ok(x) -> x
