@@ -23,6 +23,8 @@ data Why
   Member
   // `from` is the managed target of the symlink `to`.
   Target
+  // `from` is the `file` whose lines the `lineInFile` `to` edits.
+  Edited
   // `from` is an apt repository, which every package comes after.
   Repository
   // `after from` in `to`'s declaration.
@@ -47,6 +49,7 @@ impl Why
     Owner(f) -> s"its `$f` names it"
     Member -> "the user is in that group"
     Target -> "the link points at it"
+    Edited -> "it edits a line of that file"
     Repository -> "packages come after apt repositories"
     After -> "`after` says so"
     Trigger(a) -> s"it triggers `$a`"
@@ -230,6 +233,25 @@ class GraphBuilder
                 Some(i) -> order(i, k, Owner(f), node.span)
                 None -> ()
             _ -> ()
+      if kind == "lineInFile"
+        parentDirectory(node.id.title) match
+          Some(i) -> order(i, k, Parent, node.span)
+          None -> ()
+        for owner in ["file", "download", "symlink", "directory"]
+          find(ResourceId(owner, node.id.title)) match
+            Some(i) -> if owner == "file" && attributesOnly(nodes(i)) then order(i, k, Edited, node.span)
+            else
+              diagnostics += Diagnostic(
+                "E0403",
+                s"`${node.id.shown}` edits a line of a path that `${nodes(i).id.shown}` declares whole",
+                node.span,
+                "the same path",
+                [],
+                if owner == "file" then "put the line in the file's content, or leave the file's content undeclared" else "a path is one of them",
+                false,
+                [(nodes(i).span, s"`${nodes(i).id.shown}` declared here")]
+              )
+            None -> ()
       if kind == "symlink"
         node.field("target") match
           Some(PathV(t)) -> for target in [ResourceId("file", t), ResourceId("directory", t)]
@@ -265,6 +287,11 @@ class GraphBuilder
         Some(i) -> return Some(i)
         None -> ()
     None
+
+// Whether the `file` `n` declares only attributes: present, with neither `content` nor `source`, so
+// its lines are not the program's and a `lineInFile` may edit them.
+private attributesOnly(n: Node) -> bool =
+  n.field("content").isEmpty && n.field("source").isEmpty && n.field("present") != Some(BoolV(false))
 
 // The fields in which two declarations of one resource differ, in the order they are declared,
 // with `user` standing for the user they run as.

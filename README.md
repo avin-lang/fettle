@@ -82,7 +82,7 @@ The modules under the front end:
   script of the transport under it as another user.
 - `hosts`: how a host named on the command line is reached, from the inventory or ad hoc.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
-  implements, the `file`, `directory`, `symlink`, `user`, `group`, `command`, `download`,
+  implements, the `file`, `directory`, `symlink`, `lineInFile`, `user`, `group`, `command`, `download`,
   `package`, `service` and `aptRepository` providers, and the pending-trigger record.
 
 ## Plan and apply
@@ -122,6 +122,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `file` | path | `content` (string or secret) or `source`, `owner`, `group`, `mode`, `validate`, `present` | POSIX shell |
 | `directory` | path | `owner`, `group`, `mode`, `present` | POSIX shell |
 | `symlink` | path | `target`, `present` | POSIX shell |
+| `lineInFile` | path | `line` (required), `validate`, `present` | POSIX shell and `awk` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
@@ -134,6 +135,30 @@ A host's packages are probed in one command and those next to each other install
 transaction; the package index is refreshed at most once a run. Packages come after every
 `aptRepository`, and a changed repository refreshes the index itself. A restart asked for in the same
 run as a reload or a start does both.
+
+A `lineInFile` is one line of a file whose other lines are not the program's: a file a package
+installed, or one the host's administrator keeps.
+
+```
+val root = lineInFile "/etc/ssh/sshd_config"
+  line = "PermitRootLogin no"
+  validate = cmd("sshd", "-t", "-f", staged)
+
+service "ssh"
+  on root -> reload
+```
+
+The file is as declared when any of its lines is the line, compared whole and byte for byte (a
+carriage return at a line's end set aside, so a CRLF file is matched); otherwise the line is added at
+the end, ending as the file's last line does. `present = false` removes every line that is the line.
+The changed file is staged beside the file with its owner, group and mode, checked by `validate`, and
+moved into place. The file is never created or removed: a line for a file that is not there plans as
+`1 line added (no such file yet)`, for a file a package brings in the same run, and fails at apply if
+it is still not there. A symlink is not edited through. A resource's identity is its kind and title,
+so a path takes one `lineInFile`, and one whose path a `file` with `content` or `source`, a
+`download`, a `symlink` or a `directory` declares is an error (`E0403`); a `file` that declares only
+attributes may share its path, and the line comes after it. Replacing a line that matches a pattern
+(the design's `match`) is not implemented.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs

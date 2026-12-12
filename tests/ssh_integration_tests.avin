@@ -887,3 +887,91 @@ applyHostKeyAndLogin()
   assertEq(missing.startsWith("fettle: box: the login was refused: "), true)
   assertEq(missing.contains("no such file"), true)
   _ = fs.removeDirAll(dir)
+
+// A role of `lineInFile`s under `/opt/fettle-line`: `line` added to `app.conf` under a `validate`
+// that `check` is, a line added to a CRLF file, a line removed from a third, and a command the first
+// triggers, which appends a line to `/opt/fettle-line/log`.
+private linesBody(line: string, check: string) -> Vector[string] = [
+  "val app = lineInFile \"/opt/fettle-line/app.conf\"",
+  s"  line = \"$line\"",
+  s"  validate = sh\"$check\"",
+  "lineInFile \"/opt/fettle-line/crlf.conf\"",
+  "  line = \"c\"",
+  "lineInFile \"/opt/fettle-line/drop.conf\"",
+  "  line = \"old\"",
+  "  present = false",
+  "command \"note\"",
+  "  run = sh\"echo ran >>/opt/fettle-line/log\"",
+  "  on app -> run"
+]
+
+// `lineInFile` on the target `alias`, whose `awk`, `stat` and `mktemp` are GNU's or busybox's: lines
+// added and removed byte for byte, the file's owner and mode kept, a trigger fired once, nothing to
+// do the second time, and a `validate` that fails leaving the file and its directory as they were.
+private linesOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val fresh = [
+    "rm -rf /opt/fettle-line /var/lib/fettle/pending",
+    "mkdir -p /opt/fettle-line",
+    "printf '# app\\nlisten 80\\n' >/opt/fettle-line/app.conf",
+    "chown 12345:54321 /opt/fettle-line/app.conf",
+    "chmod 640 /opt/fettle-line/app.conf",
+    "printf 'a\\r\\nb\\r\\n' >/opt/fettle-line/crlf.conf",
+    "printf 'keep\\nold\\nolder\\nold\\nlast' >/opt/fettle-line/drop.conf",
+    "chmod 604 /opt/fettle-line/drop.conf"
+  ].mkString("\n")
+  assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
+  val logLines = () -> outOf(root, "cat /opt/fettle-line/log 2>/dev/null | wc -l").trim
+  val attrs = "stat -c '%a %u:%g' /opt/fettle-line/app.conf /opt/fettle-line/drop.conf"
+  val entries = "ls -A /opt/fettle-line | sort | tr '\\n' ' '"
+  // A line of quotes, `&`, `/`, `*`, `|` and a backslash, as the language writes it and as it is.
+  val written = "allow 'x' & /y/ *.z | a\\\\b  = 1.0"
+  val line = "allow 'x' & /y/ *.z | a\\b  = 1.0"
+
+  writeProject(dir, target, "Sudo", linesBody(written, "grep -q '^listen' %s"))
+  assertEq(planCommand(args), 2)
+  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), "# app\nlisten 80\n")
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
+  assertEq(outOf(root, "cat /opt/fettle-line/crlf.conf"), "a\r\nb\r\nc\r\n")
+  assertEq(outOf(root, "cat /opt/fettle-line/drop.conf"), "keep\nolder\nlast\n")
+  assertEq(outOf(root, attrs), "640 12345:54321\n604 0:0\n")
+  assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log \n")
+  assertEq(logLines(), "1")
+
+  // Nothing is left to do, and the trigger does not fire again.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(logLines(), "1")
+  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
+
+  // A line whose staged file does not validate: the apply fails and nothing on the host changes.
+  writeProject(dir, target, "Sudo", linesBody("second", "grep -q '^nothing' %s"))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 1)
+  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\n")
+  assertEq(outOf(root, entries), "app.conf crlf.conf drop.conf log \n")
+  assertEq(outOf(root, attrs), "640 12345:54321\n604 0:0\n")
+  assertEq(logLines(), "1")
+
+  // With a `validate` it passes, the line is added after the first, and the trigger fires.
+  writeProject(dir, target, "Sudo", linesBody("second", "grep -q '^listen' %s"))
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "cat /opt/fettle-line/app.conf"), s"# app\nlisten 80\n$line\nsecond\n")
+  assertEq(logLines(), "2")
+  assertEq(planCommand(args), 0)
+  _ = root.run("rm -rf /opt/fettle-line /var/lib/fettle/pending", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on debian12")
+linesDebian() = linesOn("fettle-debian12")
+
+@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on alpine3")
+linesAlpine() = linesOn("fettle-alpine3")
