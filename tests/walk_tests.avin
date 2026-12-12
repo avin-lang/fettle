@@ -1,0 +1,129 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.project.{filesUnder, findFiles, load}
+import dev.avinlang.fettle.cli.{Answer, checkAnswer, fmtAnswer}
+
+// How a project's files are found: what the walk does with symbolic links, with a directory it may
+// not read, and with hidden names.
+
+private walkMain() -> string = "group here\n  host me at \"localhost\"\n"
+
+// A role named `name` that writes one file.
+private walkRole(name: string) -> string = s"role $name()\n  file \"/tmp/fettle-walk-$name\"\n    content = \"x\"\n"
+
+// A scratch directory resolved of links, holding the project `site`: `main.fettle` and
+// `roles/web.fettle`.
+private walkSite(name: string) -> string
+  val dir = fs.canonicalize(scratchDir(name)).getOrElse("/nonexistent")
+  _ = fs.createDirAll(s"$dir/site/roles")
+  _ = fs.writeText(s"$dir/site/main.fettle", walkMain())
+  _ = fs.writeText(s"$dir/site/roles/web.fettle", walkRole("web"))
+  dir
+
+// The paths of the files and templates the project at `root` was read from, or the error.
+private loaded(root: string) -> Result[Vector[string], string] =
+  load(root).map(p -> p.texts.map((rel, _) -> rel).toVector)
+
+// The `suffix` files the walk finds below `root`, a directory it may not read holding none.
+private lenient(root: string, suffix: string) -> Vector[string] = filesUnder(root, "", suffix).toVector
+
+// The `suffix` files the walk finds below `root`, or the directory it may not read.
+private strict(root: string, suffix: string) -> Result[Vector[string], string] =
+  findFiles(root, suffix).map(xs -> xs.toVector)
+
+@test("a link to the project's own ancestor is not gone into: the walk ends and each file is found once")
+walkLinkToAncestor()
+  val dir = walkSite("walk-cycle")
+  assertEq(fs.symlink("..", s"$dir/site/roles/loop"), Ok(()))
+  assertEq(fs.symlink(s"$dir", s"$dir/site/up"), Ok(()))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/web.fettle"])
+  assertEq(strict(s"$dir/site", ".fettle"), Ok(["main.fettle", "roles/web.fettle"]))
+  assertEq(loaded(s"$dir/site"), Ok(["main.fettle", "roles/web.fettle"]))
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(0, "", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a link to a sibling directory in the project is not gone into: its files are found once, under their own name")
+walkLinkToSibling()
+  val dir = walkSite("walk-sibling")
+  assertEq(fs.symlink("roles", s"$dir/site/alias"), Ok(()))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/web.fettle"])
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a link to a directory outside the project is not gone into")
+walkLinkToOutsideDirectory()
+  val dir = walkSite("walk-outside-dir")
+  _ = fs.createDirAll(s"$dir/shared")
+  _ = fs.writeText(s"$dir/shared/db.fettle", walkRole("db"))
+  assertEq(fs.symlink(s"$dir/shared", s"$dir/site/shared"), Ok(()))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/web.fettle"])
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a dangling link is skipped, whatever its name")
+walkDanglingLink()
+  val dir = walkSite("walk-dangling")
+  assertEq(fs.symlink(s"$dir/none.fettle", s"$dir/site/gone.fettle"), Ok(()))
+  assertEq(fs.symlink("none", s"$dir/site/roles/gone"), Ok(()))
+  assertEq(fs.symlink("none.tmpl", s"$dir/site/roles/gone.tmpl"), Ok(()))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/web.fettle"])
+  assertEq(lenient(s"$dir/site", ".tmpl"), [])
+  assertEq(loaded(s"$dir/site"), Ok(["main.fettle", "roles/web.fettle"]))
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a link to a file is read as the file it names, under the link's name, in or out of the project")
+walkLinkToFile()
+  val dir = walkSite("walk-file-link")
+  _ = fs.createDirAll(s"$dir/shared")
+  _ = fs.writeText(s"$dir/shared/db.fettle", walkRole("db"))
+  _ = fs.writeText(s"$dir/shared/motd", "@params()\nhello\n")
+  assertEq(fs.symlink(s"$dir/shared/db.fettle", s"$dir/site/roles/db.fettle"), Ok(()))
+  assertEq(fs.symlink("../../shared/motd", s"$dir/site/roles/motd.tmpl"), Ok(()))
+  assertEq(fs.symlink("web.fettle", s"$dir/site/roles/notes.txt"), Ok(()))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/db.fettle", "roles/web.fettle"])
+  assertEq(lenient(s"$dir/site", ".tmpl"), ["roles/motd.tmpl"])
+  val p = load(s"$dir/site").getOrElse(fail("the project does not load"))
+  assertEq(p.textOf("roles/db.fettle"), walkRole("db"))
+  assertEq(p.textOf("roles/motd.tmpl"), "@params()\nhello\n")
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 3 files, 1 template, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a directory that may not be read is an error naming it, for check and fmt, and no file is rewritten")
+walkUnreadableDirectory()
+  val dir = walkSite("walk-unreadable")
+  _ = fs.createDirAll(s"$dir/site/locked")
+  _ = fs.writeText(s"$dir/site/locked/x.fettle", walkRole("x"))
+  _ = fs.writeText(s"$dir/site/roles/web.fettle", "role  web()\n  file \"/tmp/fettle-walk-web\"\n    content = \"x\"\n")
+  assertEq(fs.setPermissions(s"$dir/site/locked", 0o000), Ok(()))
+  val found = strict(s"$dir/site", ".fettle")
+  val answer = checkAnswer([s"$dir/site"])
+  val tidied = fmtAnswer([s"$dir/site"])
+  val loose = fs.readText(s"$dir/site/roles/web.fettle")
+  _ = fs.setPermissions(s"$dir/site/locked", 0o755)
+  val why = found match
+    Ok(xs) -> fail(s"found $xs")
+    Err(e) -> e
+  assert(why.contains(s"$dir/site/locked"), why)
+  assert(why.contains("permission denied"), why)
+  assertEq(answer, Answer(1, "", s"fettle: $why\n"))
+  assertEq(tidied, Answer(1, "", s"fettle: $why\n"))
+  assertEq(loose.ok, Some("role  web()\n  file \"/tmp/fettle-walk-web\"\n    content = \"x\"\n"))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["locked/x.fettle", "main.fettle", "roles/web.fettle"])
+  _ = fs.removeDirAll(dir)
+
+@test("a hidden directory such as `.git`, a hidden file and a hidden link are not looked at")
+walkHiddenNames()
+  val dir = walkSite("walk-hidden")
+  _ = fs.createDirAll(s"$dir/site/.git/hooks")
+  _ = fs.writeText(s"$dir/site/.git/x.fettle", "role r(\n")
+  _ = fs.writeText(s"$dir/site/.git/hooks/y.tmpl", "{{\n")
+  _ = fs.writeText(s"$dir/site/roles/.draft.fettle", "role r(\n")
+  assertEq(fs.symlink("..", s"$dir/site/.up"), Ok(()))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/web.fettle"])
+  assertEq(lenient(s"$dir/site", ".tmpl"), [])
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(0, "", ""))
+  _ = fs.removeDirAll(dir)

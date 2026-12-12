@@ -34,6 +34,11 @@ fettle --version
 - A project's directory may be written any way a directory can be: absolute or relative, `.`, `..`,
   with a trailing slash, through a symbolic link; where a command takes one and none is given it is
   the current directory. A directory that holds no `.fettle` file is an error that names it.
+- A project's files are every `.fettle` and `.tmpl` file below its directory. A name that starts with
+  `.` (`.git`) is not looked at. A symbolic link to a directory is not gone into, so a link back up
+  the tree is no loop and no file is read twice; a link to a file is read as that file, under the
+  link's name; a link that names nothing is skipped. A directory that may not be read is an error
+  that names it.
 - `check` parses and checks every `.fettle` file and `.tmpl` template of the project in `dir`, and
   renders each diagnostic with its source excerpt. A name stands for one thing: a module's types,
   functions, roles, values, groups and hosts and the names a file imports share one namespace, and
