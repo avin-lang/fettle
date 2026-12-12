@@ -1,6 +1,7 @@
 module tests
 
 import avin.fs
+import avin.process
 import dev.avinlang.fettle.project.{filesUnder, findFiles, load}
 import dev.avinlang.fettle.cli.{Answer, checkAnswer, fmtAnswer}
 
@@ -112,6 +113,122 @@ walkUnreadableDirectory()
   assertEq(tidied, Answer(1, "", s"fettle: $why\n"))
   assertEq(loose.ok, Some("role  web()\n  file \"/tmp/fettle-walk-web\"\n    content = \"x\"\n"))
   assertEq(lenient(s"$dir/site", ".fettle"), ["locked/x.fettle", "main.fettle", "roles/web.fettle"])
+  _ = fs.removeDirAll(dir)
+
+// Makes a FIFO at `at`.
+private walkFifo(at: string) -> unit
+  assertEq(process.Command("mkfifo", at).run().map(s -> s.isSuccess), Ok(true))
+
+// The reason `found` failed, or a failure naming what it found.
+private walkReason(found: Result[Vector[string], string]) -> string = found match
+  Ok(xs) -> fail(s"found $xs")
+  Err(e) -> e
+
+@test("a FIFO named like a role is an error naming it, for check and fmt, and is never opened", timeout: 20)
+walkFifoRole()
+  val dir = walkSite("walk-fifo")
+  walkFifo(s"$dir/site/roles/x.fettle")
+  val answer = checkAnswer([s"$dir/site"])
+  val why = walkReason(strict(s"$dir/site", ".fettle"))
+  assertEq(why, s"cannot read $dir/site/roles/x.fettle: a FIFO, not a regular file")
+  assertEq(answer, Answer(1, "", s"fettle: $why\n"))
+  assertEq(loaded(s"$dir/site"), Err(why))
+  assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(1, "", s"fettle: $why\n"))
+  assertEq(lenient(s"$dir/site", ".fettle"), ["main.fettle", "roles/web.fettle"])
+  _ = fs.removeDirAll(dir)
+
+@test("a FIFO named like a template is an error naming it", timeout: 20)
+walkFifoTemplate()
+  val dir = walkSite("walk-fifo-tmpl")
+  walkFifo(s"$dir/site/roles/motd.tmpl")
+  val why = walkReason(strict(s"$dir/site", ".tmpl"))
+  assertEq(why, s"cannot read $dir/site/roles/motd.tmpl: a FIFO, not a regular file")
+  assertEq(checkAnswer([s"$dir/site"]), Answer(1, "", s"fettle: $why\n"))
+  assertEq(lenient(s"$dir/site", ".tmpl"), [])
+  _ = fs.removeDirAll(dir)
+
+@test("a FIFO given to fmt by name is refused, naming it, and never opened", timeout: 20)
+walkFifoGivenToFmt()
+  val dir = walkSite("walk-fifo-fmt")
+  walkFifo(s"$dir/x.fettle")
+  assertEq(
+    fmtAnswer(["--check", s"$dir/x.fettle"]),
+    Answer(1, "", s"fettle: cannot read $dir/x.fettle: a FIFO, not a regular file\n")
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a link to a FIFO named like a role or a template is an error naming the link", timeout: 20)
+walkLinkToFifo()
+  val dir = walkSite("walk-fifo-link")
+  walkFifo(s"$dir/pipe")
+  assertEq(fs.symlink(s"$dir/pipe", s"$dir/site/roles/x.fettle"), Ok(()))
+  assertEq(fs.symlink(s"$dir/pipe", s"$dir/site/roles/y.tmpl"), Ok(()))
+  val why = walkReason(strict(s"$dir/site", ".fettle"))
+  assertEq(why, s"cannot read $dir/site/roles/x.fettle: a FIFO, not a regular file")
+  assertEq(
+    walkReason(strict(s"$dir/site", ".tmpl")),
+    s"cannot read $dir/site/roles/y.tmpl: a FIFO, not a regular file"
+  )
+  assertEq(checkAnswer([s"$dir/site"]), Answer(1, "", s"fettle: $why\n"))
+  _ = fs.removeDirAll(dir)
+
+@test("a link to a FIFO with no project suffix is not looked at", timeout: 20)
+walkLinkToFifoUnsuffixed()
+  val dir = walkSite("walk-fifo-plain")
+  walkFifo(s"$dir/site/roles/pipe")
+  assertEq(fs.symlink(s"$dir/site/roles/pipe", s"$dir/site/roles/notes"), Ok(()))
+  assertEq(strict(s"$dir/site", ".fettle"), Ok(["main.fettle", "roles/web.fettle"]))
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a directory named like a role or a template is a directory: it is gone into, and its files are found")
+walkDirectoryWithSuffix()
+  val dir = walkSite("walk-dir-suffix")
+  _ = fs.createDirAll(s"$dir/site/roles/x.fettle")
+  _ = fs.createDirAll(s"$dir/site/roles/y.tmpl")
+  _ = fs.writeText(s"$dir/site/roles/y.tmpl/motd.tmpl", "@params()\nhello\n")
+  _ = fs.writeText(s"$dir/site/roles/x.fettle/inner.fettle", walkRole("inner"))
+  assertEq(strict(s"$dir/site", ".fettle"), Ok(["main.fettle", "roles/web.fettle", "roles/x.fettle/inner.fettle"]))
+  assertEq(strict(s"$dir/site", ".tmpl"), Ok(["roles/y.tmpl/motd.tmpl"]))
+  _ = fs.removeDirAll(dir)
+
+@test("an empty directory named like a role or a template holds no file and is no error")
+walkEmptyDirectoryWithSuffix()
+  val dir = walkSite("walk-empty-dir-suffix")
+  _ = fs.createDirAll(s"$dir/site/roles/x.fettle")
+  _ = fs.createDirAll(s"$dir/site/roles/y.tmpl")
+  assertEq(strict(s"$dir/site", ".fettle"), Ok(["main.fettle", "roles/web.fettle"]))
+  assertEq(strict(s"$dir/site", ".tmpl"), Ok([]))
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a link to a directory named like a role or a template is not gone into and is no error")
+walkLinkToDirectoryWithSuffix()
+  val dir = walkSite("walk-dir-link-suffix")
+  _ = fs.createDirAll(s"$dir/shared")
+  _ = fs.writeText(s"$dir/shared/db.fettle", walkRole("db"))
+  assertEq(fs.symlink(s"$dir/shared", s"$dir/site/roles/x.fettle"), Ok(()))
+  assertEq(fs.symlink(s"$dir/shared", s"$dir/site/roles/y.tmpl"), Ok(()))
+  assertEq(strict(s"$dir/site", ".fettle"), Ok(["main.fettle", "roles/web.fettle"]))
+  assertEq(strict(s"$dir/site", ".tmpl"), Ok([]))
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
+  _ = fs.removeDirAll(dir)
+
+@test("a role or template file that may not be read is an error naming it, for check and fmt")
+walkUnreadableFile()
+  val dir = walkSite("walk-unreadable-file")
+  _ = fs.writeText(s"$dir/site/roles/motd.tmpl", "@params()\nhello\n")
+  assertEq(fs.setPermissions(s"$dir/site/roles/web.fettle", 0o000), Ok(()))
+  val answer = checkAnswer([s"$dir/site"])
+  val tidied = fmtAnswer(["--check", s"$dir/site"])
+  _ = fs.setPermissions(s"$dir/site/roles/web.fettle", 0o644)
+  assertEq(fs.setPermissions(s"$dir/site/roles/motd.tmpl", 0o000), Ok(()))
+  val template = checkAnswer([s"$dir/site"])
+  _ = fs.setPermissions(s"$dir/site/roles/motd.tmpl", 0o644)
+  val why = s"cannot read $dir/site/roles/web.fettle: permission denied"
+  assertEq(answer, Answer(1, "", s"fettle: $why\n"))
+  assertEq(tidied, Answer(1, "", s"fettle: $why\n"))
+  assertEq(template, Answer(1, "", s"fettle: cannot read $dir/site/roles/motd.tmpl: permission denied\n"))
   _ = fs.removeDirAll(dir)
 
 @test("a hidden directory such as `.git`, a hidden file and a hidden link are not looked at")

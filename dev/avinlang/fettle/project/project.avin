@@ -8,6 +8,7 @@ import dev.avinlang.fettle.syntax.{
 }
 
 import dev.avinlang.fettle.check.{Unopened, VaultNames, check}
+import dev.avinlang.fettle.localfile.{notRegular, readText as readLocal, whyNotFile}
 
 // A project: a directory of `.fettle` files and `.tmpl` templates, its subdirectories its modules.
 
@@ -25,11 +26,12 @@ impl Project
   // The text of the file at `path`, relative to the root.
   textOf(path: string) -> string = texts.find((p, _) -> p == path).map((_, t) -> t).getOrElse("")
 
-  // Whether a file at `path`, relative to the root, exists.
-  has(path: string) -> bool = fs.isFile(under(root, path))
+  // Why `path`, relative to the root, is no file to read, as `whyNotFile` words it (`does not exist`,
+  // `is a FIFO, not a regular file`); `None` for a regular file or a link that resolves to one.
+  lacks(path: string) -> Option[string] = whyNotFile(under(root, path))
 
   // Reads the file at `path`, relative to the root.
-  read(path: string) -> Option[string] = fs.readText(under(root, path)).ok
+  read(path: string) -> Option[string] = readLocal(under(root, path)).ok
 
 // `rel` under `root`, a path the file system reads: the root itself for an empty `rel` (`.` where the
 // root is empty too, never the empty path), `rel` alone under the current directory, and otherwise
@@ -52,7 +54,9 @@ moduleOfDir(dir: string) -> string = dir.replace("/", ".")
 // itself. A hidden name (one that starts with `.`) is not looked at. A symbolic link to a directory is
 // not gone into, so the walk never leaves the tree and a link back up it is no loop; a link to a
 // file is that file under the link's name; a link that names nothing is skipped. The root itself may
-// be a link.
+// be a link. A directory is a directory whatever its name, so one named `x.fettle` is gone into. An
+// entry with the suffix that is a FIFO, a socket or a device, or a link to one, is no file: it is
+// never opened, and adds to `unread` the reason it cannot be read, naming it.
 private walk(root: string, dir: string, suffix: string, out: Buffer[string], unread: Buffer[string]) -> unit
   val names: Vector[string] = fs.listDir(under(root, dir)) match
     Ok(es) -> es.sorted
@@ -64,11 +68,17 @@ private walk(root: string, dir: string, suffix: string, out: Buffer[string], unr
     val rel = if dir.isEmpty then n else s"$dir/$n"
     val at = under(root, rel)
     if fs.isLink(at)
-      if n.endsWith(suffix) && fs.isFile(at) then out += rel
+      if n.endsWith(suffix) && fs.exists(at) && !fs.isDir(at) then found(at, rel, out, unread)
     else if fs.isDir(at)
       walk(root, rel, suffix, out, unread)
     else if n.endsWith(suffix)
-      out += rel
+      found(at, rel, out, unread)
+
+// The entry `rel`, at `at`, with the suffix the walk looks for: a file goes to `out`, anything else
+// adds to `unread` why it cannot be read.
+private found(at: string, rel: string, out: Buffer[string], unread: Buffer[string]) -> unit = notRegular(at) match
+  Some(e) -> unread += s"$e"
+  None -> out += rel
 
 // Every file below `root` whose name ends with `suffix`, relative to it, in name order, as `walk`
 // finds them; a directory that cannot be listed holds none. `dir` is the directory looked in,
@@ -99,7 +109,7 @@ load(root: string) -> Result[Project, string]
   if sources.isEmpty then return Err(s"`${named(root)}` holds no `.fettle` files")
   val texts = Buffer[(string, string)]()
   for rel in sources ++ findFiles(root, ".tmpl")?
-    fs.readText(under(root, rel)) match
+    readLocal(under(root, rel)) match
       Ok(t) -> texts += (rel, t)
       Err(e) -> return Err(s"$e")
   Ok(fromTexts(root, texts.toList))
@@ -139,7 +149,7 @@ fromTexts(root: string, texts: List[(string, string)]) -> Project
 checkProject(p: Project, vaults: (string) -> VaultNames = _ -> Unopened) -> Vector[Diagnostic]
   val out = Buffer[Diagnostic]()
   out ++= p.diagnostics
-  out ++= check(p.files, f -> p.has(f), p.templates, vaults)
+  out ++= check(p.files, f -> p.lacks(f), p.templates, vaults)
   out.toVector
 
 // `val x = r(…)` in a block, where `r` is a role of the project, binds the group of resources the call
