@@ -2504,9 +2504,13 @@ user.
     closes no block and its inner blank lines are not blank lines; code after a `*/` carries on the
     line the comment began — after `  /* x⏎*/ a`, `a` is a statement indented 2, and after
     `val x = 1 + /* x⏎*/ 2` the statement is one line. Positions after a comment count its lines and
-    columns. (f) The formatter keeps each block comment as written, the line ends and indentation
-    inside it untouched: one alone on its lines is written on them at the level of what follows (its
-    first line re-indented, the rest as they stand, so formatting stays idempotent); one that begins
+    columns. (f) The formatter keeps each block comment as written, its line ends and the layout of
+    its lines against its `/*` untouched: one alone on its lines is written on them at the level of
+    what follows, its first line re-indented and every later line moved by as many columns (spaces
+    added, or leading spaces taken off and never more than a line has), so text and a `*/` laid out
+    under the comment's text stay there (user, 2026-12-13: a comment before a declaration is
+    `/* text⏎   more⏎   */`, its later lines three past the `/*`) and formatting stays idempotent;
+    one after code moves the same way with its `/*`; one that begins
     a line before code stays before the code; one after code, or between tokens, goes to the end of
     the line it began on, before any `//`. One that begins a line and closes on a later line before
     code is written on its own lines, the code under it. A comment after code on the `module` line

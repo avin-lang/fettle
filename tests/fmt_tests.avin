@@ -281,10 +281,54 @@ formattedBlockComments()
     ]
   )
   assertEq(reformat(kept), kept)
-  // A comment's first line takes its level; the lines inside it stay as they were written.
-  val moved = reformat(src(["role r()", "  package \"a\"", "      /* under", "    still", "  */", "  package \"b\""]))
-  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "    still", "  */", "  package \"b\""]))
+
+@test("a block comment before a declaration keeps its later lines and `*/` three past the `/*`")
+formattedDeclarationComments()
+  val laidOut = src(
+    [
+      "/* the roles",
+      "   of the machine",
+      "   */",
+      "module roles",
+      "",
+      "/* a role",
+      "",
+      "   with a blank line inside",
+      "   */",
+      "role r()",
+      "  /* the package",
+      "     and why",
+      "     */",
+      "  package \"a\"",
+      "    on x -> reload"
+    ]
+  )
+  assertEq(reformat(laidOut), laidOut)
+
+@test("a block comment deeper than its level moves left, its later lines and `*/` with it")
+formattedDeeperBlockComment()
+  val moved = reformat(src(["role r()", "  package \"a\"", "      /* under", "         still", "         */", "  package \"b\""]))
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "     still", "     */", "  package \"b\""]))
   assertEq(reformat(moved), moved)
+
+@test("a block comment shallower than its level moves right, its later lines and `*/` with it")
+formattedShallowerBlockComment()
+  val moved = reformat(src(["role r()", "  package \"a\"", "/* under", "   still", "   */", "  package \"b\""]))
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "     still", "     */", "  package \"b\""]))
+  assertEq(reformat(moved), moved)
+
+@test("a block comment moved left takes off only the leading spaces a later line has, and keeps blank lines")
+formattedRaggedBlockComment()
+  val moved = reformat(src(["role r()", "  package \"a\"", "      /* under", "    still", "", "  */", "  package \"b\""]))
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "still", "", "*/", "  package \"b\""]))
+  assertEq(reformat(moved), moved)
+
+@test("a one-line block comment and `//` lines above a line of code are written as they stand")
+formattedLineComments()
+  val text = src(["role r()", "  // one", "  // two", "  package \"a\"", "  /* three */", "  package \"b\""])
+  assertEq(reformat(text), text)
+  val deep = reformat(src(["role r()", "      // one", "    // two", "  package \"a\""]))
+  assertEq(deep, src(["role r()", "  // one", "  // two", "  package \"a\""]))
 
 @test("a block comment before code on its line stays before it; one after code goes to the line's end")
 formattedInlineBlockComments()
@@ -294,12 +338,21 @@ formattedInlineBlockComments()
     src(["/* a */ val x = 1", "", "role r()", "  /* b */ /* c */ package \"a\" /* d */ // e"])
   )
   val between = reformat(src(["val x = [1, /* one */ 2]", "val y = /* a", "  b */ 3"]))
-  assertEq(between, src(["val x = [1, 2] /* one */", "val y = 3 /* a", "  b */"]))
+  // One moved to the line's end takes its later lines with its `/*`: two columns right here.
+  assertEq(between, src(["val x = [1, 2] /* one */", "val y = 3 /* a", "    b */"]))
   assertEq(reformat(between), between)
   // A comment that begins its line and ends on another before code stands on its own lines.
   val ending = reformat(src(["role r()", "  /* a", "  */ package \"a\""]))
   assertEq(ending, src(["role r()", "  /* a", "  */", "  package \"a\""]))
   assertEq(reformat(ending), ending)
+  // Moved to its level, such a comment's later lines move with it.
+  val endingDeep = reformat(src(["role r()", "      /* a", "         b", "         */ package \"a\""]))
+  assertEq(endingDeep, src(["role r()", "  /* a", "     b", "     */", "  package \"a\""]))
+  assertEq(reformat(endingDeep), endingDeep)
+  // So does one followed by another comment before the code: the second stays before the code.
+  val before = reformat(src(["role r()", "    /* a", "       b */ /* c */ package \"a\""]))
+  assertEq(before, src(["role r()", "  /* a", "     b */", "  /* c */ package \"a\""]))
+  assertEq(reformat(before), before)
 
 @test("a comment after code on the module line stays on it")
 formattedModuleLineComment()
