@@ -5,6 +5,12 @@ Agentless configuration management with its own typed, total language, written i
 machines should be in; `fettle` checks it, connects to each machine over SSH, shows what differs as
 a plan, and changes only that.
 
+```
+brew install fettleops/tap/fettle
+```
+
+macOS on Apple silicon; documentation at [fettleops.sh](https://fettleops.sh).
+
 ## Where fettle fits
 
 fettle is an agentless, push-based, declarative configuration management tool with a statically
