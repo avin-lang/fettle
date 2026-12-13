@@ -1,0 +1,284 @@
+module tests
+
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.graph.{showGraph}
+import dev.avinlang.fettle.project.{checkProject}
+
+// `version(s)` (decision 219): a Debian package version, compared with the ordinary operators as
+// dpkg compares versions (Debian Policy §5.6.12), written as the text it was made from.
+
+// `version("…")` for the text `t`.
+private v(t: string) -> string = s"version(\"$t\")"
+
+// What each of `<`, `<=`, `>`, `>=`, `==` and `!=` says of the versions `a` and `b`, in that order.
+private relations(a: string, b: string) -> string
+  val x = v(a)
+  val y = v(b)
+  valueOf(s"\"$${$x < $y} $${$x <= $y} $${$x > $y} $${$x >= $y} $${$x == $y} $${$x != $y}\"")
+
+// What the six operators say when `a` comes before (`<`), equals (`=`) or comes after (`>`) `b`.
+private expected(relation: string) -> string = relation match
+  "<" -> "true true false false false true"
+  "=" -> "false true false true true false"
+  _ -> "false false true true false true"
+
+// Checks that `a` stands in `relation` to `b` under every operator, and `b` in the opposite one to
+// `a`.
+private ordered(a: string, relation: string, b: string)
+  assertEq(s"$a $relation $b: ${relations(a, b)}", s"$a $relation $b: ${expected(relation)}")
+  val opposite = relation match
+    "<" -> ">"
+    ">" -> "<"
+    _ -> "="
+  assertEq(s"$b $opposite $a: ${relations(b, a)}", s"$b $opposite $a: ${expected(opposite)}")
+
+// The check error `version` gives for the literal `t`, with `why` its reason.
+private refused(t: string, why: string) -> string =
+  s"E0292 `version` reads `$t`, which is not a Debian version: $why | a Debian version is `[epoch:]upstream[-revision]`, such as `2.0`, `1.24.0-2ubuntu7` or `1:9.6p1-3`"
+
+// --- Ordering --------------------------------------------------------------------------------
+
+@test("digit runs compare as numbers, not as text")
+versionDigitsNumeric()
+  ordered("9.0", "<", "10.0")
+  ordered("1.9", "<", "1.10")
+  ordered("1.010", ">", "1.09")
+  ordered("20.04", "<", "24.10")
+  ordered("24.04", "<", "24.10")
+  ordered("25.04", ">", "24.10")
+  ordered("1.9999999999999999999", "<", "1.99999999999999999999")
+
+@test("leading zeros do not count, and a run of digits that has ended reads as 0")
+versionLeadingZeros()
+  ordered("1.0", "=", "1.0")
+  ordered("1.0", "=", "1.00")
+  ordered("1.01", "=", "1.1")
+  ordered("007", "=", "7")
+  ordered("1.001", "=", "1.1")
+  ordered("1a", "=", "1a0")
+  ordered("1.", "=", "1.0")
+
+@test("text that has ended comes before more text, `~` aside")
+versionLongerAfter()
+  ordered("1.0", "<", "1.0.1")
+  ordered("1.0", "<", "1.0.")
+  ordered("1.0", "<", "1.0a")
+  ordered("1", "<", "1.0")
+
+@test("among other characters, letters come first, in ASCII order, upper case before lower")
+versionLettersFirst()
+  ordered("1.0a", "<", "1.0b")
+  ordered("1.0A", "<", "1.0a")
+  ordered("1.0z", "<", "1.0+")
+  ordered("1.0z", "<", "1.0.")
+  ordered("1.0+", "<", "1.0.")
+  ordered("1.0a", "<", "1.01")
+
+@test("`~` comes before everything, the end of the version included")
+versionTilde()
+  ordered("1.0~rc1", "<", "1.0")
+  ordered("1.0~~", "<", "1.0~~a")
+  ordered("1.0~~a", "<", "1.0~")
+  ordered("1.0~", "<", "1.0")
+  ordered("1.0", "<", "1.0a")
+  ordered("1.0~rc1", "<", "1.0~rc2")
+  ordered("1.0-1~", "<", "1.0-1")
+  ordered("1.0~beta", "<", "1.0~rc")
+
+@test("an epoch outweighs the rest; an absent epoch is 0")
+versionEpochs()
+  ordered("1:0.9", ">", "2.0")
+  ordered("2:0", ">", "1:9")
+  ordered("1:1.0", ">", "1.0")
+  ordered("0:1.0", "=", "1.0")
+  ordered("00:1.0", "=", "1.0")
+  ordered("0:1.0", "<", "1:0.1")
+
+@test("revisions compare after the upstream versions; an absent revision is `0`")
+versionRevisions()
+  ordered("1.24.0-2ubuntu7", "<", "1.24.0-2ubuntu10")
+  ordered("1.0", "=", "1.0-0")
+  ordered("1.0-0", "=", "1.0-00")
+  ordered("1.0", "<", "1.0-1")
+  ordered("1.0-9", "<", "1.1-1")
+  ordered("2.36-9+deb12u4", "<", "2.36-9+deb12u10")
+  ordered("1.0-1", "<", "1.0-1+deb12u1")
+  ordered("1.0-1+deb12u1", "<", "1.0-1.1")
+  ordered("1.0-1+b1", "<", "1.0-1+deb12u1")
+  ordered("1.0-1ubuntu0.1", "<", "1.0-1ubuntu1")
+
+@test("an upstream version may hold `-` when there is a revision, and `:` after an epoch")
+versionUpstreamHyphenColon()
+  // The revision follows the last `-`: `1.0-beta` is the upstream version, which follows `1.0`.
+  ordered("1.0-beta-1", ">", "1.0-1")
+  ordered("1:2:3", ">", "1:2.3")
+  assertEq(valueOf(s"\"$${${v("1:2:3-4-5")}}\""), "1:2:3-4-5")
+
+// --- In a program ----------------------------------------------------------------------------
+
+@test("a version interpolates, and `toString` writes it, as the text it was made from")
+versionWritten()
+  assertEq(valueOf(s"\"nginx $${${v("1:1.24.0-2ubuntu7")}}\""), "nginx 1:1.24.0-2ubuntu7")
+  assertEq(valueOf(s"${v("1.00")}.toString()"), "1.00")
+  assertEq(valueOf(s"${v("0:1.0-0")}.toString()"), "0:1.0-0")
+  assertEq(valueOf("x.toString()", "val x = version(\"1\" + \".0~rc1\")\n\n"), "1.0~rc1")
+
+@test("an encoder writes a version as a string of its text")
+versionEncoded()
+  assertEq(valueOf(s"${v("1:2.0-1")}.toJson()"), "\"1:2.0-1\"")
+  assertEq(valueOf(s"{\"nginx\": ${v("1.24")}}.toIni()"), "nginx = 1.24\n")
+
+@test("versions dpkg holds equal are equal in a collection too: `contains`, `unique`")
+versionCollections()
+  val yesNo = "then \"yes\" else \"no\""
+  assertEq(valueOf(s"if [${v("1.0")}].contains(${v("1.00")}) $yesNo"), "yes")
+  assertEq(valueOf(s"if [${v("1.0")}].contains(${v("1.0.0")}) $yesNo"), "no")
+  assertEq(
+    valueOf(s"[${v("1.0")}, ${v("1.00")}, ${v("0:1.0-0")}, ${v("2")}].unique().map(x -> x.toString()).mkString(\" \")"),
+    "1.0 2"
+  )
+
+@test("`sort` and `sortBy` put versions in dpkg's order")
+versionSorted()
+  val xs = s"[${v("10")}, ${v("2")}, ${v("1:0")}, ${v("2~rc1")}, ${v("2-1")}]"
+  assertEq(valueOf(s"$xs.sort().map(x -> x.toString()).mkString(\" \")"), "2~rc1 2 2-1 10 1:0")
+  assertEq(
+    valueOf("[\"10\", \"9\", \"9~b\"].sortBy(x -> version(x)).mkString(\" \")"),
+    "9~b 9 10"
+  )
+
+@test("a version compares inside `if` and `assert`, and as a parameter and result type")
+versionInProgram()
+  val decls = "older(a: string, b: version) -> bool = version(a) < b\n\n"
+  assertEq(valueOf(s"if older(\"9.0\", ${v("10.0")}) then \"old\" else \"new\"", decls), "old")
+  assertEq(valueOf(s"if older(\"10.0\", ${v("9.0")}) then \"old\" else \"new\"", decls), "new")
+  val atLeast = [
+    "role r()",
+    "  assert version(\"1.24.0\") >= version(\"1.22\") else \"nginx is too old\"",
+    "  file \"/a\"",
+    "    content = \"ok\""
+  ]
+  assertEq(graphText(atLeast), "1. file \"/a\"\n     content = \"ok\"\n")
+  val tooOld = [
+    "role r()",
+    "  assert version(\"1.18.0\") >= version(\"1.22\") else \"nginx is too old\"",
+    "  file \"/a\"",
+    "    content = \"ok\""
+  ]
+  assertEq(graphText(tooOld), "main.fettle:2:3 E0315 nginx is too old")
+
+@test("a release fact compares as a version: Ubuntu 24.04 is before 24.10, Debian 12 is neither")
+versionOfFact()
+  val lines = [
+    "role r()",
+    "  val old = match host.distro",
+    "    Ubuntu(release) -> version(release) < version(\"24.10\")",
+    "    _ -> false",
+    "  file \"/a\"",
+    "    content = \"${old}\"",
+    "",
+    "group web",
+    "  host web1 at \"10.0.0.1\"",
+    "  host web2 at \"10.0.0.2\"",
+    "",
+    "apply web -> r()"
+  ]
+  val p = projectOf([("main.fettle", src(lines))])
+  assertEq(checkProject(p).filter(d -> !d.warning).length, 0)
+  for (h, fixture, want) in [("web1", "debian12", "false"), ("web2", "ubuntu2404", "true")]
+    val e = evaluate(p.files, h, facts(fixture), x -> p.read(x), p.templates)
+    assertEq(showGraph(e.graph).contains(s"content = \"$want\""), true)
+
+// --- Refused ---------------------------------------------------------------------------------
+
+@test("a literal that is not a Debian version is a check error that says why")
+versionLiteralRefused()
+  assertEq(valueOf(s"${v("")}.toString()"), refused("", "it is empty"))
+  assertEq(
+    valueOf(s"${v("a1.0")}.toString()"),
+    refused("a1.0", "its upstream version `a1.0` does not begin with a digit")
+  )
+  assertEq(valueOf(s"${v("1:a")}.toString()"), refused("1:a", "its upstream version `a` does not begin with a digit"))
+  assertEq(
+    valueOf(s"${v("1.0 ")}.toString()"),
+    refused("1.0 ", "its upstream version holds ` `, and is letters, digits, `.`, `+`, `-`, `~` and `:`")
+  )
+  assertEq(
+    valueOf(s"${v("1.0_1")}.toString()"),
+    refused("1.0_1", "its upstream version holds `_`, and is letters, digits, `.`, `+`, `-`, `~` and `:`")
+  )
+  assertEq(valueOf(s"${v("x:1.0")}.toString()"), refused("x:1.0", "its epoch `x` is not a number"))
+  assertEq(valueOf(s"${v("-1:1.0")}.toString()"), refused("-1:1.0", "its epoch `-1` is not a number"))
+  assertEq(valueOf(s"${v(":1.0")}.toString()"), refused(":1.0", "its epoch, before the first `:`, is empty"))
+  assertEq(
+    valueOf(s"${v("2147483648:1")}.toString()"),
+    refused("2147483648:1", "its epoch is larger than 2147483647")
+  )
+  assertEq(valueOf(s"${v("1:")}.toString()"), refused("1:", "its upstream version is empty"))
+  assertEq(valueOf(s"${v("-1")}.toString()"), refused("-1", "its upstream version is empty"))
+  assertEq(valueOf(s"${v("1.0-")}.toString()"), refused("1.0-", "its revision, after the last `-`, is empty"))
+  assertEq(
+    valueOf(s"${v("1.0-a_b")}.toString()"),
+    refused("1.0-a_b", "its revision holds `_`, and is letters, digits, `.`, `+` and `~`")
+  )
+
+@test("the largest epoch dpkg reads, and the longest digit runs, are versions")
+versionLimits()
+  assertEq(valueOf(s"${v("2147483647:1")}.toString()"), "2147483647:1")
+  assertEq(valueOf(s"${v("1.99999999999999999999999")}.toString()"), "1.99999999999999999999999")
+
+@test("a computed string that is not a version is an evaluation error in the same words")
+versionComputedRefused()
+  val decls = "at(t: string) -> version = version(t)\n\n"
+  assertEq(
+    valueOf("at(\"1.0\" + \"_1\").toString()", decls),
+    "eval E0292 `version` reads `1.0_1`, which is not a Debian version: its upstream version holds `_`, and is letters, digits, `.`, `+`, `-`, `~` and `:`"
+  )
+  assertEq(
+    valueOf("at(\"\" + \"\").toString()", decls),
+    "eval E0292 `version` reads ``, which is not a Debian version: it is empty"
+  )
+  assertEq(valueOf("at(\"1.0\" + \"-1\").toString()", decls), "1.0-1")
+
+@test("a version compares only with a version")
+versionTypeErrors()
+  assertEq(
+    valueOf(s"if ${v("1.0")} < \"2.0\" then \"a\" else \"b\""),
+    "E0203 `<` orders ints, durations, sizes, strings or versions, not `version` and `string`"
+  )
+  assertEq(
+    valueOf(s"if \"2.0\" >= ${v("1.0")} then \"a\" else \"b\""),
+    "E0203 `>=` orders ints, durations, sizes, strings or versions, not `string` and `version`"
+  )
+  assertEq(
+    valueOf(s"if ${v("1.0")} == \"1.0\" then \"a\" else \"b\""),
+    "E0203 `==` compares values of one type, not `version` and `string`"
+  )
+  assertEq(
+    valueOf(s"if ${v("1.0")} != 1 then \"a\" else \"b\""),
+    "E0203 `!=` compares values of one type, not `version` and `int`"
+  )
+
+@test("`version` takes one string, by position")
+versionArguments()
+  assertEq(valueOf("version(1).toString()"), "E0267 `version`'s text is a `string`, but this is an `int`")
+  assertEq(
+    valueOf("version().toString()"),
+    "E0267 `version` takes one argument, its text (a `string`), and this call gives none"
+  )
+  assertEq(
+    valueOf("version(\"1\", \"2\").toString()"),
+    "E0267 `version` takes one argument, its text (a `string`), and this call gives two"
+  )
+  assertEq(
+    valueOf("version(text = \"1\").toString()"),
+    "E0267 `version` takes its arguments by position, not by name"
+  )
+
+@test("`version` is a type, and a misspelling of it is offered it")
+versionTypeName()
+  assertEq(valueOf("f(version(\"1\")).toString()", "f(x: version) -> version = x\n\n"), "1")
+  assertEq(
+    valueOf("\"a\"", "f(x: versoin) -> int = 1\n\n"),
+    "E0201 there is no type `versoin` | did you mean `version`?"
+  )

@@ -414,7 +414,8 @@ call in statement position adds its resources; in `val` position it binds the gr
 ### 3.2 Types
 
 - **Scalars:** `string`, `int` (64-bit, overflow is an error), `bool`, `path` (absolute, normalised),
-  `mode` (`0o640`, range checked), `duration` (`30s`, `10m`), `size` (`512MiB`).
+  `mode` (`0o640`, range checked), `duration` (`30s`, `10m`), `size` (`512MiB`), `version` (made by
+  `version("1.24.0-2ubuntu7")`, ordered as dpkg orders versions; decision 219).
 - **Literal types are checked where the value is known.** `path "etc/x"` and `mode 0o1777777` are
   errors at `fettle check`; a computed path that is not absolute is an evaluation error at the
   expression's span, for that host. No regex validation of strings anywhere.
@@ -497,8 +498,8 @@ and a binding that would shadow another name (decisions 75 and 76).
 
 A function of a value is called on it, with parentheses even when it takes nothing:
 `"a,b".split(",")`, `xs.length()`. The free functions are those that make a value from parts of
-equal standing or from outside the program: `cmd`, `lines`, `local`, `render`, `secret.…` and
-`pathJoin` (decision 177). Every one is total: it walks its finite arguments once, and the only
+equal standing or from outside the program: `cmd`, `lines`, `local`, `render`, `secret.…`,
+`pathJoin` (decision 177) and `version` (decision 219). Every one is total: it walks its finite arguments once, and the only
 functions it takes are lambdas written in place (section 3.4). A wrong number of arguments, an
 argument of the wrong type or one given by name is E0267; a function the type does not have is
 E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toLower`).
@@ -526,6 +527,7 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `mkString(sep)` | `[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
 | `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a list of them whose elements are spliced in as separate words, in order; an empty list adds none (208). `cmd"prog ${a} ${xs}"` is the same command written as one string (213) |
 | `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
+| `version(s)` | free | `version` | A Debian package version, `[epoch:]upstream[-revision]`, which `<`, `<=`, `>`, `>=`, `==` and `!=` compare as dpkg does; anything else is E0292 (219) |
 | `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
 
 **Encoders** write typed data as a config file's text, so a `file`'s `content` or a template's
@@ -2880,3 +2882,26 @@ user.
     too long broken before its operators with `else …` after the last operand, and drops parentheses
     around `is` that precedence does not need. The TextMate grammar colours `assert` and `is` as
     control keywords.
+219. **`version(s)` makes a value compared as dpkg compares package versions** (user, 2026-12-13:
+    a role that tells releases apart by listing them, `["20.04", "22.04", "24.04"].contains(r)`,
+    goes stale with each release; `version(r) < version("24.10")` does not). (a) `version` is a
+    free function of one `string`, by position (`E0267` otherwise), giving a value of the built-in
+    scalar type `version`, which a parameter or result may declare. (b) The text is a Debian
+    version, `[epoch:]upstream[-revision]`, read as dpkg reads one: the epoch is the text before
+    the first `:`, decimal digits up to 2147483647; the revision is the text after the last `-`,
+    letters, digits, `.`, `+` and `~`; the upstream version is what is between, letters, digits,
+    `.`, `+`, `-`, `~` and `:`, and begins with a digit (a warning in dpkg, an error here). No part
+    written may be empty, and no white space is trimmed. Text that is not a version is `E0292`,
+    "`version` reads `1.0-`, which is not a Debian version: its revision, after the last `-`, is
+    empty": at `fettle check` when the argument is a literal, otherwise when it is evaluated, where
+    it stops that host's evaluation as `fail` does. (c) `<`, `<=`, `>`, `>=`, `==` and `!=` compare
+    two versions as dpkg does (Debian Policy §5.6.12): the epochs as numbers, an absent one 0; then
+    the upstream versions, then the revisions, an absent revision empty. Each part is read as
+    alternating runs of non-digits, compared character by character with `~` first, then the end
+    of the run, then letters in ASCII order, then every other character in ASCII order, and runs of
+    digits, compared as numbers of any length, an empty run 0. So `1.0` equals `1.00`, `0:1.0` and
+    `1.0-0`, and `1.` equals `1.0`, exactly as `dpkg --compare-versions` says. A version compares
+    only with a version: with a `string` it is `E0203`. (d) The same equality holds wherever values
+    are compared: `contains`, `unique`, a set. `sort` and `sortBy` order versions. (e) `${v}`,
+    `toString` and every encoder write the text as it was given, `1.00` as `1.00`. (f) The
+    TextMate grammar colours `version` as a built-in type where a type is written.

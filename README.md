@@ -222,10 +222,10 @@ role tuned()
 ## Built-in functions
 
 The functions Ansible users reach for in Jinja filters are methods of their value, called with
-`()`; `pathJoin` is the one free function among them. Each is total, and `check` refuses a wrong
+`()`; `pathJoin` and `version` are the free functions among them. Each is total, and `check` refuses a wrong
 argument (E0267) or a function the type does not have, naming fettle's name for a Jinja filter's
 (for `"A".lower()` the hint reads ``fettle calls it `toLower` ``). The full table and the reasons are in
-`docs/design.md` section 3.6 and decisions 177–186.
+`docs/design.md` section 3.6 and decisions 177–186 and 219.
 
 | Function | What it does |
 |---|---|
@@ -241,11 +241,12 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 | `x.orElse(d)` | An optional value's default where it is `none` (Jinja's `default`) |
 | `m.get(k)`, `m.contains(k)`, `m.keys()`, `m.values()` | A map's lookup (`none` when missing), key test, keys and values |
 | `m.merge(other)` | Jinja's `combine`, one level: `other`'s values win |
-| `xs.sort()`, `xs.sortBy(x -> key)` | Stable order of strings, ints, paths, modes, durations or sizes |
+| `xs.sort()`, `xs.sortBy(x -> key)` | Stable order of strings, ints, paths, modes, durations, sizes or versions |
 | `xs.groupBy(x -> key)` | A map from each key to its elements, keys in first-seen order |
 | `xs.unique()`, `xs.flatten()`, `xs.mkString(sep)` | First occurrences; one level of nesting removed; Jinja's `join` |
 | `xs.map(f)`, `xs.filter(f)`, `xs.contains(x)`, `xs.length()` | As in Jinja and Python |
 | `pathJoin(a, b, …)` | A path joined and normalised, as Go's `path.Join` does: `pathJoin("/srv", "/etc")` is `/srv/etc` |
+| `version(s)` | A Debian package version, compared with `<`, `==` and the rest as dpkg compares them: `version("9.0") < version("10.0")`, `version("1.0~rc1") < version("1.0")`, `version("1:0.9") > version("2.0")`; text that is not a version is an error (at `check` for a literal) |
 | `p.basename()`, `p.dirname()` | As the shell's `basename` and `dirname`: `/etc/nginx/` is `nginx` in `/etc` |
 
 They work wherever an expression does: a resource's fields, `render(…)`'s arguments and a

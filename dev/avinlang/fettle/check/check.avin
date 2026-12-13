@@ -8,7 +8,7 @@ import dev.avinlang.fettle.kinds.{
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
-import dev.avinlang.fettle.graph.{ResourceId, identityField}
+import dev.avinlang.fettle.graph.{ResourceId, identityField, versionError, versionHelp}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
@@ -493,7 +493,7 @@ class Checker(
     out ++= current.declared.keysIterator().toVector
     out ++= imported.keysIterator().toVector
     out ++= variantOf.keysIterator().toVector
-    out ++= ["host", "secret", "cmd", "lines", "local", "render", "pathJoin", "none", "true", "false"]
+    out ++= ["host", "secret", "cmd", "lines", "local", "render", "pathJoin", "version", "none", "true", "false"]
     out.toVector
 
   // --- Types as written ---------------------------------------------------------------------
@@ -520,6 +520,7 @@ class Checker(
         ("size", []) -> SizeTy
         ("secret", []) -> SecretTy
         ("Command", []) -> CommandTy
+        ("version", []) -> VersionTy
         ("Set", [e]) -> SetTy(e)
         ("Host", [v]) -> HostTy(v)
         ("Resource", []) -> RefTy("")
@@ -547,7 +548,7 @@ class Checker(
                 didYouMean(
                   n,
                   [
-                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "Set"
+                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "version", "Set"
                   ] ++ allData.keysIterator().toVector
                 )
               )
@@ -1835,6 +1836,7 @@ class Checker(
               || t == ModeTy
               || t == DurationTy
               || t == SizeTy
+              || t == VersionTy
               || t == ErrTy
               || t == NothingTy
               || t == RefTy("")
@@ -1978,10 +1980,11 @@ class Checker(
           error("E0203", s"`$op` compares values of one type, not `${a.shown}` and `${b.shown}`", s, "different types")
         BoolTy
       "<" | "<=" | ">" | ">=" ->
-        if !(fits(a, IntTy) || fits(a, DurationTy) || fits(a, SizeTy) || fits(a, StrTy)) || !fits(b, a)
+        val orderable = fits(a, IntTy) || fits(a, DurationTy) || fits(a, SizeTy) || fits(a, StrTy) || fits(a, VersionTy)
+        if !orderable || !fits(b, a)
           error(
             "E0203",
-            s"`$op` orders ints, durations, sizes or strings, not `${a.shown}` and `${b.shown}`",
+            s"`$op` orders ints, durations, sizes, strings or versions, not `${a.shown}` and `${b.shown}`",
             s,
             "not ordered"
           )
@@ -2023,6 +2026,7 @@ class Checker(
         commandArg(expr(a.value, env, None), a.value.extent, "cmd(…)")
       CommandTy
     NameE("pathJoin", _) -> pathJoin(args, s, env)
+    NameE("version", _) -> version(args, s, env)
     NameE("lines", _) ->
       for a in args
         mismatch(expr(a.value, env, Some(ListTy(StrTy))), ListTy(StrTy), a.value, "`lines`'s argument")
@@ -2376,12 +2380,12 @@ class Checker(
   // Refuses an `element` type that `fn` cannot put in order.
   private ordered(fn: string, element: Ty, what: string, s: Span)
     val can = element match
-      StrTy | IntTy | PathTy | ModeTy | DurationTy | SizeTy | ErrTy | NothingTy -> true
+      StrTy | IntTy | PathTy | ModeTy | DurationTy | SizeTy | VersionTy | ErrTy | NothingTy -> true
       _ -> false
     if !can
       error(
         "E0269",
-        s"`$fn` orders strings, ints, paths, modes, durations or sizes, and its $what are ${quotedWithArticle(element.shown)}",
+        s"`$fn` orders strings, ints, paths, modes, durations, sizes or versions, and its $what are ${quotedWithArticle(element.shown)}",
         s,
         "no order",
         if fn == "sort" then "order records with `sortBy(x -> x.field)`" else ""
@@ -2398,6 +2402,17 @@ class Checker(
       argType("pathJoin", a, "part", PathTy, env, first)
       first = false
     PathTy
+
+  // `version(text)`: one string, a literal read here so that one dpkg would refuse is E0292 at
+  // `fettle check`; a computed one is read when it is evaluated.
+  private version(args: List[Arg], s: Span, env: List[Local]) -> Ty
+    if takes("version", args, [("text", StrTy)], s, env)
+      args(0).value match
+        StrE(parts, _, ts) -> literalText(parts).flatMap(t -> versionError(t)).foreach(
+          why -> error("E0292", why, ts, "not a version", versionHelp)
+        )
+        _ -> ()
+    VersionTy
 
   // Refuses a value of type `t` that the encoder `fn` cannot write: one that holds a secret, whose
   // text is never plain (E0210), or a command, a resource or a host, which are not data (E0271).
@@ -2417,7 +2432,7 @@ class Checker(
       Some(bad) ->
         error(
           "E0271",
-          s"`$fn` writes strings, ints, bools, paths, modes, durations, sizes, lists, sets, maps, records and `none`, and this ${if bad == t then "is" else "holds"} ${quotedWithArticle(bad.shown)}",
+          s"`$fn` writes strings, ints, bools, paths, modes, durations, sizes, versions, lists, sets, maps, records and `none`, and this ${if bad == t then "is" else "holds"} ${quotedWithArticle(bad.shown)}",
           s,
           "not data"
         )
@@ -2516,7 +2531,7 @@ class Checker(
   private iniRefused(where: string, bad: Ty, s: Span)
     error(
       "E0272",
-      s"`toIni` writes keys whose values are strings, ints, bools, paths, modes, durations, sizes or enums, at the top or in sections, and $where ${quotedWithArticle(bad.shown)}",
+      s"`toIni` writes keys whose values are strings, ints, bools, paths, modes, durations, sizes, versions or enums, at the top or in sections, and $where ${quotedWithArticle(bad.shown)}",
       s,
       "not INI",
       if bad.isList then "join a list's strings with `mkString(…)`" else ""
@@ -2525,7 +2540,7 @@ class Checker(
   // Whether a value of type `t` is one INI writes as a key's value: a scalar, or a variant of an
   // algebraic type none of whose variants has fields.
   private iniPlain(t: Ty) -> bool = t match
-    StrTy | IntTy | BoolTy | PathTy | ModeTy | DurationTy | SizeTy | ErrTy | NothingTy -> true
+    StrTy | IntTy | BoolTy | PathTy | ModeTy | DurationTy | SizeTy | VersionTy | ErrTy | NothingTy -> true
     DataTy(n) -> allData.get(n) match
       Some(d) -> d.variants.nonEmpty && d.variants.forall(v -> v.params.isEmpty)
       None -> false

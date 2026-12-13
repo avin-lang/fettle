@@ -1,0 +1,144 @@
+module dev.avinlang.fettle.graph
+
+// A Debian package version, `[epoch:]upstream[-revision]`, as `version(…)` makes it: the text as it
+// was written, compared and ordered as dpkg orders versions (Debian Policy §5.6.12). Two versions
+// dpkg holds equal are equal wherever values are compared, so `1.0`, `1.00`, `0:1.0` and `1.0-0`
+// are one version.
+data Version(text: string)
+
+impl Eq for Version
+  equals(other: Version) -> bool = canonicalVersion(text) == canonicalVersion(other.text)
+
+impl Hash for Version
+  hash() -> long = canonicalVersion(text).hash()
+
+// What a version is, for the help of an error that refuses one.
+val versionHelp: string = "a Debian version is `[epoch:]upstream[-revision]`, such as `2.0`, `1.24.0-2ubuntu7` or `1:9.6p1-3`"
+
+// The largest epoch dpkg reads.
+private val maxEpoch: long = 2147483647
+
+// Why `text` is not a version `version(…)` reads, in the words the checker and evaluation both give,
+// or `None` where it is one: dpkg's rules, an upstream version that does not begin with a digit
+// refused too.
+versionError(text: string) -> Option[string] =
+  versionProblem(text).map(why -> s"`version` reads `$text`, which is not a Debian version: $why")
+
+private versionProblem(text: string) -> Option[string]
+  if text.isEmpty then return Some("it is empty")
+  val colon = text.indexOf(":")
+  if colon >= 0
+    val epoch = text.slice(0, colon)
+    if epoch.isEmpty then return Some("its epoch, before the first `:`, is empty")
+    if !allDigits(epoch) then return Some(s"its epoch `$epoch` is not a number")
+    if epoch.toLongOption().forall(n -> n > maxEpoch) then return Some(s"its epoch is larger than $maxEpoch")
+  val p = partsOf(text)
+  if p.upstream.isEmpty then return Some("its upstream version is empty")
+  if !isDigit(p.upstream.charIterator().toVector(0))
+    return Some(s"its upstream version `${p.upstream}` does not begin with a digit")
+  for c in p.upstream.charIterator()
+    if !isAlphanumeric(c) && c != '.' && c != '+' && c != '-' && c != '~' && c != ':'
+      return Some(
+        s"its upstream version holds `$c`, and is letters, digits, `.`, `+`, `-`, `~` and `:`"
+      )
+  if p.hasRevision && p.revision.isEmpty
+    return Some("its revision, after the last `-`, is empty")
+  for c in p.revision.charIterator()
+    if !isAlphanumeric(c) && c != '.' && c != '+' && c != '~'
+      return Some(s"its revision holds `$c`, and is letters, digits, `.`, `+` and `~`")
+  None
+
+// Which of two versions `version(…)` accepted comes first, as dpkg orders them: below zero for `a`,
+// above for `b`, zero when they are equal. The epochs compare as numbers, an absent one being 0;
+// then the upstream versions, then the revisions, an absent one being empty, by `orderPart`.
+compareVersions(a: string, b: string) -> int
+  val x = partsOf(a)
+  val y = partsOf(b)
+  if x.epoch != y.epoch then return if x.epoch < y.epoch then -1 else 1
+  val u = orderPart(x.upstream, y.upstream)
+  if u != 0 then u else orderPart(x.revision, y.revision)
+
+// A version's three parts: its epoch (0 when it has none), upstream version and revision (empty
+// when it has none, which `hasRevision` tells from an empty one written after a `-`).
+private data VersionParts(epoch: long, upstream: string, revision: string, hasRevision: bool)
+
+private partsOf(text: string) -> VersionParts
+  val colon = text.indexOf(":")
+  val epoch: long = if colon < 0 then 0 else text.slice(0, colon).toLongOption().getOrElse(0)
+  val rest = text.slice(colon + 1, text.byteLength)
+  val dash = rest.lastIndexOf("-")
+  if dash < 0 then VersionParts(epoch, rest, "", false)
+  else VersionParts(epoch, rest.slice(0, dash), rest.slice(dash + 1, rest.byteLength), true)
+
+// dpkg's `verrevcmp`: each part is read as alternating runs, first of characters that are not
+// digits, compared character by character, then of digits, compared as numbers. Among the
+// characters, `~` comes before everything, the end of the run included, then the end of the run,
+// then letters, then every other character, each group in ASCII order. A part that has ended reads
+// as an empty run of characters and the number 0.
+private orderPart(a: string, b: string) -> int
+  val xs = a.charIterator().toVector
+  val ys = b.charIterator().toVector
+  var i = 0
+  var j = 0
+  while i < xs.length || j < ys.length
+    while i < xs.length && !isDigit(xs(i)) || j < ys.length && !isDigit(ys(j))
+      val x = weight(xs, i)
+      val y = weight(ys, j)
+      if x != y then return if x < y then -1 else 1
+      i += 1
+      j += 1
+    while i < xs.length && xs(i) == '0'
+      i += 1
+    while j < ys.length && ys(j) == '0'
+      j += 1
+    var first = 0
+    while i < xs.length && j < ys.length && isDigit(xs(i)) && isDigit(ys(j))
+      if first == 0 && xs(i) != ys(j) then first = if xs(i) < ys(j) then -1 else 1
+      i += 1
+      j += 1
+    if i < xs.length && isDigit(xs(i)) then return 1
+    if j < ys.length && isDigit(ys(j)) then return -1
+    if first != 0 then return first
+  0
+
+// Where the character at `i` of `cs` sorts among the characters that are not digits: a digit and
+// the end of the run as nothing, `~` before them, letters after, every other character after those.
+private weight(cs: Vector[char], i: int) -> int
+  if i >= cs.length then return 0
+  val c = cs(i)
+  if isDigit(c) then 0
+  else if isLetter(c) then int(c)
+  else if c == '~' then -1
+  else int(c) + 256
+
+// One text for all the versions dpkg holds equal to `text`: the epoch as a number, and in each part
+// every run of digits without its leading zeros, `0` for one that is empty; a part that is only a
+// zero is empty, as an absent revision is `0`.
+private canonicalVersion(text: string) -> string
+  val p = partsOf(text)
+  s"${p.epoch}:${canonicalPart(p.upstream)}-${canonicalPart(p.revision)}"
+
+private canonicalPart(part: string) -> string
+  val cs = part.charIterator().toVector
+  val out = StringWriter()
+  var i = 0
+  while i < cs.length
+    while i < cs.length && !isDigit(cs(i))
+      out.writeChar(cs(i))
+      i += 1
+    while i < cs.length && cs(i) == '0'
+      i += 1
+    if i >= cs.length || !isDigit(cs(i)) then out.writeChar('0')
+    while i < cs.length && isDigit(cs(i))
+      out.writeChar(cs(i))
+      i += 1
+  val t = out.text
+  if t == "0" then "" else t
+
+private isDigit(c: char) -> bool = c >= '0' && c <= '9'
+
+private isLetter(c: char) -> bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+
+private isAlphanumeric(c: char) -> bool = isDigit(c) || isLetter(c)
+
+private allDigits(t: string) -> bool = t.nonEmpty && t.charIterator().toVector.forall(c -> isDigit(c))

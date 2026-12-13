@@ -15,7 +15,8 @@ import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
 
 import dev.avinlang.fettle.graph.{
   After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, identityOf, Judged, ListV, MapV, ModeV, Node,
-  NoneV, NoOwnKinds, OwnKinds, PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV
+  NoneV, NoOwnKinds, OwnKinds, PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV,
+  Version, VersionV, compareVersions, versionError
 }
 
 import dev.avinlang.fettle.syntax.{
@@ -675,6 +676,7 @@ class Evaluator(
     PathV(p) -> p
     IntV(n) -> s"$n"
     BoolV(b) -> s"$b"
+    VersionV(x) -> x.text
     NoneV -> ""
     other -> other.shown
 
@@ -798,6 +800,13 @@ class Evaluator(
         [] -> NoneV
         p :: rest -> CommandV(text(p), rest, None, false)
     NameE("pathJoin", _) -> pathJoin(args, s, env)
+    NameE("version", _) ->
+      val t = argText(args, 0, env)
+      versionError(t) match
+        Some(why) ->
+          error("E0292", why, s, "not a version")
+          NoneV
+        None -> VersionV(Version(t))
     NameE("lines", _) -> args match
       [a] -> expr(a.value, env) match
         ListV(xs) -> StrV(xs.map(x -> s"${text(x)}\n").mkString(""))
@@ -988,6 +997,7 @@ class Evaluator(
     (ModeV(x), ModeV(y)) -> sign(x, y)
     (StrV(x), StrV(y)) -> x.compare(y)
     (PathV(x), PathV(y)) -> x.compare(y)
+    (VersionV(x), VersionV(y)) -> compareVersions(x.text, y.text)
     _ -> 0
 
   // Compared without subtracting, which could overflow.
