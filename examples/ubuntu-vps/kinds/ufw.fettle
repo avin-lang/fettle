@@ -15,21 +15,21 @@ kind ufwAllow(rule: string)
   apply = cmd"ufw allow ${rule}"
   show = "allow ${rule}"
 
-/* The firewall's state, `active` or `inactive`, as the first line of
-   `ufw status` reports it. `--force` answers ufw's "may disrupt existing ssh
-   connections" question, which fettle has no terminal to answer; the role
-   makes sure the SSH rule is in place first. Any other title stops the plan
-   with the message, before anything runs. `reload` is an action: it runs
-   only when a trigger fires it, as a service's `reload` does.
+/* The firewall's state, `active` or `inactive`: the word after `Status:` on
+   the first line of `ufw status`, which the probe keeps and nothing else, so
+   the plan shows it as found and as wanted. `--force` answers ufw's "may
+   disrupt existing ssh connections" question, which fettle has no terminal
+   to answer; the role makes sure the SSH rule is in place first. Any other
+   title stops the plan with the message, before anything runs. `reload` is
+   an action: it runs only when a trigger fires it, as a service's `reload`
+   does.
    */
 kind ufwStatus(state: string)
-  probe = cmd"ufw status"
-  ok = probe.stdout.split("\n").contains("Status: ${state}")
+  probe = sh"ufw status | sed -n 's/^Status: //p'"
+  ok = probe.stdout.trim() == state
   apply = match state
     "active" -> cmd"ufw --force enable"
     "inactive" -> cmd"ufw disable"
     other -> fail "ufw's status is `active` or `inactive`, not `${other}`"
   action reload = cmd"ufw reload"
-  show = match probe.stdout.startsWith("Status: active")
-    true -> "active -> ${state}"
-    false -> "inactive -> ${state}"
+  show = "${probe.stdout.trim()} -> ${state}"
