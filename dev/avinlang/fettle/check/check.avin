@@ -12,12 +12,12 @@ import dev.avinlang.fettle.graph.{ResourceId, identityField}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords, DataD,
-  DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE,
-  FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS,
-  ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile,
-  Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP,
-  WithE
+  ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
+  DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE,
+  FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
+  MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE,
+  SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant,
+  VariantP, WildP, WithE
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -807,6 +807,7 @@ class Checker(
     AfterS(_, x) -> x
     FieldS(_, _, x) -> x
     ActionS(_, _, x) -> x
+    AssertS(_, _, x) -> x
 
   // Checks a block of statements; the bindings it makes end with it.
   private block(stmts: List[Stmt], outer: List[Local], where: Where)
@@ -868,6 +869,20 @@ class Checker(
       []
     ActionS(name, _, sp) ->
       error("E0234", s"the action `$name` is declared outside any kind", sp, "no kind here")
+      []
+    AssertS(c, message, sp) ->
+      if !where.inKind.isEmpty
+        error(
+          "E0234",
+          "`assert` belongs in a role's body, not in a resource's block",
+          sp,
+          "inside a resource",
+          "put it on a line of its own before the resource"
+        )
+      mismatch(expr(c, env, Some(BoolTy)), BoolTy, c, "an `assert` condition")
+      message match
+        Some(m) -> mismatch(expr(m, env, Some(StrTy)), StrTy, m, "`assert`'s message")
+        None -> ()
       []
 
   // The type of what `for` ranges over, which must be a finite collection; answers the element.
@@ -1668,6 +1683,25 @@ class Checker(
     FailE(m, _) ->
       mismatch(expr(m, env, Some(StrTy)), StrTy, m, "`fail`'s message")
       NothingTy
+    IsE(x, p, _) ->
+      val t = expr(x, env, None)
+      for l in bindPattern(p, t, false)
+        // A lone name that is a variant of another type is a wrong variant here, not a binding.
+        if variantOf.contains(l.name)
+          error(
+            "E0203",
+            s"`${l.name}` is a variant of `${variantOf(l.name).0}`, and this matches ${quotedWithArticle(t.shown)}",
+            l.span,
+            "wrong variant"
+          )
+        else error(
+          "E0238",
+          s"a pattern after `is` cannot bind names, and this binds `${l.name}`",
+          l.span,
+          "binds a name",
+          "write `_` for a part `is` does not test, `==` to compare with a value, or `match` to bind it"
+        )
+      BoolTy
 
   private octalText(v: long) -> string
     if v == 0 then return "0"
