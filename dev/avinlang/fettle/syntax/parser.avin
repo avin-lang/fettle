@@ -228,13 +228,36 @@ private endOfText(text: string) -> Position
       column += 1
   Position(text.byteLength, line, column)
 
-// A syntax error as a diagnostic, spanning the token it was found at.
+// A syntax error as a diagnostic, spanning the token it was found at. An error on a line that
+// declares a host where no host can be declared is E0156 at the line's `host`, saying where hosts go.
 private syntaxError(file: string, e: ParseError, tokens: Vector[Token], help: string = "") -> Diagnostic
   val at = Pos(e.pos.offset, e.pos.line, e.pos.column)
-  val span = tokens.find(
+  val i = tokens.indexWhere(
     t -> t.extent.start.offset == e.pos.offset && !(t is Dedent(_)) && !(t is Indent(_))
-  ).map(t -> t.extent).getOrElse(Span(file, at, at))
-  Diagnostic("E0150", e.msg, span, "", [], help)
+  )
+  strayHost(tokens, i) match
+    Some(h) -> Diagnostic(
+      "E0156",
+      "a host must be declared inside a group",
+      h.extent,
+      "not in a group",
+      [],
+      "indent the host under a group: `group <name>`, then `host <name> at <address>` on the lines below it"
+    )
+    None ->
+      val span = if i < 0 then Span(file, at, at) else tokens(i).extent
+      Diagnostic("E0150", e.msg, span, "", [], help)
+
+// The `host` of the line a syntax error at token `i` stands on, where that line declares a host
+// outside a group: `host <name>` beginning a line the grammar could not read at its name (at the top
+// level, where `host` is no declaration), or `host <name> at` read up to its `at` (in a block, where
+// `host <name>` is a statement). In a group a host line is read as a host, so its errors are never at
+// these places.
+private strayHost(tokens: Vector[Token], i: int) -> Option[Token]
+  val hostAt = (j: int) -> 0 <= j && isWord(tokens(j), "host") && beginsLine(tokens, j) && isName(tokens(j + 1))
+  if i >= 1 && hostAt(i - 1) then return Some(tokens(i - 1))
+  if i >= 2 && isWord(tokens(i), "at") && hostAt(i - 2) then return Some(tokens(i - 2))
+  None
 
 // The words that begin a line whose next word is a name: a declaration's, or the target of an
 // `apply` or a `connect`.
