@@ -151,8 +151,9 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       val written = s"${placed(pending.remove(0), col)} "
       out.write(written)
       col = endColumn(col, written)
-    out.write(text)
-    col = endColumn(col, text)
+    val code = indented(text, level + 1)
+    out.write(code)
+    col = endColumn(col, code)
     while !pending.isEmpty && !pending(0).ownLine && pending(0).span.start.line == at
       val written = s" ${placed(pending.remove(0), col + 1)}"
       out.write(written)
@@ -431,7 +432,20 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
   // may not stay on one line; one in parentheses is always whole.
   private forcedOperand(x: Expr, least: int) -> bool = tightness(x) >= least && forced(x)
 
-private fits(level: int, text: string) -> bool = level * 2 + text.charCount <= width
+// Whether `text` fits at `level`. Text holding a `"""…"""` text spans lines (`indented`): what
+// counts is its first line and its last, which carry the code around the text; the lines between
+// are the text's own, which no layout shortens.
+private fits(level: int, text: string) -> bool
+  if !text.contains("\n") then return level * 2 + text.charCount <= width
+  val lines = text.split("\n")
+  level * 2 + lines.head.charCount <= width && (level + 1) * 2 + lines.last.charCount <= width
+
+// `text` with every line after its first, except an empty one, moved `level` levels in. Only a
+// `"""…"""` text puts line ends in code, so its lines and its closing quotes line up one level past
+// the line it begins on, and the quotes' column is the margin taken off its lines.
+private indented(text: string, level: int) -> string
+  if !text.contains("\n") then return text
+  text.split("\n").zipWithIndex.map((l, i) -> if i == 0 || l.isEmpty then l else pad(level) + l).mkString("\n")
 
 // Whether a line may begin with `op` to carry on the line before, so a chain of it may be broken.
 private continuing(op: string) -> bool = op != ".." && op != "..<"
@@ -489,6 +503,8 @@ showExpr(e: Expr) -> string = e match
   SizeE(_, t, _) -> t
   BoolE(b, _) -> s"$b"
   NoneE(_) -> "none"
+  // Written over lines, a `"""…"""` text keeps its lines under a margin (`indented`).
+  StrE(parts, true, s) if s.start.line != s.end.line -> s"\"\"\"\n${showParts(parts, true)}\n\"\"\""
   StrE(parts, true, _) -> s"\"\"\"${showParts(parts, true)}\"\"\""
   StrE(parts, false, _) -> s"\"${showParts(parts, false)}\""
   ShE(parts, _) -> s"sh\"${showParts(parts, false)}\""
