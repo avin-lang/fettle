@@ -236,6 +236,26 @@ connectSsh(target: SshTarget, config: ssh.SshConfig) -> Result[SshTransport, Tra
   val session = openSession(plan, config, target, true)?
   Ok(SshTransport(session, plan.where))
 
+// The longest command an exec request carries. libssh2 refuses to send a packet over 35000 bytes
+// ("Invalid argument", error -34), and the request's own fields and the packet's padding and MAC
+// take part of that.
+val maxExecCommand: int = 32000
+
+// The command an exec runs for `script`, and the bytes to write to it before the script's own input.
+// A script whose command fits in `maxExecCommand` bytes is the command, `exec /bin/sh -c '<script>'`,
+// with nothing ahead of its input. A longer one travels on standard input instead: the command reads
+// exactly its bytes with `dd bs=1` (one byte a read, so not one byte of the input after it is taken)
+// and `eval`s them, and the script's own input follows, unread until the script reads it. The script
+// is sent as one brace group, `{` and `}` on lines of their own, so a script cut short by a broken
+// session is a syntax error and runs no command at all, never its first half.
+execRequest(script: string) -> Result[(string, Array[byte]), string]
+  val quoted = quote(script)?
+  val line = s"exec /bin/sh -c $quoted"
+  if line.utf8.length <= maxExecCommand then return Ok((line, Array.empty[byte]()))
+  val group = s"{\n$script\n}".utf8
+  val reader = quote(s"s=$$(dd bs=1 count=${group.length} 2>/dev/null) && eval \"$$s\"")?
+  Ok((s"exec /bin/sh -c $reader", group))
+
 // A host over SSH, as a transport: one session, every `run` an exec on it of `/bin/sh -c` and the
 // script, quoted as one word and started with `exec` so that the shell running it is the session's own
 // process and a signal that kills it is reported as one. The input is written to the command's
@@ -258,9 +278,13 @@ class SshTransport(private val session: ssh.Session, val where: string): Transpo
 
   private runOn(script: string, input: Array[byte], pty: Option[ssh.Pty]) -> Result[Ran, TransportError]
     if closed then return Err(TransportError(s"ssh $where: the transport is closed"))
-    val quoted = quote(script).mapErr(e -> TransportError(s"ssh $where: the script cannot be sent: $e"))?
-    val running = session.exec(s"exec /bin/sh -c $quoted", pty = pty).mapErr(e -> broke(e))?
+    val (line, ahead) = execRequest(script).mapErr(e -> TransportError(s"ssh $where: the script cannot be sent: $e"))?
+    // A terminal passes its input line by line, so a script read through it would not arrive whole.
+    if pty.isDefined && ahead.length > 0 then
+      return Err(TransportError(s"ssh $where: a script of ${ahead.length} bytes is too long to run on a terminal"))
+    val running = session.exec(line, pty = pty).mapErr(e -> broke(e))?
     defer _ = running.close()
+    if ahead.length > 0 then running.stdin(ahead).mapErr(e -> broke(e))?
     if input.length > 0 then running.stdin(input).mapErr(e -> broke(e))?
     // On a terminal, the end of the input hangs the terminal up, which kills the script with `HUP`; a
     // script run on one reads only the lines it is given, so its input is left open.

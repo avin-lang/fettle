@@ -76,6 +76,59 @@ cliCommands()
   assertEq(cliMain(["frob"]), 2)
   assertEq(cliMain([]), 2)
 
+// `examples/ubuntu-vps`, the walkthrough of the documentation site: a whole Ubuntu VPS, applied to
+// a real one. It checks clean, is in canonical form, and evaluates for its host on Ubuntu.
+
+val vps: string = "examples/ubuntu-vps"
+
+loadVps() -> Project = load(vps).getOrElse(Project("", [], [], [], []))
+
+vpsGraph() -> string
+  val p = loadVps()
+  val e = evaluate(p.files, "web1", facts("ubuntu2404"), x -> p.read(x), p.templates)
+  if !e.diagnostics.isEmpty then return e.diagnostics.map(d -> shown(d)).mkString("\n")
+  showGraph(e.graph)
+
+@test("the Ubuntu VPS example checks with no error and no warning, and is in canonical form")
+vpsChecksClean()
+  val p = loadVps()
+  assertEq(
+    p.files.map(f -> f.path).mkString(" "),
+    "inventory.fettle kinds/postgres.fettle kinds/system.fettle kinds/ufw.fettle roles/admin.fettle roles/app.fettle roles/base.fettle roles/firewall.fettle roles/postgres.fettle roles/web.fettle"
+  )
+  assertEq(p.templates.length, 7)
+  assertEq(checkProject(p).map(d -> shown(d)).mkString("\n"), "")
+  assertEq(cliMain(["check", vps]), 0)
+  for rel in filesUnder(vps, "", ".fettle")
+    val text = fs.readText(under(vps, rel)).getOrElse("")
+    assertEq(format(parseSource(rel, text).file), text)
+
+@test("the Ubuntu VPS example evaluates on Ubuntu with its secrets kept secret")
+vpsEvaluates()
+  val g = vpsGraph()
+  assert(g.startsWith("1. file \"/etc/cloud/cloud.cfg.d/99-fettle-hostname.cfg\""))
+  assert(g.contains("AllowUsers ubuntu deploy\\n"))
+  assert(g.contains("server_name app.example.com;"))
+  // Ubuntu 24.04's nginx is 1.24, which has HTTP/2 as a word of `listen`, not `http2 on`.
+  assert(g.contains("listen 443 ssl http2;"))
+  assert(!g.contains("http2 on;"))
+  assert(g.contains("file \"/etc/hello/env\"\n     content = (secret)"))
+  assert(!g.contains("fe339e95"))
+  // The project's own kinds: the host name, two kernel settings, the database role (its password
+  // a secret in the graph too) and its database, both run as postgres.
+  assert(g.contains("hostname \"web1\"\n     name = \"web1\""))
+  assert(g.contains("sysctl \"vm.swappiness\"\n     key = \"vm.swappiness\"\n     value = \"10\""))
+  assert(g.contains("pgRole \"hello\" as \"postgres\"\n     name = \"hello\"\n     password = (secret)"))
+  assert(g.indexOf("pgRole \"hello\"") < g.indexOf("pgDatabase \"hello\" as \"postgres\""))
+  // Every ufw rule is added before ufw is switched on, so the SSH session is never cut off.
+  val enable = g.indexOf("ufwStatus \"active\"")
+  for rule in ["OpenSSH", "80/tcp", "443/tcp"]
+    assert(0 < g.indexOf(s"ufwAllow \"$rule\"") < enable)
+  // With no contact address, certbot's list of words is spliced into its command.
+  assert(g.contains("\"--agree-tos\", \"--register-unsafely-without-email\")"))
+  // The certificate comes before the site that names it, and the stock site goes after both.
+  assert(g.indexOf("command \"certbot-") < g.indexOf("file \"/etc/nginx/sites-available/"))
+
 @test("the template renders each host's site, and the key file's content stays a secret")
 templateRendered()
   val g = golden("web2", "debian12")

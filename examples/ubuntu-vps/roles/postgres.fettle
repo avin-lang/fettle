@@ -1,0 +1,51 @@
+// PostgreSQL: the server, the app's database and its owner, and a nightly backup.
+module roles
+
+import kinds.{pgDatabase, pgRole}
+
+data Database(name: string, owner: string)
+
+// Ubuntu's PostgreSQL, which listens on localhost only as installed, with every database in
+// `backups` dumped each night and dumps older than `keepDays` deleted.
+role postgresServer(keepDays: int, backups: List[Database])
+  package "postgresql"
+
+  service "postgresql"
+    running = true
+    enabled = true
+
+  val dumps = directory "/var/backups/postgresql"
+    owner = "postgres"
+    group = "postgres"
+    mode = 0o700
+
+  // The script is a template, so the databases and the retention come from the program; using
+  // `dumps.path` orders the script after the directory.
+  val script = file "/usr/local/bin/pg-backup"
+    content = render(
+      "pg-backup.sh.tmpl",
+      dir = dumps.path,
+      databases = backups.map(d -> d.name),
+      keepDays = keepDays
+    )
+    mode = 0o755
+
+  // One file in /etc/cron.d, known by its name, so a changed schedule changes this job and never
+  // adds a second one.
+  cron "pg-backup"
+    schedule = "15 3 * * *"
+    user = "postgres"
+    command = cmd(script.path)
+
+// A database and the role that owns it, which logs in with `password`: the project's own kinds
+// `pgRole` and `pgDatabase` (kinds/postgres.fettle).
+role database(db: Database, password: secret)
+  // `as` runs the resources in its block, probes included, as that account: psql connects as the
+  // `postgres` superuser through the local socket, with no password. The role is written first
+  // and the database names it as owner, so they run in that order.
+  as "postgres"
+    val owner = pgRole db.owner
+      password = password
+
+    pgDatabase db.name
+      owner = owner.name

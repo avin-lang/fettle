@@ -1,0 +1,28 @@
+/*
+  Resource kinds of this project's own, for what fettle has no built-in kind for. A `kind` is what
+  an Ansible user writes a custom module in Python for, in four lines: `probe` reads the state on
+  the machine, `ok` says from what it printed whether the state is right, `apply` puts it right,
+  and `show` is the line `fettle plan` prints when it is not. fettle runs `apply` only where `ok`
+  is false, then probes again and fails the resource if `ok` still does not hold, so a kind is
+  idempotent by construction: it has no way to run a command without asking first.
+
+  Every probe of a host runs in one SSH round trip at plan time, with the built-in kinds' own.
+  The roles import these kinds as they would a role: `import kinds.{sysctl}`.
+*/
+module kinds
+
+// A kernel setting of the running system, as `sysctl -w` sets it. It does not outlive a reboot:
+// the role that uses it writes the same setting to /etc/sysctl.d too.
+kind sysctl(key: string, value: string)
+  probe = cmd("sysctl", "-n", key)
+  ok = probe.stdout.trim() == value
+  apply = cmd("sysctl", "-w", "${key}=${value}")
+  show = "${key} = ${probe.stdout.trim()} -> ${value}"
+
+// The machine's host name. `hostnamectl` changes the running name and writes /etc/hostname in one
+// step, so there is nothing else to keep in step with it.
+kind hostname(name: string)
+  probe = cmd("hostnamectl", "hostname")
+  ok = probe.stdout.trim() == name
+  apply = cmd("hostnamectl", "hostname", name)
+  show = "${probe.stdout.trim()} -> ${name}"

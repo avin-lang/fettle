@@ -252,7 +252,9 @@ The SSH transport is [avin-lang/ssh](https://github.com/avin-lang/ssh) (libssh2)
 with its OpenSSL, so running `fettle` needs neither; building needs them (`brew install libssh2`).
 
 - **One session per host**, every script an exec on it of `exec /bin/sh -c '<script>'`, never the
-  login shell; a file reaches the host as bytes on the script's standard input.
+  login shell; a file reaches the host as bytes on the script's standard input. A script whose
+  command would be over 32000 bytes (a plan of many resources probes them all in one script) is
+  sent ahead of its input on standard input instead, read to its last byte before any of it runs.
 - **Host keys are strict** against `~/.ssh/known_hosts` (or the configuration's `UserKnownHostsFile`,
   or `--known-hosts`). An inventory `hostKey = "SHA256:…"` pins the key and reads no file;
   `--accept-new`, or `StrictHostKeyChecking accept-new` in the configuration, records a new host's
@@ -683,7 +685,12 @@ and their comments (`//`, and `/* … */` nesting) equal to the lexer's.
 ## Tests and examples
 
 `tests/examples/site` holds the design's examples 2.1, 2.2, 2.3 and 2.5 as one project, and
-`tests/golden` the graphs they evaluate to on Debian and Alpine.
+`tests/golden` the graphs they evaluate to on Debian and Alpine. `examples/ubuntu-vps` is a whole
+Ubuntu VPS — an operator account, hardened SSH, ufw and fail2ban, swap, unattended upgrades,
+PostgreSQL with nightly dumps, a Python app under systemd, nginx with a Let's Encrypt certificate —
+applied to a real machine; the documentation site walks through it file by file. Its database
+password is in `examples/ubuntu-vps/secrets.vault`, whose passphrase is not in the repository:
+make your own with `fettle vault create`.
 
 ```
 avin test .

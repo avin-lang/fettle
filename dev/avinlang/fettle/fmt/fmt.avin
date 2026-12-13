@@ -55,7 +55,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
     for i in f.imports
       gap(i.span.start.line, 0, first && !f.moduleName.isEmpty)
       first = false
-      line(0, showImport(i), i.span.start.line)
+      writeImport(i)
     var previous: Option[(Span, string)] = None
     var start = f.moduleName.isEmpty && f.imports.isEmpty
     for d in f.decls
@@ -120,19 +120,51 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
       out.write(s" ${pending.remove(0).text}")
     out.write("\n")
 
+  // `head(params)tail` at `level` on one line when it fits, else broken one parameter a line, separated
+  // by commas, with the closing parenthesis on a line of its own, as a call's arguments are. A header
+  // with a comment between its parameters is broken, so the comment stays above its parameter.
+  private paramLines(level: int, head: string, params: List[Param], tail: string, at: int)
+    val whole = s"$head(${showParams(params)})$tail"
+    if params.isEmpty || fits(level, whole) && !commentWithin(at, params.last.span.end.line)
+      line(level, whole, at)
+      return
+    line(level, s"$head(", at)
+    for (p, i) in params.zipWithIndex
+      gap(p.span.start.line, level + 1, false)
+      line(level + 1, showParams([p]) + (if i == params.length - 1 then "" else ","), p.span.start.line)
+    line(level, s")$tail", params.last.span.end.line)
+
+  // Whether a comment stands on a line after `from` and up to `until`.
+  private commentWithin(from: int, until: int) -> bool = pending.exists(c -> from < c.span.start.line <= until)
+
+  // An import on one line when it fits and holds no comment, else its names one a line between `{`
+  // and `}`.
+  private writeImport(i: Import)
+    val at = i.span.start.line
+    val whole = showImport(i)
+    if i.names.isEmpty || fits(0, whole) && !commentWithin(at, i.names.last.1.end.line)
+      line(0, whole, at)
+      return
+    line(0, s"import ${i.moduleName}.{", at)
+    for ((n, sp), k) in i.names.zipWithIndex
+      gap(sp.start.line, 1, false)
+      line(1, n + (if k == i.names.length - 1 then "" else ","), sp.start.line)
+    line(0, "}", i.names.last.1.end.line)
+
   private writeDecl(d: Decl)
     val at = d.extent.start.line
     d match
       DataD(x) ->
-        val head = if x.params.isEmpty && !x.variants.isEmpty then x.name else s"${x.name}(${showParams(x.params)})"
-        line(0, s"data $head", at)
+        if x.params.isEmpty && !x.variants.isEmpty then line(0, s"data ${x.name}", at)
+        else paramLines(0, s"data ${x.name}", x.params, "", at)
         for v in x.variants
           gap(v.span.start.line, 1, false)
-          line(1, if v.params.isEmpty then v.name else s"${v.name}(${showParams(v.params)})", v.span.start.line)
+          if v.params.isEmpty then line(1, v.name, v.span.start.line)
+          else paramLines(1, v.name, v.params, "", v.span.start.line)
       FnD(x) -> value(s"${x.name}(${showParams(x.params)}) -> ${showType(x.result)} = ", x.body, 0, at, "")
       RoleD(x) ->
         val p = if x.isPrivate then "private " else ""
-        line(0, s"${p}role ${x.name}(${showParams(x.params)})", at)
+        paramLines(0, s"${p}role ${x.name}", x.params, "", at)
         block(x.body, 1)
       KindD(x) ->
         val p = if x.isPrivate then "private " else ""

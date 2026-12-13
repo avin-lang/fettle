@@ -1,0 +1,55 @@
+@params(site: Site, certificate: string, http2Line: bool) // port 80 for challenges and redirects, 443 proxied to the app
+# Managed by fettle (roles/web.fettle).
+upstream app {
+    server 127.0.0.1:${site.upstreamPort};
+}
+
+# Port 80 answers Let's Encrypt's challenges and sends everything else to HTTPS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${site.domain};
+
+    location /.well-known/acme-challenge/ {
+        root ${site.webroot};
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+@if http2Line
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+@else
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+@end
+    server_name ${site.domain};
+
+    ssl_certificate ${certificate};
+    ssl_certificate_key /etc/letsencrypt/live/${site.domain}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    @/* Browsers that have seen this header use HTTPS for the name for a year, never asking over HTTP. */
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+
+    access_log /var/log/nginx/${site.domain}.access.log;
+    error_log /var/log/nginx/${site.domain}.error.log;
+
+    @/* gunicorn trusts these headers from 127.0.0.1 (`forwarded_allow_ips`), so the app sees the client's address and scheme. */
+    location / {
+        proxy_pass http://app;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

@@ -1,0 +1,47 @@
+/*
+  The firewall and the guard on SSH: ufw lets in only what `allowed` names, and fail2ban bans an
+  address that keeps failing to log in.
+*/
+module roles
+
+import kinds.{ufwAllow, ufwStatus}
+
+// `allowed` holds ufw's own rule words: an application profile such as `OpenSSH`, or a port and
+// protocol such as `443/tcp`. The rules and the switch are the project's own kinds `ufwAllow` and
+// `ufwStatus` (kinds/ufw.fettle).
+role firewall(allowed: List[string], bantime: duration = 1h, maxRetry: int = 5)
+  package "ufw"
+
+  // Drop what no rule allows: what `ufw default deny incoming` writes, kept as a line of ufw's
+  // own file. A changed policy is put into effect by `ufw reload`.
+  val policy = lineInFile "/etc/default/ufw"
+    line = "DEFAULT_INPUT_POLICY=\"DROP\""
+    replaces = "DEFAULT_INPUT_POLICY=.*"
+
+  command "ufw-reload"
+    run = cmd("ufw", "reload")
+    on policy -> run
+
+  // The rules are added before the firewall is switched on: enabling ufw first, with its policy
+  // of dropping everything, would cut off the SSH session fettle is working through. Resources run
+  // in the order they are written, so the order here is the order on the machine.
+  for rule in allowed
+    ufwAllow rule
+
+  ufwStatus "active"
+
+  service "ufw"
+    running = true
+    enabled = true
+
+  // fail2ban reads sshd's failures from the systemd journal, which needs python3-systemd.
+  package "fail2ban"
+  package "python3-systemd"
+
+  val jail = file "/etc/fail2ban/jail.d/sshd.local"
+    content = render("sshd.jail.tmpl", bantime = bantime, maxRetry = maxRetry)
+
+  service "fail2ban"
+    running = true
+    enabled = true
+    on jail -> reload

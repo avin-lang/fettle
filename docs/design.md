@@ -2612,3 +2612,22 @@ user.
     (h) The template grammar colours `comment.block.fettle-template` from `@/\*` to `\*/`, nesting,
     and `@@/*` as the escape; the documentation site's copy of the grammar is synced in the same
     landing. Review with the user.
+210. **A declaration header or an import over 100 characters breaks as a call does** (decision 20):
+    `data Name(`, `role name(` or a variant `Name(` with one parameter a line, separated by commas and
+    the closing `)` on a line of its own; an import as `import m.{` with one name a line and `}` alone.
+    One that fits and holds no comment is written on one line whatever the source did; one with a
+    comment between its parameters or names is broken, and the comment stays above the one it
+    stood over. Review with the user.
+211. **A script too long for an exec request travels on standard input.** libssh2 refuses to send
+    a packet over 35000 bytes (error -34, "Unable to send channel request"), and a host's batch
+    probe is one script holding every resource's probe, so a program of some fifty resources could
+    not be planned over SSH. Where `exec /bin/sh -c '<script>'` would be over 32000 bytes, the exec
+    is instead `/bin/sh -c 's=$(dd bs=1 count=N 2>/dev/null) && eval "$s"'` and the script, as a
+    brace group with `{` and `}` on lines of their own, is written ahead of the script's own input.
+    (a) `dd bs=1` reads one byte a read, so none of the input after the script is taken, and the
+    script reads its input as before. (b) A script cut short (a broken session) is an unclosed group,
+    a syntax error, so none of it runs. (c) Exit status, signals, here-documents and non-ASCII text
+    are as on the command line; the shell is the same process, `eval` running in it. (d) On a
+    pseudo-terminal, whose line discipline would not pass the script whole, such a script is an error
+    naming its size. The secrets rule of 205 is untouched: the script still holds no secret, which
+    reaches a command only on its input. Review with the user.

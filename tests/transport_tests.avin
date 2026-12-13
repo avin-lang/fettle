@@ -1,7 +1,10 @@
 module tests
 
 import avin.fs
-import dev.avinlang.fettle.transport.{Ending, ExitCode, KilledBy, LocalTransport, Ran, Transport, TransportError}
+
+import dev.avinlang.fettle.transport.{
+  Ending, ExitCode, KilledBy, LocalTransport, Ran, Transport, TransportError, execRequest, maxExecCommand
+}
 
 // `script` run on this machine with `input`, or the transport's error.
 local(script: string, input: Array[byte] = Array.empty[byte]()) -> Ran = LocalTransport().run(script, input) match
@@ -74,3 +77,53 @@ throughTheTrait()
   val t: Transport = LocalTransport()
   assertEq(t.run("printf x", Array.empty[byte]()).map(r -> r.out), Ok("x"))
   assertEq(TransportError("gone").message, "gone")
+
+// What an SSH exec of `script` runs, run here with `input` after the bytes it sends ahead: `cut`
+// bytes short of them where `cut` is over 0, as a session broken while sending them would leave it.
+overSsh(script: string, input: string = "", cut: int = 0) -> Ran
+  val (line, ahead) = execRequest(script).getOrElse(("exit 99", Array.empty[byte]()))
+  val sent = Buffer[byte]()
+  sent.addAll(ahead.slice(0, ahead.length - cut))
+  sent.addAll(input.utf8)
+  local(line, sent.toArray())
+
+// A script of at least `n` bytes: a comment line of padding, then `body`.
+padded(n: int, body: string) -> string = "# " + "x".repeat(n) + "\n" + body
+
+@test("a script whose exec command fits is the command itself, nothing sent ahead of its input")
+shortExecRequest()
+  assertEq(execRequest("echo hi").map(r -> r.0), Ok("exec /bin/sh -c 'echo hi'"))
+  assertEq(execRequest("echo hi").map(r -> r.1.length), Ok(0))
+  val r = overSsh("echo hi; cat", input = "rest\n")
+  assertEq(r.out, "hi\nrest\n")
+  // The longest that still fits goes on the command line; one byte more goes ahead of the input.
+  val fits = "echo " + "x".repeat(maxExecCommand - "exec /bin/sh -c 'echo '".byteLength)
+  assertEq(execRequest(fits).map(r -> r.0.byteLength), Ok(maxExecCommand))
+  assertEq(execRequest(fits).map(r -> r.1.length), Ok(0))
+  assert(execRequest(fits + "x").map(r -> r.1.length).getOrElse(0) > 0)
+
+@test("a script too long for an exec request is read from standard input, its own input after it")
+longExecRequest()
+  val script = padded(maxExecCommand, "echo first; cat; echo last")
+  val (line, ahead) = execRequest(script).getOrElse(("", Array.empty[byte]()))
+  assert(line.utf8.length < 200)
+  assertEq(ahead.length, script.utf8.length + 4)
+  val r = overSsh(script, input = "the input\nunread by the reader\n")
+  assertEq(r.out, "first\nthe input\nunread by the reader\nlast\n")
+  assertEq(r.ending, ExitCode(0))
+
+@test("a long script keeps its exit status, its here-document, its non-ASCII text and no input")
+longExecRequestEdges()
+  assertEq(overSsh(padded(40000, "exit 3")).ending, ExitCode(3))
+  assertEq(overSsh(padded(40000, "cat <<EOF\nlast line\nEOF")).out, "last line\n")
+  assertEq(overSsh(padded(40000, "echo 日本語")).out, "日本語\n")
+  assertEq(overSsh(padded(40000, "cat")).out, "")
+  assertEq(overSsh(padded(40000, "echo trailing\n\n\n")).out, "trailing\n")
+
+@test("a long script cut short on its way runs no command at all")
+longExecRequestCut()
+  val script = padded(40000, "echo first\necho second")
+  for cut in [1, 2, 10, 20000]
+    val r = overSsh(script, cut = cut)
+    assertEq(r.out, "")
+    assert(!r.succeeded)

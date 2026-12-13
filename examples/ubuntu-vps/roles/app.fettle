@@ -1,0 +1,83 @@
+/*
+  The app: a small Python web app (files/hello.py) run by gunicorn as a systemd service, under an
+  account of its own, listening on localhost only; nginx is its front door.
+*/
+module roles
+
+data App(name: string, port: int, database: Database, greeting: string = "Hello")
+
+role appServer(app: App, workers: int, dbPassword: secret)
+  package "python3-psycopg2"
+  package "gunicorn"
+
+  // A system account with no login shell: the app can read its code and settings and write its
+  // logs, and nothing else.
+  user app.name
+    system = true
+    home = "/srv/${app.name}"
+    shell = "/usr/sbin/nologin"
+
+  // The code belongs to root and is only readable by the app, so a compromised app cannot rewrite
+  // itself.
+  val home = directory "/srv/${app.name}"
+    owner = "root"
+    group = app.name
+    mode = 0o750
+
+  // `local` reads the file from the project when the program is checked, so the code is part of
+  // the program: a changed hello.py shows in the plan as a diff.
+  val code = file "${home.path}/${app.name}.py"
+    content = local("files/hello.py")
+    mode = 0o644
+
+  val etc = directory "/etc/${app.name}"
+    group = app.name
+    mode = 0o750
+
+  // The database password reaches the machine only inside this file, readable by root and the
+  // app. Its content is a secret, so the plan shows `(secret)` and never a diff.
+  val env = file "${etc.path}/env"
+    content = secret.concat(
+      "DATABASE_URL=postgresql://${app.database.owner}:",
+      dbPassword,
+      "@127.0.0.1:5432/${app.database.name}\nHELLO_GREETING=${app.greeting}\n"
+    )
+    group = app.name
+    mode = 0o640
+
+  val logs = directory "/var/log/${app.name}"
+    owner = app.name
+    group = "adm"
+    mode = 0o750
+
+  val conf = file "${etc.path}/gunicorn.conf.py"
+    content = render("gunicorn.conf.py.tmpl", app = app, workers = workers, logs = logs.path)
+    mode = 0o644
+
+  // A changed unit file is followed by `systemctl daemon-reload` before the service is touched;
+  // fettle does that itself.
+  val unit = file "/etc/systemd/system/${app.name}.service"
+    content = render(
+      "app.service.tmpl",
+      app = app,
+      home = home.path,
+      env = env.path,
+      conf = conf.path
+    )
+
+  // New code, settings or unit: one restart at the end of the run, however many of them changed.
+  service app.name
+    running = true
+    enabled = true
+    on code, env, conf, unit -> restart
+
+  // A new password in the vault reaches PostgreSQL in the same run that writes it into `env`.
+  as "postgres"
+    command "pg-password-${app.database.owner}"
+      run = cmd("psql", "-v", "ON_ERROR_STOP=1", "-v", "r=${app.database.owner}").stdin(
+        secret.concat("ALTER ROLE :\"r\" PASSWORD '", dbPassword, "';\n")
+      )
+      on env -> run
+
+  file "/etc/logrotate.d/${app.name}"
+    content = render("app.logrotate.tmpl", logs = logs.path, user = app.name, service = app.name)
