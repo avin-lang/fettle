@@ -369,7 +369,8 @@ decl      = data | val | role | fn | kind | apply | group | connect | test
 data      = "data" Name ["(" params ")"] [NEWLINE INDENT {variant} DEDENT]
 fn        = Name "(" params ")" "->" type "=" expr
 role      = ["private"] "role" name "(" params ")" block
-kind      = "kind" name "(" params ")" block           // fields probe, ok, apply, show
+kind      = ["private"] "kind" name "(" params ")" NEWLINE INDENT {part} DEDENT
+part      = ("probe" | "ok" | "apply" | "show") "=" expr   // each once
 block     = INDENT {stmt} DEDENT
 stmt      = resource | "val" pattern "=" expr | if | for | match | call [after]
           | "as" expr block | "on" refs "->" action | "after" refs | field
@@ -1123,8 +1124,8 @@ user.
 24. **Example 2.2's `team.fettle` imports `Person`** (`import roles.{Person}`), since `Person` is
     declared in the module `roles`; the examples as the tests hold them (`tests/examples/site`) add
     that line and are otherwise as written here. Review with the user.
-25. **Phase 1's parser reads no `kind` and no `test` declaration**; the kinds of 2.4 and 2.6 come
-    with custom kinds, and a `kind` line is a syntax error until then. Review with the user.
+25. **The parser reads `kind` declarations (2.4, 2.6; decisions 200–206) and no `test`
+    declaration**; a `test` line is a syntax error. Review with the user.
 26. **Integration targets run in their own colima profile `fettle`** (docker runtime, addressed as
     `docker --context colima-fettle`, never the `default` context), as three images under
     `tests/integration/images`: `debian12` and `ubuntu2404` (systemd as PID 1, run `--privileged` on
@@ -2509,3 +2510,59 @@ user.
     form, `//` and `/*` in it being text, as before. (h) A vault's plaintext, read by the same lexer,
     takes block comments as it takes `//` ones. (i) The grammar colours `comment.block` from `/\*` to
     `\*/`, nesting, and a stray `*/` as `invalid.illegal`. Review with the user.
+200. **A `kind` declaration** (2.4, 2.6) is `[private] kind name(params)` and an indented block of
+    `part = value` lines, each of `probe`, `ok`, `apply` and `show` once (`E0277` names a missing
+    one, `E0278` a line that is no part, `E0235` one set twice). `apply` names a part there though it
+    is a keyword. The kind's name is in the module's one namespace (`E0230`), is imported as a role
+    is and kept in its module by `private` (`E0232`), and may not be a built-in kind's (`E0276`): a
+    program cannot replace `file`. `kind` is a reserved word. The formatter writes the block as
+    `part = value` lines, a continued `.stdin(…)` joined to its line where it fits. Review with the
+    user.
+201. **A kind's title and parameters.** The first parameter is the title and is a `string` or a
+    `path`, as every built-in kind's title is (`E0279`, also for a kind with no parameter); a `path`
+    title is made absolute and normal as a built-in's is. No parameter may be named `probe`, which
+    the parts read, nor `timeout`, a field every resource has (`E0280`). Review with the user.
+202. **The parts' types and scopes.** `probe` is a `Command` and sees the parameters (and `host`,
+    the module's functions and values); `ok` is a `bool`, `apply` a `Command` and `show` a
+    `string`, each seeing the parameters and `probe`, the probe's result. That result is the
+    built-in record `Probe(stdout: string, stderr: string, exit: int)`, which a program may name
+    (a function over a `Probe`). `ok` is "pure" as every fettle expression is: nothing in the
+    language runs a command or reads the host while it evaluates, so what makes `ok` a judgement of
+    the probe is its scope, and the checker adds no rule of its own. `apply` is one command, not a
+    list: a change of several steps is one `sh"…"`, or several kinds each with its own `ok`, which
+    keeps every step verified. The exit status is the kind's to read (`ok = probe.exit == 0`), so a
+    probe exiting non-zero is no error. A `Command` no longer has `stdout` and `stderr` fields: the
+    checker typed them as strings although no command has output while a program evaluates, and the
+    evaluator answered `none` for them; output is read through a kind's `probe` only (`E0202`).
+    Review with the user.
+203. **What every resource of a kind has besides its parameters**: the title, `timeout` (every
+    kind's, decision 124), `after`, and being the source of another's trigger (`on s -> restart` on
+    a service). A kind offers no action, so `on … -> a` in its block is `E0214`: the one way a kind
+    changes a host is its `apply` when its `ok` is false, which keeps 2.6's promise that it cannot
+    act without a probe saying so; a change wanted on a trigger is a `command`'s `on … -> run`. It
+    has no `present`: removing what a kind made is a kind of its own (a `pgRoleAbsent`), or a
+    parameter the kind's own parts read. Its other parameters are its fields, required unless they
+    have a default (`E0245`, `E0202`, `E0207`), the graph's node holding every parameter, the title's
+    and the defaults included, so a reference reads any of them (`s.value`) and orders after it.
+    Its identity is kind and title, as for most built-in kinds. Review with the user.
+204. **Planning and applying a kind's resource.** Its `probe` is one command of the host's batch
+    probe. A status of 126 or 127 means the command could not be run at all and leaves the resource
+    unplanned ("its probe could not be run"); any other status goes to `ok`. A part that stops
+    (`fail`, the step budget) leaves it unplanned with the part's message ("its `ok` stopped: …").
+    `apply` and `show` are evaluated only where `ok` is false. The plan shows such a resource as a
+    change, `~ kind title show`, since a kind cannot tell making from changing; applying evaluates
+    the parts again over the same probe output, runs `apply` as one step, probes again, and fails the
+    resource with "it did not converge: <show>" where `ok` is still false; a failed `apply` fails
+    it with the command's error output. Review with the user.
+205. **Secrets and users in a kind.** A parameter may be a `secret`. `show` is a `string`, so a
+    secret cannot reach the plan (`E0210`, as for any text); `apply` takes one only on its standard
+    input, and that step's error output is withheld from reports, as a `command`'s is. `probe` takes a
+    string on its standard input (piped by `printf` inside the probe script) but never a secret
+    (`E0281` where the checker sees it, and an error of the resource where a function hides it),
+    because the probe script travels as the SSH command line, where a secret has no place. Inside
+    `as "user"` both commands run through `su` as a `command`'s do, which needs a root login. Review
+    with the user.
+206. **Editors.** The grammar reserves `kind` and colours a declared kind's name, after `kind`, as
+    a resource kind; a use of a declared kind (`sysctl "…"`) is not coloured as one, as the grammar
+    cannot know the program's kinds. fettleops.sh's copy of `fettle.tmLanguage.json` is synced with
+    each change of it. Review with the user.

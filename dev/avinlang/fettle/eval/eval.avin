@@ -13,24 +13,25 @@ import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
 import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
 
 import dev.avinlang.fettle.graph.{
-  After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, identityOf, ListV, MapV, ModeV, Node, NoneV,
-  PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV
+  After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, identityOf, Judged, ListV, MapV, ModeV, Node,
+  NoneV, NoOwnKinds, OwnKinds, PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV
 }
 
 import dev.avinlang.fettle.syntax.{
   AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic,
   DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE,
-  IfS, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern,
-  Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP,
-  TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+  IfS, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT,
+  Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart,
+  Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
 // desired-state graph. Evaluation is pure: its only inputs are the program, the files `local` reads,
 // the local trees a `directory`'s `source` lists, and the facts. An error stops evaluation for the host, at the span of the expression at fault.
 
-// What evaluating for one host gave: the graph, and every error (evaluation's and the graph's).
-data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic])
+// What evaluating for one host gave: the graph, every error (evaluation's and the graph's), and the
+// kinds the program declares, which applying the graph asks.
+data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic], kinds: OwnKinds = NoOwnKinds)
 
 // Evaluates `files` for the host `hostName` of the inventory, with `facts`; `readLocal` reads a file
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
@@ -63,10 +64,11 @@ class Evaluator(
     val templates: List[Template],
     val vaults: (string) -> VaultNames,
     val listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree
-)
+): OwnKinds
   private val diagnostics = Buffer[Diagnostic]()
   private val builder = GraphBuilder()
   private val roles = Table[string, RoleDecl]()
+  private val ownKinds = Table[string, KindDecl]()
   private val fns = Table[string, FnDecl]()
   private val datas = Table[string, DataDecl]()
   private val variants = Table[string, (string, Variant)]()
@@ -111,7 +113,58 @@ class Evaluator(
     if !stopped then builder.expandTrees(listTree)
     val g = builder.finish()
     diagnostics ++= builder.diagnostics
-    Evaluated(g, diagnostics.toVector)
+    Evaluated(g, diagnostics.toVector, self)
+
+  // --- The kinds the program declares, as applying asks them ----------------------------------
+
+  override declares(kind: string) -> bool
+    declare()
+    ownKinds.contains(kind)
+
+  override probe(node: Node) -> Result[Value, string]
+    val k = kindOf(node)?
+    part(k, "probe", partScope(k, node))
+
+  override judge(node: Node, stdout: string, stderr: string, exit: int) -> Result[Judged, string]
+    val k = kindOf(node)?
+    val probed = RecordV("Probe", [("stdout", StrV(stdout)), ("stderr", StrV(stderr)), ("exit", IntV(long(exit)))])
+    val env = ("probe", probed) :: partScope(k, node)
+    part(k, "ok", env)? match
+      BoolV(true) -> Ok(Judged(true, NoneV, ""))
+      BoolV(false) -> Ok(Judged(false, part(k, "apply", env)?, text(part(k, "show", env)?)))
+      other -> Err(s"its `ok` is `${other.shown}`, not a `bool`")
+
+  private kindOf(node: Node) -> Result[KindDecl, string]
+    declare()
+    ownKinds.get(node.id.kind) match
+      Some(k) -> Ok(k)
+      None -> Err(s"`${node.id.kind}` is not a declared kind")
+
+  // The scope of a kind's parts for `node`: each parameter bound to the resource's field.
+  private partScope(k: KindDecl, node: Node) -> List[(string, Value)] =
+    k.params.map(p -> (p.name, node.field(p.name).getOrElse(NoneV)))
+
+  // The value of the part `name` of `k` in `env`. An evaluation error in it (a `fail`, a step past
+  // the budget) is answered as the error and leaves the evaluator as it was.
+  private part(k: KindDecl, name: string, env: List[(string, Value)]) -> Result[Value, string]
+    var found: Option[Expr] = None
+    for s in k.body
+      s match
+        FieldS(n, x, _) if n == name -> found = Some(x)
+        _ -> ()
+    val e = found match
+      Some(x) -> x
+      None -> return Err(s"`${k.name}` has no `$name`")
+    val before = diagnostics.length
+    stopped = false
+    steps = 0
+    val v = expr(e, env)
+    if diagnostics.length == before then return Ok(v)
+    val why = diagnostics(before).message
+    while diagnostics.length > before
+      diagnostics.remove(diagnostics.length - 1)
+    stopped = false
+    Err(s"its `$name` stopped: $why")
 
   // The connection settings of the host `hostName` and its address: `connect all`, then the `connect`
   // of each group holding it, then its own `connect`, then the settings of its groups, then its own,
@@ -166,6 +219,7 @@ class Evaluator(
           DataD(x) -> register(x)
           FnD(x) -> fns(x.name) = x
           RoleD(x) -> roles(x.name) = x
+          KindD(x) -> ownKinds(x.name) = x
           ValD(x) -> x.pattern match
             BindP(n, _) -> vals(n) = x
             _ -> ()
@@ -350,7 +404,9 @@ class Evaluator(
   // Declares a resource: its title and fields evaluated, its references, triggers and `after`s made
   // edges. Answers its identity.
   private resource(r: ResourceDecl, env: List[(string, Value)], user: string) -> ResourceId
-    val spec = kindNamed(r.kind).get
+    val spec = kindNamed(r.kind) match
+      Some(k) -> k
+      None -> return ownResource(r, ownKinds(r.kind), env, user)
     touched.clear()
     val titleValue = expr(r.title, env)
     val titleRefs = touched.toList
@@ -387,6 +443,56 @@ class Evaluator(
       for t in refs
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
     id
+
+  // Declares a resource of `k`, a kind the program declares: its title is its first parameter's value
+  // and its fields every parameter's, the title's among them, a parameter not set taking its
+  // default, then `timeout` where it is set. A field that reads a resource orders it after that
+  // resource, and `after` orders it too. Answers its identity.
+  private ownResource(r: ResourceDecl, k: KindDecl, env: List[(string, Value)], user: string) -> ResourceId
+    val titleParam = k.params.head
+    touched.clear()
+    val titleValue = conform(expr(r.title, env), titleParam.declared)
+    val refs = Buffer[(string, ResourceId)]()
+    for t in touched
+      refs += ("title", t)
+    val isPath = isPathType(titleParam.declared)
+    val title = if isPath then normalPath(text(titleValue), r.title.extent) else text(titleValue)
+    val given = Table[string, Value]()
+    val afters = Buffer[(List[ResourceId], Span)]()
+    for s in r.body
+      s match
+        FieldS(n, v, _) ->
+          touched.clear()
+          given(n) = expr(v, env)
+          for t in touched
+            refs += (n, t)
+        AfterS(list, sp) -> afters += (list.flatMap(x -> refsOf(expr(x, env))), sp)
+        _ -> ()
+    var bound: List[(string, Value)] = [(titleParam.name, if isPath then PathV(title) else titleValue)]
+    for p in k.params.drop(1)
+      val v = given.get(p.name) match
+        Some(x) -> x
+        None -> p.default.map(d -> expr(d, bound)).getOrElse(NoneV)
+      val value = (conform(v, p.declared), isPathType(p.declared)) match
+        (StrV(t), true) -> PathV(normalPath(t, r.span))
+        (other, _) -> other
+      bound = bound ++ [(p.name, value)]
+    val fields = bound ++ given.get("timeout").map(v -> ("timeout", v)).toList
+    val id = ResourceId(r.kind, title)
+    val index = builder.add(Node(id, fields, r.span, user))
+    made += id
+    for (field, t) in refs
+      builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))
+    for (list, sp) in afters
+      for t in list
+        builder.find(t).foreach(from -> builder.order(from, index, After, sp))
+    id
+
+  // Whether `t` is `path` or `path?`.
+  private isPathType(t: TypeExpr) -> bool = t match
+    NamedT("path", [], _) -> true
+    OptionalT(inner, _) -> isPathType(inner)
+    _ -> false
 
   // The resources a reference or a group names.
   private refsOf(v: Value) -> List[ResourceId] = v match
@@ -501,7 +607,10 @@ class Evaluator(
     VariantV(_, _, fs) -> fs.find((k, _) -> k == f).map((_, v) -> v).getOrElse(NoneV)
     RefV(id) ->
       touched += id
-      val spec = kindNamed(id.kind).get
+      // A declared kind's resource holds every parameter, its title's too, as a field.
+      val spec = kindNamed(id.kind) match
+        Some(k) -> k
+        None -> return builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(NoneV)
       val titleName = if spec.title == PathT then "path" else "name"
       if f == titleName then (if spec.title == PathT then PathV(id.title) else StrV(id.title))
       else builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(NoneV)

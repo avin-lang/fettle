@@ -261,7 +261,7 @@ private strayHost(tokens: Vector[Token], i: int) -> Option[Token]
 
 // The words that begin a line whose next word is a name: a declaration's, or the target of an
 // `apply` or a `connect`.
-private val naming: Vector[string] = ["host", "group", "role", "data", "val", "apply", "connect"]
+private val naming: Vector[string] = ["host", "group", "role", "kind", "data", "val", "apply", "connect"]
 
 // Whether the token at `i` begins its line, a `private` before it aside.
 private beginsLine(tokens: Vector[Token], i: int) -> bool
@@ -351,8 +351,8 @@ private holeErrors(file: string, tokens: List[Token], out: Buffer[Diagnostic])
 
 // The words that are never names.
 val keywords: Vector[string] = [
-  "module", "import", "data", "role", "private", "val", "apply", "group", "connect", "if", "then", "else", "match",
-  "for", "in", "yield", "with", "as", "on", "after", "fail", "true", "false", "none", "_"
+  "module", "import", "data", "role", "kind", "private", "val", "apply", "group", "connect", "if", "then", "else",
+  "match", "for", "in", "yield", "with", "as", "on", "after", "fail", "true", "false", "none", "_"
 ]
 
 private isWord(t: Token, w: string) -> bool = t match
@@ -724,7 +724,7 @@ object Grammar: TokenParsers[Token]
 
   lazy val declLine: P[Option[Decl]] = not(eof) ~> recover(decl ^^ (d -> Some(d)), skipLine, (msg, at) -> None)
 
-  lazy val decl: P[Decl] = dataDecl | roleDecl | valDecl | applyDecl | groupDecl | connectDecl | fnDecl
+  lazy val decl: P[Decl] = dataDecl | roleDecl | kindDecl | valDecl | applyDecl | groupDecl | connectDecl | fnDecl
 
   lazy val dataDecl: P[Decl] = kw("data") ~! (name ~ opt(params) ~ (newline ~> opt(indent ~> rep1(variant) <~ dedent))) ^^ (match (d, (((n, s), ps), vs)) ->
     val variants = vs.getOrElse(List[Variant]())
@@ -740,6 +740,29 @@ object Grammar: TokenParsers[Token]
   lazy val roleDecl: P[Decl] = opt(kw("private")) ~ (kw("role") ~! (name ~ params ~ (newline ~> block))) ^^ (match (p, (r, (((n, s), ps), body))) ->
     val start = p.map(t -> t.extent).getOrElse(r.extent)
     RoleD(RoleDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
+
+  // `[private] kind name(params)` and its block of `part = value` lines. `apply` names a part here
+  // although it is a keyword; which parts a kind has is the checker's to say.
+  lazy val kindDecl: P[Decl] = opt(kw("private")) ~ (kw("kind") ~! (name ~ params ~ (newline ~> kindBody))) ^^ (match (p, (k, (((n, s), ps), body))) ->
+    val start = p.map(t -> t.extent).getOrElse(k.extent)
+    KindD(KindDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
+
+  lazy val kindBody: P[List[Stmt]] = indent ~> rep(kindLine) <~ dedent ^^ (ss -> ss.flatMap(s -> s.toList))
+
+  lazy val kindLine: P[Option[Stmt]] = not(dedent | eof) ~> recover(
+    kindPart ^^ (s -> Some(s)),
+    skipLine,
+    (msg, at) -> None
+  )
+
+  lazy val kindPart: P[Stmt] = kindPartName ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+    match ((n, s), (_, v)) -> FieldS(n, v, s.through(v.extent))
+  )
+
+  lazy val kindPartName: P[(string, Span)] = token(
+    "a kind's part (`probe`, `ok`, `apply` or `show`)",
+    t -> isName(t) || isWord(t, "apply")
+  ) ^^ (t -> (textOf(t), t.extent))
 
   lazy val valDecl: P[Decl] = kw("val") ~! (pattern ~ (sym("=") ~> expr) <~ lineEnd) ^^ (
     match (v, (p, e)) -> ValD(ValDecl(p, e, v.extent.through(e.extent)))

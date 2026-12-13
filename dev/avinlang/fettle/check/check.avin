@@ -3,7 +3,7 @@ module dev.avinlang.fettle.check
 import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
-  KindSpec, blockMarkerError, builtinKinds, cronNameError, cronScheduleError, cronVariableNameError,
+  KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
   cronVariableValueError, gitRevisionError, kindNamed, linePatternError, normalAbsolute, refusedPurge, sha256Error
 }
 
@@ -14,9 +14,9 @@ import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, In
 import dev.avinlang.fettle.syntax.{
   AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, FnDecl,
   GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS,
-  GroupD, IfE, IfS, Import, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS,
-  OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart,
-  Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE
+  GroupD, IfE, IfS, Import, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT,
+  NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE,
+  StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -68,6 +68,9 @@ article(name: string) -> string
   else if "aeio".contains(first) then "an"
   else "a"
 
+// The parts a `kind` sets, each once, in the order the design writes them.
+val kindParts: List[string] = ["probe", "ok", "apply", "show"]
+
 // A name in backquotes after its article: `an `int``, `a `string``.
 quotedWithArticle(name: string) -> string = s"${article(name)} `$name`"
 
@@ -89,6 +92,8 @@ class Module(val name: string)
   val datas = Table[string, DataDecl]()
   val fns = Table[string, FnDecl]()
   val roles = Table[string, RoleDecl]()
+  // The resource kinds the module declares itself (`kind`).
+  val ownKinds = Table[string, KindDecl]()
   val vals = Table[string, ValDecl]()
   val groups = Table[string, GroupDecl]()
   // Each declared name with where it is declared, to report a second declaration.
@@ -131,6 +136,8 @@ class Checker(
   private val computing = Buffer[string]()
   // The calls each fn and role makes, for the cycle check.
   private val calls = Table[string, Buffer[(string, Span)]]()
+  // Where the last `.stdin(…)` given a secret stands, so a kind's `probe` can refuse one.
+  private var secretStdin: Option[Span] = None
   private var caller = ""
 
   // --- Reporting ----------------------------------------------------------------------------
@@ -260,6 +267,7 @@ class Checker(
       DataD(x) -> (x.name, x.span)
       FnD(x) -> (x.name, x.span)
       RoleD(x) -> (x.name, x.span)
+      KindD(x) -> (x.name, x.span)
       ValD(x) -> x.pattern match
         BindP(n, _) -> (n, x.span)
         _ -> ("", x.span)
@@ -278,6 +286,7 @@ class Checker(
           DataD(_) -> "a type"
           FnD(_) -> "a function"
           RoleD(_) -> "a role"
+          KindD(_) -> "a resource kind"
           ValD(_) -> "a value"
           _ -> "a group"
     d match
@@ -287,6 +296,16 @@ class Checker(
           registerData(x)
       FnD(x) -> if !m.fns.contains(name) then m.fns(name) = x
       RoleD(x) -> if !m.roles.contains(name) then m.roles(name) = x
+      KindD(x) ->
+        if kindNamed(name).isDefined
+          error(
+            "E0276",
+            s"`$name` is a built-in resource kind, so a `kind` cannot be named so",
+            x.span,
+            "built-in kind",
+            "give the kind a name of its own"
+          )
+        else if !m.ownKinds.contains(name) then m.ownKinds(name) = x
       ValD(x) -> if !m.vals.contains(name) then m.vals(name) = x
       GroupD(x) ->
         if !m.groups.contains(name) then m.groups(name) = x
@@ -359,7 +378,8 @@ class Checker(
                       importUses(n) = (s, true)
                     None -> importUses(n) = (s, false)
 
-  private isPrivate(m: Module, n: string) -> bool = m.roles.get(n).exists(r -> r.isPrivate)
+  private isPrivate(m: Module, n: string) -> bool =
+    m.roles.get(n).exists(r -> r.isPrivate) || m.ownKinds.get(n).exists(k -> k.isPrivate)
 
   // What `pick` finds of `name` as the current file sees it: in its own module, or else in the one
   // it imports the name from, which uses the import.
@@ -382,6 +402,8 @@ class Checker(
   private findFn(name: string) -> Option[FnDecl] = find(name, m -> m.fns.get(name))
 
   private findRole(name: string) -> Option[RoleDecl] = find(name, m -> m.roles.get(name))
+
+  private findKind(name: string) -> Option[KindDecl] = find(name, m -> m.ownKinds.get(name))
 
   // What the top-level name `name` is as the current file sees it, and where it is declared or
   // imported.
@@ -507,6 +529,10 @@ class Checker(
       block(x.body, env, Where(x.name, ""))
       duplicateTitles(x.body)
       caller = ""
+    KindD(x) ->
+      caller = x.name
+      checkKind(x)
+      caller = ""
     ValD(x) -> x.pattern match
       BindP(n, _) ->
         valType(n)
@@ -538,6 +564,79 @@ class Checker(
     for p in params
       env = scoped([Local(p.name, resolveType(p.declared), p.span, false)], env)
     env
+
+  // A `kind` declaration (section 2.6). Its first parameter is its title, a `string` or a `path`; no
+  // parameter takes the name `probe`, which its parts read, or the name of a field every resource
+  // has. Its block sets each part once: `probe` a `Command` over the parameters, with no secret on
+  // its standard input; `ok` a `bool`, `apply` a `Command` and `show` a `string`, each over the
+  // parameters and the probe's result, `probe`.
+  private checkKind(k: KindDecl)
+    checkParams(k.params)
+    k.params.headOption match
+      None -> error(
+        "E0279",
+        s"the kind `${k.name}` has no title: its first parameter is its title",
+        k.span,
+        "no parameters",
+        s"write `kind ${k.name}(name: string, …)`"
+      )
+      Some(t) ->
+        val ty = resolveType(t.declared)
+        if ty != StrTy && ty != PathTy && ty != ErrTy
+          error(
+            "E0279",
+            s"a kind's title is a `string` or a `path`, and `${t.name}` is ${quotedWithArticle(ty.shown)}",
+            t.declared.extent,
+            "not a title's type"
+          )
+    for p in k.params
+      if p.name == "probe" || commonFields.exists(f -> f.name == p.name)
+        val why = if p.name == "probe" then "the probe's result" else "a field every resource has"
+        error("E0280", s"a kind's parameter cannot be named `${p.name}`, which names $why", p.span, "reserved name")
+    val params = bindParams(k.params)
+    // A parameter named `probe` is reported above, and binding the result over it again is not.
+    val probed =
+      if k.params.exists(p -> p.name == "probe") then params
+      else scoped([Local("probe", DataTy("Probe"), k.span, false)], params)
+    val seen = Buffer[string]()
+    for s in k.body
+      s match
+        FieldS(name, value, sp) ->
+          if seen.contains(name) then error("E0235", s"`$name` is set twice", sp, "set again here")
+          seen += name
+          name match
+            "probe" ->
+              secretStdin = None
+              mismatch(expr(value, params, Some(CommandTy)), CommandTy, value, "a kind's `probe`")
+              secretStdin.foreach(at ->
+                error(
+                  "E0281",
+                  "a kind's `probe` cannot take a secret on its standard input",
+                  at,
+                  "a secret",
+                  "a probe runs inside the host's probe script, whose text is no place for a secret; give the secret to `apply`"
+                ))
+            "ok" -> mismatch(expr(value, probed, Some(BoolTy)), BoolTy, value, "a kind's `ok`")
+            "apply" -> mismatch(expr(value, probed, Some(CommandTy)), CommandTy, value, "a kind's `apply`")
+            "show" -> mismatch(expr(value, probed, Some(StrTy)), StrTy, value, "a kind's `show`")
+            other -> error(
+              "E0278",
+              s"a kind has no part `$other`",
+              sp,
+              "unknown part",
+              didYouMean(other, kindParts),
+              ["a kind sets `probe`, `ok`, `apply` and `show`"]
+            )
+        other -> error("E0278", "a kind's block holds only its parts", stmtSpan(other), "not a part")
+    for part in kindParts
+      if !seen.contains(part)
+        error(
+          "E0277",
+          s"the kind `${k.name}` needs `$part`",
+          k.span,
+          s"no `$part`",
+          "a kind sets `probe`, `ok`, `apply` and `show`"
+        )
 
   // The type of a top-level `val`, worked out on first use.
   private valType(name: string) -> Ty
@@ -728,12 +827,18 @@ class Checker(
     val spec = kindNamed(r.kind) match
       Some(k) -> k
       None ->
+        findKind(r.kind) match
+          Some(k) -> return ownKindResource(r, k, env, where)
+          None -> ()
+        val own = current.ownKinds.keysIterator().toVector ++ imported.keysIterator().filter(
+          n -> modules.get(imported(n)).exists(m -> m.ownKinds.contains(n))
+        ).toVector
         error(
           "E0201",
           s"there is no resource kind `${r.kind}`",
           r.span,
           "unknown kind",
-          didYouMean(r.kind, builtinKinds.map(k -> k.name))
+          didYouMean(r.kind, builtinKinds.map(k -> k.name) ++ own)
         )
         return ErrTy
     val titleTy = fieldTy(spec.title)
@@ -808,6 +913,50 @@ class Checker(
     if r.kind == "gitCheckout" then gitCheckout(r)
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
+    RefTy(r.kind)
+
+  // Checks a resource of `k`, a kind the program declares: its title has the type of `k`'s first
+  // parameter; its fields are `k`'s other parameters and the fields every resource has, each set
+  // once and each parameter without a default set; `after` orders it. A kind offers no action, so
+  // an `on` in its block is refused; a resource of it may still be the source of another's `on`.
+  private ownKindResource(r: ResourceDecl, k: KindDecl, env: List[Local], where: Where) -> Ty
+    val titleTy = k.params.headOption.map(p -> resolveType(p.declared)).getOrElse(ErrTy)
+    mismatch(expr(r.title, env, Some(titleTy)), titleTy, r.title, s"${article(r.kind)} `${r.kind}`'s title")
+    val fields = k.params.drop(1)
+    val names = fields.map(p -> p.name) ++ commonFields.map(f -> f.name)
+    val set = Buffer[string]()
+    for s in r.body
+      s match
+        FieldS(name, value, sp) ->
+          if set.contains(name) then error("E0235", s"`$name` is set twice", sp, "set again here")
+          set += name
+          val wanted = fields.find(p -> p.name == name).map(p -> resolveType(p.declared)).orElse(
+            commonFields.find(f -> f.name == name).map(f -> fieldTy(f.kind))
+          )
+          wanted match
+            None ->
+              error("E0202", s"`${r.kind}` has no field `$name`", sp, "unknown field", didYouMean(name, names))
+              expr(value, env, None)
+              ()
+            Some(w) -> fieldMismatch(expr(value, env, Some(w)), w, value, r.kind, name)
+        OnS(sources, action, sp) ->
+          for src in sources
+            refExpr(src, env, "on")
+          error(
+            "E0214",
+            s"`${r.kind}` has no action `$action`",
+            sp,
+            "unknown action",
+            "",
+            [s"`${r.kind}` offers no actions: a kind changes a host only through its `apply`, when its `ok` is false"]
+          )
+        AfterS(refs, _) ->
+          for a in refs
+            refExpr(a, env, "after")
+        other -> stmt(other, env, Where(where.role, r.kind))
+    for p in fields
+      if p.default.isEmpty && !set.contains(p.name)
+        error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `${p.name}`", r.span, s"no `${p.name}`")
     RefTy(r.kind)
 
   // What a `directory` owes beyond its fields' types (decisions 163 to 167): `fileMode` only with a
@@ -1556,9 +1705,29 @@ class Checker(
                 didYouMean(field, titleName :: spec.fields.map(f -> f.name))
               )
               ErrTy
-        None -> ErrTy
-      CommandTy -> if field == "stdout" || field == "stderr" then StrTy else
-        error("E0202", s"a `Command` has no field `$field`", s, "unknown field")
+        // A resource of a kind the program declares has its parameters as its fields.
+        None -> findKind(k) match
+          Some(kd) -> kd.params.find(p -> p.name == field) match
+            Some(p) -> resolveType(p.declared)
+            None ->
+              error(
+                "E0202",
+                s"`$k` has no field `$field`",
+                s,
+                "unknown field",
+                didYouMean(field, kd.params.map(p -> p.name))
+              )
+              ErrTy
+          None -> ErrTy
+      // A command is what is to run, never what it printed: a kind's `probe` holds that.
+      CommandTy ->
+        error(
+          "E0202",
+          s"a `Command` has no field `$field`",
+          s,
+          "unknown field",
+          "a kind's `ok`, `apply` and `show` read what its probe printed as `probe.stdout`"
+        )
         ErrTy
       other ->
         error("E0202", s"${article(other.shown)} `${other.shown}` has no field `$field`", s, "unknown field")
@@ -1760,6 +1929,7 @@ class Checker(
       (CommandTy, "stdin") ->
         for a in args
           val at = expr(a.value, env, None)
+          if at == SecretTy then secretStdin = Some(a.value.extent)
           if !(at == StrTy || at == SecretTy || at == ErrTy)
             error(
               "E0203",

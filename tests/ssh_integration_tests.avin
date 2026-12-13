@@ -707,9 +707,10 @@ passphraseKeys()
 // `~/.ssh/config`.
 
 // Writes into `dir` a project whose host `box` is `target`, logging in as the target's user with its
-// key and becoming root as `become` says (the inventory's words), and whose role holds `body`.
-private writeProject(dir: string, target: SshTarget, become: string, body: Vector[string])
-  val lines = ["role r()"] ++ body.map(l -> s"  $l") ++ [
+// key and becoming root as `become` says (the inventory's words), and whose role holds `body`, after
+// the top-level declarations `top`.
+private writeProject(dir: string, target: SshTarget, become: string, body: Vector[string], top: Vector[string] = [])
+  val lines = top ++ ["role r()"] ++ body.map(l -> s"  $l") ++ [
     "",
     "connect all",
     s"  user = \"${target.user.get}\"",
@@ -848,6 +849,49 @@ applyAlpine() = appliesTo("fettle-alpine3")
 
 @test("ssh target: plan and apply a package, directory, files, service and triggers on ubuntu2604")
 applyUbuntu2604() = appliesTo("fettle-ubuntu2604")
+
+// A kind the program declares, run on the target `alias` through the commands: section 2.6's
+// `sysctl`, setting the container's own `net.ipv4.ip_default_ttl` (a setting of its network
+// namespace, which nothing else on the target reads) away from what it is, and back at the end.
+private ownKindOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val key = "net.ipv4.ip_default_ttl"
+  val was = outOf(root, s"sysctl -n $key").trim
+  val wanted = if was == "63" then "62" else "63"
+  val kind = [
+    "kind sysctl(key: string, value: string)",
+    "  probe = cmd(\"sysctl\", \"-n\", key)",
+    "  ok = probe.stdout.trim() == value",
+    "  apply = cmd(\"sysctl\", \"-w\", \"${key}=${value}\")",
+    "  show = \"${key} = ${probe.stdout.trim()} -> ${value}\"",
+    ""
+  ]
+  writeProject(dir, target, "Sudo", [s"sysctl \"$key\"", s"  value = \"$wanted\""], kind)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"sysctl -n $key").trim, wanted)
+  // Nothing is left to do: the probe's `ok` holds, so a second apply changes nothing.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  // A value the kernel refuses: `apply` fails, and the resource with it.
+  writeProject(dir, target, "Sudo", [s"sysctl \"$key\"", "  value = \"0\""], kind)
+  assertEq(applyCommand(args ++ ["--yes"]), 1)
+  assertEq(outOf(root, s"sysctl -n $key").trim, wanted)
+  _ = root.run(s"sysctl -w $key=$was", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a declared kind (sysctl) plans, applies, converges and fails on debian12")
+ownKindDebian() = ownKindOn("fettle-debian12")
+
+@test("ssh target: a declared kind (sysctl) plans, applies, converges and fails on alpine3")
+ownKindAlpine() = ownKindOn("fettle-alpine3")
 
 // Two cron jobs, one root's on `schedule` and one the login user's, each present or not; `first`
 // lines come before them (the package that brings cron).

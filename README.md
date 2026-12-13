@@ -30,7 +30,8 @@ job), a container orchestrator, or an image builder: it sets machines up and kee
 
 The design is [`docs/design.md`](docs/design.md). The front end exists: the lexer, the parser, the
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
-machine through a local transport, the engine that plans and applies every phase 1 kind, and the
+machine through a local transport, the engine that plans and applies every phase 1 kind and the
+kinds a program declares (`kind`, below), and the
 SSH transport with `become`. `plan` and `apply` run against the hosts and groups of the inventory
 named on the command line over SSH, up to 32 hosts at once (`--parallel n`), in the inventory's
 `rollout` batches, with `--max-failures`, `--stop-on-failure` and timeouts, or against this machine
@@ -141,6 +142,49 @@ fettle --version
   it). Exit status 0 when the command exited with status 0 on every host, 1 when it did not on any,
   a host was not reached, timed out or not run, or on an error; 2 for a usage error. A `--help` after
   the `--` is the command's, not fettle's.
+
+## Custom kinds
+
+A program declares a resource kind of its own with `kind` where no built-in kind covers the thing
+to manage (design 2.6, decisions 200–206):
+
+```fettle
+kind sysctl(key: string, value: string)
+  probe = cmd("sysctl", "-n", key)
+  ok = probe.stdout.trim() == value
+  apply = cmd("sysctl", "-w", "${key}=${value}")
+  show = "${key} = ${probe.stdout.trim()} -> ${value}"
+
+role tuned()
+  sysctl "net.ipv4.ip_forward"
+    value = "1"
+```
+
+- The first parameter is the title, a `string` or a `path`; the others are the resource's fields,
+  required unless they have a default. Every resource of the kind also takes `timeout` and `after`,
+  and may be the source of another resource's `on … -> action`; a kind offers no action of its own,
+  so `on` inside its block is an error. A reference to one (`val s = sysctl "…"`) reads its
+  parameters as fields (`s.value`).
+- The block sets four parts, each once: `probe`, the `Command` that reads the current state;
+  `ok`, a `bool` over `probe`, what it printed (`probe.stdout`, `probe.stderr`, both strings) and
+  its exit status (`probe.exit`, an `int`, the kind's own to read); `apply`, the one `Command` that
+  makes the change; and `show`, the plan's line for the change. `ok`, `apply` and `show` read
+  `probe`; `probe` reads only the parameters (and `host` and the module's values).
+- Planning runs `probe` with every other probe, in one round trip. Where `ok` holds, the resource
+  is in sync. Where it does not, the plan shows `~ kind title show`, and applying runs `apply`,
+  probes again and fails the resource ("did not converge: …") if `ok` is still false. A probe that
+  cannot run at all (status 126 or 127), or a part that stops (`fail`), leaves the resource
+  unplanned with that reason.
+- `as "user"` runs `probe` and `apply` as that user through `su`, as it does a `command`'s, which
+  needs a root login. A parameter may be a `secret`; it reaches `apply` only on its standard input
+  (`.stdin(…)`), never `show` (a string) or the plan, and an `apply` handling one keeps its error
+  output out of reports. `probe` takes a string on standard input but never a secret, as its text
+  becomes part of the host's probe script.
+- A kind is declared in a module and imported like a role (`import kinds.{sysctl}`), `private`
+  keeping it in its module; its name may not be a built-in kind's (E0276) nor any other declaration's
+  in its module (E0230). The checker's own errors for kinds are E0277 (a part missing), E0278 (no
+  such part), E0279 (no title, or one that is not a `string` or a `path`), E0280 (a parameter named
+  `probe` or `timeout`) and E0281 (a secret on `probe`'s standard input).
 
 ## Built-in functions
 
