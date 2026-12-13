@@ -74,8 +74,9 @@ fettle --version
   renders each diagnostic with its source excerpt. A name stands for one thing: a module's types,
   functions, roles, values, groups and hosts and the names a file imports share one namespace, and
   no binding shadows another. A name is letters, digits and `_`; it holds no `-`. A clean check
-  ends with one line on standard output saying what was checked, `checked site: 4 files, 1
-  template, 3 hosts`, and exits 0; with an error it exits 1.
+  ends with one line on standard output naming the directory as given and saying what was checked
+  (`fettle check site` prints `checked site: 4 files, 1 template, 3 hosts`; with no directory it
+  prints `checked .: …`), and exits 0; with an error it exits 1.
 - A template (`*.tmpl`, made a `file`'s content by `render("name.tmpl", arg = …)`) begins with
   `@params(name: Type, …)`; the rest is text in which `${expr}` interpolates and `$${` writes `${`.
   A line whose first non-blank characters are `@for p in xs`, `@if cond`, `@else if cond`, `@else`
@@ -138,7 +139,7 @@ fettle --version
 The functions Ansible users reach for in Jinja filters are methods of their value, called with
 `()`; `pathJoin` is the one free function among them. Each is total, and `check` refuses a wrong
 argument (E0267) or a function the type does not have, naming fettle's name for a Jinja filter's
-(`"A".lower()`: `fettle calls it `toLower``). The full table and the reasons are in
+(for `"A".lower()` the hint reads ``fettle calls it `toLower` ``). The full table and the reasons are in
 `docs/design.md` section 3.6 and decisions 177–186.
 
 | Function | What it does |
@@ -383,7 +384,7 @@ cron "backup"
   schedule = "0 3 * * *"
   user = "deploy"
   command = sh"/usr/local/bin/backup --all >/dev/null 2>&1"
-  environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "BACKUP_TARGET": "/srv/backup"}
+  environment = { "PATH": "/usr/local/bin:/usr/bin:/bin", "BACKUP_TARGET": "/srv/backup" }
 ```
 
 `schedule` is cron's five fields (minute, hour, day of the month, month, weekday) or one of

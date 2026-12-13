@@ -720,7 +720,7 @@ bounding a host's planning; what it prints is the same at any `--parallel` (deci
 
 ### 5.6 Become
 
-The login user is `connect.user`. `become = Sudo | SudoPassword(secret) | Doas | None` sets how a
+The login user is `connect.user`. `become = Sudo | SudoPassword(secret) | Doas | NoBecome` sets how a
 resource runs as another user, `root` by default; `as "postgres"` changes the user for a lexical block.
 `Sudo` runs `sudo -n` (no password, failing at once rather than hanging on a prompt);
 `SudoPassword` passes the secret on standard input with `sudo -S -p ''`. A file's content reaches a
