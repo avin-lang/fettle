@@ -8,7 +8,7 @@ import dev.avinlang.fettle.graph.{PathV, StrV, showGraph}
 import dev.avinlang.fettle.project.{checkProject}
 import dev.avinlang.fettle.report.{outcomeWord}
 import dev.avinlang.fettle.shell.{Shell}
-import dev.avinlang.fettle.syntax.{FieldS, KindD, parseSource}
+import dev.avinlang.fettle.syntax.{ActionS, FieldS, KindD, parseSource}
 
 // The resource kinds a program declares (`kind`, section 2.6): parsed, formatted, checked, evaluated
 // into the graph, and planned and applied on a stub host whose `sysctl` keeps each key in a file.
@@ -131,6 +131,11 @@ formatsKind()
 // The errors of `kind` lines `k` followed by the role lines `r` and an inventory applying `r()`.
 kindErrors(k: Vector[string], r: Vector[string] = ["role r()", "  package \"x\""]) -> string =
   errorsIn(k ++ r ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"])
+
+// The errors of the same program as `kindErrors` checks, each as its code, its help and its notes.
+kindAdvice(k: Vector[string], r: Vector[string]) -> string = checkProject(
+  projectOf([("main.fettle", src(k ++ r ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]))])
+).filter(d -> !d.warning).map(d -> s"${d.code} | ${d.help} | ${d.notes.mkString("; ")}").mkString("\n")
 
 @test("section 2.6's kind and the role that uses it check clean")
 section26Checks()
@@ -281,7 +286,7 @@ kindDefaultsAndFields()
     "main.fettle:9:15 E0202 `k` has no field `w`"
   )
 
-@test("a kind offers no action, so `on` in its block is refused, but it may trigger another's")
+@test("a kind that declares no action refuses `on` in its block, saying so, but may trigger another's")
 kindTriggers()
   assertEq(
     kindErrors(
@@ -289,6 +294,13 @@ kindTriggers()
       ["role r()", "  val c = file \"/c\"", "  sysctl \"a\"", "    value = \"1\"", "    on c -> restart"]
     ),
     "main.fettle:10:5 E0214 `sysctl` has no action `restart`"
+  )
+  assertEq(
+    kindAdvice(
+      sysctlKind,
+      ["role r()", "  val c = file \"/c\"", "  sysctl \"a\"", "    value = \"1\"", "    on c -> restart"]
+    ),
+    "E0214 |  | `sysctl` declares no actions: give it one as `action name = command`"
   )
   assertEq(
     kindErrors(
@@ -678,4 +690,239 @@ vpsKindsConverge()
   assertEq(textAt(s"$dir/pg/roles/app"), "CREATE ROLE :\"r\" LOGIN PASSWORD 's3cret';")
   assertEq(kindPlan(dir, e).hasWork, false)
   assertEq(kindOutcomes(kindApply(dir, e)), "ok ok ok ok ok ok")
+  _ = fs.removeDirAll(dir)
+
+// --- Actions ------------------------------------------------------------------------------------
+
+// A login whose password is set once, by `apply`, and set again by its action `rotate` (to the file
+// `<name>-rotated`, so the log tells the two apart); `notify` logs a line naming `who`, a parameter
+// with a default.
+val appUserKind: Vector[string] = [
+  "kind appUser(name: string, pw: secret, who: string = \"ops\")",
+  "  probe = cmd(\"sh\", \"-c\", \"test -f \\\"$STUB/pw/$1\\\"\", \"sh\", name)",
+  "  ok = probe.exit == 0",
+  "  apply = cmd(\"setpw\", name).stdin(pw)",
+  "  show = \"create ${name}\"",
+  "  action rotate = cmd(\"setpw\", \"${name}-rotated\").stdin(pw)",
+  "  action notify = cmd(\"sh\", \"-c\", \"echo \\\"notify $1\\\" >>\\\"$STUB/log\\\"\", \"sh\", who)"
+]
+
+// `appUser "app"` rotated, and `who` told, when the file `<dir>/vault` changes to `vault`.
+appUserProgram(dir: string, vault: string, actions: string = "rotate") -> Evaluated = kindProgram(
+  appUserKind ++ [
+    "",
+    "role r()",
+    s"  val v = file \"$dir/vault\"",
+    s"    content = \"$vault\"",
+    "  appUser \"app\"",
+    "    pw = secret.literal(\"hunter2\")",
+    s"    on v -> $actions"
+  ]
+)
+
+@test("a kind's `action name = command` lines parse in order with its parts; `action` is a name elsewhere")
+parsesKindActions()
+  val f = parseSource("t.fettle", src(appUserKind))
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [KindD(k)] ->
+      assertEq(k.body.map(s -> s match
+        FieldS(n, _, _) -> n
+        ActionS(n, _, _) -> s"action:$n"
+        _ -> "?").mkString(" "), "probe ok apply show action:rotate action:notify")
+      assertEq(k.span.end.line, 7)
+    other -> fail(s"parsed to ${other.length} declarations")
+  assertEq(syntaxOf("val action = 1\n"), "")
+  assertEq(syntaxOf(src(["role r()", "  val action = 1", "  file \"/a\"", "    content = \"${action}\""])), "")
+  // `action` followed by `=` is a part named `action`, which the checker refuses.
+  assertEq(syntaxOf(src(["kind k(n: string)", "  action = cmd(\"x\")"])), "")
+
+@test("the formatter writes a kind's actions as written, a continued `.stdin(…)` joined to its line")
+formatsKindActions()
+  val text = src(appUserKind)
+  assertEq(reformat(text), text)
+  assertEq(
+    reformat(src(["kind k(n: string, pw: secret)", "  action   rotate=cmd(\"x\", n)", "    .stdin(pw)"])),
+    src(["kind k(n: string, pw: secret)", "  action rotate = cmd(\"x\", n).stdin(pw)"])
+  )
+
+@test("a kind's actions check clean when an `on` names one, each over the parameters, a secret on standard input")
+kindActionsCheck()
+  assertEq(
+    kindErrors(
+      appUserKind,
+      [
+        "role r()", "  val v = file \"/v\"", "  appUser \"app\"", "    pw = secret.literal(\"x\")",
+        "    on v -> rotate", "    on v -> notify"
+      ]
+    ),
+    ""
+  )
+
+@test("the README's and section 2.6's kind with an action checks clean, and formats as written")
+documentedKindAction()
+  val example = [
+    "kind appUser(name: string, password: secret)",
+    "  probe = cmd(\"appctl\", \"has-user\", name)",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"appctl\", \"add-user\", name).stdin(password)",
+    "  show = \"add ${name}\"",
+    "  action rotate = cmd(\"appctl\", \"set-password\", name).stdin(password)",
+    "",
+    "role app(password: secret)",
+    "  val vault = file \"/etc/app/vault.version\"",
+    "    content = \"7\"",
+    "  appUser \"app\"",
+    "    password = password",
+    "    on vault -> rotate"
+  ]
+  val text = src(example)
+  assertEq(textAt("README.md").contains(example.map(l -> if l.isEmpty then "\n" else s"  $l\n").mkString("")), true)
+  assertEq(textAt("docs/design.md").contains(text), true)
+  assertEq(reformat(text), text)
+  assertEq(
+    errorsIn(
+      example ++ [
+        "",
+        "group web",
+        "  host web1 at \"10.0.0.1\"",
+        "",
+        "apply web -> app(secret.literal(\"x\"))"
+      ]
+    ),
+    ""
+  )
+
+@test("an `on` naming an action its kind does not declare is refused, naming the actions it does")
+kindUnknownAction()
+  val role = [
+    "role r()", "  val v = file \"/v\"", "  appUser \"app\"", "    pw = secret.literal(\"x\")", "    on v -> rotat"
+  ]
+  assertEq(kindErrors(appUserKind, role), "main.fettle:12:5 E0214 `appUser` has no action `rotat`")
+  assertEq(kindAdvice(appUserKind, role), "E0214 | did you mean `rotate`? | `appUser` offers `rotate`, `notify`")
+
+@test("a kind declares an action once, a `Command` over its parameters only, a secret only on standard input")
+kindActionRules()
+  val head = [
+    "kind k(n: string, pw: secret)", "  probe = cmd(\"x\")", "  ok = true", "  apply = cmd(\"y\")", "  show = n"
+  ]
+  assertEq(
+    kindErrors(head ++ ["  action go = cmd(\"a\")", "  action go = cmd(\"b\")"]),
+    "main.fettle:7:3 E0235 the kind `k` declares the action `go` twice"
+  )
+  assertEq(
+    kindErrors(head ++ ["  action go = \"a\""]),
+    "main.fettle:6:15 E0203 the action `go` is a `Command`, but this is a `string`"
+  )
+  // An action runs whatever the probe found, so the probe's result is not in its scope.
+  assertEq(kindErrors(head ++ ["  action go = cmd(\"a\", probe.stdout)"]).contains("E0201"), true)
+  assertEq(kindErrors(head ++ ["  action go = cmd(\"a\", pw)"]).contains("secret"), true)
+  assertEq(kindErrors(head ++ ["  action go = cmd(\"a\", n).stdin(pw)"]), "")
+  assertEq(
+    kindErrors(head ++ ["  action = cmd(\"a\")"]),
+    "main.fettle:6:3 E0278 a kind has no part `action`"
+  )
+
+@test("a changed source fires a kind's action, after the resource, once; the plan shows it as a built-in's")
+kindActionFires()
+  val dir = kindHost("kind-action")
+  put(dir, "pw/app", "hunter2")
+  val e = appUserProgram(dir, "v1")
+  assertEq(
+    planText(kindPlan(dir, e), dir),
+    "web1 (debian 12, amd64)\n + file /T/vault 1 line\n > appUser app rotate (file /T/vault)\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 1 action.\n"
+  )
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "changed ok")
+  assertEq(a.actions.map(r -> r.action), ["rotate"])
+  assertEq(logOf(dir), "setpw app-rotated\n")
+  assertEq(textAt(s"$dir/pw/app-rotated"), "hunter2")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  // Nothing changed: no action.
+  assertEq(kindPlan(dir, e).hasWork, false)
+  assertEq(kindApply(dir, e).actions.length, 0)
+  assertEq(logOf(dir), "setpw app-rotated\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a plain apply of a kind's resource never runs its actions, even where `apply` runs")
+kindActionNotOnApply()
+  val dir = kindHost("kind-action-apply")
+  _ = fs.writeText(s"$dir/vault", "v1")
+  val e = appUserProgram(dir, "v1")
+  val p = kindPlan(dir, e)
+  assertEq(p.actions.length, 0)
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "ok changed")
+  assertEq(a.actions.length, 0)
+  assertEq(logOf(dir), "setpw app\n")
+  _ = fs.removeDirAll(dir)
+
+@test("an action reads the kind's parameters, a default among them, and two actions fire in one run")
+kindActionParams()
+  val dir = kindHost("kind-action-params")
+  put(dir, "pw/app", "hunter2")
+  val a = kindApply(dir, appUserProgram(dir, "v1", "notify"))
+  assertEq(a.actions.map(r -> r.action), ["notify"])
+  assertEq(logOf(dir), "notify ops\n")
+  _ = fs.writeText(s"$dir/log", "")
+  val both = kindProgram(
+    appUserKind ++ [
+      "",
+      "role r()",
+      s"  val v = file \"$dir/vault\"",
+      "    content = \"v2\"",
+      "  appUser \"app\"",
+      "    pw = secret.literal(\"hunter2\")",
+      "    who = \"dba\"",
+      "    on v -> rotate",
+      "    on v -> notify"
+    ]
+  )
+  val b = kindApply(dir, both)
+  assertEq(b.actions.map(r -> r.action), ["rotate", "notify"])
+  assertEq(logOf(dir), "setpw app-rotated\nnotify dba\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a failed action stays pending, its secret withheld; the next run fires it with no change, and clears it")
+kindActionPending()
+  val dir = kindHost("kind-action-pending")
+  put(dir, "pw/app", "hunter2")
+  put(dir, "fail", "")
+  val e = appUserProgram(dir, "v1")
+  val t = StubTransport(dir)
+  val en = kindEngine(dir, t, e)
+  val failed = en.apply(stubPlan(en, e.graph, "debian12"))
+  assertEq(failed.actions.length, 1)
+  failed.actions(0).outcome match
+    Failed(f) ->
+      assertEq(f.reason, "the action `rotate` failed")
+      assertEq(f.stderr.mkString(" "), "(not shown: the step handles a secret)")
+    other -> fail(s"the action was ${outcomeWord(other)}")
+  assertEq(textAt(pendingIn(dir)), "[\"appUser\",\"app\",\"rotate\"]\n")
+  assertEq(t.scripts.exists(s -> s.contains("hunter2")), false)
+  _ = fs.remove(s"$dir/fail")
+  val p = kindPlan(dir, e)
+  assertEq(planText(p, dir).contains(" > appUser app rotate (pending from an earlier run)"), true)
+  val a = kindApply(dir, e)
+  assertEq(a.actions.map(r -> outcomeWord(r.outcome)), ["changed"])
+  assertEq(textAt(s"$dir/pw/app-rotated"), "hunter2")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  _ = fs.removeDirAll(dir)
+
+@test("an action left pending that its kind no longer declares is dropped, not run")
+kindActionDropped()
+  val dir = kindHost("kind-action-dropped")
+  put(dir, "pw/app", "hunter2")
+  _ = fs.writeText(s"$dir/vault", "v1")
+  _ = fs.createDirAll(s"$dir/state")
+  _ = fs.writeText(pendingIn(dir), "[\"appUser\",\"app\",\"retire\"]\n")
+  val e = appUserProgram(dir, "v1")
+  assertEq(
+    planText(kindPlan(dir, e), dir).contains(" > appUser app retire (pending, but no longer declared: dropped)"),
+    true
+  )
+  val a = kindApply(dir, e)
+  assertEq(a.actions.length, 0)
+  assertEq(logOf(dir), "")
+  assertEq(fs.exists(pendingIn(dir)), false)
   _ = fs.removeDirAll(dir)
