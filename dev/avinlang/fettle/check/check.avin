@@ -12,7 +12,7 @@ import dev.avinlang.fettle.graph.{ResourceId, identityField}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
-  AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, FnDecl,
+  ActionS, AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, FnDecl,
   GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS,
   GroupD, IfE, IfS, Import, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT,
   NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE,
@@ -617,7 +617,9 @@ class Checker(
   // parameter takes the name `probe`, which its parts read, or the name of a field every resource
   // has. Its block sets each part once: `probe` a `Command` over the parameters, with no secret on
   // its standard input; `ok` a `bool`, `apply` a `Command` and `show` a `string`, each over the
-  // parameters and the probe's result, `probe`.
+  // parameters and the probe's result, `probe`. Each action it declares is a `Command` over the
+  // parameters alone, as it runs when a trigger fires whatever the probe found, and has a name of
+  // its own.
   private checkKind(k: KindDecl)
     checkParams(k.params)
     k.params.headOption match
@@ -647,6 +649,7 @@ class Checker(
       if k.params.exists(p -> p.name == "probe") then params
       else scoped([Local("probe", DataTy("Probe"), k.span, false)], params)
     val seen = Buffer[string]()
+    val actions = Buffer[string]()
     for s in k.body
       s match
         FieldS(name, value, sp) ->
@@ -673,9 +676,14 @@ class Checker(
               sp,
               "unknown part",
               didYouMean(other, kindParts),
-              ["a kind sets `probe`, `ok`, `apply` and `show`"]
+              ["a kind sets `probe`, `ok`, `apply` and `show`, and declares an action as `action name = command`"]
             )
-        other -> error("E0278", "a kind's block holds only its parts", stmtSpan(other), "not a part")
+        ActionS(name, value, sp) ->
+          if actions.contains(name)
+            error("E0235", s"the kind `${k.name}` declares the action `$name` twice", sp, "declared again here")
+          actions += name
+          mismatch(expr(value, params, Some(CommandTy)), CommandTy, value, s"the action `$name`")
+        other -> error("E0278", "a kind's block holds only its parts and actions", stmtSpan(other), "not a part")
     for part in kindParts
       if !seen.contains(part)
         error(
@@ -797,6 +805,7 @@ class Checker(
     OnS(_, _, x) -> x
     AfterS(_, x) -> x
     FieldS(_, _, x) -> x
+    ActionS(_, _, x) -> x
 
   // Checks a block of statements; the bindings it makes end with it.
   private block(stmts: List[Stmt], outer: List[Local], where: Where)
@@ -855,6 +864,9 @@ class Checker(
       []
     FieldS(name, _, sp) ->
       error("E0234", s"the field `$name` is set outside any resource", sp, "no resource here")
+      []
+    ActionS(name, _, sp) ->
+      error("E0234", s"the action `$name` is declared outside any kind", sp, "no kind here")
       []
 
   // The type of what `for` ranges over, which must be a finite collection; answers the element.
@@ -969,8 +981,8 @@ class Checker(
 
   // Checks a resource of `k`, a kind the program declares: its title has the type of `k`'s first
   // parameter; its fields are `k`'s other parameters and the fields every resource has, each set
-  // once and each parameter without a default set; `after` orders it. A kind offers no action, so
-  // an `on` in its block is refused; a resource of it may still be the source of another's `on`.
+  // once and each parameter without a default set; `after` orders it. An `on` in its block names
+  // one of the actions `k` declares; a resource of it may also be the source of another's `on`.
   private ownKindResource(r: ResourceDecl, k: KindDecl, env: List[Local], where: Where) -> Ty
     val titleTy = k.params.headOption.map(p -> resolveType(p.declared)).getOrElse(ErrTy)
     mismatch(expr(r.title, env, Some(titleTy)), titleTy, r.title, s"${article(r.kind)} `${r.kind}`'s title")
@@ -994,14 +1006,19 @@ class Checker(
         OnS(sources, action, sp) ->
           for src in sources
             refExpr(src, env, "on")
-          error(
-            "E0214",
-            s"`${r.kind}` has no action `$action`",
-            sp,
-            "unknown action",
-            "",
-            [s"`${r.kind}` offers no actions: a kind changes a host only through its `apply`, when its `ok` is false"]
-          )
+          val actions = kindActions(k)
+          if !actions.contains(action)
+            val offered =
+              if actions.isEmpty then s"`${r.kind}` declares no actions: give it one as `action name = command`"
+              else s"`${r.kind}` offers ${actions.map(a -> s"`$a`").mkString(", ")}"
+            error(
+              "E0214",
+              s"`${r.kind}` has no action `$action`",
+              sp,
+              "unknown action",
+              didYouMean(action, actions),
+              [offered]
+            )
         AfterS(refs, _) ->
           for a in refs
             refExpr(a, env, "after")
@@ -1254,6 +1271,11 @@ class Checker(
               None -> seen(key) = r
           _ -> ()
         _ -> ()
+
+  // The names of the actions `k` declares, in its order, each once.
+  private kindActions(k: KindDecl) -> List[string] = k.body.flatMap(s -> s match
+    ActionS(n, _, _) -> [n]
+    _ -> []).distinct
 
   // What the field `name` of `r` is written as, if `r` sets it.
   private fieldWritten(r: ResourceDecl, name: string) -> Option[Expr]

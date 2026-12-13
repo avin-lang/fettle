@@ -741,8 +741,9 @@ object Grammar: TokenParsers[Token]
     val start = p.map(t -> t.extent).getOrElse(r.extent)
     RoleD(RoleDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
 
-  // `[private] kind name(params)` and its block of `part = value` lines. `apply` names a part here
-  // although it is a keyword; which parts a kind has is the checker's to say.
+  // `[private] kind name(params)` and its block of `part = value` and `action name = value` lines.
+  // `apply` names a part here although it is a keyword; which parts a kind has is the checker's to
+  // say. `action` starts a line only where a name follows it, so it stays a name everywhere else.
   lazy val kindDecl: P[Decl] = opt(kw("private")) ~ (kw("kind") ~! (name ~ params ~ (newline ~> kindBody))) ^^ (match (p, (k, (((n, s), ps), body))) ->
     val start = p.map(t -> t.extent).getOrElse(k.extent)
     KindD(KindDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
@@ -750,9 +751,13 @@ object Grammar: TokenParsers[Token]
   lazy val kindBody: P[List[Stmt]] = indent ~> rep(kindLine) <~ dedent ^^ (ss -> ss.flatMap(s -> s.toList))
 
   lazy val kindLine: P[Option[Stmt]] = not(dedent | eof) ~> recover(
-    kindPart ^^ (s -> Some(s)),
+    (kindAction | kindPart) ^^ (s -> Some(s)),
     skipLine,
     (msg, at) -> None
+  )
+
+  lazy val kindAction: P[Stmt] = guard(kw("action") ~ nameTok) ~> kw("action") ~ name ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+    match ((a, (n, _)), (_, v)) -> ActionS(n, v, a.extent.through(v.extent))
   )
 
   lazy val kindPart: P[Stmt] = kindPartName ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (

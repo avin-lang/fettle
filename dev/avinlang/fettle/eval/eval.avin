@@ -18,11 +18,11 @@ import dev.avinlang.fettle.graph.{
 }
 
 import dev.avinlang.fettle.syntax.{
-  AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic,
-  DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE,
-  IfS, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT,
-  Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart,
-  Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+  ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl,
+  Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl,
+  HostDecl, IfE, IfS, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE,
+  OnS, OptionalT, Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt,
+  StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -138,6 +138,23 @@ class Evaluator(
       BoolV(false) -> Ok(Judged(false, part(k, "apply", env)?, text(part(k, "show", env)?)))
       other -> Err(s"its `ok` is `${other.shown}`, not a `bool`")
 
+  override offers(kind: string, name: string) -> bool
+    declare()
+    ownKinds.get(kind).exists(k -> k.body.exists(s -> s match
+      ActionS(n, _, _) -> n == name
+      _ -> false))
+
+  override action(node: Node, name: string) -> Result[Value, string]
+    val k = kindOf(node)?
+    var found: Option[Expr] = None
+    for s in k.body
+      s match
+        ActionS(n, x, _) if n == name && found.isEmpty -> found = Some(x)
+        _ -> ()
+    found match
+      Some(e) -> evaluated(e, s"action `$name`", partScope(k, node))
+      None -> Err(s"`${k.name}` has no action `$name`")
+
   private kindOf(node: Node) -> Result[KindDecl, string]
     declare()
     ownKinds.get(node.id.kind) match
@@ -156,9 +173,13 @@ class Evaluator(
       s match
         FieldS(n, x, _) if n == name -> found = Some(x)
         _ -> ()
-    val e = found match
-      Some(x) -> x
-      None -> return Err(s"`${k.name}` has no `$name`")
+    found match
+      Some(e) -> evaluated(e, s"`$name`", env)
+      None -> Err(s"`${k.name}` has no `$name`")
+
+  // The value of `e`, the expression of a kind's part or action called `what`, in `env`, an
+  // evaluation error answered as the error, the evaluator left as it was.
+  private evaluated(e: Expr, what: string, env: List[(string, Value)]) -> Result[Value, string]
     val before = diagnostics.length
     stopped = false
     steps = 0
@@ -168,7 +189,7 @@ class Evaluator(
     while diagnostics.length > before
       diagnostics.remove(diagnostics.length - 1)
     stopped = false
-    Err(s"its `$name` stopped: $why")
+    Err(s"its $what stopped: $why")
 
   // The connection settings of the host `hostName` and its address: `connect all`, then the `connect`
   // of each group holding it, then its own `connect`, then the settings of its groups, then its own,
@@ -453,7 +474,8 @@ class Evaluator(
   // Declares a resource of `k`, a kind the program declares: its title is its first parameter's value
   // and its fields every parameter's, the title's among them, a parameter not set taking its
   // default, then `timeout` where it is set. A field that reads a resource orders it after that
-  // resource, and `after` orders it too. Answers its identity.
+  // resource, and `after` orders it too; `on` makes a trigger of one of `k`'s actions. Answers its
+  // identity.
   private ownResource(r: ResourceDecl, k: KindDecl, env: List[(string, Value)], user: string) -> ResourceId
     val titleParam = k.params.head
     touched.clear()
@@ -464,6 +486,7 @@ class Evaluator(
     val isPath = isPathType(titleParam.declared)
     val title = if isPath then normalPath(text(titleValue), r.title.extent) else text(titleValue)
     val given = Table[string, Value]()
+    val ons = Buffer[(List[ResourceId], string, Span)]()
     val afters = Buffer[(List[ResourceId], Span)]()
     for s in r.body
       s match
@@ -472,6 +495,7 @@ class Evaluator(
           given(n) = expr(v, env)
           for t in touched
             refs += (n, t)
+        OnS(sources, action, sp) -> ons += (sources.flatMap(x -> refsOf(expr(x, env))), action, sp)
         AfterS(list, sp) -> afters += (list.flatMap(x -> refsOf(expr(x, env))), sp)
         _ -> ()
     var bound: List[(string, Value)] = [(titleParam.name, if isPath then PathV(title) else titleValue)]
@@ -489,6 +513,8 @@ class Evaluator(
     made += id
     for (field, t) in refs
       builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))
+    for (sources, action, sp) in ons
+      builder.trigger(sources.flatMap(x -> builder.find(x).toList), index, action, sp)
     for (list, sp) in afters
       for t in list
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
