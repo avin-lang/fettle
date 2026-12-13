@@ -1,5 +1,8 @@
 module dev.avinlang.fettle.check
 
+import avin.crypto
+import avin.encoding
+
 import dev.avinlang.fettle.kinds.{normalAbsolute}
 
 // The text work of the language's built-in functions, shared by the checker, which runs it on
@@ -7,18 +10,19 @@ import dev.avinlang.fettle.kinds.{normalAbsolute}
 
 // The functions a value of type `t` has, for "did you mean".
 functionsOf(t: Ty) -> List[string]
-  val common = ["toString", "orElse"]
+  val common = ["toString", "orElse", "toJson", "toPrettyJson", "toYaml"]
   val own: List[string] = t match
     StrTy -> [
       "trim", "toLower", "toUpper", "length", "split", "replace", "startsWith", "endsWith", "contains", "toInt",
-      "basename", "dirname"
+      "basename", "dirname", "toBase64", "fromBase64", "sha256"
     ]
     PathTy -> ["basename", "dirname"]
     ListTy(_) -> [
       "length", "contains", "map", "filter", "sortBy", "groupBy", "sort", "unique", "flatten", "mkString"
     ]
     SetTy(_) -> ["length", "contains", "sort"]
-    MapTy(_, _) -> ["length", "contains", "get", "keys", "values", "merge"]
+    MapTy(_, _) -> ["length", "contains", "get", "keys", "values", "merge", "toToml", "toIni"]
+    DataTy(_) -> ["toToml", "toIni"]
     CommandTy -> ["stdin"]
     _ -> []
   own ++ common
@@ -33,6 +37,12 @@ fettleName(jinja: string) -> Option[string] = jinja match
   "string" -> Some("toString")
   "combine" -> Some("merge")
   "strip" -> Some("trim")
+  "to_json" -> Some("toJson")
+  "to_nice_json" -> Some("toPrettyJson")
+  "to_yaml" | "to_nice_yaml" -> Some("toYaml")
+  "b64encode" -> Some("toBase64")
+  "b64decode" -> Some("fromBase64")
+  "hash" -> Some("sha256")
   _ -> None
 
 // Whether a value of type `t` has a text form: what `${…}` interpolates and `toString` writes.
@@ -97,6 +107,23 @@ joinPaths(parts: List[string]) -> string
   if kept.isEmpty then return ""
   val joined = kept.mkString("/")
   if joined.startsWith("/") then normalAbsolute(joined) else joined
+
+// `text`'s UTF-8 bytes in base64, RFC 4648's alphabet with `=` padding, on one line.
+base64Of(text: string) -> string = encoding.toBase64(text)
+
+// The text whose UTF-8 bytes `text` writes in base64, or why there is none. Line breaks, which
+// wrapped base64 has every 64 or 76 characters, are left out; anything else outside the alphabet,
+// and padding that is missing or misplaced, is refused, as are bytes that are not UTF-8 text.
+base64Text(text: string) -> Result[string, string]
+  val bare = text.replace("\r", "").replace("\n", "")
+  encoding.fromBase64(bare) match
+    Ok(bytes) -> string.fromUtf8(bytes.toArray()) match
+      Ok(t) -> Ok(t)
+      Err(_) -> Err(s"`fromBase64` reads `$text`, whose bytes are not UTF-8 text")
+    Err(e) -> Err(s"`fromBase64` reads `$text`, which is not base64: ${e.message}")
+
+// The SHA-256 digest of `text`'s UTF-8 bytes, in lower-case hexadecimal, as `sha256sum` writes it.
+sha256Hex(text: string) -> string = encoding.toHex(crypto.sha256(text))
 
 private withoutTrailingSlashes(p: string) -> string
   var out = p

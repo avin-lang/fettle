@@ -495,8 +495,28 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
 | `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
 
-Encoders (`toJson`, `toYaml`, `base64`, `sha256`) are a separate set of functions, written the same
-way.
+**Encoders** write typed data as a config file's text, so a `file`'s `content` or a template's
+`${…}` can be a structured file built from records, maps and lists (decisions 188–195). They take no
+arguments and give a `string`:
+
+| Function | Of | What it does |
+|---|---|---|
+| `toJson()` | any data | Compact JSON, no trailing newline, for a line or an interpolation (188) |
+| `toPrettyJson()` | any data | JSON with each element on its own line, two spaces per level, ending with a newline (188) |
+| `toYaml()` | any data | Block YAML, two spaces per level, lists indented under their key, ending with a newline; a string YAML could read as another type is double-quoted (190) |
+| `toToml()` | map, record | A TOML document: plain keys, then `[tables]` and `[[arrays of tables]]`; a `none` left out (191) |
+| `toIni()` | map, record | `key = value` lines, then `[sections]` of them; a `none` left out (192) |
+| `toBase64()`, `fromBase64()` | `string` | The UTF-8 bytes in base64, padded, on one line; and back, line breaks left out (193) |
+| `sha256()` | `string` | The SHA-256 digest of the UTF-8 bytes in lower-case hex, as `sha256sum` writes it (193) |
+
+Every encoder writes the same value as the same text, so a plan never churns: a record's fields in
+declaration order, a map's and a set's entries in their own order (189). A string, an int and a bool
+are the format's own; a path, a mode, a duration and a size are strings as `${…}` writes them
+(`"0o640"`, `"30s"`, `"512MiB"`); a variant with no fields is its name, one with fields a table of one
+entry, its name to its fields (`{"Http": {"path": "/"}}`); a list, a set and a tuple are lists; an
+int key is a string in JSON and TOML and an int in YAML; `none` is `null` in JSON and YAML. Text
+other than the format's escapes is written as it is, UTF-8. No encoder writes a secret or a value
+holding one (E0210, decision 194), nor a command, a resource or a host (E0271).
 
 ---
 
@@ -2310,3 +2330,85 @@ user.
     value's whole structure or bytes, which raises questions (key order, secrets, number forms) the
     everyday functions do not; section 3.6 leaves them a line, to be written the same way, as
     methods. Review with the user.
+188. **The encoders are methods with no arguments, one name per form**: `toJson()`, `toPrettyJson()`,
+    `toYaml()`, `toToml()`, `toIni()`, `toBase64()`, `fromBase64()`, `sha256()`. Built-in arguments
+    are positional (decision 177), and `toJson(2)` would not say what the 2 is, so the pretty form
+    is its own name, as Ansible's `to_nice_json` is, with a fixed indent of two spaces (the JSON
+    package's and most editors' default; Ansible's is four). `toJson` is compact and ends with no
+    newline, as it is mostly interpolated into a line (`window.config = ${cfg.toJson()};`); the
+    forms that write a whole file — `toPrettyJson`, `toYaml`, `toToml`, `toIni` — end every line,
+    the last too, with a newline (an empty TOML or INI table is the empty text). There is one
+    `toYaml`, block style, which is Ansible's `to_nice_yaml`; Ansible's flow-style `to_yaml` is
+    rarely what a config file wants. E0202 answers a Jinja filter's name with fettle's (`to_json`,
+    `to_nice_json`, `to_yaml`, `to_nice_yaml`, `b64encode`, `b64decode`, `hash`). JSON is written by
+    the avin-lang `json` package; avin-lang has no YAML, TOML or INI writer, so those three are
+    fettle's own, small and written for fettle's values only. Review with the user.
+189. **Key order is the value's own, never sorted**: a record's fields in declaration order, a map's
+    entries in the order they were written (and `merge` keeps, decision 182), a set's in its order.
+    fettle's maps are ordered, so this is already deterministic — the same program writes the same
+    bytes on every run and a plan never shows a churned file — and it leaves the layout to the
+    author (`name` first, as people write it). Ansible's `to_nice_json` and `to_nice_yaml` sort keys
+    because Python dicts once had no order; a program that wants sorted keys builds its map so.
+    The scalar types JSON, YAML and TOML lack are written as `${…}` writes them, as strings: a path,
+    a mode (`"0o640"`), a duration (`"30s"`), a size (`"512MiB"`); a reader that wants a number takes
+    an int field instead. A variant with no fields is its name; one with fields is a table of one
+    entry, its name to its fields, which cannot collide with a field named like a tag. A tuple and a
+    set are lists. Review with the user.
+190. **YAML never writes a string another type could be read from.** A string is plain only when it
+    begins with an ASCII letter, `_` or `/`, holds only ASCII letters, digits, `_`, `.`, `/`, `-` and
+    inner spaces, and is not one of YAML 1.1's or 1.2's bool and null words in any case (`y`, `yes`,
+    `n`, `no`, `on`, `off`, `true`, `false`, `null`). Everything else is double-quoted — the
+    numbers, `0123`, `.inf`, `12:30`, dates, the empty string, indicators and comment signs, edge
+    spaces and every non-ASCII string — with `\"`, `\\`, `\n`, `\t`, `\r` and `\uXXXX` for the other
+    control characters, U+0085, U+2028, U+2029 and U+FEFF. Quoting is never wrong, only less
+    pretty, so the rule is a short allow-list rather than YAML's full plain-scalar grammar. An int
+    key is written as an int (`80: a`), a string key by the same rule (`"80": a`). Block style:
+    two spaces per level, a list indented under its key (yamllint's and Kubernetes' style), a
+    record in a list beginning on the `- ` line, and an empty list or table written `[]` or `{}` in
+    place. No `---` marker. Review with the user.
+191. **TOML: a table at the top, plain keys before tables, `none` left out.** `toToml` takes a map or
+    a record (E0272 otherwise, at check). Within each table the keys with plain values come first,
+    in their order, as TOML wants them before any header, then each table as `[a.b]` and each
+    non-empty list of tables as `[[a]]`, in theirs, a blank line before each header; a table holding
+    only tables has no header of its own, which TOML allows. A list of plain values is an inline
+    array, and a table inside a list an inline table `{ k = v }`. TOML has no null, so a `none`
+    field or map value is left out; a list whose elements may be `none` (`List[int?]`) is E0272 at
+    check, and a `none` that reaches a list at evaluation is E0272 there. A key is bare when it is
+    ASCII letters, digits, `_` and `-`, quoted otherwise; strings are basic strings with TOML's
+    escapes. No dates (fettle has no date type). Review with the user.
+192. **INI: plain keys, then sections of plain keys.** `toIni` takes a map or a record. Each entry
+    with a plain value — a string, int, bool, path, mode, duration, size, or an enum (an algebraic
+    type none of whose variants has fields) — is a `key = value` line before any section, as many
+    real files have (`.editorconfig`'s `root = true`); each entry that is a map or record of plain
+    values is a `[section]`, a blank line before it. A list, a table in a section and a variant with
+    fields are E0272 at check (a list pointed at `mkString`); a `none` is left out. INI has no
+    escapes, so at evaluation a value with a line break, a key that is empty, holds `=` or a line
+    break, has a space at either end or begins with `[`, `;` or `#`, and a section name that is
+    empty or holds `]` or a line break are E0274: written, they would read back as something else.
+    Values are written as they are, bools `true`/`false`. Review with the user.
+193. **`toBase64`, `fromBase64` and `sha256` take strings, as UTF-8 bytes.** `toBase64` is RFC 4648's
+    alphabet, padded, on one line (Ansible's `b64encode`). `fromBase64` is in, though decoding can
+    fail, because a total language can refuse at the call as `toInt` does (decision 179): a literal
+    it cannot read is E0273 at `fettle check`, a computed one an evaluation error with the same
+    words; it leaves out line breaks, which base64 wrapped at 64 or 76 characters carries (a
+    certificate pasted into an inventory var), and refuses anything else outside the alphabet,
+    misplaced padding and bytes that are not UTF-8 text, since fettle's strings are text. Its use is
+    a var given base64 (a key or certificate) that a file wants decoded. `sha256` is the lower-case
+    hex digest `sha256sum` prints (Ansible's `hash('sha256')`); there is one digest, the one
+    configuration uses — content checksums, cache keys, a restart trigger that changes with a
+    file. avin's `encoding` and `crypto` modules do the work. Review with the user.
+194. **No encoder takes a secret, and no secret has a digest.** A secret's text is never plain
+    (section 3.2), so `toJson` and the others refuse a secret or any value holding one, records'
+    and variants' fields looked into, with E0210, as `toString` does. `secret.sha256()` is refused
+    too: a digest of a low-entropy password is guessable offline and would sit in plans and files,
+    and a secret's bytes are read only when a run needs them (`env`, `command`, a vault), while a
+    function's value is computed at evaluation, before them. Writing a config file whose content
+    holds a secret and so stays secret is a real need (a database password in an app's YAML); today
+    it is `secret.concat(…)` of text and the secret, which does not escape the secret's bytes for
+    the format. Encoding into a `secret` would need the escaping to run when the bytes are read; it
+    is a question for the user, not built here. Review with the user.
+195. **The encoders' error codes**: E0271 a value no encoder writes (a command, a resource, a host);
+    E0272 a value that is not the shape `toToml` or `toIni` writes (not a table; TOML's optional list
+    elements; INI's lists and nested tables), at check and, for a `none` in a TOML list, at
+    evaluation; E0273 what `fromBase64` cannot read, at check and evaluation; E0274 text an INI file
+    cannot hold, at evaluation. A secret is E0210, as everywhere. Review with the user.

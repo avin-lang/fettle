@@ -1275,8 +1275,8 @@ class Checker(
       for (k, v) in entries
         val a = expr(k, env, None)
         val b = expr(v, env, None)
-        if kt == NothingTy then kt = a else mismatch(a, kt, k, "this map's keys")
-        if vt == NothingTy then vt = b else mismatch(b, vt, v, "this map's values")
+        if kt == NothingTy then kt = a else mismatch(a, kt, k, "a key of this map")
+        if vt == NothingTy then vt = b else mismatch(b, vt, v, "a value of this map")
       MapTy(kt, vt)
     TupleE(items, _) -> TupleTy(items.map(i -> expr(i, env, None)))
     UnaryE(op, x, s) ->
@@ -1857,6 +1857,29 @@ class Checker(
           s"`orElse` gives an optional value, a `T?`, its default; ${quotedWithArticle(t.shown)} is never `none`"
         )
         ErrTy
+      (_, "toJson") | (_, "toPrettyJson") | (_, "toYaml") ->
+        takes(method, args, [], s, env)
+        encodable(method, t, s)
+        StrTy
+      (_, "toToml") | (_, "toIni") ->
+        takes(method, args, [], s, env)
+        if encodable(method, t, s) then tableShape(method, t, s)
+        StrTy
+      (SecretTy, "toBase64") | (SecretTy, "fromBase64") | (SecretTy, "sha256") ->
+        takes(method, args, [], s, env)
+        encodable(method, t, s)
+        StrTy
+      (StrTy, "toBase64") | (StrTy, "sha256") ->
+        takes(method, args, [], s, env)
+        StrTy
+      (StrTy, "fromBase64") ->
+        takes(method, args, [], s, env)
+        target match
+          StrE(parts, _, ts) -> literalText(parts).map(text -> base64Text(text)) match
+            Some(Err(why)) -> error("E0273", why, ts, "not base64")
+            _ -> ()
+          _ -> ()
+        StrTy
       (_, "toString") ->
         takes(method, args, [], s, env)
         if holdsSecret(t)
@@ -1961,6 +1984,142 @@ class Checker(
       argType("pathJoin", a, "part", PathTy, env, first)
       first = false
     PathTy
+
+  // Refuses a value of type `t` that the encoder `fn` cannot write: one that holds a secret, whose
+  // text is never plain (E0210), or a command, a resource or a host, which are not data (E0271).
+  // True when it can.
+  private encodable(fn: string, t: Ty, s: Span) -> bool
+    unencodableIn(t, Buffer[string]()) match
+      None -> true
+      Some(SecretTy) | Some(ContentTy) ->
+        error(
+          "E0210",
+          s"`$fn` cannot write a secret, as its result is plain text",
+          s,
+          "a secret",
+          "pass it as a field that takes a secret; `secret.concat` joins text to a secret"
+        )
+        false
+      Some(bad) ->
+        error(
+          "E0271",
+          s"`$fn` writes strings, ints, bools, paths, modes, durations, sizes, lists, sets, maps, records and `none`, and this ${if bad == t then "is" else "holds"} ${quotedWithArticle(bad.shown)}",
+          s,
+          "not data"
+        )
+        false
+
+  // The first type in `t` that no encoder writes, looking into the fields of records and variants,
+  // each data type once.
+  private unencodableIn(t: Ty, seen: Buffer[string]) -> Option[Ty] = t match
+    SecretTy | ContentTy | CommandTy | RefTy(_) | GroupTy | HostTy(_) -> Some(t)
+    ListTy(e) -> unencodableIn(e, seen)
+    SetTy(e) -> unencodableIn(e, seen)
+    OptTy(e) -> unencodableIn(e, seen)
+    MapTy(_, v) -> unencodableIn(v, seen)
+    TupleTy(items) -> firstIn(items, x -> unencodableIn(x, seen))
+    DataTy(n) ->
+      if n.isEmpty || seen.contains(n) then return None
+      seen += n
+      firstIn(fieldTypes(n), x -> unencodableIn(x, seen))
+    _ -> None
+
+  // The types of the fields of the data type `n`, of its variants' fields too.
+  private fieldTypes(n: string) -> List[Ty] = allData.get(n) match
+    Some(d) -> (d.params ++ d.variants.flatMap(v -> v.params)).map(p -> resolveType(p.declared))
+    None -> []
+
+  private firstIn(ts: List[Ty], f: (Ty) -> Option[Ty]) -> Option[Ty]
+    for x in ts
+      f(x) match
+        Some(found) -> return Some(found)
+        None -> ()
+    None
+
+  // The fields of a table `toToml` or `toIni` writes — a record's names and types, or a map's values
+  // with no name — or none when `t` is not a table.
+  private tableFields(t: Ty) -> Option[List[(string, Ty)]] = t match
+    MapTy(_, v) -> Some([("", v)])
+    DataTy("") | ErrTy -> Some([])
+    DataTy(n) -> allData.get(n) match
+      Some(d) if d.variants.isEmpty -> Some(d.params.map(p -> (p.name, resolveType(p.declared))))
+      _ -> None
+    _ -> None
+
+  // Refuses a value of type `t` that is not what `fn`, `toToml` or `toIni`, writes: a table, and for
+  // TOML with no optional list elements, for INI with plain values in sections.
+  private tableShape(fn: string, t: Ty, s: Span)
+    tableFields(t) match
+      None ->
+        error(
+          "E0272",
+          s"`$fn` writes a table, a map or a record, and this is ${quotedWithArticle(t.shown)}",
+          s,
+          "not a table"
+        )
+      Some(fields) ->
+        if fn == "toToml"
+          optionalElements(t, Buffer[string]()) match
+            Some(lt) ->
+              error(
+                "E0272",
+                s"`toToml` cannot write ${quotedWithArticle(lt.shown)}, as TOML has no `none` for a list's element",
+                s,
+                "optional elements"
+              )
+            None -> ()
+        else iniShape(fields, s)
+
+  // The first list or set type in `t` whose elements are optional.
+  private optionalElements(t: Ty, seen: Buffer[string]) -> Option[Ty] = t match
+    ListTy(OptTy(_)) | SetTy(OptTy(_)) -> Some(t)
+    ListTy(e) -> optionalElements(e, seen)
+    SetTy(e) -> optionalElements(e, seen)
+    OptTy(e) -> optionalElements(e, seen)
+    MapTy(_, v) -> optionalElements(v, seen)
+    TupleTy(items) -> firstIn(items, x -> optionalElements(x, seen))
+    DataTy(n) ->
+      if n.isEmpty || seen.contains(n) then return None
+      seen += n
+      firstIn(fieldTypes(n), x -> optionalElements(x, seen))
+    _ -> None
+
+  // Refuses an INI table whose values are not plain values or sections of plain values.
+  private iniShape(fields: List[(string, Ty)], s: Span)
+    for (name, ft) in fields
+      val top = withoutOpt(ft)
+      if !iniPlain(top)
+        tableFields(top) match
+          Some(inner) ->
+            for (innerName, it) in inner
+              if !iniPlain(withoutOpt(it))
+                val where = if innerName.isEmpty then "a section's values are" else s"a section's field `$innerName` is"
+                return iniRefused(where, withoutOpt(it), s)
+          None ->
+            val where = if name.isEmpty then "the map's values are" else s"the field `$name` is"
+            return iniRefused(where, top, s)
+
+  private iniRefused(where: string, bad: Ty, s: Span)
+    error(
+      "E0272",
+      s"`toIni` writes keys whose values are strings, ints, bools, paths, modes, durations, sizes or enums, at the top or in sections, and $where ${quotedWithArticle(bad.shown)}",
+      s,
+      "not INI",
+      if bad.isList then "join a list's strings with `mkString(…)`" else ""
+    )
+
+  // Whether a value of type `t` is one INI writes as a key's value: a scalar, or a variant of an
+  // algebraic type none of whose variants has fields.
+  private iniPlain(t: Ty) -> bool = t match
+    StrTy | IntTy | BoolTy | PathTy | ModeTy | DurationTy | SizeTy | ErrTy | NothingTy -> true
+    DataTy(n) -> allData.get(n) match
+      Some(d) -> d.variants.nonEmpty && d.variants.forall(v -> v.params.isEmpty)
+      None -> false
+    _ -> false
+
+  private withoutOpt(t: Ty) -> Ty = t match
+    OptTy(i) -> i
+    _ -> t
 
   // The result type of a one-parameter lambda passed to a collection function, its parameter of type
   // `element`.

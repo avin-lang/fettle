@@ -1,0 +1,364 @@
+module dev.avinlang.fettle.eval
+
+import dev.avinlang.json.{Json}
+
+import dev.avinlang.fettle.graph.{
+  BoolV, CommandV, DurationV, IntV, ListV, MapV, ModeV, NoneV, PathV, RecordV, SecretV, SetV, SizeV, StrV, Value,
+  VariantV
+}
+
+// The text the encoders write of a value (design section 3.6): JSON, YAML, TOML and INI. A value is
+// first turned into a `Datum`, the data the four formats share, and each format writes that.
+
+// Why a value has no encoding in a format: the error's code and its sentence.
+data Refusal(code: string, message: string)
+
+// A key of a table: its text, and whether it is an int, which YAML writes unquoted.
+data DKey(text: string, number: bool)
+
+// A value as the formats see it. A path, mode, duration, size and a variant with no fields are
+// strings, written as `${…}` writes them; a record and a map are tables, in their own order; a list,
+// a set and a tuple are lists; a variant with fields is a table of one entry, its name to its fields.
+data Datum
+  DStr(text: string)
+  DInt(value: long)
+  DBool(value: bool)
+  DNone
+  DList(items: List[Datum])
+  DTable(entries: List[(DKey, Datum)])
+
+// `v` as compact JSON, or, with `pretty`, each element and member on its own line, two spaces deeper
+// per level, and a newline at the end.
+encodeJson(v: Value, pretty: bool) -> Result[string, Refusal]
+  datumOf(if pretty then "toPrettyJson" else "toJson", v) match
+    Err(r) -> Err(r)
+    Ok(d) -> Ok(if pretty then s"${jsonOf(d).pretty(2)}\n" else jsonOf(d).render)
+
+// `v` as a YAML document in block style, ending with a newline.
+encodeYaml(v: Value) -> Result[string, Refusal]
+  datumOf("toYaml", v) match
+    Err(r) -> Err(r)
+    Ok(d) ->
+      val w = YamlWriter()
+      w.document(d)
+      Ok(w.text)
+
+// `v`, a map or a record, as a TOML document.
+encodeToml(v: Value) -> Result[string, Refusal]
+  datumOf("toToml", v) match
+    Err(r) -> Err(r)
+    Ok(DTable(entries)) ->
+      val w = TomlWriter()
+      w.table([], entries)
+      w.result
+    Ok(_) -> Err(Refusal("E0272", "`toToml` writes a table, a map or a record"))
+
+// `v`, a map or a record, as an INI file.
+encodeIni(v: Value) -> Result[string, Refusal]
+  datumOf("toIni", v) match
+    Err(r) -> Err(r)
+    Ok(DTable(entries)) -> iniOf(entries)
+    Ok(_) -> Err(Refusal("E0272", "`toIni` writes a table, a map or a record"))
+
+// --- The data ---------------------------------------------------------------------------------
+
+private datumOf(fn: string, v: Value) -> Result[Datum, Refusal]
+  val c = Converter(fn)
+  val d = c.datum(v)
+  c.refusal match
+    Some(r) -> Err(r)
+    None -> Ok(d)
+
+// Turns a value into a `Datum` for the encoder `fn`, keeping the first thing it cannot write.
+private class Converter(val fn: string)
+  var refusal: Option[Refusal] = None
+
+  datum(v: Value) -> Datum = v match
+    StrV(t) -> DStr(t)
+    IntV(n) -> DInt(n)
+    BoolV(b) -> DBool(b)
+    NoneV -> DNone
+    PathV(_) | ModeV(_) | DurationV(_) | SizeV(_) -> DStr(v.shown)
+    ListV(xs) -> DList(xs.map(x -> datum(x)))
+    SetV(xs) -> DList(xs.map(x -> datum(x)))
+    MapV(es) -> DTable(es.map((k, x) -> (keyOf(k), datum(x))))
+    // A tuple.
+    RecordV("", fs) -> DList(fs.map((_, x) -> datum(x)))
+    RecordV(_, fs) -> DTable(fields(fs))
+    VariantV(_, n, []) -> DStr(n)
+    VariantV(_, n, fs) -> DTable([(DKey(n, false), DTable(fields(fs)))])
+    SecretV(_, _) -> refuse("E0210", s"`$fn` cannot write a secret, as its result is plain text")
+    CommandV(_, _, _, _) -> refuse("E0271", s"`$fn` cannot write a command")
+    _ -> refuse("E0271", s"`$fn` cannot write a resource reference")
+
+  private fields(fs: List[(string, Value)]) -> List[(DKey, Datum)] = fs.map((k, x) -> (DKey(k, false), datum(x)))
+
+  private keyOf(k: Value) -> DKey = k match
+    IntV(n) -> DKey(s"$n", true)
+    StrV(t) -> DKey(t, false)
+    other -> DKey(other.shown, false)
+
+  private refuse(code: string, message: string) -> Datum
+    if refusal.isEmpty then refusal = Some(Refusal(code, message))
+    DNone
+
+// --- JSON -------------------------------------------------------------------------------------
+
+private jsonOf(d: Datum) -> Json = d match
+  DStr(t) -> Json.Str(t)
+  DInt(n) -> Json.Long(n)
+  DBool(b) -> Json.Bool(b)
+  DNone -> Json.Null
+  DList(xs) -> Json.Arr(xs.map(x -> jsonOf(x)).toVector)
+  DTable(es) -> Json.Obj(es.map((k, x) -> (k.text, jsonOf(x))).toVector)
+
+// --- YAML -------------------------------------------------------------------------------------
+
+private class YamlWriter()
+  private val out = StringWriter()
+
+  text -> string = out.text
+
+  document(d: Datum)
+    if block(d) then nested(d, 0, false) else out.write(s"${scalar(d)}\n")
+
+  // `d`, a non-empty table or list, its lines `indent` spaces in; with `inline` its first line
+  // continues one already begun, after a list's `- `.
+  private nested(d: Datum, indent: int, inline: bool)
+    var first = true
+    d match
+      DTable(es) ->
+        for (k, x) in es
+          if !(first && inline) then out.write(" ".repeat(indent))
+          first = false
+          out.write(s"${key(k)}:")
+          afterKey(x, indent)
+      DList(xs) ->
+        for x in xs
+          if !(first && inline) then out.write(" ".repeat(indent))
+          first = false
+          out.write("-")
+          if block(x)
+            out.write(" ")
+            nested(x, indent + 2, true)
+          else out.write(s" ${scalar(x)}\n")
+      _ -> out.write(s"${scalar(d)}\n")
+
+  private afterKey(x: Datum, indent: int)
+    if block(x)
+      out.write("\n")
+      nested(x, indent + 2, false)
+    else out.write(s" ${scalar(x)}\n")
+
+  private block(d: Datum) -> bool = d match
+    DTable(es) -> es.nonEmpty
+    DList(xs) -> xs.nonEmpty
+    _ -> false
+
+  private key(k: DKey) -> string = if k.number then k.text else yamlString(k.text)
+
+  private scalar(d: Datum) -> string = d match
+    DStr(t) -> yamlString(t)
+    DInt(n) -> s"$n"
+    DBool(b) -> s"$b"
+    DNone -> "null"
+    DList(_) -> "[]"
+    DTable(_) -> "{}"
+
+// The words YAML 1.1 or 1.2 reads as a bool or as null when written plain, in lower case.
+private val yamlWords: List[string] = ["y", "yes", "n", "no", "true", "false", "on", "off", "null"]
+
+// `t` as a YAML string: plain when it is a letter, `_` or `/` followed by ASCII letters, digits, `_`,
+// `.`, `/`, `-` and inner spaces, and not a word YAML reads as a bool or null; double-quoted
+// otherwise, so no string reads back as another type.
+yamlString(t: string) -> string
+  val chars = t.charIterator().toVector
+  val plain = chars.nonEmpty
+    && (letter(chars(0)) || chars(0) == '_' || chars(0) == '/')
+    && chars.forall(c -> letter(c) || digit(c) || c == '_' || c == '.' || c == '/' || c == '-' || c == ' ')
+    && chars(chars.length - 1) != ' '
+    && !yamlWords.contains(t.toLower)
+  if plain then return t
+  val out = StringWriter()
+  out.writeChar('"')
+  for c in chars
+    c match
+      '"' -> out.write("\\\"")
+      '\\' -> out.write("\\\\")
+      '\n' -> out.write("\\n")
+      '\t' -> out.write("\\t")
+      '\r' -> out.write("\\r")
+      _ ->
+        val code = int(c)
+        if code < 0x20 || code == 0x7f || code == 0x85 || code == 0x2028 || code == 0x2029 || code == 0xfeff
+          out.write(s"\\u${hex4(code)}")
+        else out.writeChar(c)
+  out.writeChar('"')
+  out.text
+
+// --- TOML -------------------------------------------------------------------------------------
+
+private class TomlWriter()
+  private val out = StringWriter()
+  private var wrote = false
+  private var refusal: Option[Refusal] = None
+
+  result -> Result[string, Refusal] = refusal match
+    Some(r) -> Err(r)
+    None -> Ok(out.text)
+
+  // The entries of the table at `at`: its keys with plain values first, in their order, as TOML
+  // wants them before any table header; then each table and array of tables, in theirs, a blank line
+  // before each header. A `none` is left out, as TOML has no null.
+  table(at: List[string], entries: List[(DKey, Datum)])
+    for (k, x) in entries
+      if !(header(x) || x == DNone)
+        line(s"${tomlKey(k.text)} = ${inline(x)}")
+    for (k, x) in entries
+      val inner = at ++ [k.text]
+      val name = inner.map(n -> tomlKey(n)).mkString(".")
+      x match
+        DTable(es) ->
+          // A table of tables only is defined by its tables' headers, as TOML allows.
+          if es.isEmpty || !es.forall((_, v) -> header(v)) then heading(s"[$name]")
+          table(inner, es)
+        DList(xs) if header(x) ->
+          for t in xs
+            heading(s"[[$name]]")
+            t match
+              DTable(es) -> table(inner, es)
+              _ -> ()
+        _ -> ()
+
+  // Whether `x` is written under a header of its own: a table, or a non-empty list of tables.
+  private header(x: Datum) -> bool = x match
+    DTable(_) -> true
+    DList(xs) -> xs.nonEmpty && xs.forall(t -> isTable(t))
+    _ -> false
+
+  private isTable(x: Datum) -> bool = x match
+    DTable(_) -> true
+    _ -> false
+
+  private heading(h: string)
+    if wrote then out.write("\n")
+    line(h)
+
+  private line(l: string)
+    out.write(s"$l\n")
+    wrote = true
+
+  private inline(x: Datum) -> string = x match
+    DStr(t) -> tomlString(t)
+    DInt(n) -> s"$n"
+    DBool(b) -> s"$b"
+    DNone ->
+      if refusal.isEmpty
+        refusal = Some(Refusal("E0272", "`toToml` cannot write `none` in a list, as TOML has no null"))
+      "\"\""
+    DList(xs) -> s"[${xs.map(i -> inline(i)).mkString(", ")}]"
+    DTable(es) ->
+      val kept = es.filter((_, v) -> v != DNone)
+      if kept.isEmpty then "{}" else s"{ ${kept.map((k, v) -> s"${tomlKey(k.text)} = ${inline(v)}").mkString(", ")} }"
+
+// `k` as a TOML key: bare when it is ASCII letters, digits, `_` and `-`, quoted otherwise.
+private tomlKey(k: string) -> string
+  val chars = k.charIterator().toVector
+  if chars.nonEmpty && chars.forall(c -> letter(c) || digit(c) || c == '_' || c == '-') then k else tomlString(k)
+
+// `t` as a TOML basic string: the quote, the backslash and every control character escaped.
+tomlString(t: string) -> string
+  val out = StringWriter()
+  out.writeChar('"')
+  for c in t.charIterator()
+    c match
+      '"' -> out.write("\\\"")
+      '\\' -> out.write("\\\\")
+      '\n' -> out.write("\\n")
+      '\t' -> out.write("\\t")
+      '\r' -> out.write("\\r")
+      '\u{8}' -> out.write("\\b")
+      '\u{c}' -> out.write("\\f")
+      _ ->
+        val code = int(c)
+        if code < 0x20 || code == 0x7f then out.write(s"\\u${hex4(code)}") else out.writeChar(c)
+  out.writeChar('"')
+  out.text
+
+// --- INI --------------------------------------------------------------------------------------
+
+// The keys with plain values first, before any section, then each section, a blank line before it.
+// A `none` is left out.
+private iniOf(entries: List[(DKey, Datum)]) -> Result[string, Refusal]
+  val out = StringWriter()
+  var wrote = false
+  for (k, x) in entries
+    x match
+      DTable(_) | DNone -> ()
+      _ ->
+        iniLine(k.text, x) match
+          Ok(l) -> out.write(l)
+          Err(r) -> return Err(r)
+        wrote = true
+  for (k, x) in entries
+    x match
+      DTable(es) ->
+        val name = k.text
+        if name.isEmpty || name.contains("]") || lineBreak(name)
+          return Err(
+            Refusal(
+              "E0274",
+              s"`toIni` cannot write the section name ${tomlString(name)}: a section name is not empty and has no `]` and no line break"
+            )
+          )
+        if wrote then out.write("\n")
+        out.write(s"[$name]\n")
+        wrote = true
+        for (ik, ix) in es
+          if ix != DNone
+            iniLine(ik.text, ix) match
+              Ok(l) -> out.write(l)
+              Err(r) -> return Err(r)
+      _ -> ()
+  Ok(out.text)
+
+private iniLine(k: string, x: Datum) -> Result[string, Refusal]
+  if k.isEmpty || k.contains(
+    "="
+  ) || lineBreak(k) || k.startsWith("[") || k.startsWith(";") || k.startsWith("#") || k.trim != k
+    return Err(
+      Refusal(
+        "E0274",
+        s"`toIni` cannot write the key ${tomlString(k)}: a key is not empty, has no `=`, no line break and no space at either end, and does not begin with `[`, `;` or `#`"
+      )
+    )
+  val value = x match
+    DStr(t) -> Some(t)
+    DInt(n) -> Some(s"$n")
+    DBool(b) -> Some(s"$b")
+    _ -> None
+  value match
+    None -> Err(Refusal("E0272", s"`toIni` writes plain values, and the key `$k` holds a list or a table"))
+    Some(v) ->
+      if lineBreak(v)
+        Err(Refusal("E0274", s"`toIni` cannot write a line break in a value, and the key `$k`'s value holds one"))
+      else Ok(s"$k = $v\n")
+
+private lineBreak(t: string) -> bool = t.contains("\n") || t.contains("\r")
+
+// --- Characters -------------------------------------------------------------------------------
+
+private letter(c: char) -> bool = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+
+private digit(c: char) -> bool = c >= '0' && c <= '9'
+
+private val hexDigits: string = "0123456789abcdef"
+
+// The four lower-case hexadecimal digits of `code`.
+private hex4(code: int) -> string
+  val out = StringWriter()
+  var shift = 12
+  while shift >= 0
+    out.writeChar(hexDigits.charAt((code >> shift) & 0xf))
+    shift -= 4
+  out.text

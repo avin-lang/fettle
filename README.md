@@ -139,6 +139,21 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 They work wherever an expression does: a resource's fields, `render(…)`'s arguments and a
 template's `${…}`, `@for` and `@if` lines.
 
+The encoders write typed data as a config file, Ansible's `to_json`, `to_nice_yaml`, `b64encode`
+and `hash('sha256')`: `file "/etc/app.yaml"` with `content = cfg.toYaml()`. Keys keep their order
+(a record's fields as declared, a map's as written), so a plan never churns; a path, mode,
+duration or size is written as `${…}` writes it; no encoder writes a secret (E0210). Details in
+`docs/design.md` section 3.6 and decisions 188–195.
+
+| Function | What it does |
+|---|---|
+| `x.toJson()`, `x.toPrettyJson()` | Compact JSON; JSON two spaces per level with a final newline |
+| `x.toYaml()` | Block YAML; a string YAML could misread (`"yes"`, `"0123"`, `"1.5"`) is double-quoted |
+| `x.toToml()` | A map or record as TOML: plain keys, then `[tables]` and `[[arrays of tables]]`; `none` left out |
+| `x.toIni()` | A map or record as INI: plain keys, then `[sections]` of plain keys; `none` left out |
+| `s.toBase64()`, `s.fromBase64()` | UTF-8 bytes as padded base64, and back (line breaks ignored; bad input is an error) |
+| `s.sha256()` | The SHA-256 digest in lower-case hex, as `sha256sum` prints it |
+
 ## Reaching a host
 
 The SSH transport is [avin-lang/ssh](https://github.com/avin-lang/ssh) (libssh2), linked statically

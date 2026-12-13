@@ -5,8 +5,8 @@ import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
-  Names, Unopened, Unreadable, VaultNames, baseName, builtinData, connectionFields, dirName, intOf, joinPaths,
-  splitText, templatePath, vaultPath
+  Names, Unopened, Unreadable, VaultNames, base64Of, base64Text, baseName, builtinData, connectionFields, dirName,
+  intOf, joinPaths, sha256Hex, splitText, templatePath, vaultPath
 }
 
 import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
@@ -20,9 +20,9 @@ import dev.avinlang.fettle.graph.{
 import dev.avinlang.fettle.syntax.{
   AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic,
   DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE,
-  IfS, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NoneE, OnS, Param, Pattern, Pos, ResourceDecl,
-  ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
-  UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+  IfS, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern,
+  Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP,
+  TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -198,7 +198,9 @@ class Evaluator(
     val vars: Value = if all || g.varsType.isEmpty then RecordV("", []) else datas.get(g.varsType) match
       Some(d) -> RecordV(
         d.name,
-        d.params.map(p -> (p.name, given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV)))
+        d.params.map(
+          p -> (p.name, conform(given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV), p.declared))
+        )
       )
       None -> RecordV("", [])
     val version: Value = facts.distro match
@@ -262,8 +264,18 @@ class Evaluator(
       val v = given.get(p.name) match
         Some(x) -> x
         None -> p.default.map(d -> expr(d, out)).getOrElse(NoneV)
-      out = (p.name, v) :: out
+      out = (p.name, conform(v, p.declared)) :: out
     out
+
+  // `v` as a value of the declared type `t`: a list given where a set is declared, at any depth,
+  // becomes that set, each element once, in the order of its first place.
+  private conform(v: Value, t: TypeExpr) -> Value = (v, t) match
+    (_, OptionalT(inner, _)) -> conform(v, inner)
+    (ListV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
+    (SetV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
+    (ListV(xs), NamedT("List", [e], _)) -> ListV(xs.map(x -> conform(x, e)))
+    (MapV(es), NamedT("Map", [_, e], _)) -> MapV(es.map((k, x) -> (k, conform(x, e))))
+    _ -> v
 
   private block(stmts: List[Stmt], outer: List[(string, Value)], user: string)
     var env = outer
@@ -427,7 +439,19 @@ class Evaluator(
             None -> ()
         ListV(out.toList)
       WithE(t, fields, _) -> expr(t, env) match
-        RecordV(n, fs) -> RecordV(n, fs.map((k, v) -> (k, updated(k, v, fields, env))))
+        RecordV(n, fs) ->
+          val params = datas.get(n).map(d -> d.params).getOrElse([])
+          RecordV(
+            n,
+            fs.map(
+              (k, v) -> (
+                k,
+                params.find(p -> p.name == k).map(p -> conform(updated(k, v, fields, env), p.declared)).getOrElse(
+                  updated(k, v, fields, env)
+                )
+              )
+            )
+          )
         other -> other
       LambdaE(_, _, _) -> NoneV
       FailE(m, s) ->
@@ -705,7 +729,26 @@ class Evaluator(
     (NoneV, "orElse") -> arg(args, 0, env)
     (_, "orElse") -> target
     (_, "toString") -> StrV(text(target))
+    (_, "toJson") -> encoded(encodeJson(target, false), s)
+    (_, "toPrettyJson") -> encoded(encodeJson(target, true), s)
+    (_, "toYaml") -> encoded(encodeYaml(target), s)
+    (_, "toToml") -> encoded(encodeToml(target), s)
+    (_, "toIni") -> encoded(encodeIni(target), s)
+    (StrV(t), "toBase64") -> StrV(base64Of(t))
+    (StrV(t), "fromBase64") -> base64Text(t) match
+      Ok(decoded) -> StrV(decoded)
+      Err(why) ->
+        error("E0273", why, s, "not base64")
+        NoneV
+    (StrV(t), "sha256") -> StrV(sha256Hex(t))
     _ -> NoneV
+
+  // An encoder's text, or its refusal as an error for this host at the call.
+  private encoded(r: Result[string, Refusal], s: Span) -> Value = r match
+    Ok(t) -> StrV(t)
+    Err(Refusal(code, message)) ->
+      error(code, message, s, "no encoding")
+      NoneV
 
   private arg(args: List[Arg], i: int, env: List[(string, Value)]) -> Value =
     if i < args.length then expr(args(i).value, env) else NoneV
