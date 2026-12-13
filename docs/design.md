@@ -888,7 +888,8 @@ The name serves the tool, the language and the file extension, and is typed hund
 
 **fettle, chosen by the user 2026-11-18**: to fettle is to put a thing in good order, and "in fine
 fettle" is the state the hosts are kept in; `fettle plan`, `fettle apply` read as commands; files end
-in `.fettle`; the repository is avin-lang/fettle. The names weighed before it:
+in `.fettle`; the repository is fettleops/fettle, and the site is fettleops.sh. The names weighed
+before it:
 
 | Name | For it | Against it |
 |---|---|---|
@@ -926,7 +927,7 @@ functions, `if`, `for`, `match`, typed vars); `become` and `def` as hidden globa
 ## 10. Decisions (2026-11-18)
 
 1. **The name** is **fettle**, chosen by the user; files end in `.fettle`, and the repository is
-   avin-lang/fettle.
+   fettleops/fettle.
 2. **The syntax is indentation-based**, two spaces a level, in Avin's family, so one person's
    languages read alike and programs stay terse.
 3. **The language is total**: no recursion, no `while` (section 3.4); this is revisited only for a
