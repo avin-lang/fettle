@@ -8,19 +8,34 @@ module dev.avinlang.fettle.syntax
 // lines up with, and the end of a line that holds something ends a statement (`Newline`). Blank
 // lines and lines holding only comments do not count. Inside `(`, `[` and `{` a line end is white
 // space. A line indented further than the one before and beginning with `.` continues it, so a call
-// chain may be broken across lines. A comment is `//` to the line end or `/* … */`, which nests; a
-// block comment is white space, its line ends too, so a line's indentation is the blanks before any
-// comment and the code after a `*/` carries on the line the comment began.
+// chain may be broken across lines; so does one beginning with a binary operator other than a range,
+// spaced from what follows it, so a long sum or condition may be. A comment is `//` to the line end
+// or `/* … */`, which nests; a block comment is white space, its line ends too, so a line's
+// indentation is the blanks before any comment and the code after a `*/` carries on the line the
+// comment began.
 
 // What lexing a file gave: its tokens, ending with `EndOfFile`, and every mistake found; its
-// comments, and the numbers of its blank lines, which the formatter keeps.
-data Lexed(tokens: Vector[Token], diagnostics: Vector[Diagnostic], comments: Vector[Comment], blankLines: Vector[int])
+// comments, the numbers of its blank lines, and the brackets closed right after a comma (as the
+// offsets of each opening and closing bracket), which the formatter keeps.
+data Lexed(
+    tokens: Vector[Token],
+    diagnostics: Vector[Diagnostic],
+    comments: Vector[Comment],
+    blankLines: Vector[int],
+    trailingCommas: Vector[(int, int)] = []
+)
 
 // Lexes `text`, the contents of `file`.
 lex(file: string, text: string) -> Lexed
   val l = Lexer(file, text)
   l.run()
-  Lexed(l.tokens.toVector, l.diagnostics.toVector, l.comments.toVector, l.blankLines.toVector)
+  Lexed(
+    l.tokens.toVector,
+    l.diagnostics.toVector,
+    l.comments.toVector,
+    l.blankLines.toVector,
+    l.trailingCommas.toVector
+  )
 
 // What a template's body holds, in order: runs of text and interpolations, and directive lines.
 data TemplateItem
@@ -87,11 +102,16 @@ private val singleSymbols: string = "()[]{},.:;=+-*/%<>!|?@"
 // The largest value a `long` holds.
 private val maxLong: long = 9223372036854775807
 
+// The binary operators a line may begin with to carry on the line before.
+private val continuingOperators: List[string] = ["||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%"]
+
 class Lexer(val file: string, val text: string)
   val tokens = Buffer[Token]()
   val diagnostics = Buffer[Diagnostic]()
   val comments = Buffer[Comment]()
   val blankLines = Buffer[int]()
+  // The brackets closed right after a comma, each as the offsets of its opening and closing bracket.
+  val trailingCommas = Buffer[(int, int)]()
   private val n: int = text.byteLength
   private var at = 0
   private var line = 1
@@ -160,7 +180,7 @@ class Lexer(val file: string, val text: string)
         error("E0101", "indentation uses a tab", indentation, "a tab", "indent with two spaces a level")
         // Read as one level in where it is indented at all, so the one mistake is reported once.
         width = if width > levels.last then levels.last + 2 else levels.last
-      if !first && c == '.' && peekAt(1) != '.' && width > levels.last
+      if !first && (c == '.' && peekAt(1) != '.' || leadingOperator()) && width > levels.last
         // A continuation: the line carries on the statement before.
         lexLine()
         continue
@@ -174,6 +194,17 @@ class Lexer(val file: string, val text: string)
       levels.remove(levels.length - 1)
       tokens += Dedent(Span(file, end, end))
     tokens += EndOfFile(Span(file, end, end))
+
+  // Whether the line goes on, at `at`, with a binary operator and a blank or the line's end after it:
+  // `-` alone is a negation too, and `-1` a pattern, so only the spaced form continues a line.
+  private leadingOperator() -> bool
+    // Every operator begins with one of these, each a byte long, so what follows is a character.
+    if !"|&=!<>+-*/%".contains(s"${peek()}") then return false
+    val two = s"${peek()}${peekAt(1)}"
+    val k = if continuingOperators.contains(two) then 2 else if continuingOperators.contains(s"${peek()}") then 1 else 0
+    if k == 0 then return false
+    val after = peekAt(k)
+    after == ' ' || after == '\n' || after == '\r' || after == '\u{0}'
 
   private skipLineEnd()
     if peek() == '\r' then advance()
@@ -503,6 +534,10 @@ class Lexer(val file: string, val text: string)
               false,
               [(opened, "opened here")]
             )
+          val afterComma = !out.isEmpty && (out.last match
+            Symbol(",", _) -> true
+            _ -> false)
+          if afterComma then trailingCommas += (opened.start.offset, here.start.offset)
           brackets.remove(brackets.length - 1)
       out += Symbol(s"$c", here)
     else

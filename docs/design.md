@@ -801,8 +801,10 @@ it as a quick fix). Evaluation errors name the host and the span. Each code has 
 ### 6.3 Formatter
 
 One style, no options: two spaces, one blank line between top-level declarations, aligned nothing,
-comments kept (a block comment as written, decision 199), lines over 100 characters broken at list items. It parses its own output and compares
-syntax trees before writing, as `avin fmt` does.
+comments kept (a block comment as written, decision 199), lines over 80 characters broken at list
+items or before the operators of a chain, and a list written with a comma after its last item kept
+broken (decision 215). It parses its own output and compares syntax trees before writing, as
+`avin fmt` does.
 
 ### 6.4 Language server (scope)
 
@@ -1071,8 +1073,8 @@ Each of these settles something the sections above leave open, in their directio
 user.
 
 1. **A line continues the one above only when it is indented further and begins with `.`** (a call
-   chain, as `pgDatabase`'s `probe` in 2.4). Inside `(`, `[` and `{` line ends are white space.
-   Review with the user.
+   chain, as `pgDatabase`'s `probe` in 2.4), **or with a binary operator spaced from what follows**
+   (decision 215). Inside `(`, `[` and `{` line ends are white space. Review with the user.
 2. **Indentation errors:** a tab, a block indented other than two spaces past its opener, and a
    line that lines up with no open block are each an error at the line, and lexing carries on.
    Review with the user.
@@ -1132,9 +1134,10 @@ user.
 19. **`;` separates the arms of a one-line `match e { p -> x; q -> y }`**, the form the formatter
     writes for a `match` inside another expression; a `match` standing as a value is written with
     its arms on the lines under it. Review with the user.
-20. **The formatter's layout**: two spaces a level and lines of at most 100 characters. A longer line
-    breaks at its outermost call, list or map, one item a line; list and map items each end with a
-    comma, call arguments are separated by them, and the closing bracket stands on its own line, as
+20. **The formatter's layout** (width, trailing commas and operator chains revised by decision 215):
+    two spaces a level and lines of at most 80 characters. A longer line breaks at its outermost
+    call, list or map, one item a line; every item ends with a comma, and the closing bracket
+    stands on its own line, as
     examples 2.2 and 2.5 write them. One blank line stands between top-level declarations, except
     that a one-line declaration directly under one of its sort (`apply` under `apply`, `val` under
     `val`) stays with it; inside a block, one blank line stands where the source had any. Comments
@@ -2646,9 +2649,10 @@ user.
     (h) The template grammar colours `comment.block.fettle-template` from `@/\*` to `\*/`, nesting,
     and `@@/*` as the escape; the documentation site's copy of the grammar is synced in the same
     landing. Review with the user.
-210. **A declaration header or an import over 100 characters breaks as a call does** (decision 20):
-    `data Name(`, `role name(` or a variant `Name(` with one parameter a line, separated by commas and
-    the closing `)` on a line of its own; an import as `import m.{` with one name a line and `}` alone.
+210. **A declaration header or an import over 80 characters breaks as a call does** (decisions 20
+    and 215): `data Name(`, `role name(`, `kind name(`, a function's `name(` or a variant `Name(` with
+    one parameter a line, each followed by a comma, and the closing `)` on a line of its own (a
+    function's `) -> T = body` after it); an import as `import m.{` with one name a line and `}` alone.
     One that fits and holds no comment is written on one line whatever the source did; one with a
     comment between its parameters or names is broken, and the comment stays above the one it
     stood over. Review with the user.
@@ -2764,3 +2768,28 @@ user.
     kind no longer declares is dropped with the plan's "pending, but no longer declared: dropped",
     as one whose resource is gone is, rather than failing every run. (f) Inside `as "user"` an
     action runs through `su`, which needs a root login, as `apply` does. Review with the user.
+215. **`fmt` writes lines of at most 80 characters, keeps a broken list that ends with a comma
+    broken, and breaks a long operator chain before its operators** (user, 2026-12-13; revises
+    decision 20's width of 100). (a) Every line `fmt` writes fits in 80 columns wherever a break
+    allows one. A string is never split, so a line holding one too long to fit stays long. (b) A
+    bracketed list written with a comma after its last item stays one item a line though it would
+    fit (the "magic trailing comma" of Black and rustfmt): a call's arguments, a list, a map, a
+    tuple of two or more, a `with`'s fields, the parameters of a `data`, variant, `role`, `kind` or
+    function header, and an import's names. Written on one line with that comma, the list breaks;
+    without it, `fmt` joins it where it fits, as before. One kept broken inside another breaks the
+    one around it; where no line may break (a lambda's body, a `match` arm, a condition) the list
+    is joined and the comma dropped. A one-item tuple's comma is its syntax, not a trailing comma:
+    `(1,)` is written so and stays whole. (c) A list `fmt` breaks because it does not fit gets that
+    comma after its last item, calls, headers and imports too, so its output is stable: a list once
+    broken stays so when an edit later makes it fit, and the author joins it by deleting the comma.
+    This is Black's choice; the other, adding no comma, would join a list again whenever it came to
+    fit, moving lines in diffs for edits elsewhere on them. (d) A chain of binary operators of one
+    precedence that does not fit is written one operand a line, the operator leading each line
+    after the first, a level in: `val key = "ssh-ed25519 "` then `  + "AAAA…"`. An operand binding
+    more loosely stays whole in its parentheses; one that is itself too long breaks the same way,
+    or at its own brackets. A range is not broken. (e) For that, a line indented further than the
+    one above and beginning with a binary operator other than a range, followed by a blank or the
+    line's end, continues the line above (decision 1, which allowed only `.`). The blank tells a
+    continued `- x` from a negation such as a `-1` pattern on a line of its own. (f) The lexer keeps,
+    as it keeps blank lines, the offsets of each bracket closed right after a comma; only `fmt`
+    reads them. The TextMate grammar is unchanged. Review with the user.
