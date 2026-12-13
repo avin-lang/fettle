@@ -86,7 +86,9 @@ fettle --version
   nest, and each closes with `@end`. `@@` at the start of a line writes one `@`; any other line
   beginning with `@` (`@reboot`, a zone file's `@`) is text. The `@params` line and a directive
   line take comments as a `.fettle` line does, a block comment closing on its line (outside
-  brackets); the text has none, `//` and `/*` in it being written as they stand. `check` checks a
+  brackets); the text's comment is `@/* … */`, which runs over lines, nests, and writes nothing (a line
+  holding only comments writes no line; one never closed is E0117), `@@/*` writing `@/*`, while `//`
+  and a `/*` without the `@` are written as they stand. `check` checks a
   template against its parameters and reports each mistake, a misplaced `@else` or an unclosed
   block too, at the template's line. `fmt` never touches a template.
 - Comments are `//` to the end of the line and `/* … */`, which runs over lines and nests (`/* a /*
