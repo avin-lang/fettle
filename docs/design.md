@@ -120,9 +120,9 @@ What the reader should see:
 // roles/people.fettle
 module roles
 
-data Person(name: string, keys: List[string], admin: bool = false)
+data Person(name: string, keys: [string], admin: bool = false)
 
-role people(members: List[Person], departed: List[string])
+role people(members: [Person], departed: [string])
   group "admins"
 
   for p in members
@@ -160,7 +160,7 @@ place; it is a value of type `path` that exists only inside `validate`.
 // roles/time.fettle
 module roles
 
-role timeSync(servers: List[string])
+role timeSync(servers: [string])
   val (unit, config) = match host.distro
     Debian(_) | Ubuntu(_) -> ("chrony", "/etc/chrony/chrony.conf")
     Fedora(_) | Rhel(_) -> ("chronyd", "/etc/chrony.conf")
@@ -192,7 +192,7 @@ module postgres
 
 data Database(name: string, owner: string)
 
-data Config(version: int = 16, listen: List[string] = ["127.0.0.1"], databases: List[Database] = [])
+data Config(version: int = 16, listen: [string] = ["127.0.0.1"], databases: [Database] = [])
 
 role server(config: Config)
   package "postgresql-${config.version}"
@@ -301,7 +301,7 @@ kind sysctl(key: string, value: string)
   apply = cmd("sysctl", "-w", "${key}=${value}")
   show = "${key} = ${probe.stdout.trim()} -> ${value}"
 
-role tuned(settings: Map[string, string])
+role tuned(settings: {string: string})
   for (k, v) in settings
     sysctl k
       value = v
@@ -418,7 +418,8 @@ call in statement position adds its resources; in `val` position it binds the gr
 - **`data`**: nominal records with defaults (`data Site(domain: string, port: int = 443)`) and
   algebraic types (variants indented under the name, as Avin writes them). Construction by position
   or by name; `with` copies with changes (`site with { port = 8443 }`).
-- **Collections:** `List[T]`, `Map[K, T]` (keys `string` or `int`), `Set[T]`; optional values `T?`
+- **Collections:** a list `[T]` and a map `{K: V}` (keys `string` or `int`), each written as its
+  literal is (`["a"]`, `{ "a": 1 }`), and `Set[T]` (decision 216); optional values `T?`
   with `none`, taken apart by `orElse` or by `match`: after a `none` arm a binding arm binds the `T`,
   and the pattern `Some(x)` matches a present value anywhere (decision 207).
 - **Facts and hosts:** `Host[V]`, `Distro`, `Arch`, `Os`, `Init` (section 5.1), all enums.
@@ -501,7 +502,7 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 
 | Function | Of | Gives | What it does |
 |---|---|---|---|
-| `split(sep)` | `string` | `List[string]` | The pieces between each `sep`, empty pieces kept; `""` splits into characters (178) |
+| `split(sep)` | `string` | `[string]` | The pieces between each `sep`, empty pieces kept; `""` splits into characters (178) |
 | `replace(old, new)` | `string` | `string` | Every occurrence of the literal `old`, left to right; an empty `old` changes nothing (178) |
 | `startsWith(p)`, `endsWith(p)`, `contains(t)` | `string` | `bool` | Whether the literal text is there; the empty text always is |
 | `trim()`, `toLower()`, `toUpper()` | `string` | `string` | Without leading and trailing spaces and control characters; in lower or upper case |
@@ -509,18 +510,18 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `toInt()` | `string` | `int` | An optional sign and decimal digits, in 64 bits; anything else is E0268 (179) |
 | `toString()` | scalar | `string` | What `${…}` writes: a mode `0o640`, a duration `30s`, a size `512MiB` (180) |
 | `orElse(d)` | `T?` | `T` | The value, or `d` where it is `none`; `T?` again when `d` is optional (181) |
-| `get(k)` | `Map[K, V]` | `V?` | The value at `k`, or `none` (181) |
-| `contains(k)`, `keys()`, `values()` | `Map[K, V]` | `bool`, `List[K]`, `List[V]` | Whether `k` is a key; the keys and values in the map's order |
-| `merge(m)` | `Map[K, V]` | `Map[K, V]` | `m`'s entries over this map's: a shared key keeps its place and takes `m`'s value (182) |
+| `get(k)` | `{K: V}` | `V?` | The value at `k`, or `none` (181) |
+| `contains(k)`, `keys()`, `values()` | `{K: V}` | `bool`, `[K]`, `[V]` | Whether `k` is a key; the keys and values in the map's order |
+| `merge(m)` | `{K: V}` | `{K: V}` | `m`'s entries over this map's: a shared key keeps its place and takes `m`'s value (182) |
 | `contains(x)` | list, set | `bool` | Whether `x` is an element |
-| `map(f)`, `filter(f)` | `List[T]` | list | Each element through `f`; the elements for which `f` holds |
-| `sort()` | `List[T]`, `Set[T]` | `List[T]` | In order: strings, ints, paths, modes, durations, sizes (E0269 otherwise) (182) |
-| `sortBy(f)` | `List[T]` | `List[T]` | In the order of `f`'s key, one of those types; stable |
-| `groupBy(f)` | `List[T]` | `Map[K, List[T]]` | Each key `f` gives (`string` or `int`) to its elements, keys in first-seen order (182) |
-| `unique()` | `List[T]` | `List[T]` | Each element at its first place only |
-| `flatten()` | `List[List[T]]` | `List[T]` | The lists joined, one level |
-| `mkString(sep)` | `List[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
-| `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a `List` of them whose elements are spliced in as separate words, in order; an empty list adds none (208). `cmd"prog ${a} ${xs}"` is the same command written as one string (213) |
+| `map(f)`, `filter(f)` | `[T]` | list | Each element through `f`; the elements for which `f` holds |
+| `sort()` | `[T]`, `Set[T]` | `[T]` | In order: strings, ints, paths, modes, durations, sizes (E0269 otherwise) (182) |
+| `sortBy(f)` | `[T]` | `[T]` | In the order of `f`'s key, one of those types; stable |
+| `groupBy(f)` | `[T]` | `{K: [T]}` | Each key `f` gives (`string` or `int`) to its elements, keys in first-seen order (182) |
+| `unique()` | `[T]` | `[T]` | Each element at its first place only |
+| `flatten()` | `[[T]]` | `[T]` | The lists joined, one level |
+| `mkString(sep)` | `[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
+| `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a list of them whose elements are spliced in as separate words, in order; an empty list adds none (208). `cmd"prog ${a} ${xs}"` is the same command written as one string (213) |
 | `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
 | `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
 
@@ -1911,7 +1912,7 @@ user.
     `u`, `a` when a consonant and then a vowel follow it, which sound "you" (`a `user``, `a `uri``),
     and `an` otherwise (`an `update``); `a` before anything else. Custom kinds get the same choice.
     Review with the user.
-140. **`cron` takes `environment: Map[string, string]`** (decided by the user 2026-12-12, replacing
+140. **`cron` takes `environment: {string: string}`** (decided by the user 2026-12-12, replacing
     91), unset meaning none; it is the first map-typed field of a kind (the schema's `MapT`), written
     with the language's map literal. A name is `[A-Za-z_][A-Za-z0-9_]*` and not `LOGNAME` or `USER`,
     which Vixie cron and cronie set from the job's user after reading the file, so a value given
@@ -2343,7 +2344,7 @@ user.
     is itself optional the result stays `T?`, so defaults chain (`m.get("a").orElse(m.get("b"))
     .orElse("x")`). `orElse` on a value that is never `none` is E0202, since writing it is always a
     mistake about the type. A map's `contains(k)` tests its keys. Review with the user.
-182. **The collection functions.** `groupBy(x -> key)` makes a `Map[K, List[T]]`, each key in the
+182. **The collection functions.** `groupBy(x -> key)` makes a `{K: [T]}`, each key in the
     order it first appears and its elements in theirs; the key is a `string` or an `int` (a map's
     key types), anything else E0269. Ansible's form naming a field is the lambda `p -> p.team`, so
     there is one style. `sort()` and `sortBy(x -> key)` order strings (by code point), ints,
@@ -2426,7 +2427,7 @@ user.
     non-empty list of tables as `[[a]]`, in theirs, a blank line before each header; a table holding
     only tables has no header of its own, which TOML allows. A list of plain values is an inline
     array, and a table inside a list an inline table `{ k = v }`. TOML has no null, so a `none`
-    field or map value is left out; a list whose elements may be `none` (`List[int?]`) is E0272 at
+    field or map value is left out; a list whose elements may be `none` (`[int?]`) is E0272 at
     check, and a `none` that reaches a list at evaluation is E0272 there. A key is bare when it is
     ASCII letters, digits, `_` and `-`, quoted otherwise; strings are basic strings with TOML's
     escapes. No dates (fettle has no date type). Review with the user.
@@ -2623,8 +2624,8 @@ user.
     missing (`` `none` ``, `` `Some(_)` ``, or both), and an arm after everything is covered, or a
     second `none` or `Some(x)`, is E0205. `if` takes only a `bool`, so it narrows nothing. Review with
     the user.
-208. **`cmd(…)` splices lists** (user, 2026-12-13): an argument may be a `List[string]`, `List[path]` or
-    `List[int]`, and its elements are separate words in order, each quoted as a single argument is;
+208. **`cmd(…)` splices lists** (user, 2026-12-13): an argument may be a `[string]`, `[path]` or
+    `[int]`, and its elements are separate words in order, each quoted as a single argument is;
     an empty list adds none, and a list may be the first argument (then its head is the program).
     This builds a word list conditionally (`cmd("certbot", "certonly", if m then ["--email", a] else
     ["--register-unsafely-without-email"])`) instead of writing the command twice. It is done at
@@ -2720,7 +2721,7 @@ user.
     interpolation with no white space between (`--dir=${d}`, `${a}${b}`) joins that word, as text.
     The interpolations take what `cmd(…)` takes: a `string`, `path` or `int`, else E0203. A word that
     is one interpolation and nothing else keeps its value, so `cmd"seq ${1}"` equals `cmd("seq", 1)`.
-    (c) A `List[string|path|int]` that is a whole word splices its elements in as words, an empty
+    (c) A `[string|path|int]` that is a whole word splices its elements in as words, an empty
     list none (decision 208); one joined to other text or in quotes is E0287, "a list in a command
     string splices its elements in as words, so it must be a whole word". (d) A `secret`, or a list
     of them, is E0209 as in `cmd(…)`; a secret reaches the command only by `.stdin(…)`. (e) Quoting:
@@ -2797,3 +2798,29 @@ user.
     closed right after a comma; only `fmt` reads them. The TextMate grammar is unchanged. (g) What
     no break allows stays long: a string, and an `if … then … else` or a lambda, which have no
     continued form. The user approved (e), the continuation on a leading operator, on 2026-12-13.
+216. **A list type is written `[T]` and a map type `{K: V}`** (user, 2026-12-13: "can't
+    `List[string]` be `string[]` or `[string]` or something less verbose"; approved `[T]` and
+    `{K: V}`). (a) Each type is written as its literal is, as in Swift: `[string]`, `[Database]`,
+    `[[string]]`, `{string: int}`, `{string: [string]}`. The suffix `?` composes: `[string]?` is an
+    optional list, `[string?]` a list of optionals, `{string: int?}?` both. A map's key is still a
+    `string` or an `int` (E0203 at the key). (b) There is one form. `List[T]` and `Map[K, V]` are no
+    longer types: each is E0159 at the parser, "`List[string]` is not a type: a list type is written
+    `[T]`", with help writing the whole type in the new form (`Map[string, List[int]]` →
+    "write `{string: [int]}`"); written with the wrong number of types, the help names the form
+    (`[T]`, `{K: V}`). Only the outermost old form in a type is reported, its help converting the
+    rest. A bare `List` or `Map` is an ordinary name, so a `data Map(…)` of a program's own is
+    still a type. (c) The parser tells a type from a literal by where it stands: a type is read only
+    after a parameter's `:` (in a `data`, variant, `role`, `kind`, function or template
+    `@params(…)` header) and after a function's `) ->`. There a `[` or a `{` begins a type and
+    nothing else; a list or map literal stands only where an expression does, and a block is
+    marked by indentation, never by braces, so neither form is ambiguous. fettle has no `val`
+    annotation, so these are all the places. (d) The checker's messages, the built-in function
+    table (3.6) and the docs write the new forms: an error shows `[string]` and `{string: int}`,
+    never `List[string]`. `fmt` writes `[T]` and `{K: V}` with no blank inside the brackets and one
+    after the `:`; since the old form does not parse, `fmt` refuses a file holding one, as for any
+    syntax error. (e) `Set[T]` and `Host[V]` keep their brackets: neither has a literal of its own
+    to mirror, and neither is a spelling of `T?`. fettle has no `Option[T]`; `T?` is the only
+    optional type. (f) The TextMate grammar colours `[T]` and `{K: V}` after a name's `:` and a
+    function's `) ->` when the opening bracket is followed by what begins a type (`[`, `{`, a
+    capitalised name or a built-in type), so a map literal's `"a": [1]` and a match arm's
+    `Some(x) -> [x]` stay literals; inside, every name is a type.

@@ -27,6 +27,18 @@ parseSource(file: string, text: string) -> Parsed
   val (moduleName, imports, decls) = tree match
     Success((m, (ims, ds)), _) -> (m, ims, ds)
     _ -> ("", List[Import](), List[Decl]())
+  for d in decls
+    d match
+      DataD(x) ->
+        oldCollectionTypes(x.params, out)
+        for v in x.variants
+          oldCollectionTypes(v.params, out)
+      FnD(x) ->
+        oldCollectionTypes(x.params, out)
+        oldCollectionType(x.result, out)
+      RoleD(x) -> oldCollectionTypes(x.params, out)
+      KindD(x) -> oldCollectionTypes(x.params, out)
+      _ -> ()
   Parsed(
     SourceFile(
       file,
@@ -75,6 +87,7 @@ parseTemplate(file: string, moduleName: string, text: string) -> ParsedTemplate
             Hole(ts, _) -> holeErrors(file, [StringLit([p], true, start)], out)
             _ -> ()
       DirectiveT(ts, _) -> holeErrors(file, ts.toList, out)
+  oldCollectionTypes(params, out)
   val parts = TemplateBlocks(file, lexed.body.toVector, out).run()
   ParsedTemplate(Template(file, moduleName, params, parts, start), out.toVector)
 
@@ -226,6 +239,52 @@ private class TemplateBlocks(val file: string, val items: Vector[TemplateItem], 
     Error(msg, next) ->
       out += syntaxError(file, ParseError(lineEnd(msg), next.pos(), true), ts)
       BadF(directiveWord(ts))
+
+// Reports each parameter type among `params` written in the bracket form a list or a map does not
+// take.
+private oldCollectionTypes(params: List[Param], out: Buffer[Diagnostic])
+  for p in params
+    oldCollectionType(p.declared, out)
+
+// Whether `t` is a list or a map type written in the bracket form, `List[T]` or `Map[K, V]`.
+private isOldCollection(t: TypeExpr) -> bool = t match
+  NamedT(n, args, _) -> (n == "List" || n == "Map") && !args.isEmpty
+  _ -> false
+
+// Reports `t`, or the outermost types inside it, where it is written `List[T]` or `Map[K, V]`: a list
+// type is written `[T]` and a map type `{K: V}`, as their literals are. E0159's help writes the
+// whole type in the form it takes.
+private oldCollectionType(t: TypeExpr, out: Buffer[Diagnostic])
+  t match
+    NamedT(n, args, s) ->
+      if isOldCollection(t)
+        val (word, form) = if n == "List" then ("list", "[T]") else ("map", "{K: V}")
+        val fits = (n == "List" && args.length == 1) || (n == "Map" && args.length == 2)
+        out += Diagnostic(
+          "E0159",
+          s"`${t.written}` is not a type: a $word type is written `$form`",
+          s,
+          "not a type",
+          [],
+          if fits then s"write `${converted(t).written}`" else s"write `$form`"
+        )
+      else
+        for a in args
+          oldCollectionType(a, out)
+    ListOfT(e, _) -> oldCollectionType(e, out)
+    MapOfT(k, v, _) ->
+      oldCollectionType(k, out)
+      oldCollectionType(v, out)
+    OptionalT(inner, _) -> oldCollectionType(inner, out)
+
+// `t` with each `List[T]` in it written `[T]` and each `Map[K, V]` written `{K: V}`.
+private converted(t: TypeExpr) -> TypeExpr = t match
+  NamedT("List", [e], s) -> ListOfT(converted(e), s)
+  NamedT("Map", [k, v], s) -> MapOfT(converted(k), converted(v), s)
+  NamedT(n, args, s) -> NamedT(n, args.map(a -> converted(a)), s)
+  ListOfT(e, s) -> ListOfT(converted(e), s)
+  MapOfT(k, v, s) -> MapOfT(converted(k), converted(v), s)
+  OptionalT(inner, s) -> OptionalT(converted(inner), s)
 
 // The position just past the end of `text`.
 private endOfText(text: string) -> Position
@@ -483,14 +542,28 @@ object Grammar: TokenParsers[Token]
 
   // --- Types and parameters -------------------------------------------------------------------
 
-  lazy val typeExpr: P[TypeExpr] = name ~ opt(sym("[") ~> rep1sep(typeExpr, sym(",")) ~ sym("]")) ~ opt(sym("?")) ^^ (match (((n, s), args), q) ->
-    val (list, end) = args match
-      Some((ts, close)) -> (ts, s.through(close.extent))
-      None -> (List[TypeExpr](), s)
-    val named = NamedT(n, list, end)
+  // A type: a name (`string`, `Person`, `Set[string]`), a list `[T]` or a map `{K: V}`, each made
+  // optional by a `?` after it. A type is read only where one is written, after a parameter's `:`
+  // and a function's `->`, so a `[` or a `{` there begins a type, never a list or map literal.
+  lazy val typeExpr: P[TypeExpr] = baseType ~ opt(sym("?")) ^^ (match (t, q) ->
     q match
-      Some(t) -> OptionalT(named, end.through(t.extent))
-      None -> named)
+      Some(m) -> OptionalT(t, t.extent.through(m.extent))
+      None -> t)
+
+  lazy val baseType: P[TypeExpr] = guard(token("a type", t -> isSym(t, "[") || isSym(t, "{") || isName(t))) ~> (
+    listType | mapType | namedType
+  )
+
+  lazy val listType: P[TypeExpr] = sym("[") ~ typeExpr ~ sym("]") ^^ (match ((o, e), c) ->
+    ListOfT(e, o.extent.through(c.extent)))
+
+  lazy val mapType: P[TypeExpr] = sym("{") ~ typeExpr ~ (sym(":") ~> typeExpr) ~ sym("}") ^^ (match (((o, k), v), c) ->
+    MapOfT(k, v, o.extent.through(c.extent)))
+
+  lazy val namedType: P[TypeExpr] = name ~ opt(sym("[") ~> rep1sep(typeExpr, sym(",")) ~ sym("]")) ^^ (match ((n, s), args) ->
+    args match
+      Some((ts, close)) -> NamedT(n, ts, s.through(close.extent))
+      None -> NamedT(n, [], s))
 
   lazy val param: P[Param] = name ~ (sym(":") ~> typeExpr) ~ opt(sym("=") ~> expr) ^^ (match (((n, s), t), d) ->
     val end = d match

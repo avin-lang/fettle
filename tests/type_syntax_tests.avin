@@ -1,0 +1,149 @@
+module tests
+
+import dev.avinlang.fettle.syntax.{parseSource, parseTemplate}
+
+// How collection types are written (decision 216): a list type `[T]` and a map type `{K: V}`, each
+// as its literal is; `T?` after either or inside either; and `List[T]` and `Map[K, V]` refused with
+// the form to write.
+
+// The diagnostics of parsing `text`, each with its help.
+private helped(text: string) -> string = parseSource("t.fettle", text).diagnostics.map(d ->
+  s"${shown(d)} | ${d.help}"
+
+).mkString("\n")
+
+@test("a list type, a map type and each nested in the other read and write back as written")
+collectionTypesRoundTrip()
+  val text = src(
+    [
+      "data D(",
+      "  a: [string],",
+      "  b: {string: int},",
+      "  c: [[string]],",
+      "  d: {string: [string]},",
+      "  e: [{int: path}],",
+      "  f: {string: {string: int}},",
+      "  g: [Set[string]],",
+      "  h: Set[[int]],",
+      "  i: Host[[string]],",
+      ")",
+      "",
+      "f(xs: [string], m: {string: int}) -> {string: [string]} = { \"a\": xs }"
+    ]
+  )
+  assertEq(roundTrip(text), text)
+
+@test("`?` makes the list or map optional after it, and its element optional inside it")
+optionalCollectionTypes()
+  val text = src(
+    [
+      "data D(", "  a: [string]?,", "  b: [string?],", "  c: [string?]?,", "  d: {string: int}?,",
+      "  e: {string: int?},", "  f: {string: [int?]?}?,", ")"
+    ]
+  )
+  assertEq(roundTrip(text), text)
+
+@test("written with no spaces or with extra ones, a collection type is formatted in one way")
+collectionTypesFormatted()
+  assertEq(reformat("data D(a: [ string ], b: { string : [ int ] } ?)\n"), "data D(a: [string], b: {string: [int]}?)\n")
+  assertEq(reformat("f(m: {string:int}) -> [ int ] = m.values()\n"), "f(m: {string: int}) -> [int] = m.values()\n")
+
+@test("a template's `@params` takes the collection types")
+templateCollectionTypes()
+  val t = parseTemplate("t.tmpl", "", "@params(xs: [string], m: {string: [int]}, o: [path]?)\nx\n")
+  assertEq(t.diagnostics.length, 0)
+  assertEq(
+    t.template.params.map(p -> s"${p.name}: ${p.declared.written}").mkString(", "),
+    "xs: [string], m: {string: [int]}, o: [path]?"
+  )
+
+@test("`List[T]` and `Map[K, V]` are E0159, its help writing the whole type in the new form")
+oldFormRefused()
+  assertEq(
+    helped("data D(xs: List[string])\n"),
+    "t.fettle:1:12 E0159 `List[string]` is not a type: a list type is written `[T]` | write `[string]`"
+  )
+  assertEq(
+    helped("role r(m: Map[string, int])\n  package \"x\"\n"),
+    "t.fettle:1:11 E0159 `Map[string, int]` is not a type: a map type is written `{K: V}` | write `{string: int}`"
+  )
+  assertEq(
+    helped("f(x: int) -> Map[string, List[int?]]? = none\n"),
+    "t.fettle:1:14 E0159 `Map[string, List[int?]]` is not a type: a map type is written `{K: V}` | write `{string: [int?]}`"
+  )
+  // Inside a type written the new way, and inside `Set[…]`.
+  assertEq(
+    helped("data D(a: [List[string]], b: {string: Map[string, int]}, c: Set[List[int]])\n"),
+    [
+      "t.fettle:1:12 E0159 `List[string]` is not a type: a list type is written `[T]` | write `[string]`",
+      "t.fettle:1:39 E0159 `Map[string, int]` is not a type: a map type is written `{K: V}` | write `{string: int}`",
+      "t.fettle:1:65 E0159 `List[int]` is not a type: a list type is written `[T]` | write `[int]`"
+    ].mkString("\n")
+  )
+  // In a variant's parameters and a template's `@params`.
+  assertEq(
+    helped("data Shape\n  Poly(points: List[int])\n"),
+    "t.fettle:2:16 E0159 `List[int]` is not a type: a list type is written `[T]` | write `[int]`"
+  )
+  val t = parseTemplate("t.tmpl", "", "@params(xs: List[string])\nx\n")
+  assertEq(
+    t.diagnostics.map(d -> s"${shown(d)} | ${d.help}").mkString("\n"),
+    "t.tmpl:1:13 E0159 `List[string]` is not a type: a list type is written `[T]` | write `[string]`"
+  )
+
+@test("`List` or `Map` with the wrong number of types is E0159 naming the form")
+oldFormWrongArity()
+  assertEq(
+    helped("data D(xs: List[string, int])\n"),
+    "t.fettle:1:12 E0159 `List[string, int]` is not a type: a list type is written `[T]` | write `[T]`"
+  )
+  assertEq(
+    helped("kind k(m: Map[string])\n  probe = Present\n"),
+    "t.fettle:1:11 E0159 `Map[string]` is not a type: a map type is written `{K: V}` | write `{K: V}`"
+  )
+
+@test("a bare `List` or `Map` is no type the checker knows, and a data type may take either name")
+bareListAndMap()
+  assertEq(errorsIn(["data D(xs: List)"]), "main.fettle:1:12 E0201 there is no type `List`")
+  assertEq(diagsOf(["data Map(n: int)", "", "role r(m: Map)", "  package \"${m.n}\""]), "")
+
+@test("a map type's key is a `string` or an `int`")
+mapTypeKeys()
+  assertEq(diagsOf(["data D(m: {int: string})"]), "")
+  assertEq(
+    errorsIn(["data D(m: {bool: string})"]),
+    "main.fettle:1:12 E0203 a map's keys are `string` or `int`, not `bool`"
+  )
+
+@test("a collection type that does not close, or a map type without its `:`, is a syntax error")
+collectionTypeSyntax()
+  assertEq(syntaxOf("data D(xs: [string int])\n"), "t.fettle:1:20 E0150 expected `[`, `?` or `]`, found `int`")
+  assertEq(syntaxOf("data D(m: {string int})\n"), "t.fettle:1:19 E0150 expected `[`, `?` or `:`, found `int`")
+  assertEq(syntaxOf("data D(m: {string: int, bool})\n"), "t.fettle:1:23 E0150 expected `[`, `?` or `}`, found `,`")
+  assertEq(syntaxOf("data D(xs: [])\n"), "t.fettle:1:13 E0150 expected a type, found `]`")
+  assertEq(syntaxOf("data D(m: {})\n"), "t.fettle:1:12 E0150 expected a type, found `}`")
+
+@test("messages show a list type as `[T]` and a map type as `{K: V}`, optionals in both places")
+diagnosticsShowNewForm()
+  assertEq(
+    errorsIn(["role r(xs: [string?])", "  package \"${xs}\""]),
+    "main.fettle:2:14 E0203 a `[string?]` cannot be interpolated into a string"
+  )
+  assertEq(
+    errorsIn(["role r(m: {string: [int]}?)", "  package \"${m}\""]),
+    "main.fettle:2:14 E0203 a `{string: [int]}?` cannot be interpolated into a string"
+  )
+  assertEq(valueOf("[[\"a\"]].lower()"), "E0202 a `[[string]]` has no function `lower`")
+
+@test("a value given for a list or map parameter is checked and kept by the type written")
+collectionTypesEvaluate()
+  assertEq(valueOf("n([\"a\", \"b\"])", "n(xs: [string]) -> string = xs.mkString(\",\")\n\n"), "a,b")
+  assertEq(valueOf("n({\"a\": [1, 2]})", "n(m: {string: [int]}) -> string = m.toJson()\n\n"), "{\"a\":[1,2]}")
+  assertEq(valueOf("n([[\"a\", \"a\"]])", "n(xs: [[string]]) -> string = xs.toJson()\n\n"), "[[\"a\",\"a\"]]")
+  assertEq(valueOf("n(none)", "n(xs: [string]?) -> string = xs.orElse([\"z\"]).mkString(\",\")\n\n"), "z")
+
+@test("`Set` and `Host` keep their brackets, and each takes one type")
+bracketedTypesArity()
+  assertEq(diagsOf(["data D(s: Set[[string]], h: Host[{string: int}]?)"]), "")
+  assertEq(errorsIn(["data D(s: Set[string, int])"]), "main.fettle:1:11 E0233 `Set` takes 1 type argument, not 2")
+  assertEq(errorsIn(["data D(h: Host[int, int])"]), "main.fettle:1:11 E0233 `Host` takes 1 type argument, not 2")

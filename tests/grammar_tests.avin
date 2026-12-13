@@ -168,3 +168,37 @@ grammarPrefixedStrings()
       ),
       ["#escape", "#hole"]
     )
+
+// The includes of `r`'s `patterns`, in order.
+private includesOf(r: Json) -> Vector[string] = r.get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+  p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+)
+
+@test("the grammar colours `[T]` and `{K: V}` where a type is written, after a name's `:` and a function's `) ->`")
+grammarCollectionTypes()
+  val g = grammarJson("fettle.tmLanguage.json")
+  val top = includesOf(g)
+  // Before the capitalised-type and operator rules, which would take its `[`, `{` and names.
+  assert(top.contains("#collectionType"))
+  assert(top.indexOf("#collectionType") < top.indexOf("#typeArguments"))
+  assert(top.indexOf("#collectionType") < top.indexOf("#operator"))
+  val forms = rule(g, "collectionType").get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  assertEq(forms.length, 2)
+  val names = alternatives(regexesOf(rule(g, "primitiveName"))(0), "(?:")
+  val position = "(?:(?<=[\\p{L}\\p{N}_])\\s*(:)|(?<=\\))\\s*(->))\\s*"
+  val typeStart = s"(?=\\s*(?:[\\[{A-Z]|(?:${names.mkString("|")})(?![\\p{L}\\p{N}_])))"
+  for (form, (opening, closing)) in forms.zip([("(\\[)", "\\]"), ("(\\{)", "\\}")])
+    assertEq(form.get("begin").flatMap(b -> b.asString), Some(s"$position$opening$typeStart"))
+    assertEq(form.get("end").flatMap(e -> e.asString), Some(closing))
+    assertEq(includesOf(form), ["#typeInner"])
+  // Inside a type: the nested forms, bracketed types, the built-in and capitalised types, and `?`.
+  assertEq(
+    includesOf(rule(g, "typeInner")),
+    ["#typeBrackets", "#typeArguments", "#primitiveName", "#type", "#operator"]
+  )
+  val nested = rule(g, "typeBrackets").get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  assertEq(nested.map(n -> n.get("begin").flatMap(b -> b.asString).getOrElse("")), ["\\[", "\\{"])
+  assertEq(nested.map(n -> n.get("end").flatMap(e -> e.asString).getOrElse("")), ["\\]", "\\}"])
+  for n in nested
+    assertEq(includesOf(n), ["#typeInner"])
+  assertEq(includesOf(rule(g, "typeArguments")), ["#typeInner"])

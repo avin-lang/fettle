@@ -100,6 +100,11 @@ fettle --version
   comment is white space: a line's indentation is the blanks before it, a line of only comments
   counts for nothing, and code after a `*/` carries on the line the comment began. One never closed
   is E0115; a `*/` outside one is E0116.
+- A list type is written `[T]` and a map type `{K: V}`, as their literals are (`["a"]`,
+  `{ "a": 1 }`): `[string]`, `[[string]]`, `{string: [int]}`. A `?` after either makes it optional
+  (`[string]?`), and one inside makes its elements optional (`[string?]`). `List[T]` and
+  `Map[K, V]` are not types: each is E0159, its help writing the type in the form it takes. Sets and
+  hosts keep their brackets (`Set[string]`, `Host[WebVars]`), and messages write types the same way.
 - `fmt` writes each file in its canonical form, comments kept — a block comment as written, the
   lines inside it untouched; a directory stands for every `.fettle` file under
   it, and with no argument it is the current directory. `--check` writes nothing: it names the files
@@ -382,7 +387,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
-| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`Map[string, string]`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
 
 A `directory` with a `source` copies that local directory tree to the host, and with `purge`

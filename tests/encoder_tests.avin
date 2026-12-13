@@ -16,7 +16,7 @@ val siteDecls: string = raw"""
     Off
     Http(path: string, every: duration)
 
-  data Site(name: string, port: int, tls: bool, root: path, mode: mode, timeout: duration, cache: size, level: Level, probe: Probe, tags: List[string], limits: Map[string, int], backends: List[Backend], alias: string? = none)
+  data Site(name: string, port: int, tls: bool, root: path, mode: mode, timeout: duration, cache: size, level: Level, probe: Probe, tags: [string], limits: {string: int}, backends: [Backend], alias: string? = none)
 
   val site = Site("web", 8080, true, "/srv/www", 0o640, 30s, 512MiB, High, Http("/health", 5s), ["a", "b"], {"x": 1, "y": 2}, [Backend("b1", 3), Backend("b2", 1)])
 
@@ -97,7 +97,7 @@ jsonScalars()
 
 @test("a list given where a set is declared holds each element once, in the order of its first place")
 setsFromLists()
-  val decls = "data S(tags: Set[string], byTeam: Map[string, Set[int]], maybe: Set[int]? = none)\n\n"
+  val decls = "data S(tags: Set[string], byTeam: {string: Set[int]}, maybe: Set[int]? = none)\n\n"
   assertEq(valueOf("n([\"b\", \"a\", \"b\"])", "n(xs: Set[string]) -> string = xs.length().toString()\n\n"), "2")
   assertEq(
     valueOf("S([\"x\", \"x\", \"y\"], {\"a\": [1, 1, 2]}, [3, 3]).toJson()", decls),
@@ -107,7 +107,7 @@ setsFromLists()
     valueOf("(S([], {}) with { tags = [\"z\", \"z\"] }).toJson()", decls),
     "{\"tags\":[\"z\"],\"byTeam\":{},\"maybe\":null}"
   )
-  assertEq(valueOf("n([[\"a\", \"a\"]])", "n(xs: List[Set[string]]) -> string = xs.toJson()\n\n"), "[[\"a\"]]")
+  assertEq(valueOf("n([[\"a\", \"a\"]])", "n(xs: [Set[string]]) -> string = xs.toJson()\n\n"), "[[\"a\"]]")
 
 @test("JSON escapes the quote, the backslash and control characters, and writes other characters as they are")
 jsonEscapes()
@@ -125,7 +125,7 @@ optionalValues()
 @test("a data type that holds itself encodes, its values being finite")
 recursiveData()
   assertEq(
-    valueOf("Tree(\"a\", [Tree(\"b\", [])]).toJson()", "data Tree(name: string, kids: List[Tree])\n\n"),
+    valueOf("Tree(\"a\", [Tree(\"b\", [])]).toJson()", "data Tree(name: string, kids: [Tree])\n\n"),
     "{\"name\":\"a\",\"kids\":[{\"name\":\"b\",\"kids\":[]}]}"
   )
 
@@ -167,7 +167,7 @@ yamlDocument()
 yamlShapes()
   assertEq(valueOf("[[1, 2], [3]].toYaml()"), "- - 1\n  - 2\n- - 3\n")
   assertEq(valueOf("[{\"a\": 1, \"b\": 2}, {}].toYaml()"), "- a: 1\n  b: 2\n- {}\n")
-  assertEq(valueOf("E([], {}).toYaml()", "data E(a: List[int], b: Map[string, int])\n\n"), "a: []\nb: {}\n")
+  assertEq(valueOf("E([], {}).toYaml()", "data E(a: [int], b: {string: int})\n\n"), "a: []\nb: {}\n")
   assertEq(valueOf("[].toYaml() + {}.toYaml() + none.toYaml()"), "[]\n{}\nnull\n")
   assertEq(valueOf("\"x\".toYaml()"), "x\n")
   assertEq(valueOf("{80: \"a\", 443: \"b\"}.toYaml()"), "80: a\n443: b\n")
@@ -269,20 +269,20 @@ tomlShapes()
   assertEq(valueOf("{\"a\": [[1, 2], [3]], \"b\": []}.toToml()"), "a = [[1, 2], [3]]\nb = []\n")
   assertEq(valueOf("{\"a\": [[{\"x\": 1}, {}]]}.toToml()"), "a = [[{ x = 1 }, {}]]\n")
   assertEq(
-    valueOf("T({}, {\"c\": {}}).toToml()", "data T(a: Map[string, int], b: Map[string, Map[string, int]])\n\n"),
+    valueOf("T({}, {\"c\": {}}).toToml()", "data T(a: {string: int}, b: {string: {string: int}})\n\n"),
     "[a]\n\n[b.c]\n"
   )
   assertEq(valueOf("{}.toToml()"), "")
   // A map literal's entries are one type, so tables of different shapes come from a record.
   assertEq(
     valueOf("{\"a\": {}, \"b\": {\"c\": {}}}.toToml()"),
-    "E0203 a value of this map is a `Map[Nothing, Nothing]`, but this is a `Map[string, Map[Nothing, Nothing]]`"
+    "E0203 a value of this map is a `{Nothing: Nothing}`, but this is a `{string: {Nothing: Nothing}}`"
   )
   assertEq(valueOf("{\"a\": 1, 2: 3}.toToml()"), "E0203 a key of this map is a `string`, but this is an `int`")
   assertEq(
     valueOf(
       "T({\"b\": 1}, {\"d\": {\"e\": 2}}).toToml()",
-      "data T(a: Map[string, int], c: Map[string, Map[string, int]])\n\n"
+      "data T(a: {string: int}, c: {string: {string: int}})\n\n"
     ),
     "[a]\nb = 1\n\n[c.d]\ne = 2\n"
   )
@@ -294,15 +294,15 @@ tomlEscapes()
 
 @test("`toToml` refuses a value that is not a table, and a list whose elements may be `none`")
 tomlRefusals()
-  assertEq(valueOf("[1].toToml()"), "E0272 `toToml` writes a table, a map or a record, and this is a `List[int]`")
+  assertEq(valueOf("[1].toToml()"), "E0272 `toToml` writes a table, a map or a record, and this is a `[int]`")
   assertEq(valueOf("\"x\".toToml()"), "E0272 `toToml` writes a table, a map or a record, and this is a `string`")
   assertEq(
     valueOf("Off.toToml()", "data Probe\n  Off\n  On(n: int)\n\n"),
     "E0272 `toToml` writes a table, a map or a record, and this is a `Probe`"
   )
   assertEq(
-    valueOf("T([1, none]).toToml()", "data T(xs: List[int?])\n\n"),
-    "E0272 `toToml` cannot write a `List[int?]`, as TOML has no `none` for a list's element"
+    valueOf("T([1, none]).toToml()", "data T(xs: [int?])\n\n"),
+    "E0272 `toToml` cannot write a `[int?]`, as TOML has no `none` for a list's element"
   )
   assertEq(
     valueOf("{\"a\": {\"b\": [none]}}.toToml()"),
@@ -314,7 +314,7 @@ tomlRefusals()
 val appDecls: string = raw"""
   data Server(host: string, port: int, tls: bool)
 
-  data App(name: string, debug: bool, server: Server, paths: Map[string, path], note: string? = none)
+  data App(name: string, debug: bool, server: Server, paths: {string: path}, note: string? = none)
 
   val app = App("shop", false, Server("0.0.0.0", 8080, true), {"root": "/srv", "logs": "/var/log"})
 
@@ -350,17 +350,17 @@ iniDocument()
 
 @test("`toIni` refuses a value that is not a table, a list, and a table inside a section")
 iniRefusals()
-  assertEq(valueOf("[1].toIni()"), "E0272 `toIni` writes a table, a map or a record, and this is a `List[int]`")
+  assertEq(valueOf("[1].toIni()"), "E0272 `toIni` writes a table, a map or a record, and this is a `[int]`")
   val ini = "`toIni` writes keys whose values are strings, ints, bools, paths, modes, durations, sizes or enums, at the top or in sections, and"
   assertEq(
     valueOf("{\"a\": [1]}.toIni()"),
-    s"E0272 $ini the map's values are a `List[int]` | join a list's strings with `mkString(…)`"
+    s"E0272 $ini the map's values are a `[int]` | join a list's strings with `mkString(…)`"
   )
   assertEq(
-    valueOf("C([\"x\"]).toIni()", "data C(xs: List[string])\n\n"),
-    s"E0272 $ini the field `xs` is a `List[string]` | join a list's strings with `mkString(…)`"
+    valueOf("C([\"x\"]).toIni()", "data C(xs: [string])\n\n"),
+    s"E0272 $ini the field `xs` is a `[string]` | join a list's strings with `mkString(…)`"
   )
-  assertEq(valueOf("{\"a\": {\"b\": {\"c\": 1}}}.toIni()"), s"E0272 $ini a section's values are a `Map[string, int]`")
+  assertEq(valueOf("{\"a\": {\"b\": {\"c\": 1}}}.toIni()"), s"E0272 $ini a section's values are a `{string: int}`")
   assertEq(
     valueOf(
       "S(D(1s)).toIni()",
@@ -492,18 +492,18 @@ encoderCalls()
   ]
     assertEq(valueOf(s"\"x\".$jinja()"), s"E0202 a `string` has no function `$jinja` | fettle calls it `$fettle`")
   assertEq(valueOf("\"x\".hash(\"sha256\")"), "E0202 a `string` has no function `hash` | fettle calls it `sha256`")
-  assert(valueOf("{\"a\": 1}.to_toml()").startsWith("E0202 a `Map[string, int]` has no function `to_toml`"))
+  assert(valueOf("{\"a\": 1}.to_toml()").startsWith("E0202 a `{string: int}` has no function `to_toml`"))
 
 // --- In `render` and in templates ------------------------------------------------------------
 
 @test("encoders work in a template's interpolations, writing a whole config file from typed data")
 encodersInTemplates()
   assertEq(
-    rendered("@params(cfg: Map[string, int])\n# generated\n${cfg.toYaml()}", ", cfg = {\"workers\": 4, \"port\": 80}"),
+    rendered("@params(cfg: {string: int})\n# generated\n${cfg.toYaml()}", ", cfg = {\"workers\": 4, \"port\": 80}"),
     "# generated\nworkers: 4\nport: 80\n"
   )
   assertEq(
-    rendered("@params(cfg: Map[string, int])\nwindow.config = ${cfg.toJson()};\n", ", cfg = {\"a\": 1}"),
+    rendered("@params(cfg: {string: int})\nwindow.config = ${cfg.toJson()};\n", ", cfg = {\"a\": 1}"),
     "window.config = {\"a\":1};\n"
   )
   assertEq(

@@ -15,9 +15,9 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords, DataD,
   DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE,
   FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS,
-  ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile,
-  Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP,
-  WithE
+  ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE,
+  SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant,
+  VariantP, WildP, WithE
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -500,7 +500,15 @@ class Checker(
 
   resolveType(t: TypeExpr) -> Ty = t match
     OptionalT(inner, _) -> OptTy(resolveType(inner))
+    ListOfT(e, _) -> ListTy(resolveType(e))
+    MapOfT(key, value, _) ->
+      val k = resolveType(key)
+      if !(k == StrTy || k == IntTy || k == ErrTy)
+        error("E0203", s"a map's keys are `string` or `int`, not `${k.shown}`", key.extent, "key type")
+      MapTy(k, resolveType(value))
     NamedT(n, args, s) ->
+      // `List[T]` and `Map[K, V]` are the parser's E0159.
+      if !args.isEmpty && (n == "List" || n == "Map") then return ErrTy
       val resolved = args.map(a -> resolveType(a))
       (n, resolved) match
         ("string", []) -> StrTy
@@ -512,19 +520,14 @@ class Checker(
         ("size", []) -> SizeTy
         ("secret", []) -> SecretTy
         ("Command", []) -> CommandTy
-        ("List", [e]) -> ListTy(e)
         ("Set", [e]) -> SetTy(e)
-        ("Map", [k, v]) ->
-          if !(k == StrTy || k == IntTy || k == ErrTy)
-            error("E0203", s"a map's keys are `string` or `int`, not `${k.shown}`", s, "key type")
-          MapTy(k, v)
         ("Host", [v]) -> HostTy(v)
         ("Resource", []) -> RefTy("")
         _ ->
-          if !args.isEmpty && (n == "List" || n == "Set" || n == "Map" || n == "Host")
+          if !args.isEmpty && (n == "Set" || n == "Host")
             error(
               "E0233",
-              s"`$n` takes ${if n == "Map" then 2 else 1} type arguments, not ${args.length}",
+              s"`$n` takes 1 type argument, not ${args.length}",
               s,
               "type arguments"
             )
@@ -544,7 +547,7 @@ class Checker(
                 didYouMean(
                   n,
                   [
-                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "List", "Map", "Set"
+                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "Set"
                   ] ++ allData.keysIterator().toVector
                 )
               )
