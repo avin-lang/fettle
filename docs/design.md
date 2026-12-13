@@ -1075,7 +1075,8 @@ user.
     resource is refused at `fettle check`. Review with the user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
     line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
-    template's block structure, decision 145), `E02xx` checker (`W02xx` warnings), `E03xx`
+    template's block structure, decision 145, `E0156` a host declared outside a group, decision
+    197), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -2437,3 +2438,13 @@ user.
     host's `sha256sum` (or `shasum`, `openssl`), so check and apply accept the same strings. A
     computed one cannot be planned, in the same words (the plan's check and the checker's share
     one function), with no code, as for E0265. Review with the user.
+197. **A host declared outside a group is E0156**, at its `host`, "a host must be declared inside a
+    group", with help showing `group <name>` and `host <name> at <address>` under it. A syntax code
+    (E01xx), since the line is a syntax error found by the parser: the error on a line beginning
+    `host <name>` at that name (the top level, where `host` declares nothing) or at its `at` (a
+    role's, a connection's or a host's block, where `host <name>` is a statement) is reported as
+    E0156 in place of E0150. A block under such a line is skipped with it, as any declaration's. The
+    grammar is unchanged: a function or field named `host` and the statement `host <name>` read as
+    before, and a host line inside a group that does not parse stays E0150 at its mistake. Only
+    `host` belongs to a group alone; a group's settings are statements any block holds. Review with
+    the user.
