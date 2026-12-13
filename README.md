@@ -186,6 +186,19 @@ duration or size is written as `${…}` writes it; no encoder writes a secret (E
 | `s.toBase64()`, `s.fromBase64()` | UTF-8 bytes as padded base64, and back (line breaks ignored; bad input is an error) |
 | `s.sha256()` | The SHA-256 digest in lower-case hex, as `sha256sum` prints it |
 
+Besides `orElse`, an optional value is taken apart with `match`. After a `none` arm, a binding arm
+binds the present value, a `T` rather than the `T?`; `Some(x)` matches a present value in any
+position. A `match` on a `T?` covers `none` and the present values, or `check` says which it misses
+(E0204):
+
+```
+run = match site.email
+  none -> cmd("certbot", "renew")
+  email -> cmd("certbot", "renew", "--email", email)
+```
+
+`Some(x)` on a value that is never `none` is E0290, and no variant may be named `Some` (E0291).
+
 ## Reaching a host
 
 The SSH transport is [avin-lang/ssh](https://github.com/avin-lang/ssh) (libssh2), linked statically

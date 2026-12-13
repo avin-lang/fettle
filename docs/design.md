@@ -395,7 +395,8 @@ call in statement position adds its resources; in `val` position it binds the gr
   algebraic types (variants indented under the name, as Avin writes them). Construction by position
   or by name; `with` copies with changes (`site with { port = 8443 }`).
 - **Collections:** `List[T]`, `Map[K, T]` (keys `string` or `int`), `Set[T]`; optional values `T?`
-  with `none`.
+  with `none`, taken apart by `orElse` or by `match`: after a `none` arm a binding arm binds the `T`,
+  and the pattern `Some(x)` matches a present value anywhere (decision 200).
 - **Facts and hosts:** `Host[V]`, `Distro`, `Arch`, `Os`, `Init` (section 5.1), all enums.
 - **Resource references:** `File`, `Service`, `User`, …, each a subtype of `Resource`. Only a
   reference can appear in `on` and `after`.
@@ -2509,3 +2510,20 @@ user.
     form, `//` and `/*` in it being text, as before. (h) A vault's plaintext, read by the same lexer,
     takes block comments as it takes `//` ones. (i) The grammar colours `comment.block` from `/\*` to
     `\*/`, nesting, and a stray `*/` as `invalid.illegal`. Review with the user.
+200. **A `match` on a `T?` narrows after `none`, and `Some(p)` matches a present value** (user,
+    2026-12-13). (a) Once an arm matching `none` precedes it, an arm's pattern matches a `T`: a
+    binding arm `x -> …` binds `x: T`, and an optional enum's variants are matched as the enum's. An
+    arm before any `none` arm still matches the `T?`, so a binding arm first binds the optional and
+    covers `none` as well. (b) `Some(p)` matches any value but `none`, in any position, `p` matching
+    the `T` (`Some(x)`, `Some(_)`, `Some("a")`, `Some(Small)`, and inside a tuple pattern); a present
+    value is the value itself, so there is no `Some` expression and evaluation needs no wrapper. (c)
+    Spelling: `none` is a lowercase value like `true`, and a pattern with fields is a constructor,
+    capitalised like every variant, so the pattern is `Some(…)` — the spelling Avin, Scala and Rust
+    give it. To keep it unambiguous, a variant may not be named `Some` (E0291), as decision 10 kept
+    `None` from standing beside `none`. (d) `Some(…)` matching a type that is never `none` is E0290;
+    a `Some` of other than one field is E0237, as for a variant. (e) Exhaustiveness: a `match` on a
+    `T?` must cover `none` and the present values — by `Some(x)` with an irrefutable `x`, a catch-all,
+    or arms after `none` covering every variant of an enum (or both `bool`s); E0204 names what is
+    missing (`` `none` ``, `` `Some(_)` ``, or both), and an arm after everything is covered, or a
+    second `none` or `Some(x)`, is E0205. `if` takes only a `bool`, so it narrows nothing. Review with
+    the user.
