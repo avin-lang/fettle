@@ -5,6 +5,29 @@ Agentless configuration management with its own typed, total language, written i
 machines should be in; `fettle` checks it, connects to each machine over SSH, shows what differs as
 a plan, and changes only that.
 
+## Where fettle fits
+
+fettle is an agentless, push-based, declarative configuration management tool with a statically
+typed language and a plan/apply workflow: Ansible's model of reaching machines (nothing installed on
+them, SSH, run from your own machine) with Terraform's workflow (a plan before any change, drift
+shown as a diff), and a checked language in place of YAML and Jinja.
+
+| Term | What it means for fettle | Shared with |
+|---|---|---|
+| Configuration management | Packages, files, users, services and cron on machines that already exist | Ansible, Puppet, Chef, Salt |
+| Infrastructure as code | The whole setup lives in version-controlled files | the above, Terraform, Pulumi |
+| Agentless, push-based | Nothing runs on the target but `sshd`; you run `fettle` from your own machine | Ansible |
+| Declarative, desired state | You write the end state; fettle works out the steps | Puppet, Terraform |
+| Idempotent, convergent | A second run changes nothing once a machine matches | every CM tool |
+| Plan/apply, drift detection | `plan` shows the diff and exits 2 when a machine has drifted | Terraform, Pulumi |
+| Typed language | `fettle check` rejects type errors, unknown fields and bad references before any host is touched | Pulumi, CUE, Nix |
+| Built-in secrets | Vault files sealed at rest; a secret can never be printed, compared or interpolated | Ansible Vault, SOPS |
+
+It is not a provisioning tool (it does not create machines or DNS records — that is Terraform's
+job), a container orchestrator, or an image builder: it sets machines up and keeps them that way.
+
+## State
+
 The design is [`docs/design.md`](docs/design.md). The front end exists: the lexer, the parser, the
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
 machine through a local transport, the engine that plans and applies every phase 1 kind, and the
