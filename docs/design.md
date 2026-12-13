@@ -493,6 +493,7 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `unique()` | `List[T]` | `List[T]` | Each element at its first place only |
 | `flatten()` | `List[List[T]]` | `List[T]` | The lists joined, one level |
 | `mkString(sep)` | `List[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
+| `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a `List` of them whose elements are spliced in as separate words, in order; an empty list adds none (200) |
 | `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
 | `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
 
@@ -2509,3 +2510,15 @@ user.
     form, `//` and `/*` in it being text, as before. (h) A vault's plaintext, read by the same lexer,
     takes block comments as it takes `//` ones. (i) The grammar colours `comment.block` from `/\*` to
     `\*/`, nesting, and a stray `*/` as `invalid.illegal`. Review with the user.
+
+200. **`cmd(…)` splices lists** (user, 2026-12-13): an argument may be a `List[string]`, `List[path]` or
+    `List[int]`, and its elements are separate words in order, each quoted as a single argument is;
+    an empty list adds none, and a list may be the first argument (then its head is the program).
+    This builds a word list conditionally (`cmd("certbot", "certonly", if m then ["--email", a] else
+    ["--register-unsafely-without-email"])`) instead of writing the command twice. It is done at
+    evaluation by flattening, so every place a command is accepted (`run`, `unless`, `validate`,
+    triggers, cron) takes it, and a plan shows the flattened words. The checker's E0203 now reads "a
+    command's arguments are strings or paths, or lists of them". A nested list or a list of another
+    type is E0203; a list of secrets is E0209 as a single secret is; `sh"…"` still refuses a list in
+    `${…}`. An empty list literal as the only argument of a program-less call, `cmd([])`, evaluates to
+    `none` as `cmd()` does. Review with the user.

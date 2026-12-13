@@ -152,6 +152,7 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 
 | Function | What it does |
 |---|---|
+| `cmd(program, args…)` | A command of quoted words; an argument is a string, a path, or a list of them, whose elements are spliced in as separate words (`cmd("certbot", "certonly", if mail then ["--email", addr] else [])`); an empty list adds nothing |
 | `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
 | `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
 | `s.startsWith(p)`, `s.endsWith(p)`, `s.contains(t)` | Literal text tests |
