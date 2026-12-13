@@ -110,6 +110,35 @@ fettle --version
   a host was not reached, timed out or not run, or on an error; 2 for a usage error. A `--help` after
   the `--` is the command's, not fettle's.
 
+## Built-in functions
+
+The functions Ansible users reach for in Jinja filters are methods of their value, called with
+`()`; `pathJoin` is the one free function among them. Each is total, and `check` refuses a wrong
+argument (E0267) or a function the type does not have, naming fettle's name for a Jinja filter's
+(`"A".lower()`: `fettle calls it `toLower``). The full table and the reasons are in
+`docs/design.md` section 3.6 and decisions 177–186.
+
+| Function | What it does |
+|---|---|
+| `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
+| `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
+| `s.startsWith(p)`, `s.endsWith(p)`, `s.contains(t)` | Literal text tests |
+| `s.trim()`, `s.toLower()`, `s.toUpper()`, `s.length()` | Jinja's `trim`, `lower`, `upper`, `length` |
+| `s.toInt()` | Sign and decimal digits in 64 bits; anything else is an error (at `check` for a literal) |
+| `x.toString()` | A scalar as `${x}` writes it |
+| `x.orElse(d)` | An optional value's default where it is `none` (Jinja's `default`) |
+| `m.get(k)`, `m.contains(k)`, `m.keys()`, `m.values()` | A map's lookup (`none` when missing), key test, keys and values |
+| `m.merge(other)` | Jinja's `combine`, one level: `other`'s values win |
+| `xs.sort()`, `xs.sortBy(x -> key)` | Stable order of strings, ints, paths, modes, durations or sizes |
+| `xs.groupBy(x -> key)` | A map from each key to its elements, keys in first-seen order |
+| `xs.unique()`, `xs.flatten()`, `xs.mkString(sep)` | First occurrences; one level of nesting removed; Jinja's `join` |
+| `xs.map(f)`, `xs.filter(f)`, `xs.contains(x)`, `xs.length()` | As in Jinja and Python |
+| `pathJoin(a, b, …)` | A path joined and normalised, as Go's `path.Join` does: `pathJoin("/srv", "/etc")` is `/srv/etc` |
+| `p.basename()`, `p.dirname()` | As the shell's `basename` and `dirname`: `/etc/nginx/` is `nginx` in `/etc` |
+
+They work wherever an expression does: a resource's fields, `render(…)`'s arguments and a
+template's `${…}`, `@for` and `@if` lines.
+
 ## Reaching a host
 
 The SSH transport is [avin-lang/ssh](https://github.com/avin-lang/ssh) (libssh2), linked statically

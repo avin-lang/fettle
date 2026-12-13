@@ -430,7 +430,7 @@ class Checker(
     out ++= current.declared.keysIterator().toVector
     out ++= imported.keysIterator().toVector
     out ++= variantOf.keysIterator().toVector
-    out ++= ["host", "secret", "cmd", "lines", "local", "render", "none", "true", "false"]
+    out ++= ["host", "secret", "cmd", "lines", "local", "render", "pathJoin", "none", "true", "false"]
     out.toVector
 
   // --- Types as written ---------------------------------------------------------------------
@@ -1616,6 +1616,7 @@ class Checker(
             s"a ${t.shown}"
           )
       CommandTy
+    NameE("pathJoin", _) -> pathJoin(args, s, env)
     NameE("lines", _) ->
       for a in args
         mismatch(expr(a.value, env, Some(ListTy(StrTy))), ListTy(StrTy), a.value, "`lines`'s argument")
@@ -1742,32 +1743,224 @@ class Checker(
               s"a ${at.shown}"
             )
         CommandTy
-      (StrTy, "trim") | (StrTy, "toLower") | (StrTy, "toUpper") -> StrTy
-      (StrTy, "length") -> IntTy
-      (ListTy(_), "length") | (SetTy(_), "length") | (MapTy(_, _), "length") -> IntTy
-      (ListTy(e), "contains") -> contains(e, args, env)
-      (SetTy(e), "contains") -> contains(e, args, env)
-      (MapTy(k, _), "keys") -> ListTy(k)
-      (MapTy(_, v), "values") -> ListTy(v)
+      (StrTy, "trim") | (StrTy, "toLower") | (StrTy, "toUpper") ->
+        takes(method, args, [], s, env)
+        StrTy
+      (StrTy, "length") | (ListTy(_), "length") | (SetTy(_), "length") | (MapTy(_, _), "length") ->
+        takes(method, args, [], s, env)
+        IntTy
+      (StrTy, "split") ->
+        takes(method, args, [("separator", StrTy)], s, env)
+        ListTy(StrTy)
+      (StrTy, "replace") ->
+        takes(method, args, [("text to replace", StrTy), ("replacement", StrTy)], s, env)
+        StrTy
+      (StrTy, "startsWith") ->
+        takes(method, args, [("prefix", StrTy)], s, env)
+        BoolTy
+      (StrTy, "endsWith") ->
+        takes(method, args, [("suffix", StrTy)], s, env)
+        BoolTy
+      (StrTy, "contains") ->
+        takes(method, args, [("text to find", StrTy)], s, env)
+        BoolTy
+      (StrTy, "toInt") ->
+        takes(method, args, [], s, env)
+        target match
+          // A literal, the empty one included, is read here.
+          StrE(parts, _, ts) -> literalText(parts).map(text -> intOf(text)) match
+            Some(Err(why)) -> error("E0268", why, ts, "not an int")
+            _ -> ()
+          _ -> ()
+        IntTy
+      (StrTy, "basename") | (PathTy, "basename") ->
+        takes(method, args, [], s, env)
+        StrTy
+      (StrTy, "dirname") | (PathTy, "dirname") ->
+        takes(method, args, [], s, env)
+        t
+      (ListTy(e), "contains") ->
+        takes(method, args, [("element", e)], s, env)
+        BoolTy
+      (SetTy(e), "contains") ->
+        takes(method, args, [("element", e)], s, env)
+        BoolTy
+      (MapTy(k, _), "contains") ->
+        takes(method, args, [("key", k)], s, env)
+        BoolTy
+      (MapTy(k, v), "get") ->
+        takes(method, args, [("key", k)], s, env)
+        OptTy(v)
+      (MapTy(k, _), "keys") ->
+        takes(method, args, [], s, env)
+        ListTy(k)
+      (MapTy(_, v), "values") ->
+        takes(method, args, [], s, env)
+        ListTy(v)
+      (MapTy(_, _), "merge") ->
+        takes(method, args, [("map to merge", t)], s, env)
+        t
       (ListTy(e), "map") -> ListTy(lambda(args, e, env, s))
       (ListTy(e), "filter") ->
         mismatch(lambda(args, e, env, s), BoolTy, target, "`filter`'s function")
         t
       (ListTy(e), "sortBy") ->
-        lambda(args, e, env, s)
+        ordered(method, lambda(args, e, env, s), "key", s)
         t
+      (ListTy(e), "groupBy") ->
+        val k = lambda(args, e, env, s)
+        if !(k == StrTy || k == IntTy || k == ErrTy || k == NothingTy)
+          error(
+            "E0269",
+            s"`groupBy`'s key is a map's key, a `string` or an `int`, not ${quotedWithArticle(k.shown)}",
+            s,
+            "not a key",
+            "turn it into one, as `x -> x.port.toString()`"
+          )
+        MapTy(k, t)
+      (ListTy(e), "sort") -> sort(e, args, s, env)
+      (SetTy(e), "sort") -> sort(e, args, s, env)
+      (ListTy(e), "unique") ->
+        takes(method, args, [], s, env)
+        if holdsSecret(e)
+          error("E0210", "a secret cannot be compared", s, "secret comparison")
+        t
+      (ListTy(ListTy(e)), "flatten") ->
+        takes(method, args, [], s, env)
+        ListTy(e)
       (ListTy(StrTy), "mkString") ->
-        for a in args
-          mismatch(expr(a.value, env, Some(StrTy)), StrTy, a.value, "`mkString`'s separator")
+        if args.length > 1
+          takes(method, args, [("separator", StrTy)], s, env)
+        else
+          for a in args
+            argType(method, a, "separator", StrTy, env)
+        StrTy
+      (OptTy(inner), "orElse") -> args match
+        // A default that may itself be `none` keeps the result optional, so defaults chain.
+        [a] -> argType(method, a, "default", t, env) match
+          OptTy(_) | NothingTy -> t
+          _ -> inner
+        _ ->
+          takes(method, args, [("default", inner)], s, env)
+          inner
+      (NothingTy, "orElse") -> args match
+        [a] -> argType(method, a, "default", ErrTy, env, false)
+        _ ->
+          takes(method, args, [("default", NothingTy)], s, env)
+          ErrTy
+      (_, "orElse") ->
+        error(
+          "E0202",
+          s"${article(t.shown)} `${t.shown}` has no function `orElse`",
+          s,
+          "never none",
+          s"`orElse` gives an optional value, a `T?`, its default; ${quotedWithArticle(t.shown)} is never `none`"
+        )
+        ErrTy
+      (_, "toString") ->
+        takes(method, args, [], s, env)
+        if holdsSecret(t)
+          error(
+            "E0210",
+            "a secret cannot be converted to a string",
+            s,
+            "a secret",
+            "pass it as a field that takes a secret; `secret.concat` joins text to a secret"
+          )
+        else if !written(t)
+          error(
+            "E0270",
+            s"`toString` writes a string, an int, a bool, a path, a mode, a duration or a size, not ${quotedWithArticle(t.shown)}",
+            s,
+            "no text form",
+            if t.isList then "join a list's strings with `mkString(…)`" else ""
+          )
         StrTy
       _ ->
-        error("E0202", s"${article(t.shown)} `${t.shown}` has no function `$method`", s, "unknown function")
+        error(
+          "E0202",
+          s"${article(t.shown)} `${t.shown}` has no function `$method`",
+          s,
+          "unknown function",
+          fettleName(method).filter(n -> functionsOf(t).contains(n)).map(n -> s"fettle calls it `$n`").getOrElse(
+            didYouMean(method, functionsOf(t))
+          )
+        )
         ErrTy
 
-  private contains(e: Ty, args: List[Arg], env: List[Local]) -> Ty
+  // Checks that a built-in function `fn` is given exactly the arguments `wanted`, each a description
+  // and a type, by position; false, with every argument still checked, when their number is wrong.
+  private takes(fn: string, args: List[Arg], wanted: List[(string, Ty)], s: Span, env: List[Local]) -> bool
+    if args.length != wanted.length
+      val what = wanted match
+        [] -> "no arguments"
+        [(d, w)] -> s"one argument, its $d (${quotedWithArticle(w.shown)})"
+        _ -> s"${count(wanted.length)} arguments, its ${wanted.map((d, _) -> d).mkString(" and ")}"
+      error(
+        "E0267",
+        s"`$fn` takes $what, and this call gives ${count(args.length)}",
+        s,
+        "wrong number of arguments"
+      )
+      for a in args
+        expr(a.value, env, None)
+      return false
+    for (a, (d, w)) in args.zip(wanted)
+      argType(fn, a, d, w, env)
+    true
+
+  // Checks one argument of a built-in function: given by position, and of type `wanted`, which is
+  // what the argument's own checking expects unless `expecting` is false.
+  private argType(
+      fn: string,
+      a: Arg,
+      what: string,
+      wanted: Ty,
+      env: List[Local],
+      expecting: bool = true
+  ) -> Ty
+    if !a.name.isEmpty
+      error("E0267", s"`$fn` takes its arguments by position, not by name", a.span, "named argument")
+    val actual = expr(a.value, env, if expecting then Some(wanted) else None)
+    if !fits(actual, wanted)
+      error(
+        "E0267",
+        s"`$fn`'s $what is ${quotedWithArticle(wanted.shown)}, but this is ${quotedWithArticle(actual.shown)}",
+        a.value.extent,
+        s"${article(actual.shown)} ${actual.shown}"
+      )
+    actual
+
+  private sort(element: Ty, args: List[Arg], s: Span, env: List[Local]) -> Ty
+    takes("sort", args, [], s, env)
+    ordered("sort", element, "elements", s)
+    ListTy(element)
+
+  // Refuses an `element` type that `fn` cannot put in order.
+  private ordered(fn: string, element: Ty, what: string, s: Span)
+    val can = element match
+      StrTy | IntTy | PathTy | ModeTy | DurationTy | SizeTy | ErrTy | NothingTy -> true
+      _ -> false
+    if !can
+      error(
+        "E0269",
+        s"`$fn` orders strings, ints, paths, modes, durations or sizes, and its $what are ${quotedWithArticle(element.shown)}",
+        s,
+        "no order",
+        if fn == "sort" then "order records with `sortBy(x -> x.field)`" else ""
+      )
+
+  // `pathJoin(a, b, …)`: one or more strings or paths, the first absolute, as its result is a path.
+  private pathJoin(args: List[Arg], s: Span, env: List[Local]) -> Ty
+    if args.isEmpty
+      error("E0267", "`pathJoin` takes one or more parts, strings or paths, and this call gives none", s, "no parts")
+    // The first part is checked as a path, so a relative literal is refused; the others may be
+    // relative.
+    var first = true
     for a in args
-      mismatch(expr(a.value, env, Some(e)), e, a.value, "`contains`'s argument")
-    BoolTy
+      argType("pathJoin", a, "part", PathTy, env, first)
+      first = false
+    PathTy
 
   // The result type of a one-parameter lambda passed to a collection function, its parameter of type
   // `element`.

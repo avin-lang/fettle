@@ -5,7 +5,8 @@ import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
-  Names, Unopened, Unreadable, VaultNames, builtinData, connectionFields, templatePath, vaultPath
+  Names, Unopened, Unreadable, VaultNames, baseName, builtinData, connectionFields, dirName, intOf, joinPaths,
+  splitText, templatePath, vaultPath
 }
 
 import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
@@ -582,12 +583,7 @@ class Evaluator(
     ListV(out.toList)
 
   private compare(op: string, a: Value, b: Value) -> bool
-    val c: long = (a, b) match
-      (IntV(x), IntV(y)) -> x - y
-      (DurationV(x), DurationV(y)) -> x - y
-      (SizeV(x), SizeV(y)) -> x - y
-      (StrV(x), StrV(y)) -> long(x.compare(y))
-      _ -> 0
+    val c = order(a, b)
     op match
       "<" -> c < 0
       "<=" -> c <= 0
@@ -600,6 +596,7 @@ class Evaluator(
       vs match
         [] -> NoneV
         p :: rest -> CommandV(text(p), rest, None, false)
+    NameE("pathJoin", _) -> pathJoin(args, s, env)
     NameE("lines", _) -> args match
       [a] -> expr(a.value, env) match
         ListV(xs) -> StrV(xs.map(x -> s"${text(x)}\n").mkString(""))
@@ -668,20 +665,103 @@ class Evaluator(
     (StrV(t), "trim") -> StrV(t.trim)
     (StrV(t), "toLower") -> StrV(t.toLower)
     (StrV(t), "toUpper") -> StrV(t.toUpper)
-    (StrV(t), "length") -> IntV(long(t.count(_ -> true)))
+    (StrV(t), "length") -> IntV(long(t.charCount))
+    (StrV(t), "split") -> ListV(splitText(t, argText(args, 0, env)).map(x -> StrV(x)))
+    (StrV(t), "replace") -> StrV(t.replace(argText(args, 0, env), argText(args, 1, env)))
+    (StrV(t), "startsWith") -> BoolV(t.startsWith(argText(args, 0, env)))
+    (StrV(t), "endsWith") -> BoolV(t.endsWith(argText(args, 0, env)))
+    (StrV(t), "contains") -> BoolV(t.contains(argText(args, 0, env)))
+    (StrV(t), "toInt") -> intOf(t) match
+      Ok(n) -> IntV(n)
+      Err(why) ->
+        error("E0268", why, s, "not an int")
+        NoneV
+    (StrV(t), "basename") -> StrV(baseName(t))
+    (PathV(t), "basename") -> StrV(baseName(t))
+    (StrV(t), "dirname") -> StrV(dirName(t))
+    (PathV(t), "dirname") -> PathV(dirName(t))
     (ListV(xs), "length") -> IntV(long(xs.length))
     (SetV(xs), "length") -> IntV(long(xs.length))
     (MapV(es), "length") -> IntV(long(es.length))
     (ListV(xs), "contains") -> BoolV(args.headOption.exists(a -> xs.contains(expr(a.value, env))))
     (SetV(xs), "contains") -> BoolV(args.headOption.exists(a -> xs.contains(expr(a.value, env))))
+    (MapV(es), "contains") ->
+      val k = arg(args, 0, env)
+      BoolV(es.exists((x, _) -> x == k))
+    (MapV(es), "get") ->
+      val k = arg(args, 0, env)
+      es.find((x, _) -> x == k).map((_, v) -> v).getOrElse(NoneV)
     (MapV(es), "keys") -> ListV(es.map((k, _) -> k))
     (MapV(es), "values") -> ListV(es.map((_, v) -> v))
+    (MapV(es), "merge") -> arg(args, 0, env) match
+      MapV(more) -> MapV(merged(es, more))
+      _ -> target
     (ListV(xs), "map") -> ListV(xs.map(x -> apply1(args, x, env)))
     (ListV(xs), "filter") -> ListV(xs.filter(x -> truth(apply1(args, x, env))))
+    (ListV(xs), "sortBy") -> ListV(sortedBy(xs.map(x -> (apply1(args, x, env), x))))
+    (ListV(xs), "groupBy") -> MapV(grouped(xs.map(x -> (apply1(args, x, env), x))))
+    (ListV(xs), "sort") -> ListV(sortedBy(xs.map(x -> (x, x))))
+    (SetV(xs), "sort") -> ListV(sortedBy(xs.map(x -> (x, x))))
+    (ListV(xs), "unique") -> ListV(distinct(xs))
+    (ListV(xs), "flatten") -> ListV(xs.flatMap(x -> items(x, s)))
     (ListV(xs), "mkString") -> StrV(
       xs.map(x -> text(x)).mkString(args.headOption.map(a -> text(expr(a.value, env))).getOrElse(""))
     )
+    (NoneV, "orElse") -> arg(args, 0, env)
+    (_, "orElse") -> target
+    (_, "toString") -> StrV(text(target))
     _ -> NoneV
+
+  private arg(args: List[Arg], i: int, env: List[(string, Value)]) -> Value =
+    if i < args.length then expr(args(i).value, env) else NoneV
+
+  private argText(args: List[Arg], i: int, env: List[(string, Value)]) -> string = text(arg(args, i, env))
+
+  // `pathJoin(a, b, …)`: the parts joined, normalised, and absolute.
+  private pathJoin(args: List[Arg], s: Span, env: List[(string, Value)]) -> Value
+    val joined = joinPaths(args.map(a -> text(expr(a.value, env))))
+    PathV(normalPath(joined, s))
+
+  // `es` with each entry of `more`: a key both have keeps its place in `es` and takes `more`'s value,
+  // a new key comes after, in `more`'s order.
+  private merged(es: List[(Value, Value)], more: List[(Value, Value)]) -> List[(Value, Value)]
+    val out = Buffer[(Value, Value)]()
+    for (k, v) in es
+      out += (k, more.find((x, _) -> x == k).map((_, w) -> w).getOrElse(v))
+    for (k, v) in more
+      if !es.exists((x, _) -> x == k) then out += (k, v)
+    out.toList
+
+  // The values of `keyed` in the order of their keys, values with equal keys in their own order.
+  private sortedBy(keyed: List[(Value, Value)]) -> List[Value] =
+    keyed.sortWith((a, b) -> order(a.0, b.0)).map((_, v) -> v)
+
+  // The values of `keyed` grouped by key, the groups in the order their keys first appear.
+  private grouped(keyed: List[(Value, Value)]) -> List[(Value, Value)]
+    val keys = Buffer[Value]()
+    for (k, _) in keyed
+      if !keys.contains(k) then keys += k
+    keys.toList.map(k -> (k, ListV(keyed.filter((x, _) -> x == k).map((_, v) -> v))))
+
+  // `xs` with each value kept at its first place only.
+  private distinct(xs: List[Value]) -> List[Value]
+    val out = Buffer[Value]()
+    for x in xs
+      if !out.contains(x) then out += x
+    out.toList
+
+  // Which of two values of one ordered type comes first: below zero for `a`, above for `b`.
+  private order(a: Value, b: Value) -> int = (a, b) match
+    (IntV(x), IntV(y)) -> sign(x, y)
+    (DurationV(x), DurationV(y)) -> sign(x, y)
+    (SizeV(x), SizeV(y)) -> sign(x, y)
+    (ModeV(x), ModeV(y)) -> sign(x, y)
+    (StrV(x), StrV(y)) -> x.compare(y)
+    (PathV(x), PathV(y)) -> x.compare(y)
+    _ -> 0
+
+  // Compared without subtracting, which could overflow.
+  private sign(x: long, y: long) -> int = if x < y then -1 else if x > y then 1 else 0
 
   private apply1(args: List[Arg], x: Value, env: List[(string, Value)]) -> Value = args match
     [Arg(_, LambdaE([p], body, _), _)] -> expr(body, (p, x) :: env)
