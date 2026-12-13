@@ -546,15 +546,21 @@ showExpr(e: Expr) -> string = e match
 
 private showArg(a: Arg) -> string = if a.name.isEmpty then showExpr(a.value) else s"${a.name} = ${showExpr(a.value)}"
 
-// A string's pieces as written: each interpolation as `${expr}`, and in text a quote, a backslash,
-// a tab, a `$` before `{` and, outside `"""…"""`, a line end escaped.
+// A string's pieces as written: each interpolation as `${expr}`, and in text a backslash, a tab, a
+// `$` before `{` and, outside `"""…"""`, a quote and a line end escaped. Inside `"""…"""` a quote is
+// escaped only where it could close the text: before another quote, or last.
 showParts(parts: List[StrPart], multiline: bool) -> string
   val out = StringWriter()
-  for p in parts
+  for (p, i) in parts.zipWithIndex
     p match
       TextP(t) ->
         var previousDollar = false
+        // A quote of `"""…"""` text not yet written, waiting on what follows it.
+        var quote = false
         for c in t.charIterator()
+          if quote
+            out.write(if c == '"' then "\\\"" else "\"")
+            quote = false
           if previousDollar
             out.write(if c == '{' then "\\${" else "$")
             if c == '{'
@@ -563,6 +569,7 @@ showParts(parts: List[StrPart], multiline: bool) -> string
           previousDollar = c == '$'
           c match
             '$' -> ()
+            '"' if multiline -> quote = true
             '"' -> out.write("\\\"")
             '\\' -> out.write("\\\\")
             '\t' -> out.write("\\t")
@@ -570,5 +577,6 @@ showParts(parts: List[StrPart], multiline: bool) -> string
             '\n' -> if multiline then out.writeChar(c) else out.write("\\n")
             _ -> out.writeChar(c)
         if previousDollar then out.write("$")
+        if quote then out.write(if i == parts.length - 1 then "\\\"" else "\"")
       ExprP(x) -> out.write(s"$${${showExpr(x)}}")
   out.text
