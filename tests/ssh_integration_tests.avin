@@ -841,6 +841,47 @@ private appliesTo(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
+@test("ssh target: a failed assert leaves debian12 not planned with its message, and ubuntu2404 beside it planned")
+assertOneHostOfTwo()
+  val (dir, kh) = scratchKnownHosts()
+  val deb = direct("fettle-debian12", kh) match
+    Some(x) -> x
+    None -> return
+  val ubu = direct("fettle-ubuntu2404", kh) match
+    Some(x) -> x
+    None -> return
+  val hostLines = (name: string, t: SshTarget) -> [
+    s"  host $name at \"${t.host}\"",
+    s"    port = ${t.port.get}",
+    s"    user = \"${t.user.get}\"",
+    s"    key = \"${t.keys(0)}\""
+  ]
+  val lines = [
+    "role r()",
+    "  assert host.distro is Ubuntu(_) else \"these roles are written for Ubuntu, not ${host.distro}\"",
+    s"  file \"${named("/tmp/fettle-assert")}\"",
+    "    content = \"x\"",
+    "",
+    "connect all",
+    "  become = Sudo",
+    "",
+    "group it"
+  ] ++ hostLines("deb", deb) ++ hostLines("ubu", ubu) ++ ["", "apply it -> r()", ""]
+  _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
+  val made = runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["it"]), noVaults())
+  assertEq(
+    made.map(hs -> hs.map(h -> h match
+      Ok(p) -> s"${p.host}: planned"
+      Err(u) -> s"${u.host}: ${u.why}")),
+    Ok(["deb: the program cannot be evaluated for it; its errors are reported above", "ubu: planned"])
+  )
+  val text = made.map(showRunPlan).getOrElse("")
+  assert(text.contains("deb\n  the program cannot be evaluated for it; its errors are reported above\n"))
+  assert(text.contains("1 host not planned."))
+  // A host not planned makes the plan's exit status 1, as `fail` does.
+  assertEq(planCommand(["it", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]), 1)
+  _ = fs.removeDirAll(dir)
+
 @test("ssh target: plan and apply a package, directory, files, service and triggers on debian12")
 applyDebian() = appliesTo("fettle-debian12")
 

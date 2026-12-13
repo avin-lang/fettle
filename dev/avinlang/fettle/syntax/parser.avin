@@ -423,7 +423,7 @@ private holeErrors(file: string, tokens: List[Token], out: Buffer[Diagnostic])
 // The words that are never names.
 val keywords: Vector[string] = [
   "module", "import", "data", "role", "kind", "private", "val", "apply", "group", "connect", "if", "then", "else",
-  "match", "for", "in", "yield", "with", "as", "on", "after", "fail", "true", "false", "none", "_"
+  "match", "for", "in", "yield", "with", "as", "on", "after", "fail", "assert", "is", "true", "false", "none", "_"
 ]
 
 private isWord(t: Token, w: string) -> bool = t match
@@ -620,7 +620,12 @@ object Grammar: TokenParsers[Token]
 
   lazy val andExpr: P[Expr] = chainl1(compareExpr, binary(["&&"]))
 
-  lazy val compareExpr: P[Expr] = chainl1(rangeExpr, binary(["==", "!=", "<", "<=", ">", ">="]))
+  lazy val compareExpr: P[Expr] = chainl1(isExpr, binary(["==", "!=", "<", "<=", ">", ">="]))
+
+  // `x is pattern`, binding more tightly than a comparison and more loosely than a range.
+  lazy val isExpr: P[Expr] = rangeExpr ~ opt(kw("is") ~! pattern) ^^ (match (x, test) -> test match
+    Some((_, p)) -> IsE(x, p, x.extent.through(p.extent))
+    None -> x)
 
   lazy val rangeExpr: P[Expr] = chainl1(addExpr, binary(["..", "..<"]))
 
@@ -714,7 +719,12 @@ object Grammar: TokenParsers[Token]
 
   lazy val stmt: P[
     Stmt
-  ] = valStmt | ifStmt | forStmt | matchStmt | asStmt | onStmt | afterStmt | fieldStmt | callStmt | resourceStmt
+  ] = valStmt | ifStmt | forStmt | matchStmt | asStmt | onStmt | afterStmt | assertStmt | fieldStmt | callStmt | resourceStmt
+
+  // `assert cond`, or `assert cond else message`.
+  lazy val assertStmt: P[Stmt] = kw("assert") ~! (orExpr ~ opt(kw("else") ~! expr) <~ lineEnd) ^^ (match (a, (c, m)) ->
+    val message = m.map((_, x) -> x)
+    AssertS(c, message, a.extent.through(message.map(x -> x.extent).getOrElse(c.extent))))
 
   // `field = value`. A field may be named `group` (a user's primary group, a file's group), which is
   // also the inventory's word.

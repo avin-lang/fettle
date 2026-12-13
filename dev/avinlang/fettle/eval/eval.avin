@@ -2,6 +2,7 @@ module dev.avinlang.fettle.eval
 
 import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.facts.{Facts}
+import dev.avinlang.fettle.fmt.{showExpr}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
@@ -18,12 +19,12 @@ import dev.avinlang.fettle.graph.{
 }
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
-  DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS,
-  GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE,
-  NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl,
-  ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl,
-  ValS, Variant, VariantP, WildP, WithE
+  ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
+  commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
+  FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
+  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ResourceDecl,
+  ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
+  TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -425,6 +426,12 @@ class Evaluator(
       val who = text(expr(u, env))
       block(body, env, who)
       env
+    AssertS(c, message, sp) ->
+      // A condition or a message that stops on its own (`fail`, an overflow) has reported already.
+      if !truth(expr(c, env)) && !stopped
+        val m = message.map(x -> text(expr(x, env))).getOrElse(s"assertion failed: ${showExpr(c)}")
+        if !stopped then error("E0315", m, sp, "`assert`")
+      env
     _ -> env
 
   // Declares a resource: its title and fields evaluated, its references, triggers and `after`s made
@@ -609,6 +616,7 @@ class Evaluator(
       FailE(m, s) ->
         error("E0315", text(expr(m, env)), s, "`fail`")
         NoneV
+      IsE(x, p, _) -> BoolV(matchPattern(p, expr(x, env)).isDefined)
 
   // A record field's value after `with`: the new one where `fields` sets it.
   private updated(

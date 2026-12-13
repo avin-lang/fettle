@@ -182,7 +182,9 @@ role timeSync(servers: [string])
 the last arm is a checker error naming the variants not covered (`Arch`, `Macos`, `Other(_)`, …). The
 package manager (apt, dnf, apk) and the service manager (systemd, openrc) are picked from facts; the
 program says `package "chrony"` once. `fail` stops evaluation for that host only, with this
-position, and that host is reported as failed before anything is applied to it.
+position, and that host is reported as failed before anything is applied to it. A role written for
+one distribution says so in one line, `assert host.distro is Ubuntu(_) else "…"`, which stops the
+host the same way (decision 218).
 
 ### 2.4 A reusable module
 
@@ -2850,3 +2852,31 @@ user.
     one-line form is written `\n`. (f) The TextMate grammar colours `sh"""…"""` and `cmd"""…"""` as
     `string.quoted.triple.shell` and `string.quoted.triple.command`, and ends every `"""` form at
     three quotes not followed by a fourth.
+218. **`assert cond else "message"` stops a host, and `x is pattern` tests a pattern** (user,
+    2026-12-13: a plain "stop unless this holds", as Ansible's `assert`, so a role need not write
+    `val _ = match host.distro …` with a `fail` arm). (a) `assert <bool> [else <string>]` is a
+    statement; `assert` and `is` are reserved words. It stands wherever a resource or a `val` may in
+    a role: its body, and the blocks of `if`, `for`, `as` and a `match` arm. In a resource's block it
+    is `E0234`, since that block declares the resource's fields. It does not stand at the top of a
+    module: a module's declarations are definitions, evaluated lazily when used, with no point at
+    which a host is being planned, so the role that needs a condition states it. (b) It is evaluated
+    when the host is planned, in order with the statements around it. A false condition stops that
+    host's evaluation exactly as `fail` does, through the same path: `E0315` at the `assert`, its
+    message the `else` string, the host listed as not planned, the other hosts planned, exit status
+    1. Without `else` the message is `assertion failed: ` and the condition as `fmt` writes it. The
+    condition is a `bool` and the message a `string` (`E0203`). A condition or message that stops
+    on its own (`fail`, an overflow) reports that and not the assert. (c) `<expr> is <pattern>` is
+    true where the pattern matches, with every pattern a `match` arm takes: a variant and its
+    fields (`Debian(_)`, `Debian(12)`), a variant without fields (`Systemd`), a literal, a tuple,
+    `none`, `Some(…)` and alternatives with `|`. It binds more tightly than a comparison and more
+    loosely than a range: `host.distro is Ubuntu(_) && host.cpu is Amd64` and `1 .. 2 is _` need no
+    parentheses, and `x is none == true` is `(x is none) == true`. Its pattern is checked against
+    the value's type as an arm's is (`E0203`, `E0237`, `E0290`). (d) The pattern binds no names:
+    a binding is `E0238`, the rule `|` patterns already follow; a lone name of another type's variant
+    is that type's wrong variant (`E0203`). The simpler of the two rules offered was taken; names
+    visible in a following `&&` would make `is` a binding form whose scope runs past its own
+    expression. (e) A variant interpolates as its literal form: `${host.distro}` is `Debian(12)`,
+    `Ubuntu("24.04")`, `Arch`. (f) `fmt` writes `assert cond else message` on one line, a condition
+    too long broken before its operators with `else …` after the last operand, and drops parentheses
+    around `is` that precedence does not need. The TextMate grammar colours `assert` and `is` as
+    control keywords.

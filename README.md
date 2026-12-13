@@ -293,6 +293,24 @@ run = match site.email
 
 `Some(x)` on a value that is never `none` is E0290, and no variant may be named `Some` (E0291).
 
+`x is pattern` is true where the pattern matches `x`: `host.distro is Debian(_)`,
+`host.init is Systemd`, `site.email is none`, `port is 80 | 443`. It binds more tightly than `==`,
+`&&` and `||`, so `host.distro is Ubuntu(_) && host.cpu is Amd64` needs no parentheses. Its pattern
+binds no names (E0238); write `_` for a part it does not test, or use `match` to take a value out.
+
+`assert` stops a host whose facts a role was not written for, as Ansible's `assert` does:
+
+```
+assert host.distro is Ubuntu(_) else "these roles are written for Ubuntu, not ${host.distro}"
+assert host.memory >= 1GiB
+```
+
+It stands on a line of its own wherever a resource or a `val` may in a role, inside `if`, `for`,
+`as` and `match` blocks too, but not in a resource's block (E0234) or at the top of a module. When
+the host is planned and its condition is false, that host's plan stops with the message, exactly as
+`fail` stops it: E0315 at the `assert`, the host not planned, the other hosts planned, exit status
+1. Without `else` the message is `assertion failed: ` and the condition as `fmt` writes it.
+
 ## Reaching a host
 
 The SSH transport is [avin-lang/ssh](https://github.com/avin-lang/ssh) (libssh2), linked statically

@@ -1,11 +1,11 @@
 module dev.avinlang.fettle.fmt
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment, ConnectD, DataD, Decl,
-  DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE, KindD, IfS, Import, IntE,
-  LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ResourceS,
-  RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS,
-  VariantP, WildP, WithE, octal
+  ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment, ConnectD, DataD,
+  Decl, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE, KindD, IfS, Import, IntE,
+  IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern,
+  ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD,
+  ValS, VariantP, WildP, WithE, octal
 }
 
 // The canonical text of a file: two spaces a level, nothing aligned, operators spaced. One blank line
@@ -312,6 +312,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       AfterS(refs, _) -> line(level, s"after ${refs.map(e -> showExpr(e)).mkString(", ")}", at)
       FieldS(name, v, _) -> value(s"$name = ", v, level, at, "")
       ActionS(name, v, _) -> value(s"action $name = ", v, level, at, "")
+      AssertS(c, message, _) -> value("assert ", c, level, at, message.map(m -> s" else ${showExpr(m)}").getOrElse(""))
     lastLine = max(lastLine, s.extent.end.line)
 
   // `else` and its block; an `else` holding only an `if` is written `else if`.
@@ -487,6 +488,8 @@ precedence(op: string) -> int = op match
 // The precedence of an expression where it is an operand: an operator's, or above every operator.
 private tightness(e: Expr) -> int = e match
   BinaryE(op, _, _, _) -> precedence(op)
+  // `is` binds more loosely than a range and more tightly than a comparison.
+  IsE(_, _, _) -> 3
   IfE(_, _, _, _) | ForE(_, _, _, _, _) | LambdaE(_, _, _) | MatchE(_, _, _) | FailE(_, _) -> 0
   _ -> 7
 
@@ -537,6 +540,7 @@ showExpr(e: Expr) -> string = e match
   LambdaE([p], body, _) -> s"$p -> ${showExpr(body)}"
   LambdaE(ps, body, _) -> s"(${ps.mkString(", ")}) -> ${showExpr(body)}"
   FailE(m, _) -> s"fail ${showExpr(m)}"
+  IsE(x, p, _) -> s"${operand(x, 4)} is ${showPattern(p)}"
 
 private showArg(a: Arg) -> string = if a.name.isEmpty then showExpr(a.value) else s"${a.name} = ${showExpr(a.value)}"
 
