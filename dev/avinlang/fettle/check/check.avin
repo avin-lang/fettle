@@ -44,14 +44,17 @@ vaultPath(from: string, file: string) -> string = templatePath(from, file)
 // Checks `files` and `templates`, answering every diagnostic in the order found. `missing` says why
 // a file next to the program cannot be read, for `local(…)` and `secret.vault(…)`, in words that
 // follow "which" (`does not exist`, `is a directory`), and `None` for a file that can; `vaults` what
-// a vault holds, by its path relative to the project.
+// a vault holds, by its path relative to the project. `packages` are the prefixes of the packages'
+// files (`ufw@v1.2.0`): a file in a package reads `local(…)` and `source` inside the package, may not
+// name a path that leaves it, and reads no vault.
 check(
     files: List[SourceFile],
     missing: (string) -> Option[string] = _ -> None,
     templates: List[Template] = [],
-    vaults: (string) -> VaultNames = _ -> Unopened
+    vaults: (string) -> VaultNames = _ -> Unopened,
+    packages: List[string] = []
 ) -> Vector[Diagnostic]
-  val c = Checker(files, missing, templates, vaults)
+  val c = Checker(files, missing, templates, vaults, packages)
   c.run()
   c.diagnostics.toVector
 
@@ -83,6 +86,12 @@ templatePath(from: string, name: string) -> string
   val slash = from.lastIndexOf("/")
   if slash < 0 then name else s"${from.slice(0, slash)}/$name"
 
+// Whether the path `rel`, read in a package, would leave it: an absolute path, or one with a `..`.
+leavesPackage(rel: string) -> bool = rel.startsWith("/") || rel.split("/").contains("..")
+
+// The package whose files hold `path`, of the packages' prefixes `roots` (`ufw@v1.2.0`).
+packageOf(path: string, roots: List[string]) -> Option[string] = roots.find(r -> path.startsWith(s"$r/"))
+
 // A name bound in a scope: a parameter, a `val`, a pattern's binding. `used` is set when it is read.
 class Local(val name: string, val ty: Ty, val span: Span, val warnUnused: bool)
   var used = false
@@ -113,7 +122,8 @@ class Checker(
     val files: List[SourceFile],
     val missing: (string) -> Option[string],
     val templates: List[Template],
-    val vaults: (string) -> VaultNames
+    val vaults: (string) -> VaultNames,
+    val packages: List[string] = []
 )
   val diagnostics = Buffer[Diagnostic]()
   // The path of the file being checked, for `render`.
@@ -162,7 +172,37 @@ class Checker(
 
   // `secret.vault(file, name)`: two strings. Written as literals, the file must exist beside the
   // declaring file, and where the vault can be opened it must hold `name`.
+  // `what` (`local`, `render`, `source`) in a package names `file`, which would leave the package.
+  private outside(what: string, file: string, s: Span)
+    error(
+      "E0282",
+      s"`$what` in a package names `$file`, which is outside the package",
+      s,
+      "leaves the package",
+      "a package's files are read inside it: write a path relative to the package, without `..`"
+    )
+
+  // A `source` in a package: a path relative to the package, as a string, which may not leave it.
+  private packageSource(value: Expr, env: List[Local])
+    mismatch(expr(value, env, Some(StrTy)), StrTy, value, "a package's `source`, a path relative to the package")
+    value match
+      StrE(parts, _, s) -> literalText(parts) match
+        Some(t) if leavesPackage(t) -> outside("source", t, s)
+        _ -> ()
+      _ -> ()
+
   private checkVault(args: List[Arg], env: List[Local], s: Span)
+    if packageOf(currentFile, packages).isDefined
+      error(
+        "E0283",
+        "a package reads no vault: its secrets are the project's",
+        s,
+        "secret.vault in a package",
+        "take the secret as a parameter, and let the project read it from its vault"
+      )
+      for a in args
+        expr(a.value, env, Some(StrTy))
+      return
     args match
       [Arg("", StrE([TextP(file)], _, fs), _), Arg("", StrE([TextP(name)], _, _), _)] ->
         val path = vaultPath(currentFile, file)
@@ -869,6 +909,8 @@ class Checker(
               "unknown field",
               didYouMean(name, spec.allFields.map(f -> f.name))
             )
+            Some(f) if name == "source" && fieldTy(f.kind) == PathTy && packageOf(currentFile, packages).isDefined ->
+              packageSource(value, env)
             Some(f) ->
               val wanted = fieldTy(f.kind)
               val inner = if name == "validate" then Local("staged", PathTy, sp, false) :: env else env
@@ -1887,15 +1929,20 @@ class Checker(
     NameE("local", _) ->
       args match
         [Arg(_, StrE([TextP(file)], _, fs), _)] ->
-          missing(file) match
-            Some(why) -> error(
-              "E0211",
-              s"`local` reads `$file`, which $why",
-              fs,
-              if why == "does not exist" then "no such file" else "not a regular file",
-              "local files are read relative to the project"
-            )
-            None -> ()
+          val pkg = packageOf(currentFile, packages)
+          if pkg.isDefined && leavesPackage(file)
+            outside("local", file, fs)
+          else
+            val path = pkg.map(p -> s"$p/$file").getOrElse(file)
+            missing(path) match
+              Some(why) -> error(
+                "E0211",
+                s"`local` reads `$path`, which $why",
+                fs,
+                if why == "does not exist" then "no such file" else "not a regular file",
+                if pkg.isDefined then "a package's local files are read relative to the package" else "local files are read relative to the project"
+              )
+              None -> ()
         _ -> for a in args
           mismatch(expr(a.value, env, Some(StrTy)), StrTy, a.value, "`local`'s file")
       StrTy
@@ -1906,7 +1953,9 @@ class Checker(
         Arg("", StrE([TextP(file)], _, fs), _) :: rest ->
           val wanted = templatePath(currentFile, file)
           val t = templates.find(x -> x.path == wanted)
-          if t.isEmpty
+          if packageOf(currentFile, packages).isDefined && leavesPackage(file)
+            outside("render", file, fs)
+          else if t.isEmpty
             error(
               "E0243",
               s"there is no template `$wanted`",

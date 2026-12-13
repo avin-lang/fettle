@@ -1,0 +1,182 @@
+module dev.avinlang.fettle.pkg
+
+import avin.crypto
+import avin.encoding
+import avin.fs
+import avin.process
+import avin.process.{Command, Failed, Io}
+
+// Fetching packages with the system's `git`, and the cache they are kept in.
+//
+// A package version is fetched once, into `<cache>/<url>@<commit>`, and made read-only there: the
+// cache is shared by every project of the machine, and a tree in it is the commit it is named by.
+
+// The cache of the platform: `~/Library/Caches/fettle/pkg` on macOS, `$XDG_CACHE_HOME/fettle/pkg`
+// (or `~/.cache/fettle/pkg`) elsewhere, and under the temporary directory where there is no home.
+defaultCache() -> string = process.cacheDir().map(d -> fs.join(d, "fettle/pkg")).getOrElse(
+  fs.join(process.tempRoot(), "fettle/pkg")
+)
+
+// The URL `git` is given for a package's URL: a path, a `file:`, `ssh:` or `https:` URL and an
+// `scp`-style `user@host:path` as written, anything else (`github.com/owner/name`) over HTTPS.
+gitUrl(url: string) -> string =
+  if url.startsWith("/") || url.startsWith(".") || url.contains("://") || url.contains("@") then url
+  else s"https://$url"
+
+// Where the cache keeps the package `url` at `commit`, relative to the cache: the URL without its
+// scheme, its leading `/` and its `:`, then `@` and the commit.
+cacheKey(url: string, commit: string) -> string
+  val scheme = url.indexOf("://")
+  val bare = if scheme >= 0 then url.slice(scheme + 3, url.byteLength) else url
+  val parts = bare.replace(":", "/").split("/").filter(p -> !p.isEmpty && p != "." && p != "..")
+  s"${parts.mkString("/")}@$commit"
+
+// Runs `git` with `cmd`'s arguments, answering its standard output, or `what` failed with git's
+// standard error.
+private git(cmd: Command, what: string) -> Result[string, string]
+  val dir = fs.createTempDir("fettle-git").mapErr(e -> s"$what: ${e.message}")?
+  val errFile = s"$dir/stderr"
+  val result = cmd.errorsToFile(errFile).output()
+  val stderr = fs.readText(errFile).getOrElse("").trim
+  _ = fs.removeDirAll(dir)
+  result match
+    Ok(out) -> Ok(out)
+    Err(Failed(_, _)) -> Err(if stderr.isEmpty then s"$what: git failed" else s"$what: git: $stderr")
+    Err(Io(e)) -> Err(s"$what: could not run git: ${e.message}")
+
+// The versions `url` is tagged with (`v1.2.0`), oldest first; tags that are no version are passed
+// over.
+listVersions(url: string) -> Result[List[Version], string]
+  val out = git(
+    Command("git", "ls-remote", "--tags", "--refs", gitUrl(url)),
+    s"cannot list the versions of `$url`"
+  )?
+  val vs = Buffer[Version]()
+  for l in out.lines
+    val tab = l.indexOf("\t")
+    if tab < 0 then continue
+    val ref = l.slice(tab + 1, l.byteLength).stripPrefix("refs/tags/")
+    if !ref.startsWith("v") then continue
+    parseVersion(ref) match
+      Some(v) -> vs += v
+      None -> ()
+  Ok(vs.toVector.sortBy(v -> v.rank).toList)
+
+// The newest version `url` is tagged with.
+newestVersion(url: string) -> Result[Version, string]
+  val vs = listVersions(url)?
+  if vs.isEmpty then return Err(s"`$url` has no version tag (`v1.0.0`)")
+  Ok(vs.reduce((a, b) -> later(a, b)))
+
+// Fetches `url` at the tag of `v` into `cache`, unless it is there already, answering the commit and
+// the directory. `expected` is the commit the tag must name, when one was recorded.
+fetch(cache: string, url: string, v: Version, expected: Option[string] = None) -> Result[(string, string), string]
+  expected match
+    Some(c) ->
+      val there = fs.join(cache, cacheKey(url, c))
+      if fs.isDir(there) then return Ok((c, there))
+    None -> ()
+  val what = s"cannot fetch `$url` ${v.tag}"
+  fs.createDirAll(cache).mapErr(e -> s"$what: ${e.message}")?
+  val tmp = fs.createTempDir("fettle-fetch").mapErr(e -> s"$what: ${e.message}")?
+  val src = s"$tmp/src"
+  val placed = place(cache, url, v, src, what, expected)
+  _ = fs.removeDirAll(tmp)
+  placed
+
+// Clones `url` at `v` into `src` and moves the tree into the cache, unless it is there already.
+private place(
+    cache: string,
+    url: string,
+    v: Version,
+    src: string,
+    what: string,
+    expected: Option[string]
+) -> Result[(string, string), string]
+  val commit = fetchInto(url, v, src, what, expected)?
+  val dest = fs.join(cache, cacheKey(url, commit))
+  if fs.isDir(dest) then return Ok((commit, dest))
+  fs.move(src, dest, createParents = true).mapErr(e -> s"$what: ${e.message}")?
+  readOnly(dest)
+  Ok((commit, dest))
+
+private fetchInto(
+    url: string,
+    v: Version,
+    src: string,
+    what: string,
+    expected: Option[string]
+) -> Result[string, string]
+  // No hook runs: the tree fetched is the tag's, and nothing else.
+  git(
+    Command(
+      "git",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "clone",
+      "--quiet",
+      "--depth",
+      "1",
+      "--branch",
+      v.tag,
+      gitUrl(url),
+      src
+    ),
+    what
+  )?
+  val commit = git(Command("git", "-C", src, "rev-parse", "HEAD"), what)?.trim
+  expected match
+    Some(c) if c != commit ->
+      return Err(
+        s"$what: the tag ${v.tag} names commit $commit, but fettle.sum records $c; the tag was moved after it was recorded"
+      )
+    _ -> ()
+  fs.removeDirAll(s"$src/.git").mapErr(e -> s"$what: ${e.message}")?
+  Ok(commit)
+
+// Makes every file and directory under `dir` read-only.
+private readOnly(dir: string)
+  for name in fs.listDir(dir).getOrElse([])
+    val p = fs.join(dir, name)
+    if fs.isLink(p) then continue
+    if fs.isDir(p)
+      readOnly(p)
+    else
+      _ = fs.setPermissions(p, 0o444)
+  _ = fs.setPermissions(dir, 0o555)
+
+// Makes every file and directory under `dir` writable by its owner again, so it can be removed.
+writable(dir: string)
+  _ = fs.setPermissions(dir, 0o755)
+  for name in fs.listDir(dir).getOrElse([])
+    val p = fs.join(dir, name)
+    if fs.isLink(p) then continue
+    if fs.isDir(p) then writable(p) else _ = fs.setPermissions(p, 0o644)
+
+// The hash of the package tree at `dir`: SHA-256 of a listing of its files, one line each, the file's
+// own SHA-256 in lowercase hexadecimal, two spaces and its path from the root, sorted by path; a
+// symbolic link is listed as `link:` and its target. A `.git` is left out. Written `sha256:<hex>`.
+treeHash(dir: string) -> Result[string, string]
+  val lines = Buffer[(string, string)]()
+  hashWalk(dir, "", lines)?
+  val listing = lines.toVector.sortBy((rel, _) -> rel).map((rel, h) -> s"$h  $rel\n").mkString("")
+  Ok(s"sha256:${hexDigest(listing.utf8.toVector)}")
+
+private hexDigest(bytes: Vector[byte]) -> string = encoding.toHex(crypto.sha256(bytes))
+
+private hashWalk(root: string, dir: string, out: Buffer[(string, string)]) -> Result[unit, string]
+  val at = if dir.isEmpty then root else fs.join(root, dir)
+  val names = fs.listDir(at).mapErr(e -> e.message)?
+  for n in names
+    if n == ".git" then continue
+    val rel = if dir.isEmpty then n else s"$dir/$n"
+    val p = fs.join(root, rel)
+    if fs.isLink(p)
+      val target = fs.readLink(p).mapErr(e -> e.message)?
+      out += (rel, s"link:${hexDigest(target.utf8.toVector)}")
+    else if fs.isDir(p)
+      hashWalk(root, rel, out)?
+    else
+      val bytes = fs.readBytes(p).mapErr(e -> e.message)?
+      out += (rel, hexDigest(bytes.toVector))
+  Ok(())

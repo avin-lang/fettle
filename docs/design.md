@@ -41,7 +41,8 @@ each target needs only `sshd` and a POSIX shell.
 - A secrets server. Secrets come from the environment, a file, a local command, or a vault file
   encrypted with a passphrase and kept in the repository beside the program (decision 16 in
   section 10).
-- A package registry. Modules come from directories now and git later.
+- A package registry server. A package is a git repository, versioned by its tags and recorded with
+  its hash in `fettle.sum` (decision 212).
 - Container orchestration and image building (Kamal's territory), though section 2.7 shows a deploy.
 
 ---
@@ -866,7 +867,7 @@ run end to end against containers.
 `private` (2.4); saved plans and `--json`; the live terminal view; rollout batches; completion and
 rename in the language server; snapshots; `graph`, `explain`; launchd, brew, pacman, `Doas`.
 
-**Phase 3.** Modules from git with a lock file; reading `~/.ssh/config`; jump hosts; facts of other
+**Phase 3.** Packages from git with a lock file (done: decision 212); reading `~/.ssh/config`; jump hosts; facts of other
 hosts in a program (a two-pass run); custom facts; an opt-in managed set for pruning removed
 resources; a dynamic inventory read from a command's typed JSON.
 
@@ -2631,3 +2632,44 @@ user.
     pseudo-terminal, whose line discipline would not pass the script whole, such a script is an error
     naming its size. The secrets rule of 205 is untouched: the script still holds no secret, which
     reaches a command only on its input. Review with the user.
+212. **Packages are git repositories, chosen by minimum version selection and locked by hash**
+    (decided by the user; fettle's answer to Ansible Galaxy, with no registry server). (a) A project
+    declares them in `fettle.hocon` at its root: `dependencies { ufw { git =
+    "github.com/fettleops/ufw", version = "1.2.0" } }`, with an optional `name`; a version is three
+    numbers and its git tag is `v1.2.0`. The manifest is read as a HOCON subset (objects, quoted or
+    bare strings, `//` and `#` comments); any other setting is an error naming its line. (b) Versions
+    are chosen as Go chooses them: every version the project's manifest names, and every version the
+    packages' own `fettle.hocon` files name, is reached, and of each package the latest reached is
+    chosen, never a newer tag; one version of a package is in a project. A package has one name in a
+    project: a URL named two ways, or a name given two URLs, is an error. (c) `fettle.sum` records
+    each chosen package as `<url> v<version> <commit> sha256:<hex>`, the hash as avin computes its
+    own: SHA-256 of a listing of the tree's files (each file's SHA-256, two spaces, its path), `.git`
+    left out, except that a link is listed too, as `link:` and its target's hash. Every load reads the packages the sum records, from nothing
+    else, and checks each tree against its hash: a mismatch is a hard error naming both hashes and
+    what to do; a dependency the sum lacks, or records older than a manifest needs, is an error saying
+    to run `fettle get`. Loading never chooses versions. (d) `fettle get [<url>[@<version>]]` adds or
+    sets a dependency (the newest tag where none is given, a downgrade allowed), editing the manifest
+    in place so its comments stay, then chooses and records again; bare, it records what the manifest
+    names. `fettle update [<package>]` sets each dependency, or the one named, to its newest tag; a
+    package only another package needs is added to the manifest, which raises its minimum. `fettle
+    vendor` copies the recorded packages into `vendor/<name>`; while `vendor/` exists, loads read
+    there, never fetch, and still check the sum, and `get` and `update` copy it again. The root's
+    `vendor/` is therefore never a module of the project. (e) Packages are fetched with the system's
+    `git` (`clone --depth 1 --branch v…`, hooks off) into the platform's cache,
+    `~/Library/Caches/fettle/pkg/<url>@<commit>` on macOS, `$XDG_CACHE_HOME/fettle/pkg/…` elsewhere,
+    and made read-only; a load whose cache lacks a recorded package fetches it by its tag and refuses
+    a tag that now names another commit. A fetch failure names the URL and git's standard error. (f)
+    A package's name (its URL's last segment, or `name`) is a top-level module: its root module is
+    `ufw`, its `kinds/` `ufw.kinds`, so `import ufw.{allow}` and `import ufw.kinds.{Rule}`. Inside a
+    package, imports name its own modules as from its root (`import kinds.{Rule}`), and an import whose
+    first name is a package it depends on names that package. Its files stand among the project's as
+    `ufw@v1.2.0/…`, which diagnostics show. `private` keeps a declaration in its module, so out of the
+    package (`E0232`). A project module whose first name is a package's is `E0157`, once a module.
+    (g) A package's templates, `local(…)` files and `source` paths (relative to the package there,
+    not absolute) are read inside it: a literal path that is absolute or holds `..` is `E0282`, a
+    computed one `E0324` at evaluation, and a link that leads out of the package is no file; a
+    `.fettle` or `.tmpl` link in a package is refused at load. A package reads no vault (`E0283`):
+    secrets are the project's, passed to its roles. A package declares no `group`, `apply` or
+    `connect` (`E0158`): hosts are the project's. (h) Trust: a package is fettle source checked by
+    the same checker as the project's; nothing of it runs on the operator's machine at load time. The
+    manifest is read by fettle's own reader, as avin has no HOCON library. Review with the user.

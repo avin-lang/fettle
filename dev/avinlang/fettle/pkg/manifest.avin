@@ -1,0 +1,307 @@
+module dev.avinlang.fettle.pkg
+
+// A project's manifest, `fettle.hocon`, and its lock, `fettle.sum`.
+//
+// The manifest is HOCON with one setting, `dependencies`: an object whose fields each name a package
+// by its git URL and the least version the project needs, `ufw { git = "github.com/fettleops/ufw",
+// version = "1.2.0" }`, with an optional `name`. The subset read is the one a manifest needs: objects
+// (`key { … }`, `key = { … }`, `key: { … }`), strings quoted or bare, fields separated by line ends or
+// commas, and `//` and `#` comments. `fettle get` edits the text in place, so comments and layout
+// stay.
+
+// A version: three numbers, written `1.2.0`, tagged `v1.2.0`.
+data Version(major: int, minor: int, patch: int)
+
+impl Version
+  // `1.2.0`.
+  shown -> string = s"$major.$minor.$patch"
+
+  // The git tag that names it: `v1.2.0`.
+  tag -> string = s"v$shown"
+
+  // A number that orders versions as they come: each part is at most six digits.
+  rank -> long = long(major) * 1000000000000 + long(minor) * 1000000 + long(patch)
+
+  // Whether it comes after `o`.
+  after(o: Version) -> bool =
+    if major != o.major then major > o.major else if minor != o.minor then minor > o.minor else patch > o.patch
+
+// The later of two versions.
+later(a: Version, b: Version) -> Version = if b.after(a) then b else a
+
+// The version `text` writes, with or without its `v`: three numbers of one to six digits, separated
+// by dots.
+parseVersion(text: string) -> Option[Version]
+  val bare = text.stripPrefix("v")
+  val parts = bare.split(".")
+  if parts.length != 3 then return None
+  for p in parts
+    if p.isEmpty || !p.chars.forall(c -> c.isDigit) || p.byteLength > 6 then return None
+  Some(Version(parts(0).toInt(), parts(1).toInt(), parts(2).toInt()))
+
+// Whether `n` can name a module: a letter or `_`, then letters, digits and `_`.
+isModuleName(n: string) -> bool =
+  !n.isEmpty && n.chars.zipWithIndex.forall((c, i) -> c == '_' || c.isLetter && int(c) < 128 || i > 0 && c.isDigit)
+
+// The name a package's URL gives it: its last segment without `.git`.
+nameOfUrl(url: string) -> string
+  val trimmed = url.stripSuffix("/").stripSuffix(".git")
+  val slash = trimmed.lastIndexOf("/")
+  val colon = trimmed.lastIndexOf(":")
+  val cut = if slash > colon then slash else colon
+  trimmed.slice(cut + 1, trimmed.byteLength)
+
+// --- HOCON ------------------------------------------------------------------------------------
+
+// A value of a manifest, with where it stands: byte offsets, `end` past its last byte. An object's
+// `end` is past its `}`.
+data HValue
+  HStr(text: string, start: int, end: int)
+  HObj(fields: List[HField], start: int, end: int)
+
+// A field of an object: its key, its value and the line the key is on.
+data HField(key: string, value: HValue, line: int)
+
+private class Reader(val file: string, val text: string)
+  private val n: int = text.byteLength
+  private var at = 0
+  private var line = 1
+
+  private peek() -> char = if at < n then text.charAt(at) else '\u{0}'
+
+  private advance()
+    val c = text.charAt(at)
+    at += c.toString().byteLength
+    if c == '\n' then line += 1
+
+  private failure(message: string) -> string = s"$file:$line: $message"
+
+  // Skips spaces, tabs and comments, and with `lines` line ends and commas too.
+  private skip(lines: bool)
+    while at < n
+      val c = peek()
+      if c == ' ' || c == '\t' || c == '\r' || lines && (c == '\n' || c == ',')
+        advance()
+      else if c == '#' || c == '/' && at + 1 < n && text.charAt(at + 1) == '/'
+        while at < n && peek() != '\n'
+          advance()
+      else
+        return
+
+  // The whole text, an object without its braces.
+  root() -> Result[List[HField], string]
+    val fs = fields(false)?
+    Ok(fs)
+
+  // The fields of an object, up to its `}` (left for the caller), or to the end of the text for the
+  // root.
+  private fields(inBraces: bool) -> Result[List[HField], string]
+    val out = Buffer[HField]()
+    while true
+      skip(true)
+      if at >= n
+        if inBraces then return Err(failure("a `{` is never closed"))
+        return Ok(out.toList)
+      if peek() == '}'
+        if !inBraces then return Err(failure("a `}` closes nothing"))
+        return Ok(out.toList)
+      val keyLine = line
+      val key = word("a key")?
+      skip(false)
+      val value: HValue =
+        if peek() == '{'
+          obj()?
+        else if peek() == '=' || peek() == ':'
+          advance()
+          skip(false)
+          if peek() == '{' then obj()? else str()?
+        else
+          return Err(failure(s"`$key` needs a value: write `$key = \"…\"` or `$key { … }`"))
+      if out.exists(f -> f.key == key) then return Err(s"$file:$keyLine: `$key` is given twice")
+      out += HField(key, value, keyLine)
+      skip(false)
+      if at < n && peek() != '\n' && peek() != ',' && peek() != '}'
+        return Err(failure(s"`${peek()}` cannot follow a value; a field ends with its line or a comma"))
+    Ok(out.toList)
+
+  private obj() -> Result[HValue, string]
+    val start = at
+    advance()
+    val fs = fields(true)?
+    advance()
+    Ok(HObj(fs, start, at))
+
+  private str() -> Result[HValue, string]
+    val start = at
+    if peek() == '['
+      return Err(failure("a list is not a value a manifest takes"))
+    val text = word("a value")?
+    Ok(HStr(text, start, at))
+
+  // A quoted string with its escapes read, or a bare word: what a key or a value is.
+  private word(what: string) -> Result[string, string]
+    if peek() == '"'
+      advance()
+      var out = ""
+      while true
+        if at >= n || peek() == '\n' then return Err(failure("a string is never closed"))
+        val c = peek()
+        advance()
+        if c == '"' then return Ok(out)
+        if c == '\\'
+          if at >= n then return Err(failure("a string is never closed"))
+          val e = peek()
+          advance()
+          out = out + (e match
+            'n' -> "\n"
+            't' -> "\t"
+            '"' -> "\""
+            '\\' -> "\\"
+            '/' -> "/"
+            _ -> return Err(failure(s"`\\$e` is no escape a manifest knows")))
+        else
+          out = out + c.toString()
+      Ok(out)
+    else
+      val start = at
+      while at < n && isBare(peek())
+        advance()
+      if at == start then return Err(failure(s"expected $what, found `${peek()}`"))
+      Ok(text.slice(start, at))
+
+  private isBare(c: char) -> bool = !(
+    c == ' '
+      || c == '\t'
+      || c == '\r'
+      || c == '\n'
+      || c == ','
+      || c == '{'
+      || c == '}'
+      || c == '='
+      || c == ':'
+      || c == '"'
+      || c == '#'
+      || c == '['
+      || c == ']'
+      || c == '/' && at + 1 < n && text.charAt(at + 1) == '/'
+  )
+
+// The fields of the HOCON `text`, read from `file`, or the error that names the line at fault.
+parseHocon(file: string, text: string) -> Result[List[HField], string] = Reader(file, text).root()
+
+// --- The manifest -----------------------------------------------------------------------------
+
+// A dependency of a manifest: its label (the field's key), its git URL, the least version wanted, the
+// name it is imported by, where the version's value stands in the text and the line it is on.
+data Dep(label: string, git: string, version: Version, name: string, versionAt: (int, int), line: int)
+
+// A manifest as read: its dependencies, its text, and where the `}` of `dependencies` stands (-1
+// where there is no `dependencies`).
+data Manifest(deps: List[Dep], text: string, depsClose: int)
+
+// The manifest of a project with no `fettle.hocon`: no dependencies.
+val emptyManifest: Manifest = Manifest([], "", -1)
+
+// The manifest in `text`, read from `file`, or the error that names its line.
+parseManifest(file: string, text: string) -> Result[Manifest, string]
+  val deps = Buffer[Dep]()
+  var close = -1
+  for f in parseHocon(file, text)?
+    if f.key != "dependencies"
+      return Err(s"$file:${f.line}: `${f.key}` is not a setting of fettle.hocon, which holds `dependencies`")
+    f.value match
+      HStr(_, _, _) -> return Err(s"$file:${f.line}: `dependencies` is an object, `dependencies { … }`")
+      HObj(fs, _, end) ->
+        close = end - 1
+        for d in fs
+          deps += dependency(file, d)?
+  for (d, i) in deps.zipWithIndex
+    for e in deps.toList.take(i)
+      if e.git == d.git
+        return Err(s"$file:${d.line}: `${d.git}` is a dependency twice, as `${e.label}` and as `${d.label}`")
+      if e.name == d.name
+        return Err(
+          s"$file:${d.line}: `${e.git}` and `${d.git}` are both named `${d.name}`; give one a `name` of its own"
+        )
+  Ok(Manifest(deps.toList, text, close))
+
+private dependency(file: string, f: HField) -> Result[Dep, string]
+  val fields = f.value match
+    HObj(fs, _, _) -> fs
+    HStr(_, _, _) ->
+      return Err(
+        s"$file:${f.line}: the dependency `${f.key}` is an object: `${f.key} { git = \"…\", version = \"…\" }`"
+      )
+  var git: Option[string] = None
+  var version: Option[(Version, (int, int))] = None
+  var name: Option[string] = None
+  for x in fields
+    val (text, start, end) = x.value match
+      HStr(t, s, e) -> (t, s, e)
+      HObj(_, _, _) -> return Err(s"$file:${x.line}: `${f.key}.${x.key}` is a string")
+    x.key match
+      "git" -> git = Some(text)
+      "version" -> parseVersion(text) match
+        Some(v) -> version = Some((v, (start, end)))
+        None -> return Err(s"$file:${x.line}: `$text` is not a version; a version is three numbers, `1.2.0`")
+      "name" -> name = Some(text)
+      other -> return Err(s"$file:${x.line}: a dependency takes `git`, `version` and `name`, not `$other`")
+  val url = git match
+    Some(u) if !u.isEmpty -> u
+    _ -> return Err(s"$file:${f.line}: the dependency `${f.key}` needs its `git` URL")
+  val (v, at) = version match
+    Some(x) -> x
+    None -> return Err(s"$file:${f.line}: the dependency `${f.key}` needs its `version`, `version = \"1.0.0\"`")
+  val n = name.getOrElse(nameOfUrl(url))
+  if !isModuleName(n)
+    val why = if name.isDefined then "`name`" else "URL"
+    return Err(
+      s"$file:${f.line}: the dependency `${f.key}` is named `$n` by its $why, which is no module name; give it a `name` of letters, digits and `_`"
+    )
+  Ok(Dep(f.key, url, v, n, at, f.line))
+
+// The text of `m` with the dependency on `url` wanting `v`: its version rewritten where it is
+// written, or a new dependency `label` added at the end of `dependencies`, or a `dependencies` added.
+withDependency(m: Manifest, label: string, url: string, v: Version) -> string
+  val quoted = s"\"${v.shown}\""
+  m.deps.find(d -> d.git == url) match
+    Some(d) ->
+      val (start, end) = d.versionAt
+      return m.text.slice(0, start) + quoted + m.text.slice(end, m.text.byteLength)
+    None -> ()
+  val entry = s"$label { git = \"$url\", version = $quoted }"
+  if m.depsClose < 0
+    val sep = if m.text.isEmpty || m.text.endsWith("\n") then "" else "\n"
+    return s"${m.text}${sep}dependencies {\n  $entry\n}\n"
+  val lineStart = m.text.lastIndexOf("\n", m.depsClose) + 1
+  val before = m.text.slice(lineStart, m.depsClose)
+  if before.trim.isEmpty
+    m.text.slice(0, lineStart) + s"  $entry\n" + m.text.slice(lineStart, m.text.byteLength)
+  else
+    m.text.slice(0, m.depsClose) + s"\n  $entry\n" + m.text.slice(m.depsClose, m.text.byteLength)
+
+// --- The sum ----------------------------------------------------------------------------------
+
+// What `fettle.sum` records of a package: its URL, the version chosen, the commit its tag named and
+// the hash of its tree.
+data SumEntry(url: string, version: Version, commit: string, hash: string)
+
+// The entries of `fettle.sum`'s `text`, read from `file`: one a line, `<url> v<version> <commit>
+// sha256:<hex>`; blank lines are skipped.
+parseSum(file: string, text: string) -> Result[List[SumEntry], string]
+  val out = Buffer[SumEntry]()
+  for (l, i) in text.lines.zipWithIndex
+    if l.trim.isEmpty then continue
+    val ws = l.trim.split(" ").filter(w -> !w.isEmpty)
+    val bad = Err(
+      s"$file:${i + 1}: a line is a URL, a version, a commit and a hash, `github.com/owner/pkg v1.0.0 <commit> sha256:<hex>`"
+    )
+    if ws.length != 4 || !ws(1).startsWith("v") || !ws(3).startsWith("sha256:") then return bad
+    parseVersion(ws(1)) match
+      Some(v) -> out += SumEntry(ws(0), v, ws(2), ws(3))
+      None -> return bad
+  Ok(out.toList)
+
+// The text of `fettle.sum` recording `entries`, in the order of their URLs.
+sumText(entries: Iterable[SumEntry]) -> string =
+  entries.toVector.sortBy(e -> e.url).map(e -> s"${e.url} ${e.version.tag} ${e.commit} ${e.hash}\n").mkString("")

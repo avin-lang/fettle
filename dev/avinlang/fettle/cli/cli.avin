@@ -4,6 +4,8 @@ import avin.fs
 import avin.io
 import avin.process
 import dev.avinlang.fettle.localfile
+import dev.avinlang.fettle.pkg
+import dev.avinlang.fettle.pkg.{defaultCache}
 import dev.avinlang.fettle.vault
 import dev.avinlang.fettle.vault.{Editing, Sources, Vaults, editorOf}
 import dev.avinlang.fettle.syntax.{Diagnostic, parseSource}
@@ -87,6 +89,21 @@ val commands: Vector[Command] = [
     true
   ),
   Command(
+    "get",
+    ["fettle get [<url>[@<version>]] [--dir d]"],
+    "Adds the package at `url` to fettle.hocon of the project in --dir (the current directory by default),\nor sets the version it needs (the newest version tag when none is given), then chooses the version of\nevery package again and records each one's version, commit and hash in fettle.sum. Without a URL,\nrecords the packages fettle.hocon names. A package is a git repository and its versions are its tags\n(`v1.2.0`), fetched with the system's `git` into the cache. A project with `vendor/` has it copied\nagain."
+  ),
+  Command(
+    "update",
+    ["fettle update [<package>] [--dir d]"],
+    "Moves each package fettle.hocon names, or only the one named (by its name or URL), to its newest\nversion tag, then chooses and records the versions as `get` does."
+  ),
+  Command(
+    "vendor",
+    ["fettle vendor [--dir d]"],
+    "Copies the packages fettle.sum records into the project's `vendor/`, made afresh. While a project\nhas `vendor/`, its packages are read from there and nothing is fetched; each is still checked\nagainst fettle.sum."
+  ),
+  Command(
     "vault",
     ["fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>"],
     "Makes, edits, shows, encrypts, decrypts or re-keys a vault file.",
@@ -167,6 +184,9 @@ main(args: Vector[string]) -> int
     "plan" -> plan(rest)
     "apply" -> apply(rest)
     "run" -> runCommand(rest)
+    "get" -> say(getAnswer(rest, defaultCache()))
+    "update" -> say(updateAnswer(rest, defaultCache()))
+    "vendor" -> say(vendorAnswer(rest, defaultCache()))
     _ -> vaultCommand(rest)
 
 // `ds` rendered against the project's texts, and the number of errors among them.
@@ -248,6 +268,47 @@ checkAnswer(args: Vector[string]) -> Answer
   val vaults = Vaults(dir, opts.sources, false)
   val (text, errors) = rendered(p, checkProject(p, f -> vaults.names(f)))
   if errors > 0 then Answer(1, "", text) else Answer(0, checkedLine(dir, p), text)
+
+// The arguments of a package command `command`: at most `most` words, and the project's directory
+// (`--dir`, the current directory by default); or the usage error.
+private packageArgs(args: Vector[string], command: string, most: int) -> Result[(Vector[string], string), Answer]
+  var dir = "."
+  val rest = Buffer[string]()
+  var i = 0
+  while i < args.length
+    val a = args(i)
+    if a == "--dir"
+      if i + 1 >= args.length then return Err(Answer(2, "", refused(command, "`--dir` needs a value") + "\n"))
+      dir = args(i + 1)
+      i += 2
+    else if a.startsWith("-")
+      return Err(Answer(2, "", refused(command, s"unknown argument `$a`") + "\n"))
+    else
+      rest += a
+      i += 1
+  if rest.length > most
+    return Err(Answer(2, "", refused(command, s"unexpected argument `${rest(most)}`") + "\n"))
+  Ok((rest.toVector, dir))
+
+// What a package command answers for `result`.
+private packageAnswer(result: Result[string, string]) -> Answer = result match
+  Ok(text) -> Answer(0, text)
+  Err(e) -> Answer(1, "", s"fettle: $e\n")
+
+// What `fettle get` answers for `args`, with packages fetched into `cache`.
+getAnswer(args: Vector[string], cache: string) -> Answer = packageArgs(args, "get", 1) match
+  Err(a) -> a
+  Ok((rest, dir)) -> packageAnswer(pkg.get(dir, rest.headOption, cache))
+
+// What `fettle update` answers for `args`, with packages fetched into `cache`.
+updateAnswer(args: Vector[string], cache: string) -> Answer = packageArgs(args, "update", 1) match
+  Err(a) -> a
+  Ok((rest, dir)) -> packageAnswer(pkg.update(dir, rest.headOption, cache))
+
+// What `fettle vendor` answers for `args`, with packages read from `cache`.
+vendorAnswer(args: Vector[string], cache: string) -> Answer = packageArgs(args, "vendor", 0) match
+  Err(a) -> a
+  Ok((_, dir)) -> packageAnswer(pkg.vendor(dir, cache))
 
 private counted(n: int, what: string) -> string = if n == 1 then s"1 $what" else s"$n ${what}s"
 
@@ -374,7 +435,16 @@ graph(given: Vector[string]) -> int
         eprintln(s"fettle: $e")
         return 1
   else None
-  val e = evaluate(p.files, host, f, x -> p.read(x), p.templates, x -> vaults.names(x), login = login)
+  val e = evaluate(
+    p.files,
+    host,
+    f,
+    x -> p.read(x),
+    p.templates,
+    x -> vaults.names(x),
+    login = login,
+    packages = p.mounts
+  )
   if report(p, e.diagnostics) > 0 then return 1
   print(showGraph(e.graph))
   0
