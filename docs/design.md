@@ -679,7 +679,9 @@ poller, so hundreds cost no worker each), at most `--parallel` (32) connected at
 At a terminal, a live view (avin-lang/tui) shows one row per host: state, current resource, counts;
 elsewhere, plain prefixed lines. A group's `rollout = Batches(size, maxFailures)` applies hosts in
 batches and stops starting batches past `maxFailures`; Ctrl-C stops starting new resources, lets
-running ones finish, records pending triggers and prints the summary.
+running ones finish, records pending triggers and prints the summary. `plan` fans out through the
+same code as `apply`, with the same `--parallel` default and validation and `--host-timeout`
+bounding a host's planning; what it prints is the same at any `--parallel` (decisions 175, 176).
 
 ### 5.5 Failure policy
 
@@ -718,7 +720,8 @@ fettle check [path]              parse, check, evaluate every host against cache
 fettle fmt [--check] [path…]     format in place
 fettle lsp                       language server on standard input and output
 fettle facts <targets>           gather, print and cache facts
-fettle plan <targets> [-o file] [--json] [--parallel n]
+fettle plan <targets> [-o file] [--json] [--parallel n] [--host-timeout d]
+                                 plans hosts concurrently as apply does (decisions 113, 175, 176)
 fettle apply <targets> | <plan file> [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
 fettle run <targets> [--become] [--parallel n] [--max-failures n] -- <command> [args…]
                                  one command on every host, not a resource (decisions 151-156)
@@ -2228,6 +2231,17 @@ user.
     duplicate what a `file` with a secret does and fix one place for a key that several checkouts
     may share. `GIT_SSH_COMMAND` takes the place of a `core.sshCommand` the account configures.
     Review with the user.
+175. **`plan` fans out through `apply`'s own path; 6.1 lists its options.** `plan` was already taking
+    `--parallel` (113) and `--host-timeout` (planning is the stage they bound): both go through the
+    one `run`/`fanOut` path that `apply` uses, with the same default (32), the same validation (a
+    whole number from 1, else a usage error) and the same refusal with `--local`. 6.1 and the
+    command's help list them. Review with the user.
+176. **`--max-failures` and `--stop-on-failure` are refused by `plan`, as unknown arguments (exit
+    status 2).** A plan applies nothing, so no host can fail to apply and no resource can fail to
+    run; accepting and ignoring them would let a mistyped `plan` look like a run that honoured a
+    limit. A host not reached or not planned never stops the others at plan time (as in apply's
+    planning stage). The text `plan` prints is byte for byte the same at every `--parallel`, in the
+    inventory's order (114). Review with the user.
 177. **The everyday functions are methods of their value, as the language's first ones were**
     (`trim`, `length`, `map`): `s.split(",")`, `m.get("k").orElse("x")`, called with `()` even
     with no argument. A free function makes a value from parts of equal standing (`cmd`, `lines`,

@@ -455,6 +455,11 @@ runs an action a trigger asked for or a command its guards say will run, `!` a c
 every time, `x` is a resource that cannot be planned. A secret is shown as
 `(secret)`, never its content. `plan` exits 0 when nothing would change, 2 when something would, 1 on
 an error, a host not reached or not planned among them, whatever the other hosts would change.
+`plan` takes `--parallel n` and `--host-timeout d` as `apply` does: up to `n` hosts (32 by default)
+are planned at once, each host's text printed whole in the inventory's order, identical at every
+`n`, and a host not planned within the timeout is reported as timed out. `--max-failures` and
+`--stop-on-failure` are `apply`'s alone: a plan applies nothing, so `plan` refuses them as unknown
+arguments (exit status 2).
 
 `fettle apply <targets>` (or `fettle apply --local`) prints the plan of every host, asks once for the
 whole run at a terminal (`--yes` skips the question; away from a terminal it is required), then
