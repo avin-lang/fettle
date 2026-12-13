@@ -359,7 +359,8 @@ help: a mode is written as an octal literal: `mode = 0o600`
 ### 3.1 Syntax sketch
 
 Light and indentation-based, two spaces a level, in the family of Avin's syntax so the user's
-projects read alike. Comments are `//`. A file may begin with `module a.b`; files in one directory
+projects read alike. Comments are `//` to the line end and `/* … */`, which nests and runs over
+lines (decision 199). A file may begin with `module a.b`; files in one directory
 share a module.
 
 ```
@@ -769,7 +770,7 @@ it as a quick fix). Evaluation errors name the host and the span. Each code has 
 ### 6.3 Formatter
 
 One style, no options: two spaces, one blank line between top-level declarations, aligned nothing,
-comments kept, lines over 100 characters broken at list items. It parses its own output and compares
+comments kept (a block comment as written, decision 199), lines over 100 characters broken at list items. It parses its own output and compares
 syntax trees before writing, as `avin fmt` does.
 
 ### 6.4 Language server (scope)
@@ -1007,7 +1008,7 @@ the user.
       must lie within 1–16 passes and 8 KiB–4 GiB, checked before any key is derived, so a changed
       header cannot make opening take minutes or exhaust memory; new vaults use libsodium's moderate
       limits (3 passes, 256 MiB). Reading accepts CRLF line ends.
-    - **The plaintext** allows `//` comments and blank lines, kept as written since the text is sealed
+    - **The plaintext** allows `//` and `/* … */` comments and blank lines, kept as written since the text is sealed
       as it is; a line is not indented, and a string holds no `${…}` (`\$` writes a dollar). Its errors
       are `E05xx` (`E0501` a line that is no secret, `E0502` a name given twice, `E0503` an
       interpolation); `secret.vault`'s are `E0250`–`E0253` in the checker and `E0322`–`E0323` in
@@ -1076,7 +1077,7 @@ user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
     line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
     template's block structure, decision 145, `E0156` a host declared outside a group, decision
-    197), `E02xx` checker (`W02xx` warnings), `E03xx`
+    197, `E0115` a block comment never closed and `E0116` a `*/` outside one, decision 199), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -2479,3 +2480,32 @@ user.
     lists equal to the source's tables and checks that each built-in type the grammar names is one
     the checker resolves (the checker keeps those in a `match`, not a table), which is why the lexer's `directiveWords` is public.
     Review with the user.
+199. **Block comments `/* … */`** (user, 2026-12-13), beside `//`. (a) `/*` opens one wherever `//`
+    could begin a comment — not inside a string, `sh"…"` or `${…}` — and it runs to the `*/` that
+    closes it, over lines. (b) They nest, as in Rust, Swift and Scala: `/* a /* b */ c */` is one
+    comment, so a region holding a block comment can be commented out. `//` inside one is text, and
+    so is `/*` inside a `//` comment. (c) One never closed is `E0115` at its `/*`, "this block
+    comment is never closed", the rest of the file being the comment. (d) A `*/` outside a comment
+    is `E0116`, "`*/` closes no block comment", rather than the operators `*` and `/`: no expression
+    holds the two together, and an error at the place names the mistake (a stray close after a
+    comment was shortened) where the parser would report a confusing operand. `*/*` is `*` followed
+    by a comment, so `a */* c */ b` multiplies. (e) Line structure: a block comment is white space,
+    the line ends inside it too. A line's indentation is the blanks that begin it, before any
+    comment, so `  /* x */ a` is indented 2; a line holding only comments (block, `//`, or both)
+    counts for nothing, as a `//` line does, so a comment-only stretch at any indentation opens and
+    closes no block and its inner blank lines are not blank lines; code after a `*/` carries on the
+    line the comment began — after `  /* x⏎*/ a`, `a` is a statement indented 2, and after
+    `val x = 1 + /* x⏎*/ 2` the statement is one line. Positions after a comment count its lines and
+    columns. (f) The formatter keeps each block comment as written, the line ends and indentation
+    inside it untouched: one alone on its lines is written on them at the level of what follows (its
+    first line re-indented, the rest as they stand, so formatting stays idempotent); one that begins
+    a line before code stays before the code; one after code, or between tokens, goes to the end of
+    the line it began on, before any `//`. One that begins a line and closes on a later line before
+    code is written on its own lines, the code under it. A comment after code on the `module` line
+    now stays on it (it was moved above it). (g) Templates: the `@params` line and directive lines
+    take block comments as `.fettle` lines do, but such a line ends with its line, so outside
+    brackets a block comment there must close on its line (`E0115`, "this block comment is not
+    closed on its line") — else it would comment out template text. A template's text has no comment
+    form, `//` and `/*` in it being text, as before. (h) A vault's plaintext, read by the same lexer,
+    takes block comments as it takes `//` ones. (i) The grammar colours `comment.block` from `/\*` to
+    `\*/`, nesting, and a stray `*/` as `invalid.illegal`. Review with the user.

@@ -183,3 +183,51 @@ formattedGroupOrder()
     ["group web", "  workers = 8", "  host web1 at \"10.0.0.1\"", "    domain = \"a\"", "  rollout = AllAtOnce"]
   )
   assertEq(reformat(text), text)
+
+@test("block comments are kept as written, their inner lines and indentation too, and formatting is idempotent")
+formattedBlockComments()
+  val kept = src(
+    [
+      "/* a file",
+      "   of roles */",
+      "module roles",
+      "",
+      "/*",
+      " * a role",
+      " */",
+      "role r()",
+      "  /* first */",
+      "  package \"a\" /* the editor */",
+      "  /* spans",
+      "        lines */",
+      "  package \"b\" // c",
+      "/* at the end */"
+    ]
+  )
+  assertEq(reformat(kept), kept)
+  // A comment's first line takes its level; the lines inside it stay as they were written.
+  val moved = reformat(src(["role r()", "  package \"a\"", "      /* under", "    still", "  */", "  package \"b\""]))
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "    still", "  */", "  package \"b\""]))
+  assertEq(reformat(moved), moved)
+
+@test("a block comment before code on its line stays before it; one after code goes to the line's end")
+formattedInlineBlockComments()
+  val leading = src(["/* a */ val x = 1", "role r()", "  /* b */ /* c */ package \"a\" /* d */ // e"])
+  assertEq(
+    reformat(leading),
+    src(["/* a */ val x = 1", "", "role r()", "  /* b */ /* c */ package \"a\" /* d */ // e"])
+  )
+  val between = reformat(src(["val x = [1, /* one */ 2]", "val y = /* a", "  b */ 3"]))
+  assertEq(between, src(["val x = [1, 2] /* one */", "val y = 3 /* a", "  b */"]))
+  assertEq(reformat(between), between)
+  // A comment that begins its line and ends on another before code stands on its own lines.
+  val ending = reformat(src(["role r()", "  /* a", "  */ package \"a\""]))
+  assertEq(ending, src(["role r()", "  /* a", "  */", "  package \"a\""]))
+  assertEq(reformat(ending), ending)
+
+@test("a comment after code on the module line stays on it")
+formattedModuleLineComment()
+  val text = src(["module roles // the roles", "", "val x = 1"])
+  assertEq(reformat(text), text)
+  val block = src(["/* head */ module roles /* a", "  b */", "", "val x = 1"])
+  assertEq(reformat(block), block)

@@ -6,9 +6,11 @@ module dev.avinlang.fettle.syntax
 // Line structure follows the indentation, two spaces a level. A line indented further than the line
 // before opens a block (`Indent`), one indented less closes blocks (`Dedent`) back to a level it
 // lines up with, and the end of a line that holds something ends a statement (`Newline`). Blank
-// lines and lines holding only a comment do not count. Inside `(`, `[` and `{` a line end is white
+// lines and lines holding only comments do not count. Inside `(`, `[` and `{` a line end is white
 // space. A line indented further than the one before and beginning with `.` continues it, so a call
-// chain may be broken across lines.
+// chain may be broken across lines. A comment is `//` to the line end or `/* … */`, which nests; a
+// block comment is white space, its line ends too, so a line's indentation is the blanks before any
+// comment and the code after a `*/` carries on the line the comment began.
 
 // What lexing a file gave: its tokens, ending with `EndOfFile`, and every mistake found; its
 // comments, and the numbers of its blank lines, which the formatter keeps.
@@ -96,6 +98,8 @@ class Lexer(val file: string, val text: string)
   private val levels = Buffer[int]()
   // The brackets open on the current logical line, each with where it opened.
   private val open = Buffer[(char, Span)]()
+  // Whether this is a template, whose header and directive lines end with their line.
+  private var inTemplate = false
 
   // --- Reading characters -------------------------------------------------------------------
 
@@ -137,7 +141,7 @@ class Lexer(val file: string, val text: string)
         width += 1
         advance()
       if atEnd then break
-      val c = peek()
+      var c = peek()
       if c == '\n' || c == '\r'
         blankLines += line
         skipLineEnd()
@@ -145,8 +149,13 @@ class Lexer(val file: string, val text: string)
       if c == '/' && peekAt(1) == '/'
         skipComment(true)
         continue
+      // The indentation is the blanks before any comment; a line holding only comments does not count.
+      val indentation = spanFrom(start)
+      if c == '/' && peekAt(1) == '*'
+        if skipLeadingComments() then continue
+        c = peek()
       if tab
-        error("E0101", "indentation uses a tab", spanFrom(start), "a tab", "indent with two spaces a level")
+        error("E0101", "indentation uses a tab", indentation, "a tab", "indent with two spaces a level")
         // Read as one level in where it is indented at all, so the one mistake is reported once.
         width = if width > levels.last then levels.last + 2 else levels.last
       if !first && c == '.' && peekAt(1) != '.' && width > levels.last
@@ -154,7 +163,7 @@ class Lexer(val file: string, val text: string)
         lexLine()
         continue
       if !first then emitNewline()
-      indentTo(width, start)
+      indentTo(width, indentation)
       first = false
       lexLine()
     if !first then emitNewline()
@@ -174,10 +183,69 @@ class Lexer(val file: string, val text: string)
     val from = at
     while !atEnd && peek() != '\n' && peek() != '\r'
       advance()
-    comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine)
+    comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine, ownLine)
+
+  // Reads a block comment from its `/*` to the `*/` that closes it, keeping it for the formatter.
+  // Block comments nest, so `/* a /* b */ c */` is one. The comment is white space, its line ends
+  // too, so the line it began on goes on after it; on a template's header or directive line, outside
+  // brackets, it ends with the line. One never closed is an error at its `/*`.
+  private skipBlockComment(ownLine: bool)
+    val start = pos()
+    val from = at
+    val stopAtLineEnd = inTemplate && open.isEmpty
+    advance()
+    advance()
+    var depth = 1
+    while depth > 0
+      if atEnd || (stopAtLineEnd && (peek() == '\n' || peek() == '\r'))
+        val opening = Span(file, start, Pos(start.offset + 2, start.line, start.column + 2))
+        if stopAtLineEnd && !atEnd
+          error(
+            "E0115",
+            "this block comment is not closed on its line",
+            opening,
+            "opened here",
+            "close it with `*/` before the line ends; a template's text holds no comments"
+          )
+        else
+          error("E0115", "this block comment is never closed", opening, "opened here", "close it with `*/`")
+        break
+      if peek() == '/' && peekAt(1) == '*'
+        advance()
+        advance()
+        depth += 1
+      else if peek() == '*' && peekAt(1) == '/'
+        advance()
+        advance()
+        depth -= 1
+      else
+        advance()
+    comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine, false)
+
+  // Reads the block comments that begin a line, after its indentation, with the blanks and any `//`
+  // comment after them; whether the line held nothing else, so it does not count and they stand alone.
+  private skipLeadingComments() -> bool
+    val first = comments.length
+    while true
+      if peek() == '/' && peekAt(1) == '*'
+        skipBlockComment(true)
+      else if peek() == '/' && peekAt(1) == '/'
+        skipComment(true)
+      else
+        return false
+      while !atEnd && (peek() == ' ' || peek() == '\t')
+        advance()
+      if atEnd || peek() == '\n' || peek() == '\r'
+        if !atEnd then skipLineEnd()
+        for i in first ..< comments.length
+          val c = comments(i)
+          comments(i) = Comment(c.text, c.span, c.ownLine, true)
+        return true
+    false
 
   // Lexes a template: the tokens of its first line, then its text, interpolations and directive lines.
   runTemplate() -> (Vector[Token], List[TemplateItem])
+    inTemplate = true
     lexLine()
     val e = pos()
     tokens += EndOfFile(Span(file, e, e))
@@ -251,8 +319,7 @@ class Lexer(val file: string, val text: string)
         tokens += Newline(Span(file, e, e))
 
   // Opens or closes blocks so the current line, indented `width` spaces, is in its own.
-  private indentTo(width: int, start: Pos)
-    val here = spanFrom(start)
+  private indentTo(width: int, here: Span)
     val top = levels.last
     if width > top
       if width != top + 2
@@ -295,6 +362,13 @@ class Lexer(val file: string, val text: string)
         skipLineEnd()
       else if c == '/' && peekAt(1) == '/'
         skipComment(false)
+      else if c == '/' && peekAt(1) == '*'
+        skipBlockComment(false)
+      else if c == '*' && peekAt(1) == '/' && peekAt(2) != '*'
+        val start = pos()
+        advance()
+        advance()
+        error("E0116", "`*/` closes no block comment", spanFrom(start), "no block comment is open", "remove it")
       else
         lexToken(tokens, open)
     for (b, s) in open

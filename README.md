@@ -84,10 +84,18 @@ fettle --version
   lines between are written as they stand, once per element of a `@for` (the binding forms and
   collections of the language's `for`) and for the first `@if` branch whose condition holds. Blocks
   nest, and each closes with `@end`. `@@` at the start of a line writes one `@`; any other line
-  beginning with `@` (`@reboot`, a zone file's `@`) is text. `check` checks a template against its
-  parameters and reports each mistake, a misplaced `@else` or an unclosed block too, at the
-  template's line. `fmt` never touches a template.
-- `fmt` writes each file in its canonical form; a directory stands for every `.fettle` file under
+  beginning with `@` (`@reboot`, a zone file's `@`) is text. The `@params` line and a directive
+  line take comments as a `.fettle` line does, a block comment closing on its line (outside
+  brackets); the text has none, `//` and `/*` in it being written as they stand. `check` checks a
+  template against its parameters and reports each mistake, a misplaced `@else` or an unclosed
+  block too, at the template's line. `fmt` never touches a template.
+- Comments are `//` to the end of the line and `/* … */`, which runs over lines and nests (`/* a /*
+  b */ c */` is one comment), so a region holding a block comment can be commented out. A block
+  comment is white space: a line's indentation is the blanks before it, a line of only comments
+  counts for nothing, and code after a `*/` carries on the line the comment began. One never closed
+  is E0115; a `*/` outside one is E0116.
+- `fmt` writes each file in its canonical form, comments kept — a block comment as written, the
+  lines inside it untouched; a directory stands for every `.fettle` file under
   it, and with no argument it is the current directory. `--check` writes nothing: it names the files
   that are not in their canonical form and exits 1 when there is any.
 - `graph` evaluates the program for one host against a fact fixture and prints the resource graph.
@@ -577,6 +585,8 @@ tlsKey = """
   """
 ```
 
+Comments, `//` and `/* … */`, and blank lines may stand in it, kept as written.
+
 A program reads one with `secret.vault("secrets.vault", "dbPassword")`, the file relative to the
 file that names it. The value is a `secret`: never printed, compared or interpolated.
 
@@ -607,7 +617,8 @@ libsodium (`brew install libsodium`; Debian's `libsodium-dev`), running does not
 `text.fettle-template`) for templates, whose `${…}` holes and directive lines embed `source.fettle`.
 Any editor or highlighter that reads TextMate grammars takes them as they are; the documentation site
 copies them for its ```` ```fettle ```` and ```` ```fettle-template ```` blocks. `tests/grammar_tests.avin`
-holds their keyword, resource-kind and directive lists equal to the lexer's, parser's and checker's.
+holds their keyword, resource-kind and directive lists equal to the lexer's, parser's and checker's,
+and their comments (`//`, and `/* … */` nesting) equal to the lexer's.
 
 ## Tests and examples
 

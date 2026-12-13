@@ -68,12 +68,19 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
       lastLine = max(lastLine, s.end.line)
       previous = Some((s, sortOf(d)))
 
-  // The first line that is neither blank nor a comment: the module line's.
+  // The first line that is neither blank nor only comments: the module line's.
   private firstCodeLine() -> int
     var l = 1
-    while blankLines.contains(l) || comments.exists(c -> c.span.start.line == l)
+    while blankLines.contains(l) || comments.exists(c -> fills(c, l))
       l += 1
     l
+
+  // Whether the comment `c` is all that stands on the source line `l`: a line inside it, its first
+  // when nothing stands before it, its last when nothing comes after it.
+  private fills(c: Comment, l: int) -> bool =
+    c.span.start.line <= l <= c.span.end.line
+      && (c.ownLine || l > c.span.start.line)
+      && (c.alone || l < c.span.end.line)
 
   // Writes the comments standing before the source line `at`, at `level`, with a blank line where the
   // source had one; `blank` asks for one before them in any case, unless nothing is written yet.
@@ -85,7 +92,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
       if wantBlank && !out.text.isEmpty then out.write("\n")
       wantBlank = false
       out.write(s"${pad(level)}${c.text}\n")
-      lastLine = max(lastLine, c.span.start.line)
+      lastLine = max(lastLine, c.span.end.line)
     if blankBetween(lastLine, at) then wantBlank = true
     if wantBlank && !out.text.isEmpty then out.write("\n")
     lastLine = max(lastLine, at)
@@ -97,13 +104,17 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
       val c = pending.remove(0)
       if blankBetween(lastLine, c.span.start.line) && !out.text.isEmpty then out.write("\n")
       out.write(s"${pad(level)}${c.text}\n")
-      lastLine = max(lastLine, c.span.start.line)
+      lastLine = max(lastLine, c.span.end.line)
 
-  // Writes one line at `level`, with the comment that ended the source line `at`, if there is one.
+  // Writes one line at `level`, with the block comments that began the source line `at` before its
+  // code and the comments that stood after code on it. A block comment is written as it stands, the
+  // line ends and indentation inside it kept.
   private line(level: int, text: string, at: int)
     out.write(pad(level))
+    while !pending.isEmpty && pending(0).ownLine && !pending(0).alone && pending(0).span.start.line == at
+      out.write(s"${pending.remove(0).text} ")
     out.write(text)
-    if !pending.isEmpty && !pending(0).ownLine && pending(0).span.start.line == at
+    while !pending.isEmpty && !pending(0).ownLine && pending(0).span.start.line == at
       out.write(s" ${pending.remove(0).text}")
     out.write("\n")
 

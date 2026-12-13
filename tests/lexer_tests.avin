@@ -178,3 +178,98 @@ spans()
   assertEq(b.extent.place, "f.fettle:2:7")
   assertEq(b.extent.start.offset, 10)
   assertEq(b.extent.end.column, 8)
+
+// The comments `text` holds, each as `line:column text`, `/` before it when it stands alone.
+comments(text: string) -> string
+  val r = lex("t.fettle", text)
+  r.comments.map(
+    c -> s"${if c.alone then "/" else ""}${c.span.start.line}:${c.span.start.column} ${c.text}"
+  ).mkString("; ")
+
+@test("a block comment is white space, on one line or many, kept for the formatter")
+lexedBlockComments()
+  assertEq(toks("val x = /* one */ 1\n"), "val x = 1 NEWLINE")
+  assertEq(toks("val/**/x = 1\n"), "val x = 1 NEWLINE")
+  assertEq(toks("val x = 1 /* a\n  b\n*/\nval y = 2\n"), "val x = 1 NEWLINE val y = 2 NEWLINE")
+  assertEq(comments("val x = /* one */ 1\n"), "1:9 /* one */")
+  assertEq(comments("val x = 1 /* a\n  b\n*/\n"), "1:11 /* a\n  b\n*/")
+  assertEq(errs("val x = /* one */ 1\nval y = 1 /* a\n  b\n*/\n"), "")
+
+@test("block comments nest, so commenting out a region holding one works")
+nestedBlockComments()
+  assertEq(toks("val x = /* a /* b */ c */ 1\n"), "val x = 1 NEWLINE")
+  assertEq(toks("/*\nval x = 1 /* old */\n/* /* deeper */ */\n*/\nval y = 2\n"), "val y = 2 NEWLINE")
+  assertEq(comments("a /* a /* b */ c */\n"), "1:3 /* a /* b */ c */")
+  assertEq(errs("/* a /* b */\nval y = 2\n"), "1:1 E0115 this block comment is never closed")
+
+@test("an unclosed block comment is an error at its `/*`, and one alone runs to the end of the file")
+unclosedBlockComment()
+  assertEq(errs("val x = 1\n  /* open\nval y = 2\n"), "2:3 E0115 this block comment is never closed")
+  assertEq(errs("/*"), "1:1 E0115 this block comment is never closed")
+  assertEq(errs("a /* b *"), "1:3 E0115 this block comment is never closed")
+  assertEq(toks("val x = 1\n/* open\nval y = 2\n"), "val x = 1 NEWLINE")
+
+@test("`*/` outside a block comment is an error, and `*` before a block comment is multiplication")
+strayCommentClose()
+  assertEq(errs("val x = 1 */\n"), "1:11 E0116 `*/` closes no block comment")
+  assertEq(errs("val x = a */ b\n"), "1:11 E0116 `*/` closes no block comment")
+  assertEq(toks("val x = a */* c */ b\n"), "val x = a * b NEWLINE")
+  assertEq(errs("val x = a */* c */ b\n"), "")
+
+@test("comment marks inside strings are text, and each comment form is text inside the other")
+commentMarksInText()
+  assertEq(toks("val x = \"/* a */\"\n"), "val x = \"/* a */\" NEWLINE")
+  assertEq(toks("val x = \"*/\"\n"), "val x = \"*/\" NEWLINE")
+  assertEq(toks("val x = sh\"ls /* | wc\"\n"), "val x = sh\"ls /* | wc\" NEWLINE")
+  assertEq(toks("val x = \"\"\"\n  /* a\n  \"\"\"\n"), "val x = \"\"\"/* a\"\"\" NEWLINE")
+  // A `//` inside a block comment does not end it at the line end.
+  assertEq(toks("val x = /* a // b\n */ 1\n"), "val x = 1 NEWLINE")
+  // A `/*` inside a `//` comment opens nothing.
+  assertEq(toks("val x = 1 // a /* b\nval y = 2\n"), "val x = 1 NEWLINE val y = 2 NEWLINE")
+  assertEq(errs("val x = 1 // a /* b\nval y = 2 // */\n"), "")
+
+@test("a block comment at the start or the end of a file")
+blockCommentAtEdges()
+  assertEq(toks("/* head */\nval x = 1\n"), "val x = 1 NEWLINE")
+  assertEq(toks("/* head */ val x = 1\n"), "val x = 1 NEWLINE")
+  assertEq(toks("val x = 1\n/* tail */"), "val x = 1 NEWLINE")
+  assertEq(toks("val x = 1 /* tail */"), "val x = 1 NEWLINE")
+  assertEq(toks("/* only */"), "")
+  assertEq(
+    comments("/* head */\nval x = 1 /* t */\n/* a */ /* b */ // c\n/* d */ val y = 2\n"),
+    "/1:1 /* head */; 2:11 /* t */; /3:1 /* a */; /3:9 /* b */; /3:17 // c; 4:1 /* d */"
+  )
+
+@test("a line's indentation is the blanks before any comment; lines of only comments do not count")
+blockCommentIndentation()
+  // Comment-only lines, however indented, open and close no block, inside a block or across a dedent.
+  assertEq(toks("role r()\n  a\n      /* deep\n  */\n  b\n"), "role r ( ) NEWLINE INDENT a NEWLINE b NEWLINE DEDENT")
+  assertEq(
+    toks("role r()\n  a\n/* out\n*/\n  b\nc\n"),
+    "role r ( ) NEWLINE INDENT a NEWLINE b NEWLINE DEDENT c NEWLINE"
+  )
+  assertEq(toks("role r()\n  a\n  /* x\n\nc */\nd\n"), "role r ( ) NEWLINE INDENT a NEWLINE DEDENT d NEWLINE")
+  // Code after a comment that begins its line is indented by the blanks before the comment.
+  assertEq(toks("role r()\n  /* x */ a\n  b\n"), "role r ( ) NEWLINE INDENT a NEWLINE b NEWLINE DEDENT")
+  assertEq(toks("role r()\n  a\n/* x */  b\n"), "role r ( ) NEWLINE INDENT a NEWLINE DEDENT b NEWLINE")
+  // A comment spanning lines goes on the line it began: the code after its `*/` continues it.
+  assertEq(toks("role r()\n  /* x\n*/ a\n  b\n"), "role r ( ) NEWLINE INDENT a NEWLINE b NEWLINE DEDENT")
+  assertEq(
+    toks("role r()\n  a(1, /* x\n*/ 2)\n  b\n"),
+    "role r ( ) NEWLINE INDENT a ( 1 , 2 ) NEWLINE b NEWLINE DEDENT"
+  )
+  assertEq(toks("val x = 1 + /* x\n*/ 2\n"), "val x = 1 + 2 NEWLINE")
+  assertEq(errs("role r()\n  a\n      /* deep\n  */\n  b\n/* out\n*/\nc\n  /* x */ d\n"), "")
+  // Its blank lines are no blank lines.
+  assertEq(lex("t.fettle", "a\n/*\n\n*/\n\nb\n").blankLines.mkString(","), "5")
+
+@test("positions after a block comment spanning lines are counted as before")
+positionsAfterBlockComment()
+  assertEq(
+    errs("/* one\n   two\n */\nval x = 1\n    y\n"),
+    "5:1 E0102 this line is indented 4 spaces past the line above, and a block is indented 2"
+  )
+  assertEq(errs("val x = /* a\nb */ 1 ]\n"), "2:8 E0105 `]` closes nothing")
+  val r = lex("f.fettle", "/* a\n  é */ val b = 1\n")
+  val b = r.tokens.filter(t -> t.shown == "b").head
+  assertEq(b.extent.place, "f.fettle:2:12")
