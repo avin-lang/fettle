@@ -12,11 +12,12 @@ import dev.avinlang.fettle.graph.{ResourceId, identityField}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, FnDecl,
-  GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS,
-  GroupD, IfE, IfS, Import, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT,
-  NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE,
-  StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE
+  ActionS, AfterS, AltP, ApplyD, Arg, AsS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords, DataD,
+  DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE,
+  FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS,
+  ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile,
+  Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP,
+  WithE
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -1537,6 +1538,7 @@ class Checker(
       interpolations(parts, env, true)
       shellQuoting(parts)
       CommandTy
+    CmdE(parts, s) -> commandString(parts, s, env)
     NameE(n, s) -> name(n, s, env)
     FieldE(target, field, s) -> fieldOf(target, field, s, env)
     CallE(callee, args, s) -> call(callee, args, s, env, expected)
@@ -1701,6 +1703,64 @@ class Checker(
               "remove the backslash, or put the interpolation inside double quotes"
             )
           context = if context == EscapedDouble then InDouble else if context == EscapedBare then Bare else context
+
+  // Checks `t`, the type of a command's argument at `at` in the form `form`: a string, a path or an
+  // int, or a list of them; never a secret. Whether it is one.
+  private commandArg(t: Ty, at: Span, form: string) -> bool
+    val word = t match
+      ListTy(e) -> e
+      _ -> t
+    if holdsSecret(t)
+      error(
+        "E0209",
+        "a secret cannot be in a command's argument list",
+        at,
+        "a secret",
+        s"pass it on standard input: `$form.stdin(secret)`"
+      )
+      false
+    else if !(word == StrTy || word == PathTy || word == IntTy || word == ErrTy || (t != word && word == NothingTy))
+      error(
+        "E0203",
+        s"a command's arguments are strings or paths, or lists of them, not `${t.shown}`",
+        at,
+        s"a ${t.shown}"
+      )
+      false
+    else
+      true
+
+  // The type of a `cmd"…"`: its text split into words, each interpolation a command's argument, a
+  // list only where it is a whole word.
+  private commandString(parts: List[StrPart], s: Span, env: List[Local]) -> Ty
+    commandWords(parts) match
+      Err(e) ->
+        error(e.code, e.message, s, e.label, e.help)
+        for p in parts
+          p match
+            ExprP(x) -> expr(x, env, None)
+            TextP(_) -> ()
+      Ok(words) ->
+        for w in words
+          for p in w.pieces
+            p match
+              ExprP(x) ->
+                val t = expr(x, env, None)
+                val alone = w.alone.isDefined
+                if commandArg(t, x.extent, "cmd\"…\"") && !alone && isListTy(t)
+                  error(
+                    "E0287",
+                    "a list in a command string splices its elements in as words, so it must be a whole word",
+                    x.extent,
+                    "joined to other text",
+                    "put white space around it, or build the word with `mkString`"
+                  )
+              TextP(_) -> ()
+    CommandTy
+
+  private isListTy(t: Ty) -> bool = t match
+    ListTy(_) -> true
+    _ -> false
 
   // The text of a string with no interpolation in it.
   private literalText(parts: List[StrPart]) -> Option[string] = parts match
@@ -1923,25 +1983,7 @@ class Checker(
       if args.isEmpty
         error("E0240", "`cmd` needs a program", s, "no program")
       for a in args
-        val t = expr(a.value, env, None)
-        val word = t match
-          ListTy(e) -> e
-          _ -> t
-        if holdsSecret(t)
-          error(
-            "E0209",
-            "a secret cannot be in a command's argument list",
-            a.value.extent,
-            "a secret",
-            "pass it on standard input: `cmd(…).stdin(secret)`"
-          )
-        else if !(word == StrTy || word == PathTy || word == IntTy || word == ErrTy || (t != word && word == NothingTy))
-          error(
-            "E0203",
-            s"a command's arguments are strings or paths, or lists of them, not `${t.shown}`",
-            a.value.extent,
-            s"a ${t.shown}"
-          )
+        commandArg(expr(a.value, env, None), a.value.extent, "cmd(…)")
       CommandTy
     NameE("pathJoin", _) -> pathJoin(args, s, env)
     NameE("lines", _) ->
