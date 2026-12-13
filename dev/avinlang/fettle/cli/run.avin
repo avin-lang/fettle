@@ -23,7 +23,7 @@ import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn,
 
 import dev.avinlang.fettle.transport.{
   BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Transport, TransportError,
-  Unreachable, connectSsh
+  Unreachable, connectSsh, loginUser
 }
 
 import dev.avinlang.ssh
@@ -314,6 +314,13 @@ private readied(t: Transport) -> Result[Transport, TransportError] = t.run(":", 
     _ = t.close()
     Err(e)
 
+// The account a run logs in to `t` as: the SSH connection's user (`loginUser`) for a remote host;
+// `None` on this machine, which is not logged in to and applies as the account running fettle, the
+// facts' `user`.
+targetLogin(t: Target, config: Option[ssh.SshConfig]) -> Option[string] = (t.remote, config) match
+  (Some(reach), Some(c)) -> loginUser(reach.target, c).ok
+  _ -> None
+
 // The transport a run against `t` uses: this machine, or the host over SSH under the SSH
 // configuration `config` (a run with a remote host has one), connected, logged in and able to run a
 // script, as root where `become` says so (`connected`); or the host as unusable.
@@ -327,17 +334,19 @@ private transportOf(t: Target, config: Option[ssh.SshConfig], become: bool = tru
 // A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made; or
 // why there is none, in words under the host's name. The program's diagnostics for the host, and each
 // resource's outcome when the plan is applied, are printed through `out`. With `stopOnFailure`, the
-// host's apply stops at its first failed resource.
+// host's apply stops at its first failed resource. `login` is the account the host is logged in to as
+// (`host.login`), the facts' `user` where it is `None`.
 private planned(
     p: Project,
     vaults: Vaults,
     name: string,
     t: Transport,
+    login: Option[string],
     out: Out,
     stopOnFailure: bool
 ) -> Result[(Engine, Plan), string]
   val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
-  val e = evaluate(p.files, name, facts, x -> p.read(x), p.templates, x -> vaults.names(x))
+  val e = evaluate(p.files, name, facts, x -> p.read(x), p.templates, x -> vaults.names(x), login = login)
   val (text, errors) = rendered(p, e.diagnostics)
   out.err(text)
   if errors > 0 then return Err("the program cannot be evaluated for it; its errors are reported above")
@@ -407,7 +416,7 @@ private hostWork(
     Err(u) -> Err(u)
     Ok(transport) ->
       opened = Some(transport)
-      planned(p, vaults, t.name, transport, out, a.stopOnFailure) match
+      planned(p, vaults, t.name, transport, targetLogin(t, config), out, a.stopOnFailure) match
         Ok(x) -> Ok(x)
         Err(why) ->
           _ = transport.close()

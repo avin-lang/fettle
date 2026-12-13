@@ -8,7 +8,8 @@ import dev.avinlang.fettle.eval.{Evaluator}
 import dev.avinlang.fettle.graph.{IntV, SecretV, StrV, Value, VariantV}
 import dev.avinlang.fettle.runner.{Rollout}
 import dev.avinlang.fettle.syntax.{GroupD, SourceFile}
-import dev.avinlang.fettle.transport.{Become, Doas, NoBecome, SshTarget, Sudo, SudoPassword}
+import dev.avinlang.fettle.transport.{Become, Doas, NoBecome, SshTarget, Sudo, SudoPassword, loginUser}
+import dev.avinlang.ssh
 
 // A host as fettle reaches it: where and how it logs in, how its scripts become root, and how a run
 // applies it among other hosts (its `rollout`).
@@ -66,6 +67,20 @@ reachOf(
           other -> return Err(s"host `$name`: `$other` is not a way to become root")
       _ -> ()
   Ok(Reach(target, become, rollout))
+
+// The account fettle logs in to the inventory host `name` as, without connecting: its `user` setting
+// (the same precedence as `reachOf`), else what a connection under the SSH configuration `config`
+// falls back to (`loginUser`). An error when no group holds the host or its address is not a name.
+loginOf(files: List[SourceFile], name: string, config: ssh.SshConfig) -> Result[string, string]
+  val (address, settings) = Evaluator(files, _ -> None, [], _ -> Unopened).connectionOf(name)?
+  var target = address match
+    StrV(a) if a.nonEmpty -> SshTarget(a)
+    _ -> return Err(s"the address of host `$name` is not a host name")
+  for (setting, value) in settings
+    (setting, value) match
+      ("user", StrV(u)) -> target = target with {user = Some(u)}
+      _ -> ()
+  loginUser(target, config).mapErr(e -> e.message)
 
 // The target `[user@]host[:port]` names, `[address]:port` for an IPv6 address, or why it names none.
 adHoc(spec: string) -> Result[SshTarget, string]

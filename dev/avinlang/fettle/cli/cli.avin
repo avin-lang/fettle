@@ -13,7 +13,7 @@ import dev.avinlang.fettle.fmt.{format}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{factsJson, gather, readFacts, showFacts}
 import dev.avinlang.fettle.graph.{showGraph}
-import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, reachOf as hostReach}
+import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, loginOf, reachOf as hostReach}
 
 import dev.avinlang.fettle.transport.{
   ChangedKey, KnownKey, LocalTransport, NoBecome, PinnedKey, UnknownKey, connectSsh, hostKeyOf, trustHostKey
@@ -42,7 +42,7 @@ val commands: Vector[Command] = [
   ),
   Command(
     "graph",
-    ["fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]"],
+    ["fettle graph --facts <fixture.json> --host <name> [--ssh-config f] [<vault options>] [dir]"],
     "Checks the project in `dir` (the current directory by default), evaluates it for one host against\nthe facts in a fixture, and prints the resource graph.",
     true
   ),
@@ -311,8 +311,9 @@ fmtAnswer(args: Vector[string]) -> Answer
             code = 1
   Answer(code, out.mkString(""), err.mkString(""))
 
-// `fettle graph --facts <fixture.json> --host <name> [dir]`: the project checked, then evaluated
-// for one host against the facts in a fixture, and its graph printed.
+// `fettle graph --facts <fixture.json> --host <name> [--ssh-config f] [dir]`: the project checked,
+// then evaluated for one host against the facts in a fixture, `host.login` read from the inventory
+// and the SSH configuration (`f` in place of `~/.ssh/config`), and its graph printed.
 graph(given: Vector[string]) -> int
   val (opts, args) = vaultOptions(given, "graph") match
     Ok(x) -> x
@@ -321,15 +322,20 @@ graph(given: Vector[string]) -> int
       return 2
   var facts = ""
   var host = ""
+  var sshConfig: Option[string] = None
   val dirs = Buffer[string]()
   var i = 0
   while i < args.length
     val a = args(i)
-    if a == "--facts" || a == "--host"
+    if a == "--facts" || a == "--host" || a == "--ssh-config"
       if i + 1 >= args.length
         eprintln(refused("graph", s"`$a` needs a value"))
         return 2
-      if a == "--facts" then facts = args(i + 1) else host = args(i + 1)
+      val v = args(i + 1)
+      a match
+        "--facts" -> facts = v
+        "--host" -> host = v
+        _ -> sshConfig = Some(v)
       i += 2
     else if a.startsWith("-")
       eprintln(refused("graph", s"unknown argument `$a`"))
@@ -354,7 +360,21 @@ graph(given: Vector[string]) -> int
     Err(e) ->
       eprintln(s"fettle: $facts: $e")
       return 1
-  val e = evaluate(p.files, host, f, x -> p.read(x), p.templates, x -> vaults.names(x))
+  // The account the host is logged in to as, from the inventory and the SSH configuration, as a run
+  // finds it without connecting; a host the inventory does not hold is reported by `evaluate`.
+  val login = if inInventory(p.files, host)
+    val config = configOf(sshConfig) match
+      Ok(c) -> c
+      Err(e) ->
+        eprintln(e)
+        return 1
+    loginOf(p.files, host, config) match
+      Ok(u) -> Some(u)
+      Err(e) ->
+        eprintln(s"fettle: $e")
+        return 1
+  else None
+  val e = evaluate(p.files, host, f, x -> p.read(x), p.templates, x -> vaults.names(x), login = login)
   if report(p, e.diagnostics) > 0 then return 1
   print(showGraph(e.graph))
   0
