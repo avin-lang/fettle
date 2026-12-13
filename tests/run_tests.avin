@@ -2,6 +2,7 @@ module tests
 
 import avin.fs
 import avin.time
+import dev.avinlang.fettle.check.{Names, Unopened}
 import dev.avinlang.fettle.engine.{reveal}
 import dev.avinlang.fettle.graph.{SecretV, StrV}
 import dev.avinlang.fettle.vault.{Sources, Vaults}
@@ -58,6 +59,77 @@ vaultApply()
   assertEq(applyCommand(["--local", "--yes", "--vault-password-file", s"$dir/pw", dir]), 0)
   assertEq(textAt(s"$dir/key"), "vault-SECRET")
   assertEq(planCommand(["--local", "--vault-password-file", s"$dir/pw", dir]), 0)
+  _ = fs.removeDirAll(dir)
+
+// A project whose host `me` applies a role with no secret, and whose host `far` (another group) applies
+// a role reading `secret.vault("s.vault", "db")`; the vault opens with "pw".
+private lazyVaultProject(readByMe: bool) -> string
+  val dir = scratchDir("vault-lazy")
+  _ = fs.writeText(s"$dir/s.vault", sealed("db = \"vault-SECRET\"\n", "pw"))
+  val program = [
+    "role plain()",
+    s"  file \"$dir/plain\"",
+    "    content = \"x\"",
+    "",
+    "role keyed()",
+    s"  file \"$dir/key\"",
+    "    content = secret.vault(\"s.vault\", \"db\")",
+    "",
+    "group here",
+    "  host me at \"localhost\"",
+    "",
+    "group there",
+    "  host far at \"localhost\"",
+    "",
+    s"apply here -> ${if readByMe then "keyed" else "plain"}()",
+    "apply there -> keyed()"
+  ]
+  _ = fs.writeText(s"$dir/main.fettle", src(program))
+  dir
+
+private planned(r: Result[Vector[HostPlan], Refused]) -> Result[Vector[bool], string] = r
+  .map(hs -> hs.map(h -> h.isOk))
+  .mapErr(x -> x.message)
+
+@test("a vault declared but not read by the hosts selected is never opened, so no one is asked")
+vaultUnreadNotAsked()
+  val dir = lazyVaultProject(false)
+  val prompt = CountingPrompt("pw")
+  val a = RunArgs(true, "me", false, dir)
+  assertEq(planned(runPlans(a, Sources(None, None, None, q -> prompt.ask(q)))), Ok([true]))
+  assertEq(prompt.count, 0)
+  val noTerminal = Sources(None, None, None, _ -> Err("there is no terminal"))
+  assertEq(planned(runPlans(a, noTerminal)), Ok([true]))
+  _ = fs.removeDirAll(dir)
+
+@test("a secret read on the evaluated path opens the vault, asked once, and a wrong passphrase still fails")
+vaultReadAsks()
+  val dir = lazyVaultProject(true)
+  val prompt = CountingPrompt("pw")
+  val a = RunArgs(true, "me", false, dir)
+  assertEq(planned(runPlans(a, Sources(None, None, None, q -> prompt.ask(q)))), Ok([true]))
+  assertEq(prompt.count, 1)
+  // A wrong passphrase opens nothing: the apply fails and the file is not written.
+  _ = fs.writeText(s"$dir/wrong", "not pw\n")
+  assertEq(applyCommand(["--local", "--yes", "--host", "me", "--vault-password-file", s"$dir/wrong", dir]) != 0, true)
+  assertEq(fs.exists(s"$dir/key"), false)
+  _ = fs.writeText(s"$dir/right", "pw\n")
+  assertEq(applyCommand(["--local", "--yes", "--host", "me", "--vault-password-file", s"$dir/right", dir]), 0)
+  assertEq(textAt(s"$dir/key"), "vault-SECRET")
+  _ = fs.removeDirAll(dir)
+
+@test("checking a project asks no one for a vault's passphrase, and a passphrase at hand still checks names")
+vaultCheckNotAsked()
+  val dir = lazyVaultProject(true)
+  val prompt = CountingPrompt("pw")
+  val vaults = Vaults(dir, Sources(None, None, None, q -> prompt.ask(q)), true)
+  assertEq(vaults.known("s.vault"), Unopened)
+  assertEq(prompt.count, 0)
+  assertEq(vaults.secret("s.vault", "db"), Ok("vault-SECRET"))
+  assertEq(prompt.count, 1)
+  assertEq(vaults.known("s.vault"), Names(["db"]))
+  assertEq(Vaults(dir, envSource("pw"), true).known("s.vault"), Names(["db"]))
+  assertEq(Vaults(dir, envSource("pw"), true).known("s.vault") == Unopened, false)
   _ = fs.removeDirAll(dir)
 
 @test("a vault's secret by name, and why one cannot be had")
