@@ -1,11 +1,12 @@
-/*
-  The front door: nginx serving the app over HTTPS, with a Let's Encrypt certificate from certbot
-  that renews itself, and plain HTTP redirected to HTTPS.
-*/
+/* The front door: nginx serving the app over HTTPS, with a Let's Encrypt
+   certificate from certbot that renews itself, and plain HTTP redirected to
+   HTTPS.
+   */
 module roles
 
-// A public name proxied to the app on `upstreamPort`. `webroot` is the directory nginx serves
-// Let's Encrypt's challenge files from.
+/* A public name proxied to the app on `upstreamPort`. `webroot` is the
+   directory nginx serves Let's Encrypt's challenge files from.
+   */
 data Site(
   domain: string,
   upstreamPort: int,
@@ -17,19 +18,24 @@ role nginxSite(site: Site)
   package "nginx"
   package "certbot"
 
-  // The first certificate. Its site cannot be written before it exists (nginx refuses a
-  // certificate file that is not there), so certbot runs while nginx still serves its stock site,
-  // whose root is `webroot` for every name on port 80. `creates` makes it run once; renewals are
-  // certbot's own (below).
+  // Where certbot keeps the certificate of `site.domain`, and its chain.
   val certificate = "/etc/letsencrypt/live/${site.domain}/fullchain.pem"
 
-  // Let's Encrypt wants a contact address or an explicit "no address". `acmeEmail` is a
-  // `string?`; `Some(email)` matches it when it holds one, binding the string itself.
+  /* Let's Encrypt wants a contact address or an explicit "no address".
+     `acmeEmail` is a `string?`; `Some(email)` matches it when it holds one,
+     binding the string itself.
+     */
   val contact = match site.acmeEmail
     none -> ["--register-unsafely-without-email"]
     Some(email) -> ["--email", email]
 
-  // A list argument of `cmd` is spliced in as separate words, each quoted for the shell.
+  /* The first certificate. Its site cannot be written before it exists
+     (nginx refuses a certificate file that is not there), so certbot runs
+     while nginx still serves its stock site, whose root is `webroot` for
+     every name on port 80. `creates` makes it run once; renewals are
+     certbot's own (below). `contact`, a list, is spliced into the command as
+     separate words.
+     */
   val cert = command "certbot-${site.domain}"
     run = cmd(
       "certbot",
@@ -45,8 +51,9 @@ role nginxSite(site: Site)
     )
     creates = certificate
 
-  // certbot.timer runs `certbot renew` twice a day; each certificate it renews runs this hook,
-  // and nginx picks the new one up.
+  /* certbot.timer runs `certbot renew` twice a day; each certificate it
+     renews runs this hook, and nginx picks the new one up.
+     */
   file "/etc/letsencrypt/renewal-hooks/deploy/reload-nginx"
     content = "#!/bin/sh\nsystemctl reload nginx\n"
     mode = 0o755
@@ -56,15 +63,18 @@ role nginxSite(site: Site)
     running = true
     enabled = true
 
-  // nginx 1.25.1 moved HTTP/2 from a word of `listen` to a line of its own, `http2 on`, and warns
-  // about the old form. Which nginx a release ships is known from the release, a fact fettle
-  // gathered on connecting: these ship nginx 1.24 or older.
+  /* nginx 1.25.1 moved HTTP/2 from a word of `listen` to a line of its own,
+     `http2 on`, and warns about the old form. Which nginx a release ships is
+     known from the release, a fact fettle gathered on connecting: these ship
+     nginx 1.24 or older.
+     */
   val oldNginx = match host.distro
     Ubuntu(version) -> ["20.04", "22.04", "24.04"].contains(version)
     _ -> false
 
-  // The site, written once the certificate is there (`after cert`). It keeps serving `webroot`
-  // for the challenges of each renewal.
+  /* The site, written once the certificate is there (`after cert`). It keeps
+     serving `webroot` for the challenges of each renewal.
+     */
   val conf = file "/etc/nginx/sites-available/${site.domain}"
     content = render(
       "nginx-site.conf.tmpl",
@@ -77,8 +87,9 @@ role nginxSite(site: Site)
   val enabled = symlink "/etc/nginx/sites-enabled/${site.domain}"
     target = conf.path
 
-  // The stock site goes: removals run after everything else, so it serves the first challenge
-  // before it is taken away.
+  /* The stock site goes: removals run after everything else, so it serves the
+     first challenge before it is taken away.
+     */
   val stock = symlink "/etc/nginx/sites-enabled/default"
     present = false
 

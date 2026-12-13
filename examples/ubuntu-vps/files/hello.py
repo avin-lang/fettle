@@ -28,8 +28,15 @@ with connect() as conn, conn.cursor() as cur:
 
 def respond(start_response, status, content_type, body):
     data = body.encode("utf-8")
-    start_response(status, [("Content-Type", content_type), ("Content-Length", str(len(data)))])
+    headers = [
+        ("Content-Type", content_type),
+        ("Content-Length", str(len(data))),
+    ]
+    start_response(status, headers)
     return [data]
+
+
+TEXT = "text/plain; charset=utf-8"
 
 
 def app(environ, start_response):
@@ -39,12 +46,13 @@ def app(environ, start_response):
             cur.execute("INSERT INTO visits DEFAULT VALUES")
             cur.execute("SELECT count(*) FROM visits")
             (count,) = cur.fetchone()
-        text = f"{GREETING} from {socket.gethostname()}: {count} visits so far.\n"
-        return respond(start_response, "200 OK", "text/plain; charset=utf-8", text)
+        host = socket.gethostname()
+        text = f"{GREETING} from {host}: {count} visits so far.\n"
+        return respond(start_response, "200 OK", TEXT, text)
     if route == "/health":
         with connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT version()")
             (version,) = cur.fetchone()
         body = json.dumps({"database": "ok", "version": version}) + "\n"
         return respond(start_response, "200 OK", "application/json", body)
-    return respond(start_response, "404 Not Found", "text/plain; charset=utf-8", "not found\n")
+    return respond(start_response, "404 Not Found", TEXT, "not found\n")

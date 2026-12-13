@@ -103,6 +103,22 @@ vpsChecksClean()
     val text = fs.readText(under(vps, rel)).getOrElse("")
     assertEq(format(parseSource(rel, text).file), text)
 
+@test("every line of every Ubuntu VPS example file is at most 80 characters")
+vpsLinesFit()
+  val files = filesUnder(vps, "", "")
+  // The program, its templates, the app and the files the site quotes are all here.
+  assert(files.length >= 20)
+  assert(files.contains("files/hello.py"))
+  assert(files.contains("roles/nginx-site.conf.tmpl"))
+  val tooLong = Buffer[string]()
+  for rel in files
+    // The vault is sealed text and the key one line of base64, neither read by people.
+    if rel == "secrets.vault" || rel == "files/admin.pub" then continue
+    val text = fs.readText(under(vps, rel)).getOrElse("")
+    for (l, i) in text.split("\n").zipWithIndex
+      if l.charCount > 80 then tooLong += s"$rel:${i + 1}: ${l.charCount} characters"
+  assertEq(tooLong.mkString("\n"), "")
+
 @test("the Ubuntu VPS example evaluates on Ubuntu with its secrets kept secret")
 vpsEvaluates()
   val g = vpsGraph()
@@ -120,6 +136,13 @@ vpsEvaluates()
   assert(g.contains("sysctl \"vm.swappiness\"\n     key = \"vm.swappiness\"\n     value = \"10\""))
   assert(g.contains("pgRole \"hello\" as \"postgres\"\n     name = \"hello\"\n     password = (secret)"))
   assert(g.indexOf("pgRole \"hello\"") < g.indexOf("pgDatabase \"hello\" as \"postgres\""))
+  // Triggers fire the project's own kinds' actions as they fire a service's: a new password in
+  // the app's env file sets the role's password, and a changed policy reloads ufw.
+  assert(g.contains("\n  file /etc/hello/env -> pgRole hello setPassword\n"))
+  assert(g.contains("-> ufwStatus active reload\n"))
+  assert(g.contains("\n  command swapfile -> command swapon run\n"))
+  // The `app` role's `pgRole` is the `database` role's, merged into one resource.
+  assert(g.indexOf("pgRole \"hello\"") == g.lastIndexOf("pgRole \"hello\""))
   // Every ufw rule is added before ufw is switched on, so the SSH session is never cut off.
   val enable = g.indexOf("ufwStatus \"active\"")
   for rule in ["OpenSSH", "80/tcp", "443/tcp"]
