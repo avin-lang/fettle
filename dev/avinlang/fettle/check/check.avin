@@ -1250,7 +1250,9 @@ class Checker(
     FieldE(target, field, s) -> fieldOf(target, field, s, env)
     CallE(callee, args, s) -> call(callee, args, s, env, expected)
     ListE(items, _) ->
-      val wanted = expected match
+      // A list literal stands for a set where one is wanted, an optional one too.
+      val target = expected.map(t -> withoutOpt(t))
+      val wanted = target match
         Some(ListTy(t)) -> Some(t)
         Some(SetTy(t)) -> Some(t)
         _ -> None
@@ -1266,15 +1268,23 @@ class Checker(
             i.extent,
             s"a ${t.shown}"
           )
-      expected match
+      target match
         Some(SetTy(_)) -> SetTy(element)
         _ -> ListTy(element)
     MapE(entries, _) ->
+      // The wanted key and value types are passed down, so a value literal may be a set.
+      val wanted = expected.map(t -> withoutOpt(t))
+      val wantedKey = wanted match
+        Some(MapTy(k, _)) -> Some(k)
+        _ -> None
+      val wantedValue = wanted match
+        Some(MapTy(_, v)) -> Some(v)
+        _ -> None
       var kt: Ty = NothingTy
       var vt: Ty = NothingTy
       for (k, v) in entries
-        val a = expr(k, env, None)
-        val b = expr(v, env, None)
+        val a = expr(k, env, wantedKey)
+        val b = expr(v, env, wantedValue)
         if kt == NothingTy then kt = a else mismatch(a, kt, k, "a key of this map")
         if vt == NothingTy then vt = b else mismatch(b, vt, v, "a value of this map")
       MapTy(kt, vt)
