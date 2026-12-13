@@ -2796,4 +2796,4 @@ user.
     line of its own. (f) The lexer keeps, as it keeps blank lines, the offsets of each bracket
     closed right after a comma; only `fmt` reads them. The TextMate grammar is unchanged. (g) What
     no break allows stays long: a string, and an `if … then … else` or a lambda, which have no
-    continued form. Review with the user.
+    continued form. The user approved (e), the continuation on a leading operator, on 2026-12-13.
