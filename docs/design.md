@@ -2692,7 +2692,9 @@ user.
     of them, is E0209 as in `cmd(…)`; a secret reaches the command only by `.stdin(…)`. (e) Quoting:
     single quotes make one word of literal text, white space and shell characters included, with no
     escape inside (`cmd"grep 'a b' f"`, `''` an empty word), the shell's own rule for `'…'`, so a
-    reader's habit holds; an interpolation inside them joins the word (`-m 'deploy ${v}'`). Nothing
+    reader's habit holds; an interpolation inside them joins the word (`-m 'deploy ${v}'`). So a
+    `"` or a `$` reaches the program as it is from inside single quotes (`cmd"echo 'say \"hi\"'"`,
+    `cmd"echo '$HOME'"`), and an interpolated value carries either untouched. Nothing
     else quotes: an interpolation is already one word, so a value with spaces needs no quoting, and
     a backslash is an ordinary character. A double quote (`\"` in the source) is E0286, since it
     would read as the shell's quoting yet escaping it inside fettle's own quotes is clumsy; an
