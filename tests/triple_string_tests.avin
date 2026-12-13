@@ -1,0 +1,161 @@
+module tests
+
+// `cmd"""…"""` and `sh"""…"""` written over lines, and a `"""…"""` form ending in quotes: in a run of
+// four or more quotes the last three close it (decision 217).
+
+// The source of `role r()` whose command runs `e`, which may go on over lines.
+tripleRole(e: string) -> string = s"role r()\n  command \"c\"\n    run = $e\n    always = true\n"
+
+@test("in a run of four, five or six quotes the last three close `\"\"\"…\"\"\"` text, the ones before are text")
+tripleQuoteRuns()
+  assertEq(toks("\"\"\"a\"\"\"\""), "\"\"\"a\\\"\"\"\" NEWLINE")
+  assertEq(toks("\"\"\"a\"\"\"\"\""), "\"\"\"a\\\"\\\"\"\"\" NEWLINE")
+  assertEq(toks("\"\"\"a\"\"\"\"\"\""), "\"\"\"a\\\"\\\"\\\"\"\"\" NEWLINE")
+  assertEq(toks("x = \"\"\"a=\"DROP\"\"\"\" y"), "x = \"\"\"a=\\\"DROP\\\"\"\"\" y NEWLINE")
+  assertEq(errs("\"\"\"a=\"DROP\"\"\"\""), "")
+
+@test("`\"\"\"\"\"\"` is empty text and `\"\"\"\"\"\"\"` a quote")
+tripleQuoteEmptyAndSeven()
+  assertEq(toks("\"\"\"\"\"\""), "\"\"\"\"\"\" NEWLINE")
+  assertEq(toks("\"\"\"\"\"\"\""), "\"\"\"\\\"\"\"\" NEWLINE")
+  assertEq(toks("\"\"\"\"\"\" x"), "\"\"\"\"\"\" x NEWLINE")
+  assertEq(errs("\"\"\"\"\"\"\""), "")
+
+@test("a quote inside one-line `\"\"\"…\"\"\"` text needs no escape; an escaped one before the close still counts")
+tripleQuoteInside()
+  assertEq(
+    toks("\"\"\"APT::Periodic::Update-Package-Lists \"1\";\"\"\""),
+    "\"\"\"APT::Periodic::Update-Package-Lists \\\"1\\\";\"\"\" NEWLINE"
+  )
+  assertEq(toks("\"\"\"a\\\"\"\"\""), "\"\"\"a\\\"\"\"\" NEWLINE")
+  assertEq(toks("\"\"\"a\"\"b\"\"\""), "\"\"\"a\\\"\\\"b\"\"\" NEWLINE")
+
+@test("text over lines may end in a quote; a closing line of four quotes keeps the fourth as text")
+tripleQuoteMargin()
+  assertEq(toks("\"\"\"\n  a\"\n  \"\"\"\n"), "\"\"\"a\\\"\"\"\" NEWLINE")
+  assertEq(toks("\"\"\"\n  a\n  \"\"\"\"\n"), "\"\"\"  a\\n  \\\"\"\"\" NEWLINE")
+
+@test("`sh\"\"\"` and `cmd\"\"\"` are one token only where the prefix touches the quotes")
+tripleQuotePrefixed()
+  assertEq(toks("sh\"\"\"ls | wc\"\"\""), "sh\"\"\"ls | wc\"\"\" NEWLINE")
+  assertEq(toks("cmd\"\"\"\n  ls\n    -l\n  \"\"\"\n"), "cmd\"\"\"ls\\n  -l\"\"\" NEWLINE")
+  assertEq(toks("sh \"\"\"a\"\"\" xsh\"\"\"b\"\"\""), "sh \"\"\"a\"\"\" xsh \"\"\"b\"\"\" NEWLINE")
+  assertEq(toks("sh\"\"\"echo \"x\"\"\"\""), "sh\"\"\"echo \\\"x\\\"\"\"\" NEWLINE")
+  assertEq(errs("cmd\"\"\"\nls"), "1:1 E0111 this text is not closed")
+
+@test("`cmd\"\"\"…\"\"\"` on one line is the command `cmd\"…\"` is")
+tripleCmdOneLine()
+  assertEq(cmdStringLine("cmd\"\"\"ls -l /etc\"\"\""), "ls -l /etc")
+  sameCommand("cmd\"\"\"ls -l ${\"a b\"}\"\"\"", "cmd\"ls -l ${\"a b\"}\"")
+
+@test("`cmd\"\"\"…\"\"\"` over lines splits at line ends as at spaces, a further-in line included")
+tripleCmdLines()
+  val e = "cmd\"\"\"\n      certbot certonly -w ${\"/srv/a b\"} -d x.org\n        --agree-tos\n      \"\"\""
+  assertEq(cmdStringLine(e), "certbot certonly -w '/srv/a b' -d x.org --agree-tos")
+  sameCommand(e, "cmd(\"certbot\", \"certonly\", \"-w\", \"/srv/a b\", \"-d\", \"x.org\", \"--agree-tos\")")
+
+@test("`cmd\"\"\"…\"\"\"` interpolates, splices a whole-word list, and quotes with single quotes across lines")
+tripleCmdHolesAndLists()
+  val e = "cmd\"\"\"\n      echo ${[\"a\", \"b c\"]}\n        x=${1} ${[]}\n        'd\n      e'\n      \"\"\""
+  assertEq(cmdStringLine(e), "echo a 'b c' 'x=1' 'd\ne'")
+  sameCommand(
+    "cmd\"\"\"\n      seq\n      ${[1, 2]}\n      \"\"\"",
+    "cmd(\"seq\", [1, 2])"
+  )
+  sameCommand("cmd\"\"\"\n      cat\n      \"\"\".stdin(\"x\")", "cmd(\"cat\").stdin(\"x\")")
+
+@test("every error of `cmd\"…\"` stands inside `cmd\"\"\"…\"\"\"` too")
+tripleCmdErrors()
+  assertEq(
+    cmdStringErrors("cmd\"\"\"\n      \n      \"\"\""),
+    "main.fettle:3:11 E0284 a command string needs a program"
+  )
+  assertEq(cmdStringErrors("cmd\"\"\"\"\"\""), "main.fettle:3:11 E0284 a command string needs a program")
+  assertEq(
+    cmdStringErrors("cmd\"\"\"\n      ls\n        | wc\n      \"\"\""),
+    "main.fettle:3:11 E0285 `|` is shell syntax, but a command string runs no shell"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"\"\"echo \"a\"\"\"\""),
+    "main.fettle:3:11 E0286 a double quote cannot stand in a command string, which runs no shell"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"\"\"\n      echo 'a\n      \"\"\""),
+    "main.fettle:3:11 E0286 a single quote in a command string is never closed"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"\"\"\n      echo -d${xs}\n      \"\"\"", "xs: List[string]"),
+    "main.fettle:4:16 E0287 a list in a command string splices its elements in as words, so it must be a whole word"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"\"\"\n      login ${k}\n      \"\"\"", "k: secret"),
+    "main.fettle:4:15 E0209 a secret cannot be in a command's argument list"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"\"\"\n      echo ${true}\n      \"\"\""),
+    "main.fettle:4:14 E0203 a command's arguments are strings or paths, or lists of them, not `bool`"
+  )
+
+@test("`sh\"\"\"…\"\"\"` keeps its line ends as the script's")
+tripleSh()
+  assertEq(
+    cmdStringLine("sh\"\"\"\n      echo a\n        | wc ${\"b c\"}\n      \"\"\""),
+    "/bin/sh -c 'echo a\n  | wc '\\''b c'\\'''"
+  )
+  sameCommand("sh\"\"\"echo \"hi\"\"\"\"", "sh\"echo \\\"hi\\\"\"")
+
+@test("the formatter keeps `cmd\"\"\"…\"\"\"` and `sh\"\"\"…\"\"\"` as written, over lines or on one")
+tripleFormats()
+  val lines = tripleRole("cmd\"\"\"\n      certbot -d ${\"x\"}\n        --agree-tos\n      \"\"\"")
+  assertEq(reformat(lines), lines)
+  assertEq(toks(reformat(lines)), toks(lines))
+  val sh = tripleRole("sh\"\"\"\n      a \"q\"\n      b\n      \"\"\"")
+  assertEq(reformat(sh), sh)
+  val one = tripleRole("cmd\"\"\"ls -l\"\"\"")
+  assertEq(reformat(one), one)
+  val shOne = tripleRole("sh\"\"\"echo \"hi\"\"\"\"")
+  assertEq(reformat(shOne), shOne)
+
+@test("the formatter moves `cmd\"\"\"…\"\"\"` lines to one level past their line, the text unchanged")
+tripleFormatsMoved()
+  val deep = tripleRole("cmd\"\"\"\n          ls\n            -l\n          \"\"\"")
+  val moved = reformat(deep)
+  assertEq(moved, tripleRole("cmd\"\"\"\n      ls\n        -l\n      \"\"\""))
+  assertEq(toks(moved), toks(deep))
+  assertEq(reformat(moved), moved)
+
+@test("the formatter writes no `\\\"` a one-line `\"\"\"…\"\"\"` does not need, and keeps runs of quotes")
+tripleFormatsQuotes()
+  for written in [
+    "\"\"\"APT::Periodic::Update-Package-Lists \"1\";\"\"\"",
+    "\"\"\"DEFAULT_INPUT_POLICY=\"DROP\"\"\"\"",
+    "\"\"\"a\"\"\"\"\"",
+    "\"\"\"a\"\"\"\"\"\"",
+    "\"\"\"\"\"\"",
+    "\"\"\"\"\"\"\"",
+    "\"\"\"\"\"\"\"\"\"\"\"\""
+  ]
+    val text = src([s"val t = $written"])
+    assertEq(reformat(text), text)
+    assertEq(toks(reformat(text)), toks(text))
+  val escaped = src(["val t = \"\"\"a=\\\"DROP\\\"\"\"\""])
+  assertEq(reformat(escaped), src(["val t = \"\"\"a=\"DROP\"\"\"\""]))
+  assertEq(toks(reformat(escaped)), toks(escaped))
+
+@test("the formatter escapes a run of three quotes inside text, every third, and no quote ending text over lines")
+tripleFormatsEscapedRuns()
+  val middle = src(["val t = \"\"\"a\\\"\\\"\\\"\\\"b\"\"\""])
+  assertEq(reformat(middle), src(["val t = \"\"\"a\"\"\\\"\"b\"\"\""]))
+  assertEq(toks(reformat(middle)), toks(middle))
+  val first = src(["val t = \"\"\"\\\"\\\"\\\"b\"\"\""])
+  assertEq(reformat(first), src(["val t = \"\"\"\"\"\\\"b\"\"\""]))
+  assertEq(toks(reformat(first)), toks(first))
+  val margin = src(["val t = \"\"\"", "  a \\\"q\\\"", "  \\\"\\\"\\\"", "  \"\"\""])
+  assertEq(reformat(margin), src(["val t = \"\"\"", "  a \"q\"", "  \"\"\\\"", "  \"\"\""]))
+  assertEq(toks(reformat(margin)), toks(margin))
+
+@test("the formatter keeps a line end of one-line `\"\"\"…\"\"\"` text escaped, which no margin could hold")
+tripleFormatsOneLineLineEnd()
+  val text = src(["role r()", "  file \"/x\"", "    content = \"\"\"a\\nb \"c\"\"\"\""])
+  assertEq(reformat(text), text)
+  assertEq(toks(reformat(text)), toks(text))

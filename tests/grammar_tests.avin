@@ -168,3 +168,37 @@ grammarPrefixedStrings()
       ),
       ["#escape", "#hole"]
     )
+
+@test(
+  "the grammar's triple forms are the lexer's: `\"\"\"…\"\"\"`, `sh\"\"\"…\"\"\"` and `cmd\"\"\"…\"\"\"`, closed by the last three quotes of a run"
+)
+grammarTripleStrings()
+  val forms = rule(
+    grammarJson("fettle.tmLanguage.json"),
+    "string"
+  ).get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  val begins = forms.map(f -> f.get("begin").flatMap(b -> b.asString).getOrElse(""))
+  // A prefixed triple form comes before the bare one, and the bare one before `"…"`.
+  val plain = begins.indexOf("\"\"\"")
+  assert(plain >= 0)
+  assert(plain < begins.indexOf("\""))
+  for (prefix, kind) in [("sh", "shell"), ("cmd", "command"), ("", "")]
+    val begin = if prefix.isEmpty then "\"\"\"" else s"(?<![\\p{L}\\p{N}_])($prefix)(\"\"\")"
+    val matching = forms.filter(f -> f.get("begin").flatMap(b -> b.asString) == Some(begin))
+    assertEq(matching.length, 1)
+    val f = matching(0)
+    val name = if kind.isEmpty then "string.quoted.triple.fettle" else s"string.quoted.triple.$kind.fettle"
+    assertEq(f.get("name").flatMap(n -> n.asString), Some(name))
+    assertEq(f.get("end").flatMap(n -> n.asString), Some("\"\"\"(?!\")"))
+    if !prefix.isEmpty
+      assert(begins.indexOf(begin) < plain)
+      assertEq(
+        f.get("beginCaptures").flatMap(c -> c.get("1")).flatMap(c -> c.get("name")).flatMap(n -> n.asString),
+        Some(s"storage.type.string.$kind.fettle")
+      )
+    assertEq(
+      f.get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+        p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+      ),
+      ["#escape", "#hole"]
+    )

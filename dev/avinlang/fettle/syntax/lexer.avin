@@ -479,19 +479,17 @@ class Lexer(val file: string, val text: string)
   private lexToken(out: Buffer[Token], brackets: Buffer[(char, Span)])
     val start = pos()
     val c = peek()
-    if c == 's' && peekAt(1) == 'h' && peekAt(2) == '"' && !(peekAt(3) == '"' && peekAt(4) == '"')
+    if c == 's' && peekAt(1) == 'h' && peekAt(2) == '"'
       advance()
       advance()
-      val (parts, _) = lexString(start)
-      out += ShellLit(parts, spanFrom(start))
-    else if c == 'c' && peekAt(1) == 'm' && peekAt(2) == 'd' && peekAt(3) == '"' && !(
-      peekAt(4) == '"' && peekAt(5) == '"'
-    )
+      val (parts, multi) = lexString(start)
+      out += ShellLit(parts, multi, spanFrom(start))
+    else if c == 'c' && peekAt(1) == 'm' && peekAt(2) == 'd' && peekAt(3) == '"'
       advance()
       advance()
       advance()
-      val (parts, _) = lexString(start)
-      out += CmdLit(parts, spanFrom(start))
+      val (parts, multi) = lexString(start)
+      out += CmdLit(parts, multi, spanFrom(start))
     else if isNameStart(c)
       val from = at
       while !atEnd && isNameChar(peek())
@@ -754,7 +752,9 @@ class Lexer(val file: string, val text: string)
     (Hole(inner.toList, here), closed)
 
   // Where the `"""` that closes text going on from byte `from` begins, or -1 where none does. A
-  // backslash escapes the character after it, so `\"""` is a quote and two more, not the close.
+  // backslash escapes the character after it, so `\"""` is a quote and two more, not the close. In a
+  // run of more than three quotes the last three close the text and the ones before belong to it,
+  // so `"""a="DROP""""` is `a="DROP"`.
   private closingQuotes(from: int) -> int
     val quote = byte(int('"'))
     var k = from
@@ -763,6 +763,8 @@ class Lexer(val file: string, val text: string)
       if b == byte(int('\\'))
         k += 2
       else if b == quote && text.byteAt(k + 1) == quote && text.byteAt(k + 2) == quote
+        while k + 3 < text.byteLength && text.byteAt(k + 3) == quote
+          k += 1
         return k
       else
         k += 1

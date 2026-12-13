@@ -403,6 +403,7 @@ expr      = literal | name | expr "." name | call | "if" … "then" … "else" �
           | "match" expr arms | "for" pattern "in" expr ["if" expr] "yield" expr
           | "[" … "]" | "{" key ":" expr … "}" | "(" exprs ")" | operator forms
 string    = "…" with ${expr} interpolation; """…""" for multi-line text
+          | sh"…" | sh"""…""" | cmd"…" | cmd"""…"""     // decisions 213, 217
 ```
 
 `val x = <resource>` binds a reference to the resource (its fields are readable: `tls.path`). A role
@@ -2797,3 +2798,28 @@ user.
     closed right after a comma; only `fmt` reads them. The TextMate grammar is unchanged. (g) What
     no break allows stays long: a string, and an `if … then … else` or a lambda, which have no
     continued form. The user approved (e), the continuation on a leading operator, on 2026-12-13.
+217. **`cmd"""…"""` and `sh"""…"""` run over lines, and `"""…"""` may end in a quote** (user,
+    2026-12-13: two forms clumsy to type until now). (a) `cmd"""…"""` is `cmd"…"` (decision 213)
+    written over lines, for a command too long for 80 columns; its line ends are white space between
+    words, as 213(a) already reads them. Everything else in 213 holds: interpolation, single quotes,
+    a list as a whole word, E0284 to E0287. Its layout is the `"""…"""` margin form (decision 5):
+    a line end right after the opening quotes is dropped, and the closing quotes alone on their line
+    set the margin, so a continuation line may sit further in:
+    ```
+    run = cmd"""
+      certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
+        --non-interactive --agree-tos ${contact}
+      """
+    ```
+    (b) `sh"""…"""` is `sh"…"` the same way, its line ends kept as real line ends of the script.
+    (c) `sh"""` and `cmd"""` are one token only where the prefix touches the quotes, as decision 6
+    reads `sh"` and `cmd"`. (d) In a run of four or more quotes that closes a `"""` form, the last
+    three close it and the ones before are text, Scala's rule: `"""a="DROP""""` is `a="DROP"`,
+    `""""""` is empty and `"""""""` is `"`. A quote anywhere else in the text was already text, so a
+    one-line `"""…"""` writes quotes without `\"`: `"""APT::Periodic::Update-Package-Lists "1";"""`.
+    (e) The formatter keeps each form as written, on one line or over lines under a margin, as it
+    keeps `"""…"""` text, and adds a `\"` only where a quote could close the text: in a run of three
+    or more not ending a one-line form, where every third is escaped (`""\"`). A line end in a
+    one-line form is written `\n`. (f) The TextMate grammar colours `sh"""…"""` and `cmd"""…"""` as
+    `string.quoted.triple.shell` and `string.quoted.triple.command`, and ends every `"""` form at
+    three quotes not followed by a fourth. Review with the user.
