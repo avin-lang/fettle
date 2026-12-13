@@ -1,0 +1,105 @@
+module dev.avinlang.fettle.check
+
+import dev.avinlang.fettle.kinds.{normalAbsolute}
+
+// The text work of the language's built-in functions, shared by the checker, which runs it on
+// literals, and evaluation, which runs it on computed values, so that both say the same.
+
+// The functions a value of type `t` has, for "did you mean".
+functionsOf(t: Ty) -> List[string]
+  val common = ["toString", "orElse"]
+  val own: List[string] = t match
+    StrTy -> [
+      "trim", "toLower", "toUpper", "length", "split", "replace", "startsWith", "endsWith", "contains", "toInt",
+      "basename", "dirname"
+    ]
+    PathTy -> ["basename", "dirname"]
+    ListTy(_) -> [
+      "length", "contains", "map", "filter", "sortBy", "groupBy", "sort", "unique", "flatten", "mkString"
+    ]
+    SetTy(_) -> ["length", "contains", "sort"]
+    MapTy(_, _) -> ["length", "contains", "get", "keys", "values", "merge"]
+    CommandTy -> ["stdin"]
+    _ -> []
+  own ++ common
+
+// fettle's name for a function Jinja's filters name `jinja`.
+fettleName(jinja: string) -> Option[string] = jinja match
+  "lower" -> Some("toLower")
+  "upper" -> Some("toUpper")
+  "join" -> Some("mkString")
+  "default" -> Some("orElse")
+  "int" -> Some("toInt")
+  "string" -> Some("toString")
+  "combine" -> Some("merge")
+  "strip" -> Some("trim")
+  _ -> None
+
+// Whether a value of type `t` has a text form: what `${…}` interpolates and `toString` writes.
+written(t: Ty) -> bool = t match
+  StrTy | IntTy | PathTy | BoolTy | ModeTy | DurationTy | SizeTy | ErrTy | NothingTy -> true
+  _ -> false
+
+// `n` in words for a count of arguments.
+count(n: int) -> string = n match
+  0 -> "none"
+  1 -> "one"
+  2 -> "two"
+  3 -> "three"
+  _ -> s"$n"
+
+impl Ty
+  isList -> bool = self match
+    ListTy(_) -> true
+    _ -> false
+
+// The int `text` writes, or why it writes none: an optional `+` or `-`, then decimal digits, and
+// nothing else, not even spaces, in a 64-bit int.
+intOf(text: string) -> Result[long, string]
+  text.toLongOption() match
+    Some(n) -> Ok(n)
+    None ->
+      val digits = if text.startsWith("-") || text.startsWith("+") then text.drop(1) else text
+      if digits.nonEmpty && digits.charIterator().toVector.forall(c -> c >= '0' && c <= '9')
+        Err(s"`toInt` reads `$text`, which does not fit a 64-bit int")
+      else Err(s"`toInt` reads `$text`, which is not an int: an optional sign, then decimal digits")
+
+// The pieces of `text` between the occurrences of `separator`, empty pieces kept; the empty
+// separator splits it into its characters, so the empty string has none.
+splitText(text: string, separator: string) -> List[string]
+  if separator.isEmpty then return text.charIterator().toVector.toList.map(c -> c.toString())
+  text.split(separator).toList
+
+// The last name of `p`, as the shell's `basename` gives it: trailing slashes do not count, `/` is
+// its own name and the empty path's is `.`.
+baseName(p: string) -> string
+  if p.isEmpty then return "."
+  val bare = withoutTrailingSlashes(p)
+  if bare.isEmpty then return "/"
+  val at = bare.lastIndexOf("/")
+  if at < 0 then bare else bare.slice(at + 1, bare.byteLength)
+
+// What `p` is in, as the shell's `dirname` gives it: `.` for a name alone, `/` for a name at the
+// root; an absolute path's normalised.
+dirName(p: string) -> string
+  val bare = withoutTrailingSlashes(p)
+  if bare.isEmpty then return if p.isEmpty then "." else "/"
+  val at = bare.lastIndexOf("/")
+  if at < 0 then return "."
+  val head = withoutTrailingSlashes(bare.slice(0, at))
+  if head.isEmpty then "/" else if head.startsWith("/") then normalAbsolute(head) else head
+
+// `parts` joined by `/` as Go's `path.Join` joins them: empty parts left out, a part's own leading
+// `/` only a separator, so a later absolute part does not replace what comes before it; the result
+// normalised when it is absolute.
+joinPaths(parts: List[string]) -> string
+  val kept = parts.filter(x -> x.nonEmpty)
+  if kept.isEmpty then return ""
+  val joined = kept.mkString("/")
+  if joined.startsWith("/") then normalAbsolute(joined) else joined
+
+private withoutTrailingSlashes(p: string) -> string
+  var out = p
+  while out.endsWith("/")
+    out = out.slice(0, out.byteLength - 1)
+  out

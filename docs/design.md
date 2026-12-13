@@ -461,6 +461,43 @@ argument list or in a `string`, a `local(…)` file that does not exist, `staged
 literal titles in one role (error unless identical, section 4.5), a name declared or imported twice,
 and a binding that would shadow another name (decisions 75 and 76).
 
+### 3.6 Built-in functions
+
+A function of a value is called on it, with parentheses even when it takes nothing:
+`"a,b".split(",")`, `xs.length()`. The free functions are those that make a value from parts of
+equal standing or from outside the program: `cmd`, `lines`, `local`, `render`, `secret.…` and
+`pathJoin` (decision 177). Every one is total: it walks its finite arguments once, and the only
+functions it takes are lambdas written in place (section 3.4). A wrong number of arguments, an
+argument of the wrong type or one given by name is E0267; a function the type does not have is
+E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toLower`).
+
+| Function | Of | Gives | What it does |
+|---|---|---|---|
+| `split(sep)` | `string` | `List[string]` | The pieces between each `sep`, empty pieces kept; `""` splits into characters (178) |
+| `replace(old, new)` | `string` | `string` | Every occurrence of the literal `old`, left to right; an empty `old` changes nothing (178) |
+| `startsWith(p)`, `endsWith(p)`, `contains(t)` | `string` | `bool` | Whether the literal text is there; the empty text always is |
+| `trim()`, `toLower()`, `toUpper()` | `string` | `string` | Without leading and trailing spaces and control characters; in lower or upper case |
+| `length()` | `string`, list, set, map | `int` | Characters, elements or entries |
+| `toInt()` | `string` | `int` | An optional sign and decimal digits, in 64 bits; anything else is E0268 (179) |
+| `toString()` | scalar | `string` | What `${…}` writes: a mode `0o640`, a duration `30s`, a size `512MiB` (180) |
+| `orElse(d)` | `T?` | `T` | The value, or `d` where it is `none`; `T?` again when `d` is optional (181) |
+| `get(k)` | `Map[K, V]` | `V?` | The value at `k`, or `none` (181) |
+| `contains(k)`, `keys()`, `values()` | `Map[K, V]` | `bool`, `List[K]`, `List[V]` | Whether `k` is a key; the keys and values in the map's order |
+| `merge(m)` | `Map[K, V]` | `Map[K, V]` | `m`'s entries over this map's: a shared key keeps its place and takes `m`'s value (182) |
+| `contains(x)` | list, set | `bool` | Whether `x` is an element |
+| `map(f)`, `filter(f)` | `List[T]` | list | Each element through `f`; the elements for which `f` holds |
+| `sort()` | `List[T]`, `Set[T]` | `List[T]` | In order: strings, ints, paths, modes, durations, sizes (E0269 otherwise) (182) |
+| `sortBy(f)` | `List[T]` | `List[T]` | In the order of `f`'s key, one of those types; stable |
+| `groupBy(f)` | `List[T]` | `Map[K, List[T]]` | Each key `f` gives (`string` or `int`) to its elements, keys in first-seen order (182) |
+| `unique()` | `List[T]` | `List[T]` | Each element at its first place only |
+| `flatten()` | `List[List[T]]` | `List[T]` | The lists joined, one level |
+| `mkString(sep)` | `List[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
+| `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
+| `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
+
+Encoders (`toJson`, `toYaml`, `base64`, `sha256`) are a separate set of functions, written the same
+way.
+
 ---
 
 ## 4. Resources and the engine
@@ -2191,3 +2228,71 @@ user.
     duplicate what a `file` with a secret does and fix one place for a key that several checkouts
     may share. `GIT_SSH_COMMAND` takes the place of a `core.sshCommand` the account configures.
     Review with the user.
+177. **The everyday functions are methods of their value, as the language's first ones were**
+    (`trim`, `length`, `map`): `s.split(",")`, `m.get("k").orElse("x")`, called with `()` even
+    with no argument. A free function makes a value from parts of equal standing (`cmd`, `lines`,
+    and now `pathJoin`) or from outside the program (`local`, `render`). Each function has one name;
+    where the language already had one it stays (`mkString` for Jinja's `join`, `toLower` and
+    `toUpper` for `lower` and `upper`), and the checker's E0202 answers a Jinja filter's name with
+    fettle's (`fettle calls it `toLower``) on a type that has that function, a near misspelling
+    with "did you mean". Built-in arguments are positional; their number, their types and a name
+    given to one are E0267, which names the function and what the argument is (`split`'s
+    separator). Review with the user.
+178. **`split` keeps empty pieces and splits by `""` into characters; `replace` is literal and an
+    empty `old` changes nothing.** `"a,,b,".split(",")` is `["a", "", "b", ""]` and `"".split(",")`
+    is `[""]`, as in Python and Go. The empty separator splits into characters (Go's rule;
+    Python refuses it), so a computed separator never stops an evaluation. `replace` replaces every
+    occurrence, left to right and not overlapping (`"aaa".replace("aa", "b")` is `ba`); an empty
+    `old` occurs nowhere, which is Avin's rule — Python and Go would put `new` between every two
+    characters, which no configuration wants. `startsWith`, `endsWith` and `contains` test literal
+    text; `length` counts characters. No regular expressions (section 3.2). Review with the user.
+179. **`toInt` reads an optional `+` or `-` and decimal digits, in 64 bits, and nothing else**: no
+    spaces, no `_`, no `0x`. A string literal it cannot read is E0268 at `fettle check`; a computed
+    one is an evaluation error for that host at the call, with the same code and words, as a
+    computed relative path is (section 3.2): `` `toInt` reads `12x`, which is not an int: an
+    optional sign, then decimal digits `` or `` …, which does not fit a 64-bit int ``. Jinja's `int`
+    gives 0 for what it cannot read; fettle never guesses a number. Review with the user.
+180. **`toString` writes a scalar exactly as `${…}` does** — a string, an int, a bool, a path, a
+    mode in octal (`0o640`), a duration and a size in their units (`30s`, `512MiB`). A list, map,
+    set, record or command has no text form (E0270, pointing a list at `mkString`), and a secret is
+    E0210, never text. Review with the user.
+181. **An absent value is `none` of a `T?`, and `orElse` gives it its default.** fettle has three
+    places a value may be absent: an inventory var or a `data` field declared `T?` (with `= none`
+    so a host need not set it), an optional parameter, and the new `m.get(k)`, a map's lookup,
+    `none` for a missing key. Nothing else can be missing — a required var a host does not set and
+    an unknown field are check errors — so, unlike Jinja's `default`, there is no undefined
+    variable to cover. `x.orElse(d)` is `x`'s value, or `d` where it is `none`, typed `T`; when `d`
+    is itself optional the result stays `T?`, so defaults chain (`m.get("a").orElse(m.get("b"))
+    .orElse("x")`). `orElse` on a value that is never `none` is E0202, since writing it is always a
+    mistake about the type. A map's `contains(k)` tests its keys. Review with the user.
+182. **The collection functions.** `groupBy(x -> key)` makes a `Map[K, List[T]]`, each key in the
+    order it first appears and its elements in theirs; the key is a `string` or an `int` (a map's
+    key types), anything else E0269. Ansible's form naming a field is the lambda `p -> p.team`, so
+    there is one style. `sort()` and `sortBy(x -> key)` order strings (by code point), ints,
+    paths, modes, durations and sizes, stably; a record list is E0269 pointing at `sortBy`; a set's
+    `sort()` is a list. `unique()` keeps each element's first place. `flatten()` joins one level,
+    the only typed choice. `merge(m)` is Ansible's `combine` without recursion and Python's dict
+    update: a shared key keeps its place and takes `m`'s value, new keys follow in `m`'s order.
+    Building these found two faults now fixed: evaluation gave `none` for the checked `sortBy`,
+    and comparing ints subtracted, so `9223372036854775807 > -9223372036854775807` was false.
+    Review with the user.
+183. **`pathJoin(a, b, …)` joins as Go's `path.Join`, not Python's `os.path.join`**: a later part's
+    leading `/` is only a separator, so `pathJoin("/srv", "/etc/passwd")` is `/srv/etc/passwd`, not
+    `/etc/passwd` — a name joined to a root cannot replace it by beginning with `/`. Empty parts are
+    left out and the result is normalised as every path is (`..` taken back, so a `..` part can
+    still climb). The result is a `path`, so the first part is absolute: a relative literal is
+    E0220, a computed one the evaluation error E0313. Ansible's `path_join` is Python's; this is
+    the one place fettle departs from it on purpose. Review with the user.
+184. **`basename()` and `dirname()` are the shell's** (and Go's `Base` and `Dir`): trailing slashes
+    do not count, so `/etc/nginx/`'s name is `nginx` (Python's `basename` gives `""`); `/` is its own
+    name and its own directory; a name alone is in `.`, and the empty string's name and directory
+    are `.`. A `path`'s `dirname` is a `path`, a string's a string; `basename` is always a string.
+    Review with the user.
+185. **The built-in functions' error codes**: E0267 a built-in function's arguments (number, type,
+    given by name, `pathJoin` with none); E0268 what `toInt` cannot read, at check and evaluation;
+    E0269 a type `sort`, `sortBy` or `groupBy` cannot order or key by; E0270 a type with no text
+    form given to `toString`. Review with the user.
+186. **Encoders are left to their own set**: `toJson`, `toYaml`, `base64` and `sha256` take a
+    value's whole structure or bytes, which raises questions (key order, secrets, number forms) the
+    everyday functions do not; section 3.6 leaves them a line, to be written the same way, as
+    methods. Review with the user.
