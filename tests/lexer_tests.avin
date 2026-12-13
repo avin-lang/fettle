@@ -77,6 +77,35 @@ continuation()
   )
   assertEq(toks("a\n..b"), "a NEWLINE .. b NEWLINE")
 
+@test("a deeper line beginning with a spaced binary operator continues the line above")
+operatorContinuation()
+  assertEq(toks("val k = \"a\"\n  + \"b\"\n  + c\nd"), "val k = \"a\" + \"b\" + c NEWLINE d NEWLINE")
+  for op in ["||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%"]
+    assertEq(toks(s"a\n  $op b\nc"), s"a $op b NEWLINE c NEWLINE")
+  // An operator alone at the end of the line continues too.
+  assertEq(toks("a\n  +\n"), "a + NEWLINE")
+  // Inside a block, as deep as the block's lines are, an operator line is a line of its own.
+  assertEq(toks("a\n  b\n  + c\n"), "a NEWLINE INDENT b NEWLINE + c NEWLINE DEDENT")
+  // A minus touching what follows is a negation, and `->`, `!` and a range are no binary operators
+  // a line goes on with.
+  assertEq(toks("a\n  -1 -> b\n"), "a NEWLINE INDENT - 1 -> b NEWLINE DEDENT")
+  assertEq(toks("a\n  !b\n"), "a NEWLINE INDENT ! b NEWLINE DEDENT")
+  assertEq(toks("a\n  .. b\n"), "a NEWLINE INDENT .. b NEWLINE DEDENT")
+  assertEq(toks("a\n  -> b\n"), "a NEWLINE INDENT -> b NEWLINE DEDENT")
+
+// The brackets of `text` closed right after a comma, each as its opening and closing offsets.
+trailing(text: string) -> string = lex("t.fettle", text).trailingCommas.map((o, c) -> s"$o-$c").mkString(" ")
+
+@test("a bracket closed right after a comma is kept for the formatter, across line ends and comments")
+trailingCommaBrackets()
+  assertEq(trailing("f(a, b)\n"), "")
+  assertEq(trailing("f(a, b,)\n"), "1-7")
+  assertEq(trailing("val x = [\n  a,\n  b, // last\n]\n"), "8-28")
+  assertEq(trailing("[[1,], {k: v,}, (2,)]\n"), "1-4 7-13 16-19")
+  assertEq(trailing("[,]\n"), "0-2")
+  assertEq(trailing("[a, /* b */]\n"), "0-11")
+  assertEq(trailing("[\"a,\"]\n"), "")
+
 @test("operators of two and three characters are one token")
 symbols()
   assertEq(

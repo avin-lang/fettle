@@ -12,10 +12,15 @@ import dev.avinlang.fettle.syntax.{
 // stands between top-level declarations, except between one-line declarations written on adjacent
 // lines; inside a block a blank line stands where the source had one or more. Comments are kept, each
 // on its line or at the end of the line it ended. A line longer than `width` characters is broken
-// at its outermost call, list or map: one item a line, a list's and a map's items each followed by
-// a comma, a call's separated by them.
+// at its outermost bracketed list (a call's arguments, a list, a map, a tuple, a `with`'s fields, a
+// header's parameters, an import's names), one item a line and each followed by a comma, or at its
+// outermost chain of binary operators, one operand a line with the operator leading each line after
+// the first, a level in. A method call whose line up to its `(` does not fit goes on a line of its
+// own from its `.`, a level in, as a continued line. A bracketed list written with a comma after its
+// last item stays broken though it would fit, and one the formatter breaks gets that comma, so a
+// list once broken stays so. A string is never split: a line holding one too long to fit stays long.
 format(f: SourceFile) -> string
-  val p = Printer(f.comments, f.blankLines)
+  val p = Printer(f.comments, f.blankLines, f.trailingCommas)
   p.file(f)
   p.text
 
@@ -30,7 +35,7 @@ private sortOf(d: Decl) -> string = d match
   ConnectD(_) -> "connect"
 
 // The longest line the formatter leaves whole.
-val width: int = 100
+val width: int = 80
 
 private pad(level: int) -> string = "  ".repeat(level)
 
@@ -60,8 +65,10 @@ private dropSpaces(l: string, n: int) -> string
 private endColumn(col: int, written: string) -> int
   if !written.contains("\n") then col + written.charCount else written.split("\n").last.charCount
 
-// The text of a file as it is written, with what it needs to place comments and blank lines.
-class Printer(val comments: List[Comment], val blankLines: List[int])
+// The text of a file as it is written, with what it needs to place comments and blank lines and to
+// keep broken the bracketed lists written with a comma after their last item (`trailingCommas`, the
+// offsets of each one's opening and closing bracket).
+class Printer(val comments: List[Comment], val blankLines: List[int], val trailingCommas: List[(int, int)] = [])
   private val out = StringWriter()
   private val pending = Buffer[Comment]()
   // The last source line written.
@@ -152,35 +159,60 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
       col = endColumn(col, written)
     out.write("\n")
 
-  // `head(params)tail` at `level` on one line when it fits, else broken one parameter a line, separated
-  // by commas, with the closing parenthesis on a line of its own, as a call's arguments are. A header
-  // with a comment between its parameters is broken, so the comment stays above its parameter.
+  // `head(params)tail` at `level` on one line when it may stay whole (`paramsWhole`), else broken one
+  // parameter a line, each followed by a comma, with the closing parenthesis on a line of its own, as
+  // a call's arguments are.
   private paramLines(level: int, head: string, params: List[Param], tail: string, at: int)
     val whole = s"$head(${showParams(params)})$tail"
-    if params.isEmpty || fits(level, whole) && !commentWithin(at, params.last.span.end.line)
+    if paramsWhole(level, whole, params, at)
       line(level, whole, at)
       return
-    line(level, s"$head(", at)
-    for (p, i) in params.zipWithIndex
-      gap(p.span.start.line, level + 1, false)
-      line(level + 1, showParams([p]) + (if i == params.length - 1 then "" else ","), p.span.start.line)
+    openParams(level, head, params, at)
     line(level, s")$tail", params.last.span.end.line)
+
+  // Whether a header written `whole` stays on one line: it has no parameters, or it fits, holds no
+  // comment between its parameters (which would lose its place) and was not written with a comma
+  // after its last parameter.
+  private paramsWhole(level: int, whole: string, params: List[Param], at: int) -> bool =
+    params.isEmpty
+      || fits(level, whole)
+        && !commentWithin(at, params.last.span.end.line)
+        && !commaAround(params.head.span.start.offset, params.last.span.end.offset)
+
+  // `head(` and the parameters, one a line, each with its comma.
+  private openParams(level: int, head: string, params: List[Param], at: int)
+    line(level, s"$head(", at)
+    for p in params
+      gap(p.span.start.line, level + 1, false)
+      line(level + 1, showParams([p]) + ",", p.span.start.line)
 
   // Whether a comment stands on a line after `from` and up to `until`.
   private commentWithin(from: int, until: int) -> bool = pending.exists(c -> from < c.span.start.line <= until)
 
-  // An import on one line when it fits and holds no comment, else its names one a line between `{`
-  // and `}`.
+  // Whether the bracketed list whose closing bracket ends at the offset `end` was written with a
+  // comma after its last item.
+  private commaBefore(end: int) -> bool = trailingCommas.exists((_, c) -> c == end - 1)
+
+  // Whether brackets around the offsets `from` to `until` were closed right after a comma: for a
+  // header's parameters and an import's names, which no other bracket encloses.
+  private commaAround(from: int, until: int) -> bool = trailingCommas.exists((o, c) -> o < from && until <= c)
+
+  // An import on one line when it fits, holds no comment and was not written with a comma after its
+  // last name, else its names one a line, each followed by a comma, between `{` and `}`.
   private writeImport(i: Import)
     val at = i.span.start.line
     val whole = showImport(i)
-    if i.names.isEmpty || fits(0, whole) && !commentWithin(at, i.names.last.1.end.line)
+    val keep = i.names.isEmpty
+      || fits(0, whole)
+        && !commentWithin(at, i.names.last.1.end.line)
+        && !commaAround(i.names.head.1.start.offset, i.names.last.1.end.offset)
+    if keep
       line(0, whole, at)
       return
     line(0, s"import ${i.moduleName}.{", at)
-    for ((n, sp), k) in i.names.zipWithIndex
+    for (n, sp) in i.names
       gap(sp.start.line, 1, false)
-      line(1, n + (if k == i.names.length - 1 then "" else ","), sp.start.line)
+      line(1, n + ",", sp.start.line)
     line(0, "}", i.names.last.1.end.line)
 
   private writeDecl(d: Decl)
@@ -193,21 +225,27 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
           gap(v.span.start.line, 1, false)
           if v.params.isEmpty then line(1, v.name, v.span.start.line)
           else paramLines(1, v.name, v.params, "", v.span.start.line)
-      FnD(x) -> value(s"${x.name}(${showParams(x.params)}) -> ${showType(x.result)} = ", x.body, 0, at, "")
+      FnD(x) ->
+        val result = s") -> ${showType(x.result)} ="
+        if paramsWhole(0, s"${x.name}(${showParams(x.params)}$result", x.params, at)
+          value(s"${x.name}(${showParams(x.params)}$result ", x.body, 0, at, "")
+        else
+          openParams(0, x.name, x.params, at)
+          value(s"$result ", x.body, 0, x.params.last.span.end.line, "")
       RoleD(x) ->
         val p = if x.isPrivate then "private " else ""
         paramLines(0, s"${p}role ${x.name}", x.params, "", at)
         block(x.body, 1)
       KindD(x) ->
         val p = if x.isPrivate then "private " else ""
-        line(0, s"${p}kind ${x.name}(${showParams(x.params)})", at)
+        paramLines(0, s"${p}kind ${x.name}", x.params, "", at)
         block(x.body, 1)
       ValD(x) -> value(s"val ${showPattern(x.pattern)} = ", x.value, 0, at, "")
       ApplyD(x) ->
         val a = if x.alias.isEmpty then "" else s" as ${x.alias}"
         val head = s"apply ${x.target}$a ->"
         x.calls match
-          [c] if fits(0, s"$head ${showExpr(c)}") -> line(0, s"$head ${showExpr(c)}", at)
+          [c] if fits(0, s"$head ${showExpr(c)}") && !forced(c) -> line(0, s"$head ${showExpr(c)}", at)
           cs ->
             line(0, head, at)
             for c in cs
@@ -288,7 +326,9 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
         block(e, level + 1)
 
   // `head`, the value `v` and `tail` at `level`: a `match` with its arms on the lines under it, and a
-  // line too long broken at the value's call, list or map.
+  // line that may not stay whole broken at the value's outermost bracketed list or operator chain.
+  // A line stays whole when it fits, holds no comment that would lose its place, and holds no
+  // bracketed list written with a comma after its last item.
   private value(head: string, v: Expr, level: int, at: int, tail: string)
     v match
       MatchE(scrutinee, arms, _) if tail.isEmpty ->
@@ -298,30 +338,109 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
           line(level + 1, s"${showPattern(a.pattern)} -> ${showExpr(a.body)}", a.span.start.line)
       _ ->
         val whole = s"$head${showExpr(v)}$tail"
-        if fits(level, whole)
+        if fits(level, whole) && !forced(v) && !commentWithin(at, v.extent.end.line)
           line(level, whole, at)
           return
         v match
+          CallE(FieldE(target, n, s), args, close) if chained(head, target, n, level) ->
+            value(head, target, level, at, "")
+            gap(s.end.line, level + 1, false)
+            callLines(s".$n", args, close, level + 1, s.end.line, tail)
           CallE(callee, args, close) if !args.isEmpty ->
-            line(level, s"$head${showExpr(callee)}(", at)
-            for (a, i) in args.zipWithIndex
-              val last = i == args.length - 1
-              val name = if a.name.isEmpty then "" else s"${a.name} = "
-              value(name, a.value, level + 1, a.span.start.line, if last then "" else ",")
-            line(level, s")$tail", close.end.line)
+            callLines(s"$head${showExpr(callee)}", args, close, level, at, tail)
           ListE(items, close) if !items.isEmpty ->
             line(level, s"$head[", at)
             for x in items
+              gap(x.extent.start.line, level + 1, false)
               value("", x, level + 1, x.extent.start.line, ",")
             line(level, s"]$tail", close.end.line)
           MapE(entries, close) if !entries.isEmpty ->
             line(level, s"$head{", at)
             for (k, x) in entries
+              gap(k.extent.start.line, level + 1, false)
               value(s"${showExpr(k)}: ", x, level + 1, k.extent.start.line, ",")
             line(level, s"}$tail", close.end.line)
+          TupleE(items, close) if items.length > 1 ->
+            line(level, s"$head(", at)
+            for x in items
+              gap(x.extent.start.line, level + 1, false)
+              value("", x, level + 1, x.extent.start.line, ",")
+            line(level, s")$tail", close.end.line)
+          WithE(target, fields, close) if !fields.isEmpty ->
+            line(level, s"$head${operand(target, 7)} with {", at)
+            for f in fields
+              gap(f.span.start.line, level + 1, false)
+              value(s"${f.name} = ", f.value, level + 1, f.span.start.line, ",")
+            line(level, s"}$tail", close.end.line)
+          BinaryE(op, _, _, _) if continuing(op) ->
+            val p = precedence(op)
+            val operands = chain(v, p)
+            operandLine(head, operands.head.1, p, level, at, "")
+            for ((o, x), i) in operands.tail.zipWithIndex
+              gap(x.extent.start.line, level + 1, false)
+              val last = i == operands.length - 2
+              operandLine(s"$o ", x, p + 1, level + 1, x.extent.start.line, if last then tail else "")
           _ -> line(level, whole, at)
 
+  // Whether the call `target.n(…)` written after `head` at `level` breaks before its `.n(`, which
+  // then carries on the line above a level in: where `target` is written without parentheses and
+  // either the line up to the `(` does not fit or `target` itself may not stay on one line.
+  private chained(head: string, target: Expr, n: string, level: int) -> bool =
+    tightness(target) >= 7 && (!fits(level, s"$head${showExpr(target)}.$n(") || forced(target))
+
+  // `open(args)tail` at `level`, on one line where it may stay whole, else one argument a line, each
+  // followed by a comma, and `)tail` on a line of its own.
+  private callLines(open: string, args: List[Arg], close: Span, level: int, at: int, tail: string)
+    val whole = s"$open(${args.map(a -> showArg(a)).mkString(", ")})$tail"
+    val kept = !args.isEmpty && commaBefore(close.end.offset) || args.exists(a -> forced(a.value))
+    if args.isEmpty || fits(level, whole) && !kept && !commentWithin(at, close.end.line)
+      line(level, whole, at)
+      return
+    line(level, s"$open(", at)
+    for a in args
+      gap(a.span.start.line, level + 1, false)
+      val name = if a.name.isEmpty then "" else s"${a.name} = "
+      value(name, a.value, level + 1, a.span.start.line, ",")
+    line(level, s")$tail", close.end.line)
+
+  // `head`, the operand `x` of an operator binding as tightly as `least`, and `tail` at `level`:
+  // parenthesised and whole where it binds more loosely, else as any value.
+  private operandLine(head: string, x: Expr, least: int, level: int, at: int, tail: string)
+    if tightness(x) < least then line(level, s"$head(${showExpr(x)})$tail", at)
+    else value(head, x, level, at, tail)
+
+  // Whether `e` may not stay on one line because a bracketed list in it that the formatter would
+  // break was written with a comma after its last item.
+  private forced(e: Expr) -> bool = e match
+    CallE(callee, args, s) ->
+      val target = callee match
+        FieldE(t, _, _) if tightness(t) >= 7 -> forced(t)
+        _ -> false
+      target || !args.isEmpty && commaBefore(s.end.offset) || args.exists(a -> forced(a.value))
+    ListE(items, s) -> !items.isEmpty && commaBefore(s.end.offset) || items.exists(x -> forced(x))
+    MapE(entries, s) -> !entries.isEmpty && commaBefore(s.end.offset) || entries.exists((_, x) -> forced(x))
+    TupleE(items, s) -> items.length > 1 && (commaBefore(s.end.offset) || items.exists(x -> forced(x)))
+    WithE(_, fields, s) -> !fields.isEmpty && commaBefore(s.end.offset) || fields.exists(f -> forced(f.value))
+    BinaryE(op, _, _, _) if continuing(op) ->
+      val p = precedence(op)
+      val operands = chain(e, p)
+      forcedOperand(operands.head.1, p) || operands.tail.exists(o -> forcedOperand(o.1, p + 1))
+    _ -> false
+
+  // Whether the operand `x`, of an operator binding as tightly as `least`, is written as a value that
+  // may not stay on one line; one in parentheses is always whole.
+  private forcedOperand(x: Expr, least: int) -> bool = tightness(x) >= least && forced(x)
+
 private fits(level: int, text: string) -> bool = level * 2 + text.charCount <= width
+
+// Whether a line may begin with `op` to carry on the line before, so a chain of it may be broken.
+private continuing(op: string) -> bool = op != ".." && op != "..<"
+
+// The operands of the chain `e` of operators binding as tightly as `p`, each after the operator
+// before it; the first after none.
+private chain(e: Expr, p: int) -> List[(string, Expr)] = e match
+  BinaryE(op, l, r, _) if precedence(op) == p -> chain(l, p) ++ [(op, r)]
+  _ -> [("", e)]
 
 showImport(i: Import) -> string = i.names match
   [] -> s"import ${i.moduleName}"
@@ -382,6 +501,8 @@ showExpr(e: Expr) -> string = e match
     entries,
     _
   ) -> if entries.isEmpty then "{}" else s"{ ${entries.map((k, v) -> s"${showExpr(k)}: ${showExpr(v)}").mkString(", ")} }"
+  // One item needs its comma, or it is that item in parentheses.
+  TupleE([x], _) -> s"(${showExpr(x)},)"
   TupleE(items, _) -> s"(${items.map(i -> showExpr(i)).mkString(", ")})"
   UnaryE(op, x, _) -> s"$op${operand(x, 7)}"
   BinaryE(op, l, r, _) ->
