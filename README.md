@@ -231,6 +231,7 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 |---|---|
 | `cmd(program, args…)` | A command of quoted words; an argument is a string, a path, or a list of them, whose elements are spliced in as separate words (`cmd("certbot", "certonly", if mail then ["--email", addr] else [])`); an empty list adds nothing |
 | `cmd"program args…"` | The same command written as one string, with no shell: the text splits into words at white space, each `${x}` is one word (spaces and all), `--dir=${d}` joins into one word, a `${list}` standing alone splices its elements, and `'a b'` is one word of literal text. A shell character (`\|`, `>`, `;`, `&`, `$`, …) is refused: that is what `sh"…"` is for |
+| `cmd"""program args…"""` | The same over several lines, for a command too long for one: line ends are white space between words, and the layout is that of `"""…"""` text, so a continuation line may sit further in. `sh"""…"""` is shell text over lines, its line ends kept |
 | `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
 | `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
 | `s.startsWith(p)`, `s.endsWith(p)`, `s.contains(t)` | Literal text tests |
@@ -249,6 +250,20 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 
 They work wherever an expression does: a resource's fields, `render(…)`'s arguments and a
 template's `${…}`, `@for` and `@if` lines.
+
+A command too long for one line is written over several, the closing quotes setting the margin:
+
+```
+run = cmd"""
+  certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
+    --non-interactive --agree-tos ${contact}
+  """
+```
+
+A quote inside `"""…"""` text is text, and one may end it: in a run of four or more quotes the last
+three close the text. So a one-line `"""…"""` is the way to write quotes without `\"`:
+`"""APT::Periodic::Update-Package-Lists "1";"""`, `"""DEFAULT_INPUT_POLICY="DROP""""`. Details in
+`docs/design.md` decision 217.
 
 The encoders write typed data as a config file, Ansible's `to_json`, `to_nice_yaml`, `b64encode`
 and `hash('sha256')`: `file "/etc/app.yaml"` with `content = cfg.toYaml()`. Keys keep their order

@@ -500,12 +500,9 @@ showExpr(e: Expr) -> string = e match
   SizeE(_, t, _) -> t
   BoolE(b, _) -> s"$b"
   NoneE(_) -> "none"
-  // Written over lines, a `"""…"""` text keeps its lines under a margin (`indented`).
-  StrE(parts, true, s) if s.start.line != s.end.line -> s"\"\"\"\n${showParts(parts, true)}\n\"\"\""
-  StrE(parts, true, _) -> s"\"\"\"${showParts(parts, true)}\"\"\""
-  StrE(parts, false, _) -> s"\"${showParts(parts, false)}\""
-  ShE(parts, _) -> s"sh\"${showParts(parts, false)}\""
-  CmdE(parts, _) -> s"cmd\"${showParts(parts, false)}\""
+  StrE(parts, multi, s) -> showString("", parts, multi, s)
+  ShE(parts, multi, s) -> showString("sh", parts, multi, s)
+  CmdE(parts, multi, s) -> showString("cmd", parts, multi, s)
   NameE(n, _) -> n
   FieldE(t, n, _) -> s"${operand(t, 7)}.$n"
   CallE(callee, args, _) -> s"${operand(callee, 7)}(${args.map(a -> showArg(a)).mkString(", ")})"
@@ -543,21 +540,30 @@ showExpr(e: Expr) -> string = e match
 
 private showArg(a: Arg) -> string = if a.name.isEmpty then showExpr(a.value) else s"${a.name} = ${showExpr(a.value)}"
 
+// A string, `sh"…"` or `cmd"…"` (after `prefix`) as written. Written over lines, a `"""…"""` form
+// keeps its lines under a margin (`indented`); on one line its closing quotes follow the text.
+private showString(prefix: string, parts: List[StrPart], multiline: bool, s: Span) -> string =
+  if !multiline then s"$prefix\"${showParts(parts, false, false)}\""
+  else if s.start.line != s.end.line then s"$prefix\"\"\"\n${showParts(parts, true, false)}\n\"\"\""
+  else s"$prefix\"\"\"${showParts(parts, true, true)}\"\"\""
+
 // A string's pieces as written: each interpolation as `${expr}`, and in text a backslash, a tab, a
 // `$` before `{` and, outside `"""…"""`, a quote and a line end escaped. Inside `"""…"""` a quote is
-// escaped only where it could close the text: before another quote, or last.
-showParts(parts: List[StrPart], multiline: bool) -> string
+// escaped only where it could close the text: in a run of three or more, unless the run ends text
+// whose closing quotes follow it on the line (`closesAfter`), where the last three quotes close it
+// and the ones before are text. There a line end is escaped too, since no margin is taken off.
+showParts(parts: List[StrPart], multiline: bool, closesAfter: bool) -> string
   val out = StringWriter()
   for (p, i) in parts.zipWithIndex
     p match
       TextP(t) ->
         var previousDollar = false
-        // A quote of `"""…"""` text not yet written, waiting on what follows it.
-        var quote = false
+        // The quotes of `"""…"""` text not yet written, waiting on what follows them.
+        var run = 0
         for c in t.charIterator()
-          if quote
-            out.write(if c == '"' then "\\\"" else "\"")
-            quote = false
+          if run > 0 && c != '"'
+            out.write(quoteRun(run, false))
+            run = 0
           if previousDollar
             out.write(if c == '{' then "\\${" else "$")
             if c == '{'
@@ -566,14 +572,22 @@ showParts(parts: List[StrPart], multiline: bool) -> string
           previousDollar = c == '$'
           c match
             '$' -> ()
-            '"' if multiline -> quote = true
+            '"' if multiline -> run += 1
             '"' -> out.write("\\\"")
             '\\' -> out.write("\\\\")
             '\t' -> out.write("\\t")
             '\r' -> out.write("\\r")
-            '\n' -> if multiline then out.writeChar(c) else out.write("\\n")
+            '\n' -> if multiline && !closesAfter then out.writeChar(c) else out.write("\\n")
             _ -> out.writeChar(c)
         if previousDollar then out.write("$")
-        if quote then out.write(if i == parts.length - 1 then "\\\"" else "\"")
+        if run > 0 then out.write(quoteRun(run, closesAfter && i == parts.length - 1))
       ExprP(x) -> out.write(s"$${${showExpr(x)}}")
+  out.text
+
+// A run of `n` quotes of `"""…"""` text: as they are where fewer than three, or where they end the
+// text just before its closing quotes (`last`); else every third escaped, so no three close it.
+private quoteRun(n: int, last: bool) -> string
+  val out = StringWriter()
+  for k in 0 ..< n
+    out.write(if !last && n >= 3 && k % 3 == 2 then "\\\"" else "\"")
   out.text
