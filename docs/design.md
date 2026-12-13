@@ -2429,3 +2429,11 @@ user.
     elements; INI's lists and nested tables), at check and, for a `none` in a TOML list, at
     evaluation; E0273 what `fromBase64` cannot read, at check and evaluation; E0274 text an INI file
     cannot hold, at evaluation. A secret is E0210, as everywhere. Review with the user.
+196. **An `archive`'s or a `download`'s `sha256` is checked as a digest at `fettle check`**: one
+    written out (without interpolation) that is not exactly 64 hexadecimal digits is E0275, "`sha256`
+    is a SHA-256 digest, 64 hexadecimal digits, and `abc` is not one: what is fetched is checked
+    against it", as a `gitCheckout`'s `revision` is E0265 (169). Either case is accepted, as decision
+    48 already reads it: the plan writes the digest in lower case before it is compared with the
+    host's `sha256sum` (or `shasum`, `openssl`), so check and apply accept the same strings. A
+    computed one cannot be planned, in the same words (the plan's check and the checker's share
+    one function), with no code, as for E0265. Review with the user.

@@ -331,7 +331,8 @@ archive "/srv/dl/app-1.2.tar.gz"
 ```
 
 The archive is fetched (or, with `source`, uploaded from this machine) beside its path, checked
-against `sha256` before anything is unpacked, unpacked into `into` (made if missing), and only then
+against `sha256` (64 hexadecimal digits in either case, as for a `download`; anything else written
+out is `E0275` at `fettle check`) before anything is unpacked, unpacked into `into` (made if missing), and only then
 kept at its path, which is how a second apply knows there is nothing to do. When `into` is empty or
 `creates` is missing it is unpacked again from the kept archive, without fetching; a new `sha256`
 unpacks over the tree, and files the old archive left stay. A host without the tool a format needs

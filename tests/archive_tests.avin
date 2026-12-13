@@ -169,8 +169,8 @@ archiveChecks()
   val at = (url: string, hash: string) -> plan(archive("/opt/a.tar.gz", url, hash, "/opt/a"))
   assertEq(at("https://e.com/a.tar.gz", good), "+ from https://e.com/a.tar.gz into /opt/a")
   assertEq(at("https://e.com/a.tar.gz", good.toUpper), "+ from https://e.com/a.tar.gz into /opt/a")
-  assertEq(at("https://e.com/a", "abc"), "error: `sha256` is 64 hexadecimal digits")
-  assertEq(at("https://e.com/a", good.slice(0, 63) + "g"), "error: `sha256` is 64 hexadecimal digits")
+  for h in ["abc", good.slice(0, 63) + "g", "", good + "0"]
+    assertEq(at("https://e.com/a", h), s"error: ${notDigest(h)}")
   assertEq(at("/srv/a.tar.gz", good), "error: `/srv/a.tar.gz` is not an https, http, ftp or file URL")
   assertEq(at("https://e.com/a b", good), "error: the URL `https://e.com/a b` holds a space or a control character")
   assertEq(
@@ -481,6 +481,26 @@ archiveOwnerOrdering()
   assert(a >= 0)
   assert(0 <= g.indexOf("user \"app\"") < a)
   assert(0 <= g.indexOf("group \"apps\"") < a)
+
+// A role with an `archive` or a `download` whose `sha256` is written `hash`, then `more` lines.
+private digestLines(kind: string, hash: string, more: Vector[string] = []) -> Vector[string] =
+  ["role r()"] ++ more ++ [
+    s"  $kind \"/opt/a.tar.gz\"",
+    "    url = \"https://e.com/a.tar.gz\"",
+    s"    sha256 = \"$hash\""
+  ] ++ (if kind == "archive" then ["    into = \"/opt/a\""] else [])
+
+@test("an archive's or a download's sha256 written out must be 64 hexadecimal digits, in either case (E0275)")
+digestChecked()
+  val good = sha("x")
+  for kind in ["archive", "download"]
+    assertEq(errorsIn(digestLines(kind, good)), "")
+    assertEq(errorsIn(digestLines(kind, good.toUpper)), "")
+    assertEq(errorsIn(digestLines(kind, good.slice(0, 32) + good.slice(32, 64).toUpper)), "")
+    for h in ["abc", good.slice(0, 63), good + "0", good.slice(0, 63) + "g", good.slice(0, 63) + " ", ""]
+      assertEq(errorsIn(digestLines(kind, h)), s"main.fettle:4:14 E0275 ${notDigest(h)}")
+    // An interpolated digest is checked when the host is planned, in the same words.
+    assertEq(errorsIn(digestLines(kind, "${h}", ["  val h = \"abc\""])), "")
 
 @test("an unpacked archive whose owner, group or stripComponents changed is unpacked again, not fetched")
 archiveFieldChanges()

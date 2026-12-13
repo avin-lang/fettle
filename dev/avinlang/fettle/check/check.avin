@@ -4,7 +4,7 @@ import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, cronNameError, cronScheduleError, cronVariableNameError,
-  cronVariableValueError, gitRevisionError, kindNamed, linePatternError, normalAbsolute, refusedPurge
+  cronVariableValueError, gitRevisionError, kindNamed, linePatternError, normalAbsolute, refusedPurge, sha256Error
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -806,6 +806,7 @@ class Checker(
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
     if r.kind == "gitCheckout" then gitCheckout(r)
+    if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     RefTy(r.kind)
 
@@ -860,6 +861,20 @@ class Checker(
           error("E0266", s"`depth` is 1 or more, and this is -$n", sp, "less than 1")
         FieldS("depth", IntE(n, sp), _) if n < 1 ->
           error("E0266", s"`depth` is 1 or more, and this is $n", sp, "less than 1")
+        _ -> ()
+
+  // An `archive`'s or a `download`'s `sha256` written out (without interpolation) as anything but 64
+  // hexadecimal digits. A computed one is checked when the host is planned, in the same words
+  // (decision 196).
+  private sha256Field(r: ResourceDecl)
+    for s in r.body
+      s match
+        FieldS("sha256", StrE(parts, _, sp), _) ->
+          val written: Option[string] = parts match
+            [TextP(text)] -> Some(text)
+            [] -> Some("")
+            _ -> None
+          written.flatMap(t -> sha256Error(t)).foreach(e -> error("E0275", e, sp, "not a SHA-256 digest"))
         _ -> ()
 
   // A `lineInFile`'s `replaces` and a `blockInFile`'s `insertAfter` and `insertBefore`, checked where
