@@ -2787,9 +2787,13 @@ user.
     precedence that does not fit is written one operand a line, the operator leading each line
     after the first, a level in: `val key = "ssh-ed25519 "` then `  + "AAAA…"`. An operand binding
     more loosely stays whole in its parentheses; one that is itself too long breaks the same way,
-    or at its own brackets. A range is not broken. (e) For that, a line indented further than the
-    one above and beginning with a binary operator other than a range, followed by a blank or the
-    line's end, continues the line above (decision 1, which allowed only `.`). The blank tells a
-    continued `- x` from a negation such as a `-1` pattern on a line of its own. (f) The lexer keeps,
-    as it keeps blank lines, the offsets of each bracket closed right after a comma; only `fmt`
-    reads them. The TextMate grammar is unchanged. Review with the user.
+    or at its own brackets. A range is not broken. A method call whose line up to its `(` does not
+    fit, or whose receiver is kept broken by (b), goes on a continued line from its `.`, a level in
+    (`run = cmd(…)` then `  .stdin(…)`), as decision 1 always allowed. (e) For the operators, a
+    line indented further than the one above and beginning with a binary operator other than a
+    range, followed by a blank or the line's end, continues the line above (decision 1, which
+    allowed only `.`). The blank tells a continued `- x` from a negation such as a `-1` pattern on a
+    line of its own. (f) The lexer keeps, as it keeps blank lines, the offsets of each bracket
+    closed right after a comma; only `fmt` reads them. The TextMate grammar is unchanged. (g) What
+    no break allows stays long: a string, and an `if … then … else` or a lambda, which have no
+    continued form. Review with the user.

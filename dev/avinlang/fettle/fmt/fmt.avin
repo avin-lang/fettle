@@ -15,9 +15,10 @@ import dev.avinlang.fettle.syntax.{
 // at its outermost bracketed list (a call's arguments, a list, a map, a tuple, a `with`'s fields, a
 // header's parameters, an import's names), one item a line and each followed by a comma, or at its
 // outermost chain of binary operators, one operand a line with the operator leading each line after
-// the first, a level in. A bracketed list written with a comma after its last item stays broken
-// though it would fit, and one the formatter breaks gets that comma, so a list once broken stays so.
-// A string is never split: a line holding one too long to fit stays long.
+// the first, a level in. A method call whose line up to its `(` does not fit goes on a line of its
+// own from its `.`, a level in, as a continued line. A bracketed list written with a comma after its
+// last item stays broken though it would fit, and one the formatter breaks gets that comma, so a
+// list once broken stays so. A string is never split: a line holding one too long to fit stays long.
 format(f: SourceFile) -> string
   val p = Printer(f.comments, f.blankLines, f.trailingCommas)
   p.file(f)
@@ -341,13 +342,12 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
           line(level, whole, at)
           return
         v match
+          CallE(FieldE(target, n, s), args, close) if chained(head, target, n, level) ->
+            value(head, target, level, at, "")
+            gap(s.end.line, level + 1, false)
+            callLines(s".$n", args, close, level + 1, s.end.line, tail)
           CallE(callee, args, close) if !args.isEmpty ->
-            line(level, s"$head${showExpr(callee)}(", at)
-            for a in args
-              gap(a.span.start.line, level + 1, false)
-              val name = if a.name.isEmpty then "" else s"${a.name} = "
-              value(name, a.value, level + 1, a.span.start.line, ",")
-            line(level, s")$tail", close.end.line)
+            callLines(s"$head${showExpr(callee)}", args, close, level, at, tail)
           ListE(items, close) if !items.isEmpty ->
             line(level, s"$head[", at)
             for x in items
@@ -382,6 +382,27 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
               operandLine(s"$o ", x, p + 1, level + 1, x.extent.start.line, if last then tail else "")
           _ -> line(level, whole, at)
 
+  // Whether the call `target.n(…)` written after `head` at `level` breaks before its `.n(`, which
+  // then carries on the line above a level in: where `target` is written without parentheses and
+  // either the line up to the `(` does not fit or `target` itself may not stay on one line.
+  private chained(head: string, target: Expr, n: string, level: int) -> bool =
+    tightness(target) >= 7 && (!fits(level, s"$head${showExpr(target)}.$n(") || forced(target))
+
+  // `open(args)tail` at `level`, on one line where it may stay whole, else one argument a line, each
+  // followed by a comma, and `)tail` on a line of its own.
+  private callLines(open: string, args: List[Arg], close: Span, level: int, at: int, tail: string)
+    val whole = s"$open(${args.map(a -> showArg(a)).mkString(", ")})$tail"
+    val kept = !args.isEmpty && commaBefore(close.end.offset) || args.exists(a -> forced(a.value))
+    if args.isEmpty || fits(level, whole) && !kept && !commentWithin(at, close.end.line)
+      line(level, whole, at)
+      return
+    line(level, s"$open(", at)
+    for a in args
+      gap(a.span.start.line, level + 1, false)
+      val name = if a.name.isEmpty then "" else s"${a.name} = "
+      value(name, a.value, level + 1, a.span.start.line, ",")
+    line(level, s")$tail", close.end.line)
+
   // `head`, the operand `x` of an operator binding as tightly as `least`, and `tail` at `level`:
   // parenthesised and whole where it binds more loosely, else as any value.
   private operandLine(head: string, x: Expr, least: int, level: int, at: int, tail: string)
@@ -391,7 +412,11 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
   // Whether `e` may not stay on one line because a bracketed list in it that the formatter would
   // break was written with a comma after its last item.
   private forced(e: Expr) -> bool = e match
-    CallE(_, args, s) -> !args.isEmpty && commaBefore(s.end.offset) || args.exists(a -> forced(a.value))
+    CallE(callee, args, s) ->
+      val target = callee match
+        FieldE(t, _, _) if tightness(t) >= 7 -> forced(t)
+        _ -> false
+      target || !args.isEmpty && commaBefore(s.end.offset) || args.exists(a -> forced(a.value))
     ListE(items, s) -> !items.isEmpty && commaBefore(s.end.offset) || items.exists(x -> forced(x))
     MapE(entries, s) -> !entries.isEmpty && commaBefore(s.end.offset) || entries.exists((_, x) -> forced(x))
     TupleE(items, s) -> items.length > 1 && (commaBefore(s.end.offset) || items.exists(x -> forced(x)))

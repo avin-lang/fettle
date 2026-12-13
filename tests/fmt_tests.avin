@@ -528,6 +528,31 @@ formattedShortChain()
   assertEq(stable("val key = \"a\" + b + \"c\"\n"), "val key = \"a\" + b + \"c\"\n")
   assertEq(stable(src(["val key = \"a\"", "  + b", "  + \"c\""])), "val key = \"a\" + b + \"c\"\n")
 
+@test("a method call whose line up to its `(` does not fit goes on a continued line from its `.`")
+formattedMethodChain()
+  val args = "\"psql\", \"--quiet\", \"-v\", \"ON_ERROR_STOP=1\", \"-v\", \"r=${owner}\""
+  // `run = cmd(…)` fits in 77 characters, with `.stdin(` after it it does not.
+  val text = s"role r()\n  command \"c\"\n    run = cmd($args).stdin(secret.concat(\"ALTER ROLE\", pw))\n"
+  assertEq(
+    stable(text),
+    src(
+      [
+        "role r()",
+        "  command \"c\"",
+        s"    run = cmd($args)",
+        "      .stdin(secret.concat(\"ALTER ROLE\", pw))"
+      ]
+    )
+  )
+  // A call before the `.` kept broken by its comma breaks there too, its method on the line after.
+  assertEq(
+    stable(src(["val c = cmd(", "  \"x\",", ").stdin(pw)"])),
+    src(["val c = cmd(", "  \"x\",", ")", "  .stdin(pw)"])
+  )
+  // A method call whose opening line fits keeps its `.` on it, and breaks its arguments instead.
+  val fitsOpen = s"val c = cmd(\"x\").stdin(\"${"s".repeat(70)}\")\n"
+  assertEq(stable(fitsOpen), src(["val c = cmd(\"x\").stdin(", s"  \"${"s".repeat(70)}\",", ")"]))
+
 @test("an operator chain among a call's arguments breaks under its argument")
 formattedChainInCall()
   val x = "x".repeat(40)
