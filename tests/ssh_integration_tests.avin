@@ -1926,7 +1926,8 @@ runNamesAreUnique()
     gitDir,
     gitAccount,
     blockDir,
-    treeDir
+    treeDir,
+    loginFile
   ]
     assertEq(mine.contains(token()), true)
   assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
@@ -2312,4 +2313,26 @@ planParallelSameText()
     planCommand(["six", "--parallel", "8", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]),
     1
   )
+  _ = fs.removeDirAll(dir)
+
+// The file a role writes `host.login` and `host.user` into, on the shared Ubuntu target.
+private val loginFile: string = named("/root/fettle-it-login")
+
+@test("ssh target: under sudo, host.login is the account logged in as and host.user is root")
+loginUnderSudo()
+  val t = onTarget("fettle-ubuntu2404") match
+    Some(x) -> x
+    None -> return
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct("fettle-ubuntu2404", kh).get
+  writeProject(dir, target, "Sudo", [])
+  val text = fs.readText(dir + "/main.fettle").getOrElse("").replace(
+    "role r()\n",
+    s"role r(login: string, user: string)\n  file \"$loginFile\"\n    content = \"$${login} $${user}\\n\"\n"
+  ).replace("apply it -> r()", "apply it as h -> r(h.login, h.user)")
+  _ = fs.writeText(dir + "/main.fettle", text)
+  assertEq(applyCommand(boxArgs(dir, kh) ++ ["--yes"]), 0)
+  assertEq(outOf(t, s"sudo -n cat $loginFile"), s"${target.user.get} root\n")
+  _ = t.run(s"sudo -n rm -f $loginFile", Array.empty[byte]())
+  _ = t.close()
   _ = fs.removeDirAll(dir)

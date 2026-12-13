@@ -34,7 +34,9 @@ data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic])
 
 // Evaluates `files` for the host `hostName` of the inventory, with `facts`; `readLocal` reads a file
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
-// for `secret.vault(…)`; `listTree` lists the local tree a `directory`'s `source` copies.
+// for `secret.vault(…)`; `listTree` lists the local tree a `directory`'s `source` copies; `login` the
+// account fettle logs in to the host as (`host.login`), the facts' `user` where it is `None` (a run
+// with no `become`, which logs in as the user it applies as).
 evaluate(
     files: List[SourceFile],
     hostName: string,
@@ -42,10 +44,11 @@ evaluate(
     readLocal: (string) -> Option[string] = _ -> None,
     templates: List[Template] = [],
     vaults: (string) -> VaultNames = _ -> Unopened,
-    listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree
+    listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree,
+    login: Option[string] = None
 ) -> Evaluated
   val e = Evaluator(files, readLocal, templates, vaults, listTree)
-  e.run(hostName, facts)
+  e.run(hostName, facts, login)
 
 private val maxLong: long = 9223372036854775807
 
@@ -78,7 +81,7 @@ class Evaluator(
   // The resources the role being called has declared, for `after` and `val g = role(…)`.
   private var made = Buffer[ResourceId]()
 
-  run(hostName: string, facts: Facts) -> Evaluated
+  run(hostName: string, facts: Facts, login: Option[string] = None) -> Evaluated
     declare()
     val memberships = groups.filter(g -> g.hosts.exists(h -> h.name == hostName))
     if memberships.isEmpty
@@ -99,7 +102,7 @@ class Evaluator(
               if a.target == "all" || a.target == hostName then memberships.headOption
               else memberships.find(g -> g.name == a.target)
             for g in group.toList
-              val h = hostOf(g, hostName, facts, a.target == "all")
+              val h = hostOf(g, hostName, facts, login.getOrElse(facts.user), a.target == "all")
               hostValue = h
               val env: List[(string, Value)] = if a.alias.isEmpty then [] else [(a.alias, h)]
               for c in a.calls
@@ -187,8 +190,9 @@ class Evaluator(
 
   // --- The host --------------------------------------------------------------------------------
 
-  // The host value of `name` as `g` sees it: its facts, and `g`'s vars with the host's own over them.
-  private hostOf(g: GroupDecl, name: string, facts: Facts, all: bool) -> Value
+  // The host value of `name` as `g` sees it: its facts, the account fettle logs in as (`login`), and
+  // `g`'s vars with the host's own over them.
+  private hostOf(g: GroupDecl, name: string, facts: Facts, login: string, all: bool) -> Value
     val h = g.hosts.find(x -> x.name == name).get
     val given = Table[string, Value]()
     for s in g.fields ++ h.fields
@@ -224,6 +228,7 @@ class Evaluator(
         ("memory", SizeV(facts.memory)),
         ("hostname", StrV(facts.hostname)),
         ("user", StrV(facts.user)),
+        ("login", StrV(login)),
         ("root", BoolV(facts.root))
       ]
     )

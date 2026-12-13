@@ -660,7 +660,8 @@ checks which tools exist with `command -v`. The result is typed:
 
 ```fettle
 data Host[V](name: string, address: string, vars: V, os: Os, distro: Distro, arch: Arch,
-             init: Init, cpus: int, memory: size, hostname: string, user: string, root: bool)
+             init: Init, cpus: int, memory: size, hostname: string, user: string, login: string,
+             root: bool)
 data Distro
   Debian(version: int)
   Ubuntu(version: string)
@@ -671,6 +672,11 @@ data Distro
   Macos(version: string)
   Other(id: string)
 ```
+
+`user` and `root` are the account resources are applied as (root under `become`, decision 68);
+`login` is the account fettle logs in as, which is not a fact the script gathers but the
+connection's: the inventory's `user`, else the SSH configuration's `User`, else the local user. On
+`--local`, and on a host with no `become`, `login` is `user` (decision 187).
 
 `fettle facts <targets>` prints and caches them in `.fettle/facts/` (git-ignored), which `fettle check`
 and the language server use. Custom facts (a typed probe) come later.
@@ -2330,6 +2336,16 @@ user.
     value's whole structure or bytes, which raises questions (key order, secrets, number forms) the
     everyday functions do not; section 3.6 leaves them a line, to be written the same way, as
     methods. Review with the user.
+187. **`host.login` is the account fettle logs in as; `host.user` the account it applies as.** Under
+    `become` the two differ (`ubuntu` and `root`), and a role about the person logging in, such as
+    one managing `user h.login { authorizedKeys = … }`, needs the first. `login` is the SSH
+    connection's own user, decided by the one rule the transport uses (`loginUser`: the inventory's
+    `user` by the precedence of `reachOf`, else the SSH configuration's `User`, else the local user),
+    never by the facts script; on `--local`, which logs in to nothing, it is the account running
+    fettle, the facts' `user`, as it is on any host with no `become`. `fettle graph --facts` finds it
+    the same way without connecting, from the inventory and `~/.ssh/config` (`--ssh-config f` in its
+    place); a facts fixture holds no `login`, since a fact describes the host, not how it is reached.
+    Review with the user.
 188. **The encoders are methods with no arguments, one name per form**: `toJson()`, `toPrettyJson()`,
     `toYaml()`, `toToml()`, `toIni()`, `toBase64()`, `fromBase64()`, `sha256()`. Built-in arguments
     are positional (decision 177), and `toJson(2)` would not say what the 2 is, so the pretty form

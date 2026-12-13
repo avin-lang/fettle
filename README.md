@@ -16,7 +16,7 @@ with `--local`.
 ```
 fettle check [<vault options>] [dir]
 fettle fmt [--check] [files or directories…]
-fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
+fettle graph --facts <fixture.json> --host <name> [--ssh-config f] [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
 fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]
@@ -179,6 +179,11 @@ with its OpenSSL, so running `fettle` needs neither; building needs them (`brew 
   (`requiretty`) is an error saying which, never a failed script. A connection's secrets (`password`,
   `SudoPassword`'s) are read as a run reads any secret; one from `secret.vault` is read by `plan`
   and `apply`, which take the vault options, and refused by `facts` and `trust`, which take none.
+- **`host.login` and `host.user`**: in a program, `h.login` is the account fettle logs in as (the
+  inventory's `user`, else the configuration's `User`, else the local user) and `h.user` the account
+  resources are applied as, `root` under `become`. A role managing the login user's own keys takes
+  `h.login`. With `--local`, or with `NoBecome`, the two are the same. `fettle graph --facts` reads
+  `login` from the inventory and `~/.ssh/config` (or `--ssh-config f`) without connecting.
 
 Failures are `TransportError`s of a kind: `Unreachable` (DNS, refused, timed out, not SSH),
 `HostKeyRefused`, `LoginRefused`, `BecomeRefused` and `Broken` (the session failed mid-run).
