@@ -404,8 +404,10 @@ call in statement position adds its resources; in `val` position it binds the gr
 - **`secret`**: opaque. It cannot be compared, interpolated into a `string`, or converted; it can be
   a resource field whose kind declares it secret-capable (`file.content`, `user.password`), or joined
   with text by `secret.concat`, which is again a `secret`.
-- **`Command`**: built by `cmd(program, args…)` or the `sh"…"` form, whose literal text is shell
-  (pipes, redirections) and whose interpolations are each quoted as one word. Never a string.
+- **`Command`**: built by `cmd(program, args…)`; by the `cmd"…"` form, the same command written as
+  one string, its literal text split into words at white space and each interpolation one word, no
+  shell run (decision 213); or by the `sh"…"` form, whose literal text is shell (pipes,
+  redirections) and whose interpolations are each quoted as one word. Never a string.
   `.stdin(text)` gives it input, a `string` or a `secret`; standard input is the only way a secret
   reaches a command.
 - **No user-defined generics, classes, traits or subtyping** beyond resources. Built-in generic
@@ -495,7 +497,7 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `unique()` | `List[T]` | `List[T]` | Each element at its first place only |
 | `flatten()` | `List[List[T]]` | `List[T]` | The lists joined, one level |
 | `mkString(sep)` | `List[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
-| `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a `List` of them whose elements are spliced in as separate words, in order; an empty list adds none (208) |
+| `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a `List` of them whose elements are spliced in as separate words, in order; an empty list adds none (208). `cmd"prog ${a} ${xs}"` is the same command written as one string (213) |
 | `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
 | `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
 
@@ -1059,7 +1061,7 @@ user.
    their line set a margin, which is taken off every line, and the line end before them is dropped.
    Review with the user.
 6. **`sh"…"`** is one token only when `sh` touches the quote; `sh "…"` is the name `sh` and a
-   string. Review with the user.
+   string. `cmd"…"` (decision 213) is read the same way. Review with the user.
 7. **Ordering ties**: resources with no ordering between them keep declaration order, by a stable
    topological sort; declaration order is the tie-break, not an edge, so an `after` against it never
    makes a cycle. A cycle is reported once, starting at its earliest declared resource. Review with
@@ -1212,7 +1214,8 @@ user.
 40. **Secrets are read when a run needs them**, not at evaluation: a `SecretV` keeps its source
     (`env NAME`, `file PATH`, `command TEXT`, `vault FILE NAME`), or for `literal` and `concat` the
     values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`.
-    A step that carries a secret never shows its error output, and no secret's hash is put in a
+    A vault is opened, and its passphrase asked for, only when a secret from it is actually read,
+    so a run that reads none of its secrets never opens it. A step that carries a secret never shows its error output, and no secret's hash is put in a
     probe. Review with the user.
 41. **`plan --local` and `apply --local`** apply to this machine the program of the inventory host
     `--host` names, or of the inventory's only host. `apply` away from a terminal without `--yes`
@@ -2631,3 +2634,33 @@ user.
     pseudo-terminal, whose line discipline would not pass the script whole, such a script is an error
     naming its size. The secrets rule of 205 is untouched: the script still holds no secret, which
     reaches a command only on its input. Review with the user.
+213. **`cmd"…"` writes a `cmd(…)` as one string** (user, 2026-12-13: "it sounds like a key feature
+    since it occurs often"; anything typed often should be as pleasant as possible).
+    `cmd"certbot --nginx -d ${domain} ${emailFlags}"` is the `Command` that `cmd("certbot",
+    "--nginx", "-d", domain, emailFlags)` is, equal to it, shown the same in a plan, taking
+    `.stdin(…)` and fitting every field a command does; no shell runs. (a) Literal text splits into
+    words at white space (spaces, tabs, line ends); the first word is the program. (b) Each `${x}`
+    is one word, white space in its value and all; one touching literal text or another
+    interpolation with no white space between (`--dir=${d}`, `${a}${b}`) joins that word, as text.
+    The interpolations take what `cmd(…)` takes: a `string`, `path` or `int`, else E0203. A word that
+    is one interpolation and nothing else keeps its value, so `cmd"seq ${1}"` equals `cmd("seq", 1)`.
+    (c) A `List[string|path|int]` that is a whole word splices its elements in as words, an empty
+    list none (decision 208); one joined to other text or in quotes is E0285, "a list in a command
+    string splices its elements in as words, so it must be a whole word". (d) A `secret`, or a list
+    of them, is E0209 as in `cmd(…)`; a secret reaches the command only by `.stdin(…)`. (e) Quoting:
+    single quotes make one word of literal text, white space and shell characters included, with no
+    escape inside (`cmd"grep 'a b' f"`, `''` an empty word), the shell's own rule for `'…'`, so a
+    reader's habit holds; an interpolation inside them joins the word (`-m 'deploy ${v}'`). Nothing
+    else quotes: an interpolation is already one word, so a value with spaces needs no quoting, and
+    a backslash is an ordinary character. A double quote (`\"` in the source) is E0284, since it
+    would read as the shell's quoting yet escaping it inside fettle's own quotes is clumsy; an
+    unclosed `'` is E0284 too. (f) A shell character outside single quotes, `|`, `<`, `>`, `;`, `&`,
+    `` ` `` or `$`, is E0283, "`|` is shell syntax, but a command string runs no shell", whose help
+    points at `sh"…"`: the user asked for "one string and string interpolation", not a second shell,
+    and a pipe or `$HOME` written there would otherwise reach the program as text, silently. `$` is
+    refused alone (not just `$(`), since `$VAR` would never expand either; `*`, `?`, `~`, `(` and `#`
+    are ordinary characters, as `find -name *.conf` wants without a shell. (g) An empty or blank
+    `cmd""` is E0282, "a command string needs a program". (h) `cmd"` is one token only where `cmd`
+    touches the quote (decision 6); `cmd "…"` and `cmd(…)` are unchanged. (i) The formatter writes it
+    back as written; the TextMate grammar colours it as `sh"…"` (`string.quoted.double.command`).
+    Review with the user.

@@ -18,11 +18,12 @@ import dev.avinlang.fettle.graph.{
 }
 
 import dev.avinlang.fettle.syntax.{
-  AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic,
-  DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE,
-  IfS, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT,
-  Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart,
-  Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+  AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords, DataD,
+  DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD,
+  GroupDecl, HostDecl, IfE, IfS, IntE, KindD, KindDecl, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE,
+  NamedT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile,
+  Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP,
+  WildP, WithE
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -526,6 +527,7 @@ class Evaluator(
       NoneE(_) -> NoneV
       StrE(parts, _, _) -> StrV(interpolate(parts, env))
       ShE(parts, s) -> CommandV(shellText(parts, env, s), [], None, true)
+      CmdE(parts, _) -> commandString(parts, env)
       NameE(n, s) -> name(n, s, env)
       FieldE(t, f, s) -> fieldOf(expr(t, env), f, s)
       CallE(callee, args, s) -> call(callee, args, s, env)
@@ -650,6 +652,22 @@ class Evaluator(
             error("E0320", e, x.extent, "not a shell word")
             return ""
     out.text
+
+  // The command a `cmd"…"` stands for, as the `cmd(…)` of its words: a word that is one interpolation
+  // keeps its value, a list's elements spliced in, and any other word is its text joined.
+  private commandString(parts: List[StrPart], env: List[(string, Value)]) -> Value
+    val words = commandWords(parts) match
+      Ok(ws) -> ws
+      Err(_) -> return NoneV
+    val vs = words.flatMap(w -> w.alone match
+      Some(x) -> expr(x, env) match
+        ListV(xs) -> xs
+        v -> [v]
+      None -> [StrV(interpolate(w.pieces, env))]
+    )
+    vs match
+      [] -> NoneV
+      p :: rest -> CommandV(text(p), rest, None, false)
 
   private truth(v: Value) -> bool = v match
     BoolV(b) -> b

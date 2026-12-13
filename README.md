@@ -199,6 +199,7 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 | Function | What it does |
 |---|---|
 | `cmd(program, args…)` | A command of quoted words; an argument is a string, a path, or a list of them, whose elements are spliced in as separate words (`cmd("certbot", "certonly", if mail then ["--email", addr] else [])`); an empty list adds nothing |
+| `cmd"program args…"` | The same command written as one string, with no shell: the text splits into words at white space, each `${x}` is one word (spaces and all), `--dir=${d}` joins into one word, a `${list}` standing alone splices its elements, and `'a b'` is one word of literal text. A shell character (`\|`, `>`, `;`, `&`, `$`, …) is refused: that is what `sh"…"` is for |
 | `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
 | `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
 | `s.startsWith(p)`, `s.endsWith(p)`, `s.contains(t)` | Literal text tests |
