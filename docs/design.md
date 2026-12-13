@@ -315,6 +315,28 @@ prints. The engine runs `apply` only when `ok` is false, then probes again and f
 `ok` is still false. A kind has no way to run a command without a probe, so it cannot be
 non-idempotent by accident. A group of existing resources is a `role`, not a `kind`.
 
+A kind may also declare actions, which run only when a trigger fires them (section 4.6), never on a
+plain apply:
+
+```fettle
+kind appUser(name: string, password: secret)
+  probe = cmd("appctl", "has-user", name)
+  ok = probe.exit == 0
+  apply = cmd("appctl", "add-user", name).stdin(password)
+  show = "add ${name}"
+  action rotate = cmd("appctl", "set-password", name).stdin(password)
+
+role app(password: secret)
+  val vault = file "/etc/app/vault.version"
+    content = "7"
+  appUser "app"
+    password = password
+    on vault -> rotate
+```
+
+An action is a command over the kind's parameters, a secret only on its standard input, and the
+trigger is a built-in's in every respect, its pending record included (decision 214).
+
 ### 2.7 What the commands print
 
 ```
@@ -632,7 +654,9 @@ are an error that shows both positions and the differing fields.
 
 ### 4.6 Triggers
 
-`on a, b -> action` adds a trigger edge. The action runs at most once per run, after every source it
+`on a, b -> action` adds a trigger edge, naming an action of the resource whose block holds it: a
+built-in kind's (a service's `reload` or `restart`, a command's `run`) or one a declared kind declares
+with `action name = …` (2.6). The action runs at most once per run, after every source it
 names and before anything that depends on the triggered resource; it runs only if a source changed.
 Ansible's handlers have a known hole: a run that changes the config and then fails before the handler
 leaves the service on the old config, and the next run sees no change. Fettle closes it: before applying
@@ -2546,7 +2570,9 @@ user.
     kind's, decision 124), `after`, and being the source of another's trigger (`on s -> restart` on
     a service). A kind offers no action, so `on … -> a` in its block is `E0214`: the one way a kind
     changes a host is its `apply` when its `ok` is false, which keeps 2.6's promise that it cannot
-    act without a probe saying so; a change wanted on a trigger is a `command`'s `on … -> run`. It
+    act without a probe saying so; a change wanted on a trigger is a `command`'s `on … -> run`.
+    (Revised by decision 214: a kind may declare actions, `action rotate = …`, which only a trigger
+    runs, and `on … -> rotate` names one; `E0214` remains for an action it does not declare.) It
     has no `present`: removing what a kind made is a kind of its own (a `pgRoleAbsent`), or a
     parameter the kind's own parts read. Its other parameters are its fields, required unless they
     have a default (`E0245`, `E0202`, `E0207`), the graph's node holding every parameter, the title's
@@ -2708,3 +2734,29 @@ user.
     touches the quote (decision 6); `cmd "…"` and `cmd(…)` are unchanged. (i) The formatter writes it
     back as written; the TextMate grammar colours it as `sh"…"` (`string.quoted.double.command`).
     Review with the user.
+214. **A kind declares actions that only a trigger runs** (user, 2026-12-13: "Should a custom kind
+    be able to declare actions that only a trigger runs (e.g. rotating a database password when the
+    vault changes)?" Yes. This revises decision 203.) (a) A kind's block may hold lines
+    `action name = command` among its parts, in any order:
+    `action rotate = cmd("rotatepw", name).stdin(password)`. `action` starts such a line only where
+    a name follows it, so it is no reserved word and stays a name everywhere else (`action = …` is a
+    part named `action`, `E0278`). The formatter writes each as `action name = value`, a continued
+    `.stdin(…)` joined to its line where it fits, as for a part. (b) Each action is a `Command`
+    (`E0203`) over the kind's parameters, the host and the module's functions and values, as
+    `probe` is; `probe`, the probe's result, is not in its scope (`E0201`), because an action runs
+    whatever the probe found. A secret reaches it only on its standard input, as everywhere
+    (`E0209`, `E0210`); that step's error output is withheld from reports, as `apply`'s is. A kind
+    declares an action once (`E0235`). (c) A resource of the kind names one in its block exactly as
+    a built-in kind's action is named, `on vault -> rotate` (section 4.6), and the trigger is a
+    built-in's in every respect: it runs at most once a run, after its resource and every source it
+    names, only when a source changed; the pending record on the host holds it before the change
+    that fires it, a failed run leaves it there and the next run fires it, which the plan shows as
+    `> appUser app rotate (pending from an earlier run)`. The plan shows a fired action as a
+    built-in's, `> appUser app rotate (file /etc/app/vault)`, counted among the actions. A plain
+    apply never runs one: a kind's `apply` still runs only when its `ok` is false, and its actions
+    only when a trigger fires them. (d) An `on` naming an action the kind does not declare is
+    `E0214`, its help the nearest name and its note the actions the kind offers, or, for a kind
+    with none, that it declares none and how to give it one. (e) An action left pending that the
+    kind no longer declares is dropped with the plan's "pending, but no longer declared: dropped",
+    as one whose resource is gone is, rather than failing every run. (f) Inside `as "user"` an
+    action runs through `su`, which needs a root login, as `apply` does. Review with the user.

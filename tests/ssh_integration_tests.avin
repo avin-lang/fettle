@@ -893,6 +893,56 @@ ownKindDebian() = ownKindOn("fettle-debian12")
 @test("ssh target: a declared kind (sysctl) plans, applies, converges and fails on alpine3")
 ownKindAlpine() = ownKindOn("fettle-alpine3")
 
+// A declared kind's action on the target `alias`: a marker file the kind makes, and its action `note`,
+// which appends a line to `<marker>.log`, fired by a file whose content changes, and only then.
+private ownKindActionOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val base = named("/tmp/fettle-kind-action")
+  val kind = [
+    "kind marker(path: string, word: string)",
+    "  probe = cmd(\"test\", \"-e\", path)",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"touch\", path)",
+    "  show = \"make ${path}\"",
+    "  action note = cmd(\"sh\", \"-c\", \"echo \\\"$1\\\" >>\\\"$2\\\"\", \"sh\", word, \"${path}.log\")",
+    ""
+  ]
+  val body = (version: string) -> [
+    s"val v = file \"$base.version\"",
+    s"  content = \"$version\"",
+    s"marker \"$base\"",
+    "  word = \"fired\"",
+    "  on v -> note"
+  ]
+  writeProject(dir, target, "Sudo", body("1"), kind)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cat $base.log"), "fired\n")
+  // Nothing changed: the action does not run, though the kind's resource is there to fire.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cat $base.log"), "fired\n")
+  // The source changes: the action runs again, and the pending record is gone afterwards.
+  writeProject(dir, target, "Sudo", body("2"), kind)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cat $base.log"), "fired\nfired\n")
+  assertEq(outOf(root, "test -e /var/lib/fettle/pending && echo left || echo none"), "none\n")
+  _ = root.run(s"rm -f $base $base.log $base.version", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a declared kind's action runs when a trigger fires it, and only then, on debian12")
+ownKindActionDebian() = ownKindActionOn("fettle-debian12")
+
+@test("ssh target: a declared kind's action runs when a trigger fires it, and only then, on alpine3")
+ownKindActionAlpine() = ownKindActionOn("fettle-alpine3")
+
 // Two cron jobs, one root's on `schedule` and one the login user's, each present or not; `first`
 // lines come before them (the package that brings cron).
 private val cronJob: string = named("fettle-it")

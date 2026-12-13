@@ -151,7 +151,7 @@ fettle --version
 ## Custom kinds
 
 A program declares a resource kind of its own with `kind` where no built-in kind covers the thing
-to manage (design 2.6, decisions 200–206):
+to manage (design 2.6, decisions 200–206 and 214):
 
 ```fettle
 kind sysctl(key: string, value: string)
@@ -167,8 +167,7 @@ role tuned()
 
 - The first parameter is the title, a `string` or a `path`; the others are the resource's fields,
   required unless they have a default. Every resource of the kind also takes `timeout` and `after`,
-  and may be the source of another resource's `on … -> action`; a kind offers no action of its own,
-  so `on` inside its block is an error. A reference to one (`val s = sysctl "…"`) reads its
+  and may be the source of another resource's `on … -> action`. A reference to one (`val s = sysctl "…"`) reads its
   parameters as fields (`s.value`).
 - The block sets four parts, each once: `probe`, the `Command` that reads the current state;
   `ok`, a `bool` over `probe`, what it printed (`probe.stdout`, `probe.stderr`, both strings) and
@@ -190,6 +189,30 @@ role tuned()
   in its module (E0230). The checker's own errors for kinds are E0277 (a part missing), E0278 (no
   such part), E0279 (no title, or one that is not a `string` or a `path`), E0280 (a parameter named
   `probe` or `timeout`) and E0281 (a secret on `probe`'s standard input).
+- A kind may declare actions that only a trigger runs (decision 214), each `action name = command`
+  over its parameters, a secret only on standard input; `probe` is not in an action's scope, as it
+  runs whatever the probe found. A resource of the kind names one as a built-in's action is named:
+
+  ```fettle
+  kind appUser(name: string, password: secret)
+    probe = cmd("appctl", "has-user", name)
+    ok = probe.exit == 0
+    apply = cmd("appctl", "add-user", name).stdin(password)
+    show = "add ${name}"
+    action rotate = cmd("appctl", "set-password", name).stdin(password)
+
+  role app(password: secret)
+    val vault = file "/etc/app/vault.version"
+      content = "7"
+    appUser "app"
+      password = password
+      on vault -> rotate
+  ```
+
+  The action runs once, after its resource, when a source changed, never on a plain apply; it is
+  kept in the host's pending record until it has run, as a service's `restart` is, and the plan
+  shows it as `> appUser app rotate (file /etc/app/vault.version)`. An `on` naming an action the
+  kind does not declare is E0214, which lists those it does; one declared twice is E0235.
 
 ## Built-in functions
 
