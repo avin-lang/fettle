@@ -642,6 +642,38 @@ are planned at once, each host's text printed whole in the inventory's order, id
 `--stop-on-failure` are `apply`'s alone: a plan applies nothing, so `plan` refuses them as unknown
 arguments (exit status 2).
 
+A `file`, `directory`, `symlink`, `download` or `archive` creates its own path and nothing above it:
+the directory it is created in (and an `archive`'s `into`, when that is to be made) must already be a
+directory on the host or be declared by a `directory` of the same host, which the path then comes
+after, or be left to a resource that applies before the path and may make it. Otherwise the resource
+cannot be planned, its `x` line naming the directory and where the resource is declared, so `apply`
+changes nothing on that host, and a mistyped `/etc/cady` is caught before anything changes:
+
+```
+  x file /srv/app/site/index.html                   cannot be planned: its directory /srv/app/site does not exist on the host and is not declared (main.fettle:4:3); declare it with `directory "/srv/app/site"`
+```
+
+A resource that may make a directory fettle cannot see in advance is a `package`, a `command`, an
+`archive`, a resource of a kind the program declares, a `gitCheckout` at, under or above the
+directory, and a `user` whose home it is. When one of them comes before the path in the host's order
+and the plan finds it still to apply, the missing directory is left to it, and the path's line says
+so. On a fresh host, `package "caddy"` followed by `file "/etc/caddy/Caddyfile"` plans as:
+
+```
+  + package caddy                                   install
+  + file /etc/caddy/Caddyfile                       3 lines (its directory /etc/caddy is to be made by `package caddy`)
+```
+
+Just before the path is made, `apply` checks the directory again; if it is still missing, the path
+fails with `its directory /etc/caddy does not exist, though `package caddy`, applied before it, was
+to make it` and the host stops there, every resource after it skipped. A resource that comes after
+the path, or that is already as declared and so will not run, leaves nothing to wait for.
+
+Every resource that cannot be planned gets its own line. A directory declared `present = false` above
+a path that is kept, or a directory that is a file on the host or is declared as one, is refused the
+same way. A resource being removed, or already there, needs nothing of its directory. The
+directories are probed in the plan's one round trip.
+
 `fettle apply <targets>` (or `fettle apply --local`) prints the plan of every host, asks once for the
 whole run at a terminal (`--yes` skips the question; away from a terminal it is required), then
 applies the hosts; a host not reached, or whose plan has a resource that cannot be planned, is not

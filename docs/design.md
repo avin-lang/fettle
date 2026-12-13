@@ -2905,3 +2905,49 @@ user.
     are compared: `contains`, `unique`, a set. `sort` and `sortBy` order versions. (e) `${v}`,
     `toString` and every encoder write the text as it was given, `1.00` as `1.00`. (f) The
     TextMate grammar colours `version` as a built-in type where a type is written.
+220. **A path's directory must exist, be declared, or be left to an earlier resource; the plan
+    checks it** (user, 2026-12-12: no implicit `mkdir -p`, no `parents` option; 2026-12-13: a fresh
+    host where a package makes the directory is not refused). A `file`, `directory`, `symlink`,
+    `download` or `archive` to be created (op `Create`), and an `archive`'s `into` when it is
+    missing and no `directory` declares it, needs its immediate directory to be (a) a `directory`
+    of the host's graph not declared removed, or (b) a directory on the host (`[ -d ]`, so a link to
+    a directory counts), or (c) left to the resources before it in the host's order that may make
+    it and that the plan found still to apply or could not plan. Those that may make a directory
+    fettle cannot see in advance are a `package`, a `command`, an `archive`, a resource of a kind
+    the program declares (each runs commands), a `gitCheckout` at, under or above the directory
+    (`git clone` makes the directories its path needs), and a `user` whose home it is, `/home/<name>`
+    unless `home` says otherwise, when `useradd` makes one; none declared absent. The host's order
+    is the order apply follows (4.4, declaration order included), so `package "caddy"` declared
+    before `file "/etc/caddy/Caddyfile"` needs no `directory "/etc/caddy"`; one declared after it
+    leaves nothing to wait for, and neither does one already as declared, which will not run. A
+    path left to them plans as usual with `(its directory <dir> is to be made by `package caddy`)`
+    after its description, every such resource named, `or` between them, in the order they apply.
+    Just before the path is made, apply checks each directory it awaits (`[ -d ]`); one still
+    missing fails the path with `its directory <dir> does not exist, though <resources>, applied
+    before it, was to make it`, and the host stops there as on a timeout, every resource after it
+    skipped and `apply` exiting 1, since nothing after it was planned with the directory missing.
+    Otherwise the resource is an `x` line, "cannot be planned", naming the directory and the
+    resource's `file:line:column`, with `declare it with directory "<dir>"`; `plan` exits 1 and
+    `apply` does not apply that host, so a mistyped `/etc/cady` is caught before anything changes.
+    A directory declared `present = false` anywhere above a path that is kept is an error even when
+    the path exists, since applying would remove it; a directory declared as a `file`, `download` or
+    `archive` is an error naming that declaration; a resource being removed, or whose path exists
+    already, is not checked. A declared directory higher up does not stand for a missing one between
+    it and the path. Ordering needed no change: 4.4's known relationship already puts a path after
+    the nearest declared directory above it, which is its immediate directory whenever the check
+    passes through a declaration. A missing grandparent is reported on the declared parent (whose
+    own check fails or awaits it), not repeated on the child. `lineInFile` is outside the rule: it
+    never creates its file, and a missing file is 148's error with its own deferral. `cron`'s file
+    goes in `/etc/cron.d`, which the cron provider already requires. A declared `symlink` does not
+    stand for a directory: a path under a link fettle creates in the same run is refused unless the
+    link is already on the host and points at a directory. The errors are plan errors and carry no
+    diagnostic code, as 148's.
+221. **One line per resource, one probe for every directory.** Two paths in one missing directory
+    give two `x` lines, each complete on its own, because a plan's errors are per resource and each
+    is fixed by reading its own line; the summary counts both. The directories (the immediate
+    directory of every path a resource may make, less `/`, `~`, and those a `directory` declares)
+    are probed by one `for d in …` command added to the plan's existing batched round trip, and only
+    when there is one to probe, so a graph whose every directory is declared probes as before. A
+    probe of them that fails, or prints the wrong number of lines, makes the host's plan an error.
+    The directories a path awaits are probed again at apply in one command just before the path,
+    and only for a path that awaits one and still needs a change.

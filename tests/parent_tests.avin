@@ -1,0 +1,444 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.cli.{main as cliMain}
+import dev.avinlang.fettle.engine.{makesDirectory}
+import dev.avinlang.fettle.graph.{BoolV, ListV, Node, PathV, StrV}
+import dev.avinlang.fettle.report.{applyStatus, showApplied}
+
+// A path is created only in a directory that exists on the host, that a `directory` of the same
+// graph declares, or that a resource applied before it may make; anything else cannot be planned, so
+// `apply` refuses the host before changing it. A directory left to an earlier resource is checked
+// again just before the path is made, and the host stops there when it is still missing.
+
+// The line a plan gives a resource whose directory `dir` is missing, the resource declared on `line`.
+private missingLine(label: string, dir: string, line: int) -> string =
+  s" x $label cannot be planned: its directory $dir does not exist on the host and is not declared (g.fettle:$line:1); declare it with `directory \"$dir\"`"
+
+@test("a path in a directory the host has is planned as a create, and applied")
+parentOnHost()
+  val dir = scratchDir("parent-host")
+  _ = fs.createDirAll(s"$dir/etc")
+  val g = graphOf([node("file", s"$dir/etc/a.conf", 1, [("content", StrV("a\n"))])])
+  val p = planWith(engineIn(dir), g)
+  assertEq(bodyOf(planText(p, dir)), " + file /T/etc/a.conf 1 line")
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed")
+  assertEq(textAt(s"$dir/etc/a.conf"), "a\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a file, a directory, a symlink and a download in a missing, undeclared directory cannot be planned")
+parentMissing()
+  val dir = scratchDir("parent-missing")
+  val hash = sha("x")
+  val g = graphOf(
+    [
+      node("file", s"$dir/gone/f", 1, [("content", StrV("x"))]),
+      node("directory", s"$dir/gone/d", 2),
+      node("symlink", s"$dir/gone/l", 3, [("target", PathV("/"))]),
+      node("download", s"$dir/gone/x", 4, [("url", StrV("https://example.com/x")), ("sha256", StrV(hash))]),
+      node("file", s"$dir/fine", 5, [("content", StrV("y"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines,
+    [
+      missingLine("file /T/gone/f", "/T/gone", 1),
+      missingLine("directory /T/gone/d", "/T/gone", 2),
+      missingLine("symlink /T/gone/l", "/T/gone", 3),
+      missingLine("download /T/gone/x", "/T/gone", 4),
+      " + file /T/fine 1 line"
+    ]
+  )
+  assertEq(p.errors, 4)
+  _ = fs.removeDirAll(dir)
+
+@test("two paths in one missing directory are each reported, one line each")
+parentMissingTwice()
+  val dir = scratchDir("parent-twice")
+  val g = graphOf([node("file", s"$dir/gone/a", 1), node("file", s"$dir/gone/b", 2)])
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines,
+    [missingLine("file /T/gone/a", "/T/gone", 1), missingLine("file /T/gone/b", "/T/gone", 2)]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a path in a declared directory is planned, ordered after it, and applied, whatever the declaration order")
+parentDeclared()
+  val dir = scratchDir("parent-declared")
+  val g = graphOf(
+    [node("file", s"$dir/site/index.html", 1, [("content", StrV("hi\n"))]), node("directory", s"$dir/site", 2)]
+  )
+  assertEq(g.nodes.map(n -> n.id.kind), ["directory", "file"])
+  val p = planWith(engineIn(dir), g)
+  assertEq(bodyOf(planText(p, dir)).lines, [" + directory /T/site", " + file /T/site/index.html 1 line"])
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed")
+  assertEq(textAt(s"$dir/site/index.html"), "hi\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a declared directory whose own directory is missing is the one reported; what is in it is planned")
+grandparentMissing()
+  val dir = scratchDir("parent-grand")
+  val g = graphOf([node("directory", s"$dir/srv/site", 1), node("file", s"$dir/srv/site/f", 2)])
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines,
+    [missingLine("directory /T/srv/site", "/T/srv", 1), " + file /T/srv/site/f empty"]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a path in a directory declared removed cannot be planned, whether it exists or not")
+parentDeclaredRemoved()
+  val dir = scratchDir("parent-removed")
+  _ = fs.createDirAll(s"$dir/old/deeper")
+  _ = fs.writeText(s"$dir/old/kept", "k")
+  val g = graphOf(
+    [
+      node("directory", s"$dir/old", 1, [("present", BoolV(false))]),
+      node("file", s"$dir/old/kept", 2, [("content", StrV("k"))]),
+      node("file", s"$dir/old/deeper/new", 3)
+    ]
+  )
+  val lines = bodyOf(planText(planWith(engineIn(dir), g), dir)).lines
+  assertEq(
+    lines.slice(0, 2),
+    [
+      " x file /T/old/kept cannot be planned: it is in /T/old, which `directory /T/old` declares removed at g.fettle:1:1 (g.fettle:2:1)",
+      " x file /T/old/deeper/new cannot be planned: it is in /T/old, which `directory /T/old` declares removed at g.fettle:1:1 (g.fettle:3:1)"
+    ]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a path whose directory is a file, on the host or as declared, cannot be planned")
+parentIsFile()
+  val dir = scratchDir("parent-file")
+  _ = fs.writeText(s"$dir/plain", "p")
+  val g = graphOf(
+    [
+      node("file", s"$dir/plain/f", 1),
+      node("file", s"$dir/made", 2, [("content", StrV("m"))]),
+      node("directory", s"$dir/made/d", 3)
+    ]
+  )
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines,
+    [
+      " x file /T/plain/f cannot be planned: its directory /T/plain exists on the host and is not a directory (g.fettle:1:1)",
+      " + file /T/made 1 line",
+      " x directory /T/made/d cannot be planned: its directory /T/made is declared as `file /T/made` at g.fettle:2:1, not as a directory (g.fettle:3:1)"
+    ]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a path in a directory that is a link to one is planned")
+parentIsLinkToDirectory()
+  val dir = scratchDir("parent-link")
+  _ = fs.createDirAll(s"$dir/real")
+  _ = fs.symlink(s"$dir/real", s"$dir/link")
+  val g = graphOf([node("file", s"$dir/link/f", 1)])
+  assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)), " + file /T/link/f empty")
+  _ = fs.removeDirAll(dir)
+
+@test("a resource being removed, or already absent, needs no directory")
+removedNeedsNoParent()
+  val dir = scratchDir("parent-removal")
+  val g = graphOf(
+    [
+      node("file", s"$dir/gone/f", 1, [("present", BoolV(false))]),
+      node("directory", s"$dir/gone/d", 2, [("present", BoolV(false))]),
+      node("symlink", s"$dir/gone/l", 3, [("present", BoolV(false))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(p.errors, 0)
+  assertEq(p.hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a path that exists already is not refused for its directory")
+existingPathNeedsNoCheck()
+  val dir = scratchDir("parent-existing")
+  _ = fs.writeText(s"$dir/f", "old\n")
+  val g = graphOf([node("file", s"$dir/f", 1, [("content", StrV("new\n"))])])
+  assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)).lines(0), " ~ file /T/f")
+  _ = fs.removeDirAll(dir)
+
+@test("an archive kept in, or unpacked into a directory made in, a missing directory cannot be planned")
+archiveParents()
+  val dir = scratchDir("parent-archive")
+  val src = packed(dir, "src.zip", [("index.html", "<p>hi</p>\n")])
+  val kept = graphOf([archiveFrom(s"$dir/gone/site.zip", src, fileSha(src), s"$dir/www")])
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), kept), dir)),
+    " x archive /T/gone/site.zip cannot be planned: its directory /T/gone does not exist on the host and is not declared (g.fettle:1:1); declare it with `directory \"/T/gone\"`"
+  )
+  val into = graphOf([archiveFrom(s"$dir/site.zip", src, fileSha(src), s"$dir/gone/www")])
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), into), dir)),
+    " x archive /T/site.zip cannot be planned: /T/gone, where its `into` /T/gone/www is made, does not exist on the host and is not declared (g.fettle:1:1); declare it with `directory \"/T/gone\"`"
+  )
+  val declared = graphOf(
+    [archiveFrom(s"$dir/site.zip", src, fileSha(src), s"$dir/gone/www"), node("directory", s"$dir/gone", 2)]
+  )
+  val p = planWith(engineIn(dir), declared)
+  assertEq(p.errors, 0)
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed")
+  assertEq(textAt(s"$dir/gone/www/index.html"), "<p>hi</p>\n")
+  _ = fs.removeDirAll(dir)
+
+@test("the directories are probed in the plan's one round trip, and not at all when every one is declared")
+parentsInOneRoundTrip()
+  val dir = scratchDir("parent-trip")
+  val t = Recording()
+  _ = planWith(engineIn(dir, t), graphOf([node("file", s"$dir/a", 1), node("file", s"$dir/gone/b", 2)]))
+  assertEq(t.scripts.length, 1)
+  assertEq(t.scripts(0).contains("then echo dir;"), true)
+  val u = Recording()
+  _ = planWith(engineIn(dir, u), graphOf([node("directory", s"$dir/d", 1), node("file", s"$dir/d/b", 2)]))
+  assertEq(u.scripts.length, 1)
+  assertEq(u.scripts(0).contains(s"for d in ${sq(dir)};"), true)
+  assertEq(u.scripts(0).contains(s"${sq(s"$dir/d")};"), false)
+  val v = Recording()
+  _ = planWith(
+    engineIn(dir, v),
+    graphOf([node("directory", "/", 1), node("directory", s"$dir/d", 2, [("present", BoolV(false))])])
+  )
+  assertEq(v.scripts(0).contains("then echo dir;"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("`plan --local` exits 1 for a missing directory, and `apply --local` changes nothing")
+localRunRefused()
+  val dir = fs.canonicalize(scratchDir("parent-local")).getOrElse("/nonexistent")
+  _ = fs.createDirAll(s"$dir/site")
+  val text = [
+    "role r()",
+    s"  file \"$dir/ok\"",
+    "    content = \"x\"",
+    s"  file \"$dir/gone/f\"",
+    "    content = \"y\"",
+    "",
+    "group here",
+    "  host me at \"localhost\"",
+    "",
+    "apply here -> r()"
+  ].mkString("\n") + "\n"
+  _ = fs.writeText(s"$dir/site/main.fettle", text)
+  assertEq(cliMain(["plan", "--local", s"$dir/site"]), 1)
+  assertEq(cliMain(["apply", "--local", "--yes", s"$dir/site"]), 1)
+  assertEq(textAt(s"$dir/ok"), "(missing)")
+  assertEq(fs.exists(s"$dir/gone"), false)
+  _ = fs.writeText(s"$dir/site/main.fettle", text.replace("role r()\n", s"role r()\n  directory \"$dir/gone\"\n"))
+  assertEq(cliMain(["plan", "--local", s"$dir/site"]), 2)
+  assertEq(cliMain(["apply", "--local", "--yes", s"$dir/site"]), 0)
+  assertEq(textAt(s"$dir/gone/f"), "y")
+  _ = fs.removeDirAll(dir)
+
+// --- directories left to an earlier resource -----------------------------------------------------
+
+// A `command` titled `title` on `line` that runs `script` until `made` exists.
+private maker(title: string, line: int, script: string, made: string) -> Node =
+  node("command", title, line, [("run", shc(script)), ("creates", PathV(made))])
+
+// A `command` titled `title` on `line` that runs `true` every time and makes nothing.
+private idle(title: string, line: int) -> Node =
+  node("command", title, line, [("run", shc("true")), ("always", BoolV(true))])
+
+@test("a missing directory a command before the path may make is awaited, made, and the next plan is clean")
+parentLeftToEarlierCommand()
+  val dir = scratchDir("parent-await")
+  val g = graphOf(
+    [
+      maker("mk", 1, s"mkdir ${sq(dir)}/gone", s"$dir/gone"),
+      node("file", s"$dir/gone/f", 2, [("content", StrV("x\n"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines,
+    [
+      " > command mk /T/gone does not exist",
+      " + file /T/gone/f 1 line (its directory /T/gone is to be made by `command mk`)"
+    ]
+  )
+  assertEq(p.errors, 0)
+  assertEq(p.entries(1).awaits.map(a -> a.dir.replace(dir, "/T")), ["/T/gone"])
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed")
+  assertEq(textAt(s"$dir/gone/f"), "x\n")
+  val again = planWith(engineIn(dir), g)
+  assertEq(again.errors, 0)
+  assertEq(again.hasWork, false)
+  assertEq(again.entries(1).awaits.length, 0)
+  _ = fs.removeDirAll(dir)
+
+@test("a command after the path does not defer its missing directory, which cannot be planned")
+parentMakerAfter()
+  val dir = scratchDir("parent-after")
+  val g = graphOf(
+    [
+      node("file", s"$dir/gone/f", 1, [("content", StrV("x\n"))]),
+      maker("mk", 2, s"mkdir ${sq(dir)}/gone", s"$dir/gone")
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(bodyOf(planText(p, dir)).lines(0), missingLine("file /T/gone/f", "/T/gone", 1))
+  assertEq(p.errors, 1)
+  _ = fs.removeDirAll(dir)
+
+@test("a command before the path that is already as declared will not run, so it defers nothing")
+parentMakerInSync()
+  val dir = scratchDir("parent-insync")
+  _ = fs.writeText(s"$dir/done", "")
+  val g = graphOf(
+    [
+      maker("mk", 1, s"mkdir ${sq(dir)}/gone", s"$dir/done"),
+      node("file", s"$dir/gone/f", 2, [("content", StrV("x\n"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(bodyOf(planText(p, dir)).lines, [missingLine("file /T/gone/f", "/T/gone", 2)])
+  _ = fs.removeDirAll(dir)
+
+@test("every resource before the path that may make its directory is named, in the order they apply")
+parentSeveralMakers()
+  val dir = scratchDir("parent-several")
+  val g = graphOf(
+    [
+      idle("a", 1),
+      node("file", s"$dir/plain", 2, [("content", StrV("p"))]),
+      idle("b", 3),
+      node("file", s"$dir/gone/f", 4, [("content", StrV("x"))]),
+      idle("c", 5)
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines(3),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `command a` or `command b`)"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "a directory still missing just before its path is made fails the path, naming what was to make it, and stops the host"
+)
+parentStillMissingAtApply()
+  val dir = scratchDir("parent-still")
+  val g = graphOf(
+    [
+      idle("a", 1),
+      idle("b", 2),
+      node("file", s"$dir/gone/f", 3, [("content", StrV("x"))]),
+      node("file", s"$dir/later", 4, [("content", StrV("l"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(p.errors, 0)
+  val a = engineIn(dir).apply(p)
+  assertEq(outcomesOf(a), "changed changed failed skipped")
+  val shown = squeeze(showApplied([a], 0).replace(dir, "/T"))
+  assertEq(
+    shown.contains(
+      "failed: web1 file /T/gone/f (g.fettle:3:1): its directory /T/gone does not exist, though `command a` or `command b`, applied before it, was to make it"
+    ),
+    true
+  )
+  assertEq(shown.contains("skipped: web1 file /T/later: `file /T/gone/f` did not apply"), true)
+  assertEq(applyStatus([a]), 1)
+  assertEq(textAt(s"$dir/later"), "(missing)")
+  _ = fs.removeDirAll(dir)
+
+@test("a path under several missing directories awaits its own directory, which the earlier command makes")
+parentNestedMissing()
+  val dir = scratchDir("parent-nested")
+  val g = graphOf(
+    [
+      maker("mk", 1, s"mkdir -p ${sq(dir)}/a/b", s"$dir/a/b"),
+      node("file", s"$dir/a/b/c", 2, [("content", StrV("c"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines(1),
+    " + file /T/a/b/c 1 line (its directory /T/a/b is to be made by `command mk`)"
+  )
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed")
+  assertEq(textAt(s"$dir/a/b/c"), "c")
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "a declared directory whose own directory an earlier command may make is the one awaiting; what is in it is planned"
+)
+parentNestedDeclared()
+  val dir = scratchDir("parent-nested-declared")
+  val g = graphOf(
+    [
+      maker("mk", 1, s"mkdir ${sq(dir)}/a", s"$dir/a"),
+      node("directory", s"$dir/a/b", 2),
+      node("file", s"$dir/a/b/c", 3, [("content", StrV("c"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines,
+    [
+      " > command mk /T/a does not exist",
+      " + directory /T/a/b (its directory /T/a is to be made by `command mk`)",
+      " + file /T/a/b/c 1 line"
+    ]
+  )
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed changed")
+  assertEq(textAt(s"$dir/a/b/c"), "c")
+  assertEq(planWith(engineIn(dir), g).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a declared directory higher up does not stand for the missing directory between it and the path")
+parentDeclaredAncestor()
+  val dir = scratchDir("parent-ancestor")
+  val g = graphOf([node("directory", s"$dir/a", 1), node("file", s"$dir/a/b/c", 2, [("content", StrV("c"))])])
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines,
+    [" + directory /T/a", missingLine("file /T/a/b/c", "/T/a/b", 2)]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a resource of a kind the program declares, before the path, may make its directory")
+parentLeftToOwnKind()
+  val dir = scratchDir("parent-own")
+  val g = graphOf([node("appSetup", "x", 1), node("file", s"$dir/gone/f", 2, [("content", StrV("x"))])])
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines(1),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `appSetup x`)"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "what may make a directory: packages, commands, archives, a program's kinds, a checkout at, under or above it, and a user's home"
+)
+directoryMakers()
+  assertEq(makesDirectory(node("package", "caddy", 1), "/etc/caddy"), true)
+  assertEq(makesDirectory(node("package", "caddy", 1, [("present", BoolV(false))]), "/etc/caddy"), false)
+  assertEq(makesDirectory(node("command", "c", 1), "/x"), true)
+  assertEq(makesDirectory(node("archive", "/srv/a.zip", 1), "/x"), true)
+  assertEq(makesDirectory(node("appSetup", "a", 1), "/x"), true)
+  assertEq(makesDirectory(node("gitCheckout", "/srv/app", 1), "/srv/app"), true)
+  assertEq(makesDirectory(node("gitCheckout", "/srv/app", 1), "/srv/app/docs"), true)
+  assertEq(makesDirectory(node("gitCheckout", "/srv/app/code", 1), "/srv/app"), true)
+  assertEq(makesDirectory(node("gitCheckout", "/srv/app", 1), "/srv/other"), false)
+  assertEq(makesDirectory(node("gitCheckout", "/srv/app", 1), "/srv/apple"), false)
+  assertEq(makesDirectory(node("user", "deploy", 1), "/home/deploy"), true)
+  assertEq(makesDirectory(node("user", "deploy", 1), "/home/deploy/.config"), false)
+  assertEq(makesDirectory(node("user", "deploy", 1, [("home", PathV("/srv/deploy"))]), "/srv/deploy"), true)
+  assertEq(makesDirectory(node("user", "deploy", 1, [("home", PathV("/srv/deploy"))]), "/home/deploy"), false)
+  assertEq(makesDirectory(node("user", "svc", 1, [("system", BoolV(true))]), "/home/svc"), false)
+  assertEq(makesDirectory(node("user", "svc", 1, [("system", BoolV(true)), ("keys", ListV([]))]), "/home/svc"), true)
+  for k in [
+    "file",
+    "directory",
+    "symlink",
+    "download",
+    "lineInFile",
+    "blockInFile",
+    "service",
+    "cron",
+    "group",
+    "aptRepository",
+    "purge"
+  ]
+    assertEq(makesDirectory(node(k, "/x/y", 1), "/x"), false)

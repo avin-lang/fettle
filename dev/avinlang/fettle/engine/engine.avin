@@ -45,8 +45,9 @@ runs(op: Op) -> bool = op match
   Run(_) -> true
   _ -> false
 
-// One resource of a plan: what it needs, or why it cannot be planned.
-data Entry(node: Node, delta: Result[Delta, string])
+// One resource of a plan: what it needs, or why it cannot be planned, and the directories its paths
+// are made in that it leaves to resources applied before it (`parentCheck`).
+data Entry(node: Node, delta: Result[Delta, string], awaits: Vector[Awaited] = [])
 
 impl Entry
   // What the resource needs, when it could be planned.
@@ -92,7 +93,14 @@ impl Plan
 // Why a resource or an action failed: the reason, the command that failed as a report shows it
 // (empty when none ran), how it ended, the last lines of its error output, and whether it failed by
 // running longer than its timeout.
-data Failure(reason: string, command: string, ending: string, stderr: Vector[string], timedOut: bool = false)
+data Failure(
+    reason: string,
+    command: string,
+    ending: string,
+    stderr: Vector[string],
+    timedOut: bool = false,
+    stops: bool = false
+)
 
 // How long a resource's change, or an action on it, may take when its `timeout` does not say: ten
 // minutes (section 5.4), in milliseconds.
@@ -181,8 +189,11 @@ class Engine(
   // The outputs of the probes run since the host last changed, by their commands.
   private val probed = Table[string, Vector[Output]]()
 
-  // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe and the
-  // pending record read in one round trip. An error is a host that could not be probed.
+  // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe, the
+  // pending record and the directories paths are to be created in read in one round trip. A
+  // resource whose path would be created in a directory that is neither on the host nor declared,
+  // nor possibly made by a resource that applies before it, cannot be planned (`parentCheck`). An
+  // error is a host that could not be probed.
   plan(host: string, facts: Facts, graph: Graph) -> Result[Plan, string]
     ctx.facts = Some(facts)
     ctx.graph = Some(graph)
@@ -205,9 +216,15 @@ class Engine(
                 commands += c
             slots += Ok(at.toVector)
           Err(e) -> slots += Err(e)
+    // The directories paths may be created in, which the graph does not declare.
+    val dirs = parentsToProbe(graph)
+    val dirsAt = commands.length
+    if !dirs.isEmpty then commands += parentsProbe(dirs)
     val outputs = runProbes(commands.toVector)?
     if !outputs(0).succeeded then return Err(s"the pending record cannot be read: ${outputs(0).stderr.trim}")
     val recorded = readPending(outputs(0).stdout)
+    val found = if dirs.isEmpty then Table[string, string]() else readParents(dirs, outputs(dirsAt))?
+    val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
     ctx.toApply.clear()
     var i = 0
@@ -215,9 +232,12 @@ class Engine(
       val delta = slots(i) match
         Ok(at) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
         Err(e) -> Err(e)
-      entries += Entry(node, delta)
-      delta match
-        Ok(d) if d.inSync -> ()
+      val checked = delta match
+        Ok(d) -> parentCheck(node, d, resources, found, ctx).map(aw -> (awaiting(d, aw), aw))
+        Err(e) -> Err(e)
+      entries += Entry(node, checked.map(x -> x.0), checked.map(x -> x.1).getOrElse([]))
+      checked match
+        Ok((d, _)) if d.inSync -> ()
         _ -> ctx.toApply += node.id
       i += 1
     // A pending action is dropped once its resource, or the action itself, is no longer declared.
@@ -360,7 +380,7 @@ class Engine(
 
   // Whether the outcome `o` stops the host: a timeout always, any failure under `stopOnFailure`.
   private halts(o: Outcome) -> bool = o match
-    Failed(f) -> f.timedOut || stopOnFailure
+    Failed(f) -> f.timedOut || f.stops || stopOnFailure
     _ -> false
 
   // What `body` answers, run for at most `ms` milliseconds; a failure past the time, or no answer in
@@ -413,6 +433,9 @@ class Engine(
       Ok(d) -> d
       Err(e) -> return Failed(Failure(e, "", "", []))
     if delta.inSync then return Unchanged
+    awaitedFailure(plan.entries(i).awaits) match
+      Some(f) -> return Failed(f)
+      None -> ()
     val group = Buffer[(int, Delta)]()
     group += (i, delta)
     if provider.batches
@@ -429,6 +452,26 @@ class Engine(
       val (at, _) = group(k)
       decided(at) = ended(k)
     ended(0)
+
+  // Why the path a resource makes cannot be made, if it cannot: one of the directories `awaits`,
+  // which the plan left to resources applied before it, is still not a directory on the host. That
+  // failure stops the host, as nothing after it was planned with the directory missing.
+  private awaitedFailure(awaits: Vector[Awaited]) -> Option[Failure]
+    if awaits.isEmpty then return None
+    val script = awaitedProbe(awaits) match
+      Ok(s) -> s
+      Err(e) -> return Some(Failure(e, "", "", [], false, true))
+    transport.run(script, Array.empty[byte]()) match
+      Err(e) -> Some(Failure(e.message, "", "", [], false, true))
+      Ok(r) if !r.succeeded ->
+        Some(
+          Failure("the directories it is made in cannot be probed", "", r.endingText, lastLines(r.err, 20), false, true)
+        )
+      Ok(r) ->
+        val lines = r.out.lines
+        for (a, k) in awaits.zipWithIndex
+          if k >= lines.length || lines(k) != "dir" then return Some(Failure(a.missing, "", "", [], false, true))
+        None
 
   // Applies the resources of `group` (each with what it needs) with one set of steps, answering
   // each one's outcome.

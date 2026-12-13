@@ -1,0 +1,196 @@
+module dev.avinlang.fettle.engine
+
+import avin.collections.mutable.{Map as Table}
+import dev.avinlang.fettle.graph.{BoolV, Graph, Node, ResourceId}
+import dev.avinlang.fettle.shell.{Command, Output, Shell}
+
+// A resource that makes a path makes only that path, never the directories above it: the directory
+// a path is created in must exist on the host or be declared by a `directory` of the same graph,
+// which the path then comes after (a known relationship of the graph), or be left to a resource
+// applied before the path that may make it (a package, a command, …). The plan checks it, so a
+// mistyped directory is an error before anything is changed rather than a failed `mkdir` halfway
+// through an apply; a directory left to an earlier resource is checked again just before the path
+// is made, and the host stops there when it is still missing.
+
+// A path a resource may make, how a plan names the path (`it`, or an archive's `its into …`), and
+// the words before and after the directory it is in when a plan names that directory.
+private data Made(file: string, inside: string, before: string, after: string)
+
+impl Made
+  // The directory `dir` the path is made in, named as a plan names it.
+  named(dir: string) -> string = before + dir + after
+
+// Whether `dir` is a directory every host has: the root, the login's home, or nothing named.
+private given(dir: string) -> bool = dir == "/" || dir == "~" || dir.isEmpty
+
+// Whether `node` is declared removed.
+private removed(node: Node) -> bool = node.field("present") == Some(BoolV(false))
+
+// The paths `node` makes when it is created, or when an archive's `into` is missing: nothing for a
+// resource declared removed or of a kind that makes no path of its own.
+private mayMake(node: Node) -> Vector[Made]
+  if removed(node) then return []
+  val own = Made(node.id.title, "it", "its directory ", "")
+  node.id.kind match
+    "file" | "directory" | "symlink" | "download" -> [own]
+    "archive" -> text(node, "into") match
+      Some(into) -> [own, Made(into, s"its `into` $into", "", s", where its `into` $into is made,")]
+      None -> [own]
+    _ -> []
+
+// The paths `node` makes this run, by what its plan `d` found: its own path when it is created, and
+// an archive's `into` when it is missing and no `directory` of the graph makes it.
+private madeNow(node: Node, d: Delta, declared: Table[ResourceId, Node]) -> Vector[Made]
+  if d.op == Remove then return []
+  val out = Buffer[Made]()
+  for (m, i) in mayMake(node).zipWithIndex
+    if i == 0
+      if d.op == Create then out += m
+    else if d.op != InSync && d.current.value("into") == "absent"
+      declared.get(ResourceId("directory", m.file)) match
+        Some(n) if !removed(n) -> ()
+        _ -> out += m
+  out.toVector
+
+// The graph's resources by identity.
+declaredIn(graph: Graph) -> Table[ResourceId, Node]
+  val out = Table[ResourceId, Node]()
+  for n in graph.nodes
+    out(n.id) = n
+  out
+
+// The directories the plan of `graph` probes on the host, each with its shell word: the directory of
+// every path a resource may make, unless every host has it or a `directory` of the graph declares
+// it, once each, in the order the graph first names them. A path that is no shell word is left out;
+// its resource's own probe says why.
+parentsToProbe(graph: Graph) -> Vector[(string, string)]
+  val declared = declaredIn(graph)
+  val out = Buffer[(string, string)]()
+  for node in graph.nodes
+    for m in mayMake(node)
+      val dir = parentOf(m.file)
+      if !given(dir) && !declared.contains(ResourceId("directory", dir)) && !out.exists((d, _) -> d == dir)
+        hostPath(dir) match
+          Ok(word) -> out += (dir, word)
+          Err(_) -> ()
+  out.toVector
+
+// The probe of `dirs`: one line for each, `dir`, `other` (it exists and is no directory) or `absent`.
+parentsProbe(dirs: Vector[(string, string)]) -> Command
+  val words = dirs.map((_, w) -> w).mkString(" ")
+  Shell(
+    s"for d in $words; do if [ -d \"$$d\" ]; then echo dir; elif [ -e \"$$d\" ] || [ -h \"$$d\" ]; then echo other; else echo absent; fi; done"
+  )
+
+// What the probe of `dirs` found of each, by directory; an error is a probe that failed or printed
+// other than one line for each.
+readParents(dirs: Vector[(string, string)], o: Output) -> Result[Table[string, string], string]
+  if !o.succeeded then return Err(s"the directories paths are created in cannot be probed: ${o.stderr.trim}")
+  val lines = o.stdout.lines
+  if lines.length != dirs.length
+    return Err(s"the probe of the directories paths are created in printed ${lines.length} lines for ${dirs.length}")
+  val out = Table[string, string]()
+  for i in 0 ..< dirs.length
+    out(dirs(i).0) = lines(i)
+  Ok(out)
+
+// A directory a path is made in that is not on the host when the plan is made, `named` as the plan
+// names it, left to the resources `by`, applied before the path in the same run, which may make it.
+// The engine checks it again just before the path is made (`Engine.apply`).
+data Awaited(dir: string, named: string, by: Vector[ResourceId])
+
+impl Awaited
+  // The resources it is left to, as a plan and a failure name them: `package caddy` or `command setup`.
+  makers -> string = by.map(id -> s"`${id.shown}`").mkString(" or ")
+
+  // The words a plan adds after the line of the path that awaits it.
+  planned -> string = s"$named is to be made by $makers"
+
+  // Why the path fails when the directory is still missing just before it is made.
+  missing -> string = s"$named does not exist, though $makers, applied before it, was to make it"
+
+// Whether applying `n` may make the directory `dir` as a side effect: a package, a command, an
+// archive, a resource of a kind the program declares (each runs commands fettle cannot see into), a
+// git checkout of `dir`, below it or above it (`git clone` makes the directories its path needs),
+// and a user whose home is `dir` (`useradd` makes it). Nothing declared removed makes anything.
+makesDirectory(n: Node, dir: string) -> bool
+  if removed(n) then return false
+  n.id.kind match
+    "package" | "command" | "archive" -> true
+    "gitCheckout" -> n.id.title == dir || dir.startsWith(n.id.title + "/") || n.id.title.startsWith(dir + "/")
+    "user" ->
+      val home = text(n, "home").getOrElse(s"/home/${n.id.title}")
+      home == dir && (!isTrue(n, "system") || n.field("home").isDefined || n.field("keys").isDefined)
+    k -> builtinProvider(k).isEmpty
+
+// The resources before `node` in the graph being planned that may make the directory `dir` and
+// that the plan found still to apply (or could not plan), in the order they apply.
+private earlierMakers(node: Node, dir: string, ctx: Context) -> Vector[ResourceId] = ctx.graph match
+  Some(g) ->
+    val at = g.nodes.indexWhere(n -> n.id == node.id)
+    if at <= 0 then []
+    else g.nodes.slice(0, at).filter(n -> makesDirectory(n, dir) && ctx.toApply.contains(n.id)).map(n -> n.id)
+  None -> []
+
+// What `node`, whose plan is `d`, needs of the directories its paths are in: an error when it cannot
+// be applied for them, else the directories it awaits. A directory above a path it keeps that the
+// graph (its resources `declared`) declares removed is an error. The directory of a path it makes
+// this run must be declared by a `directory` of the graph or be a directory on the host, as `found`
+// (from `readParents`) says; one missing from the host is awaited when resources before `node` that
+// still apply may make it (`earlierMakers`), and an error otherwise. `ctx` holds the graph and what
+// the plan found still to apply before `node`.
+parentCheck(
+    node: Node,
+    d: Delta,
+    declared: Table[ResourceId, Node],
+    found: Table[string, string],
+    ctx: Context
+) -> Result[Vector[Awaited], string]
+  if removed(node) || d.op == Remove then return Ok([])
+  val place = node.span.place
+  val awaited = Buffer[Awaited]()
+  for m in mayMake(node)
+    var dir = parentOf(m.file)
+    while !given(dir)
+      declared.get(ResourceId("directory", dir)) match
+        Some(n) if removed(n) -> return Err(
+          s"${m.inside} is in $dir, which `${n.id.shown}` declares removed at ${n.span.place} ($place)"
+        )
+        _ -> ()
+      val up = parentOf(dir)
+      dir = if up == dir then "" else up
+  for m in madeNow(node, d, declared)
+    val dir = parentOf(m.file)
+    if given(dir) || declared.contains(ResourceId("directory", dir)) then continue
+    for k in ["file", "download", "archive"]
+      declared.get(ResourceId(k, dir)) match
+        Some(n) if !removed(n) -> return Err(
+          s"${m.named(dir)} is declared as `${n.id.shown}` at ${n.span.place}, not as a directory ($place)"
+        )
+        _ -> ()
+    found.get(dir) match
+      Some("other") -> return Err(s"${m.named(dir)} exists on the host and is not a directory ($place)")
+      Some("absent") ->
+        val by = earlierMakers(node, dir, ctx)
+        if by.isEmpty
+          return Err(
+            s"${m.named(dir)} does not exist on the host and is not declared ($place); declare it with `directory \"$dir\"`"
+          )
+        awaited += Awaited(dir, m.named(dir), by)
+      _ -> ()
+  Ok(awaited.toVector)
+
+// The plan `d` of a path that awaits the directories `awaited`, its line saying so.
+awaiting(d: Delta, awaited: Vector[Awaited]) -> Delta
+  if awaited.isEmpty then return d
+  val said = awaited.map(a -> a.planned).mkString("; ")
+  val summary = if d.summary.isEmpty then s"($said)" else s"${d.summary} ($said)"
+  Delta(d.op, summary, d.changes, d.textDiff, d.current, d.hunks)
+
+// The probe, just before a path is made, of the directories it awaits: one line for each, `dir` or
+// not.
+awaitedProbe(awaited: Vector[Awaited]) -> Result[string, string]
+  val words = Buffer[string]()
+  for a in awaited
+    words += hostPath(a.dir)?
+  Ok(s"for d in ${words.mkString(" ")}; do if [ -d \"$$d\" ]; then echo dir; else echo absent; fi; done\n")
