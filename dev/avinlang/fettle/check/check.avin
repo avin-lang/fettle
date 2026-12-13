@@ -515,6 +515,14 @@ class Checker(
     DataD(x) ->
       checkParams(x.params)
       for v in x.variants
+        if v.name == "Some"
+          error(
+            "E0291",
+            "a variant cannot be named `Some`: `Some(x)` is the pattern of a present optional value",
+            v.span,
+            "reserved name",
+            "name it otherwise"
+          )
         checkParams(v.params)
     FnD(x) ->
       caller = x.name
@@ -790,8 +798,10 @@ class Checker(
       val t = expr(scrutinee, env, None)
       val patterns = arms.map(a -> a.pattern)
       exhaustive(t, patterns, sp)
+      var before: List[Pattern] = []
       for a in arms
-        block(a.body, scoped(bindPattern(a.pattern, t, false), env), where)
+        block(a.body, scoped(bindPattern(a.pattern, armType(t, before, a.pattern), false), env), where)
+        before = before ++ [a.pattern]
       []
     AsS(user, body, _) ->
       mismatch(expr(user, env, Some(StrTy)), StrTy, user, "`as`")
@@ -1237,6 +1247,21 @@ class Checker(
           "tuple pattern"
         )
         items.flatMap(i -> bindPattern(i, ErrTy, warnUnused))
+    VariantP("Some", fields, s) ->
+      val inner = t match
+        OptTy(i) -> i
+        ErrTy -> ErrTy
+        _ ->
+          error(
+            "E0290",
+            s"`Some(…)` matches a present optional value, and this matches ${quotedWithArticle(t.shown)}",
+            s,
+            "not optional"
+          )
+          ErrTy
+      if fields.length != 1
+        error("E0237", s"`Some` has 1 field, and this pattern gives ${fields.length}", s, "field count")
+      fields.flatMap(f -> bindPattern(f, inner, warnUnused))
     VariantP(n, fields, s) -> variantOf.get(n) match
       None ->
         error(
@@ -1282,15 +1307,31 @@ class Checker(
     DataTy(n) -> n
     _ -> ""
 
+  // The type the pattern `p` matches when the arms `before` it come first: a `T?` is a `T` once one
+  // of them has matched `none`, so a binding arm after `none -> …` binds the present value. `Some(…)`
+  // matches the optional itself wherever it stands.
+  private armType(t: Ty, before: List[Pattern], p: Pattern) -> Ty = t match
+    OptTy(inner) if !somePattern(p) && before.exists(b -> coveredBy(b, t).contains("none")) -> inner
+    _ -> t
+
+  private somePattern(p: Pattern) -> bool = p match
+    VariantP("Some", _, _) -> true
+    AltP(alts, _) -> alts.exists(a -> somePattern(a))
+    _ -> false
+
   // A `match` covers every value: every variant of an enum, or a catch-all arm; and no arm follows
-  // one that already covers everything it could match.
+  // one that already covers everything it could match. A `match` on a `T?` covers `none`, and the
+  // present values by `Some(…)`, a catch-all, or the arms after `none` covering every `T`.
   private exhaustive(t: Ty, patterns: List[Pattern], span: Span)
-    val variants: List[Variant] = t match
+    val (optional, inner) = t match
+      OptTy(i) -> (true, i)
+      _ -> (false, t)
+    val variants: List[Variant] = inner match
       DataTy(n) -> allData.get(n).map(d -> d.variants).getOrElse([])
-      BoolTy -> []
       _ -> []
     val covered = Buffer[string]()
     var all = false
+    var before: List[Pattern] = []
     for p in patterns
       if all
         error(
@@ -1301,7 +1342,8 @@ class Checker(
           "remove it"
         )
         continue
-      val names = coveredBy(p, t)
+      val names = coveredBy(p, armType(t, before, p))
+      before = before ++ [p]
       if names.contains("*")
         all = true
       else
@@ -1315,10 +1357,19 @@ class Checker(
             "remove it"
           )
         covered ++= fresh
-        if !variants.isEmpty && variants.forall(v -> covered.contains(v.name)) then all = true
-        if t == BoolTy && covered.contains("true") && covered.contains("false") then all = true
+        all = (!optional || covered.contains("none")) && presentCovered(inner, variants, covered)
     if !all && t != ErrTy
-      if variants.isEmpty
+      if optional
+        val present = if presentCovered(inner, variants, covered) then [] else ["`Some(_)`"]
+        val missing = (if covered.contains("none") then [] else ["`none`"]) ++ present
+        error(
+          "E0204",
+          s"this `match` on ${quotedWithArticle(t.shown)} does not cover ${missing.mkString(", ")}",
+          span,
+          "not exhaustive",
+          "add an arm for each, or `other -> …`"
+        )
+      else if variants.isEmpty
         error(
           "E0204",
           s"this `match` on ${quotedWithArticle(t.shown)} does not cover every value",
@@ -1338,13 +1389,25 @@ class Checker(
           "add an arm for each, or `other -> …`"
         )
 
-  // The variants a pattern covers whatever their fields hold: `*` for every value.
+  // Whether the names `covered` take in every value of `t`, an enum of `variants` or a `bool`, or
+  // every present value of an optional through `Some(…)`.
+  private presentCovered(t: Ty, variants: List[Variant], covered: Buffer[string]) -> bool =
+    covered.contains("Some")
+      || !variants.isEmpty && variants.forall(v -> covered.contains(v.name))
+      || t == BoolTy && covered.contains("true") && covered.contains("false")
+
+  // The variants a pattern covers whatever their fields hold: `*` for every value; `none` and
+  // `Some` for an optional's absent and present values.
   private coveredBy(p: Pattern, t: Ty) -> List[string] = p match
     WildP(_) -> ["*"]
     BindP(n, _) -> if variantOf.contains(n) && enumOf(t) == variantOf(n).0 then [n] else ["*"]
+    VariantP("Some", fields, _) -> t match
+      OptTy(_) if fields.forall(f -> irrefutable(f)) -> ["Some"]
+      _ -> []
     VariantP(n, fields, _) -> if fields.forall(f -> irrefutable(f)) then [n] else []
     AltP(alts, _) -> alts.flatMap(a -> coveredBy(a, t))
     LitP(BoolE(b, _), _) -> [s"$b"]
+    LitP(NoneE(_), _) -> ["none"]
     TupleP(items, _) -> if items.forall(i -> irrefutable(i)) then ["*"] else []
     _ -> []
 
@@ -1477,10 +1540,13 @@ class Checker(
       val t = expr(scrutinee, env, None)
       exhaustive(t, arms.map(a -> a.pattern), s)
       var result: Ty = NothingTy
+      var before: List[Pattern] = []
       for a in arms
+        val bound = bindPattern(a.pattern, armType(t, before, a.pattern), false)
+        before = before ++ [a.pattern]
         val bt = expr(
           a.body,
-          scoped(bindPattern(a.pattern, t, false), env),
+          scoped(bound, env),
           expected.orElse(if result == NothingTy then None else Some(result))
         )
         if result == NothingTy || result == ErrTy then result = bt
