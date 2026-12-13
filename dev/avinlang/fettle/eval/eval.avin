@@ -6,7 +6,7 @@ import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
   Names, Unopened, Unreadable, VaultNames, base64Of, base64Text, baseName, builtinData, connectionFields, dirName,
-  intOf, joinPaths, sha256Hex, splitText, templatePath, vaultPath
+  intOf, joinPaths, leavesPackage, packageOf, sha256Hex, splitText, templatePath, vaultPath
 }
 
 import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
@@ -38,7 +38,9 @@ data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic], kinds: OwnKinds = 
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
 // for `secret.vault(…)`; `listTree` lists the local tree a `directory`'s `source` copies; `login` the
 // account fettle logs in to the host as (`host.login`), the facts' `user` where it is `None` (a run
-// with no `become`, which logs in as the user it applies as).
+// with no `become`, which logs in as the user it applies as). `packages` are the prefixes of the
+// packages' files (`ufw@v1.2.0`), each with the directory it is read from: a file in a package reads
+// `local(…)` inside the package, and its `source` is a path relative to the package.
 evaluate(
     files: List[SourceFile],
     hostName: string,
@@ -47,9 +49,10 @@ evaluate(
     templates: List[Template] = [],
     vaults: (string) -> VaultNames = _ -> Unopened,
     listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree,
-    login: Option[string] = None
+    login: Option[string] = None,
+    packages: List[(string, string)] = []
 ) -> Evaluated
-  val e = Evaluator(files, readLocal, templates, vaults, listTree)
+  val e = Evaluator(files, readLocal, templates, vaults, listTree, packages)
   e.run(hostName, facts, login)
 
 private val maxLong: long = 9223372036854775807
@@ -64,7 +67,8 @@ class Evaluator(
     val readLocal: (string) -> Option[string],
     val templates: List[Template],
     val vaults: (string) -> VaultNames,
-    val listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree
+    val listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree,
+    val packages: List[(string, string)] = []
 ): OwnKinds
   private val diagnostics = Buffer[Diagnostic]()
   private val builder = GraphBuilder()
@@ -422,6 +426,8 @@ class Evaluator(
           val inner = if n == "validate" then ("staged", PathV("${staged}")) :: env else env
           var value = expr(v, inner)
           spec.field(n) match
+            Some(f) if n == "source" && f.kind == PathT && mountOf(v.extent.file).isDefined ->
+              value = packageSource(text(value), mountOf(v.extent.file).get, v.extent)
             Some(f) -> if f.kind == PathT then value = PathV(normalPath(text(value), v.extent))
             None -> ()
           given(n) = (value, touched.toList)
@@ -502,6 +508,17 @@ class Evaluator(
     _ -> []
 
   // `p` made absolute and normal: `//` and `/./` folded, `..` taken back, no trailing `/`.
+  // The directory of the package whose files hold `path`.
+  private mountOf(path: string) -> Option[string] =
+    packages.find((p, _) -> path.startsWith(s"$p/")).map((_, dir) -> dir)
+
+  // A `source` written in a package: `rel`, relative to the package at `dir`, which it may not leave.
+  private packageSource(rel: string, dir: string, at: Span) -> Value
+    if leavesPackage(rel)
+      error("E0324", s"`source` in a package names `$rel`, which is outside the package", at, "leaves the package")
+      return NoneV
+    PathV(normalAbsolute(s"$dir/$rel"))
+
   private normalPath(p: string, at: Span) -> string
     if !p.startsWith("/")
       error("E0313", s"`$p` is not an absolute path", at, "relative path")
@@ -754,7 +771,17 @@ class Evaluator(
       _ -> StrV("")
     NameE("local", _) -> args match
       [a] ->
-        val file = text(expr(a.value, env))
+        val given = text(expr(a.value, env))
+        val pkg = packageOf(a.value.extent.file, packages.map((p, _) -> p))
+        if pkg.isDefined && leavesPackage(given)
+          error(
+            "E0324",
+            s"`local` in a package names `$given`, which is outside the package",
+            a.value.extent,
+            "leaves the package"
+          )
+          return NoneV
+        val file = pkg.map(p -> s"$p/$given").getOrElse(given)
         readLocal(file) match
           Some(t) -> StrV(t)
           None ->
