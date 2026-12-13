@@ -585,7 +585,8 @@ end — writes nothing, and the lines between are written exactly as they stand.
 binding forms and collections of the language's `for`, its names in scope in its block only; `@if`
 and `@else if` take a `bool`. `@else if` chains, `@else` comes at most once and last, and every
 block closes with `@end`; blocks nest. `@@` at the start of a line writes one `@`; any other line
-beginning with `@` is text.
+beginning with `@` is text. `@/* … */` is a template comment (decision 209): it runs over lines, nests,
+and writes nothing, and a line holding only comments writes no line.
 
 A `command` with no guard and no trigger is a checker error; `always = true` makes it legal and the
 plan shows it as `! runs every time`.
@@ -1080,7 +1081,7 @@ user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
     line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
     template's block structure, decision 145, `E0156` a host declared outside a group, decision
-    197, `E0115` a block comment never closed and `E0116` a `*/` outside one, decision 199), `E02xx` checker (`W02xx` warnings), `E03xx`
+    197, `E0115` a block comment never closed and `E0116` a `*/` outside one, decision 199, `E0117` a template comment never closed, decision 209), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -2596,3 +2597,18 @@ user.
     type is E0203; a list of secrets is E0209 as a single secret is; `sh"…"` still refuses a list in
     `${…}`. An empty list literal as the only argument of a program-less call, `cmd([])`, evaluates to
     `none` as `cmd()` does. Review with the user.
+209. **Template comments `@/* … */`** (user, 2026-12-13): the template's text, which decision 199
+    left with no comment form, takes one. (a) `@/*` in text opens a comment that runs to the `*/` that
+    closes it, over lines; everything inside, `${…}` and `@for` included, is dropped from the output.
+    (b) They nest as decision 199's do: `/*` inside opens an inner one, so `@/* a /* b */ c */` is
+    one comment. (c) Whitespace follows the directive-line rule: a line holding only comments (and
+    blanks) writes nothing, its indentation and line end included, so no blank line is left; a comment
+    amid other text removes just itself, the text around it and its blanks kept, and a line whose
+    comment is followed by text begins that text, which is not a directive. (d) One never closed is
+    `E0117` at its `@/*`, "this template comment is never closed", the rest of the template being the
+    comment. (e) `@@/*` writes `@/*`, anywhere in a line, so the escape wins over the comment; `/*`
+    and `*/` without the `@` stay text. (f) Positions after a comment count its lines, so later
+    errors keep their template lines. (g) `fmt` never touches a template, so comments stay verbatim.
+    (h) The template grammar colours `comment.block.fettle-template` from `@/\*` to `\*/`, nesting,
+    and `@@/*` as the escape; the documentation site's copy of the grammar is synced in the same
+    landing. Review with the user.

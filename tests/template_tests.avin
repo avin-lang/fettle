@@ -144,3 +144,54 @@ directiveBlockComments()
     "t.tmpl:2:10 E0115 this block comment is not closed on its line"
   )
   assertEq(templateSyntax("@params() /* open\n"), "t.tmpl:1:11 E0115 this block comment is not closed on its line")
+
+@test("a template comment `@/* … */` is dropped from the output, in a line, over lines, and nested")
+templateComments()
+  assertEq(rendered("@params()\na@/* one */b\n", ""), "ab\n")
+  assertEq(rendered("@params()\na @/* x\nspanning\nlines */ b\n", ""), "a  b\n")
+  assertEq(rendered("@params()\na@/* x @/* y */ z */b\n", ""), "ab\n")
+  assertEq(rendered("@params()\n@/* a /* b */ c */\nx\n", ""), "x\n")
+  assertEq(rendered("@params()\nx @/* a /* b */ c */\n", ""), "x \n")
+
+@test("a line holding only template comments leaves no blank line, and a comment amid text takes only itself")
+templateCommentLines()
+  assertEq(rendered("@params()\nbefore\n@/* gone */\nafter\n", ""), "before\nafter\n")
+  assertEq(rendered("@params()\nbefore\n  @/* gone */  \nafter\n", ""), "before\nafter\n")
+  assertEq(rendered("@params()\nbefore\n@/* a\nb\nc */\nafter\n", ""), "before\nafter\n")
+  assertEq(rendered("@params()\nbefore\n@/* a */ @/* b */\nafter\n", ""), "before\nafter\n")
+  assertEq(rendered("@params()\nbefore\n@/* a */ text\nafter\n", ""), "before\n text\nafter\n")
+  assertEq(rendered("@params()\n  @/* a */text\n", ""), "  text\n")
+  assertEq(rendered("@params()\na\n@/* x */", ""), "a\n")
+  assertEq(rendered("@params()\n@/* x */\n\nb\n", ""), "\nb\n")
+
+@test("template comments in a `@for` body and beside holes")
+templateCommentsInBlocks()
+  assertEq(
+    rendered(
+      "@params(xs: List[string])\n@for x in xs\n@/* each */\n${x}@/* tail */${x}\n@end\n",
+      ", xs = [\"a\", \"b\"]"
+    ),
+    "aa\nbb\n"
+  )
+  assertEq(rendered("@params(x: string)\n@/* ${nope} @for */\n${x}\n", ", x = \"v\""), "v\n")
+  assertEq(rendered("@params(x: string)\nk=@/* c */${x}\n", ", x = \"v\""), "k=v\n")
+
+@test("`@@/*` writes `@/*`; `/*` and `*/` without the `@` stay text")
+templateCommentEscape()
+  assertEq(rendered("@params()\n@@/* x */\n", ""), "@/* x */\n")
+  assertEq(rendered("@params()\na @@/* b\n", ""), "a @/* b\n")
+  assertEq(rendered("@params()\n  @@/*\n", ""), "  @/*\n")
+  assertEq(rendered("@params()\n/* x */ and */ alone\n", ""), "/* x */ and */ alone\n")
+  assertEq(rendered("@params()\n@/*\nnot a comment\n*/ tail\n", ""), " tail\n")
+
+@test("a template comment never closed is E0117 at its opening, and later errors keep their lines")
+templateCommentUnclosed()
+  assertEq(templateSyntax("@params()\na @/* open\nmore\n"), "t.tmpl:2:3 E0117 this template comment is never closed")
+  assertEq(
+    templateSyntax("@params()\n@/* open @/* inner */\n"),
+    "t.tmpl:2:1 E0117 this template comment is never closed"
+  )
+  assertEq(
+    templateSyntax("@params()\n@/* one\ntwo\nthree */\n@if\na\n@end\n"),
+    "t.tmpl:5:4 E0150 expected `if`, `match`, `for`, `fail`, `-`, `!`, a value, a name, `(`, `[` or `{`, found the end of the line"
+  )
