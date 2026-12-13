@@ -34,6 +34,32 @@ val width: int = 100
 
 private pad(level: int) -> string = "  ".repeat(level)
 
+// The comment `c` written with its first character at column `col`, counted from 0. A block
+// comment's later lines move as far as its first does, so lines laid out under its text, and a
+// closing `*/` indented past the `/*`, keep their place against it. A line moved left loses only
+// leading spaces, and never more than it has.
+private placed(c: Comment, col: int) -> string
+  val shift = col - (c.span.start.column - 1)
+  if shift == 0 || !c.text.contains("\n") then return c.text
+  c.text.split("\n").zipWithIndex.map((l, i) ->
+    if i == 0 || l.isEmpty then l
+    else if shift > 0 then " ".repeat(shift) + l
+    else dropSpaces(l, -shift)
+  ).mkString("\n")
+
+// `l` with up to `n` of its leading spaces taken off.
+private dropSpaces(l: string, n: int) -> string
+  var s = l
+  var left = n
+  while left > 0 && s.startsWith(" ")
+    s = s.drop(1)
+    left -= 1
+  s
+
+// The column, counted from 0, after `written` is written from column `col`.
+private endColumn(col: int, written: string) -> int
+  if !written.contains("\n") then col + written.charCount else written.split("\n").last.charCount
+
 // The text of a file as it is written, with what it needs to place comments and blank lines.
 class Printer(val comments: List[Comment], val blankLines: List[int])
   private val out = StringWriter()
@@ -93,7 +119,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
       if blankBetween(lastLine, c.span.start.line) then wantBlank = true
       if wantBlank && !out.text.isEmpty then out.write("\n")
       wantBlank = false
-      out.write(s"${pad(level)}${c.text}\n")
+      out.write(s"${pad(level)}${placed(c, 2 * level)}\n")
       lastLine = max(lastLine, c.span.end.line)
     if blankBetween(lastLine, at) then wantBlank = true
     if wantBlank && !out.text.isEmpty then out.write("\n")
@@ -105,19 +131,25 @@ class Printer(val comments: List[Comment], val blankLines: List[int])
     while !pending.isEmpty
       val c = pending.remove(0)
       if blankBetween(lastLine, c.span.start.line) && !out.text.isEmpty then out.write("\n")
-      out.write(s"${pad(level)}${c.text}\n")
+      out.write(s"${pad(level)}${placed(c, 2 * level)}\n")
       lastLine = max(lastLine, c.span.end.line)
 
   // Writes one line at `level`, with the block comments that began the source line `at` before its
-  // code and the comments that stood after code on it. A block comment is written as it stands, the
-  // line ends and indentation inside it kept.
+  // code and the comments that stood after code on it. A block comment keeps its line ends, and its
+  // later lines move as far as its `/*` does (`placed`).
   private line(level: int, text: string, at: int)
     out.write(pad(level))
+    var col = 2 * level
     while !pending.isEmpty && pending(0).ownLine && !pending(0).alone && pending(0).span.start.line == at
-      out.write(s"${pending.remove(0).text} ")
+      val written = s"${placed(pending.remove(0), col)} "
+      out.write(written)
+      col = endColumn(col, written)
     out.write(text)
+    col = endColumn(col, text)
     while !pending.isEmpty && !pending(0).ownLine && pending(0).span.start.line == at
-      out.write(s" ${pending.remove(0).text}")
+      val written = s" ${placed(pending.remove(0), col + 1)}"
+      out.write(written)
+      col = endColumn(col, written)
     out.write("\n")
 
   // `head(params)tail` at `level` on one line when it fits, else broken one parameter a line, separated
