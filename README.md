@@ -600,6 +600,15 @@ is derived with Argon2id and the text sealed with XChaCha20-Poly1305, the header
 from [libsodium](https://libsodium.org), which is linked into `fettle` statically: building needs
 libsodium (`brew install libsodium`; Debian's `libsodium-dev`), running does not.
 
+## Editor support
+
+`grammars/` holds TextMate grammars for syntax highlighting: `fettle.tmLanguage.json` (scope
+`source.fettle`) for `.fettle` files and `fettle-template.tmLanguage.json` (scope
+`text.fettle-template`) for templates, whose `${…}` holes and directive lines embed `source.fettle`.
+Any editor or highlighter that reads TextMate grammars takes them as they are; the documentation site
+copies them for its ```` ```fettle ```` and ```` ```fettle-template ```` blocks. `tests/grammar_tests.avin`
+holds their keyword, resource-kind and directive lists equal to the lexer's, parser's and checker's.
+
 ## Tests and examples
 
 `tests/examples/site` holds the design's examples 2.1, 2.2, 2.3 and 2.5 as one project, and

@@ -2448,3 +2448,34 @@ user.
     before, and a host line inside a group that does not parse stays E0150 at its mistake. Only
     `host` belongs to a group alone; a group's settings are statements any block holds. Review with
     the user.
+198. **fettle's syntax highlighting is two TextMate grammars in `grammars/`, the canonical copies**:
+    `fettle.tmLanguage.json` (`source.fettle`, file type `fettle`) and
+    `fettle-template.tmLanguage.json` (`text.fettle-template`, file type `tmpl`); the documentation
+    site and an editor extension copy them. What they colour, and how: (a) every reserved word of
+    the parser's `keywords`, everywhere — control words as `keyword.control`, declaring words as
+    `keyword.declaration`, `private` as `storage.modifier`, `true`/`false`/`none` as
+    `constant.language`, `_` as `variable.language`; (b) the contextual `host <name> at` only in that
+    shape, and `group <name>` as a declaration only at column 0; (c) a resource kind (the checker's
+    `builtinKinds`) as `support.type.resource`, only at a statement's start or after `val name =` and
+    only when a title follows, so a field of the same name (`user = …`, `group = …`) and a member
+    (`secret.file(…)`) are not kinds; (d) `name =` at a line's start as a field
+    (`variable.other.member`) and after `(`, `{` or `,` as a named argument (`variable.parameter`);
+    (e) a capitalised name as `entity.name.type`, types and variant constructors alike, since the
+    naming convention writes them the same; the lower-case built-in types (`string`, `int`, `bool`,
+    `path`, `mode`, `duration`, `size`, `secret`) only where a type is written — after a parameter's
+    `:`, in a capitalised type's `[…]`, and after `) ->` — because `mode`, `path` and `size` are
+    fields too; (f) any lower-case name before `(` as a call (`entity.name.function.call`): built-in
+    functions and methods are matched by shape, not listed, so a new built-in needs no grammar
+    change; (g) numbers by the lexer's shapes — `0o…`, digits then letters (a duration or a size;
+    the unit is not listed, an unknown one being the lexer's error), digits — not by a unit list;
+    (h) the three string forms with their escapes, an unknown escape as `invalid.illegal`, and a
+    `${…}` hole as `meta.embedded.expression` whose names and punctuation carry scopes of their own
+    so they do not take the string's colour; braces nest inside it; (i) operators as
+    `keyword.operator.*` except a lone `=`, which stands on nearly every line and is left to the body
+    colour. The template grammar colours `@params`, the directive lines (the lexer's
+    `directiveWords`), `@@`, `$${` and `${…}`, and embeds `source.fettle` for the expressions;
+    juicer's highlighter resolves no include of another grammar, so on the documentation site those
+    expressions render uncoloured. `tests/grammar_tests.avin` holds the keyword, kind and directive
+    lists equal to the source's tables and checks that each built-in type the grammar names is one
+    the checker resolves (the checker keeps those in a `match`, not a table), which is why the lexer's `directiveWords` is public.
+    Review with the user.
