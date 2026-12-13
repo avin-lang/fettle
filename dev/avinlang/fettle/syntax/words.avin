@@ -1,0 +1,115 @@
+module dev.avinlang.fettle.syntax
+
+// The words of a `cmd"…"` form, which runs no shell. Its literal text splits at white space; a
+// stretch in single quotes is literal text, white space and all, with no escape inside it; each
+// interpolation is part of the word it stands in, so one with no white space around it joins the
+// text or the interpolation it touches into one word.
+
+// One word of a `cmd"…"`: its pieces in order, and whether any of it was in single quotes.
+data CmdWord(pieces: List[StrPart], quoted: bool)
+
+impl CmdWord
+  // The interpolation that is the whole word, outside quotes: the one place a list may stand,
+  // its elements spliced in as words.
+  alone -> Option[Expr] = self match
+    CmdWord([ExprP(x)], false) -> Some(x)
+    _ -> None
+
+// Why the text of a `cmd"…"` cannot be read as words, as a diagnostic gives it.
+data CmdWordError(code: string, message: string, label: string, help: string)
+
+// The characters that would be shell syntax, which a `cmd"…"` does not run: pipes, redirections,
+// command separators, background jobs, command substitution and variable expansion.
+private val shellSyntax: string = "|<>;&`$"
+
+// The words `parts`, the text and interpolations of a `cmd"…"`, stand for, or why they cannot be
+// read: a shell character outside single quotes, a double quote, an unclosed single quote, or no
+// word at all.
+commandWords(parts: List[StrPart]) -> Result[List[CmdWord], CmdWordError]
+  val splitter = WordSplitter()
+  for p in parts
+    p match
+      TextP(t) ->
+        for c in t.charIterator()
+          splitter.char(c) match
+            Some(e) -> return Err(e)
+            None -> ()
+      ExprP(x) -> splitter.hole(x)
+  if splitter.inQuote
+    return Err(
+      CmdWordError(
+        "E0286",
+        "a single quote in a command string is never closed",
+        "unclosed `'`",
+        "close it with another `'`; a single-quoted stretch is one word, white space and all"
+      )
+    )
+  splitter.endWord()
+  if splitter.words.isEmpty
+    return Err(
+      CmdWordError("E0284", "a command string needs a program", "no program", "write the program first: `cmd\"ls -l\"`")
+    )
+  Ok(splitter.words.toList)
+
+private class WordSplitter()
+  val words = Buffer[CmdWord]()
+  var inQuote = false
+  private val pieces = Buffer[StrPart]()
+  private val buf = StringWriter()
+  // Whether a word has begun: an empty `''` is a word.
+  private var started = false
+  private var quoted = false
+
+  // Reads one character of literal text.
+  char(c: char) -> Option[CmdWordError]
+    if inQuote
+      if c == '\'' then inQuote = false else buf.writeChar(c)
+    else if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+      endWord()
+    else if c == '\''
+      inQuote = true
+      started = true
+      quoted = true
+    else if c == '"'
+      return Some(
+        CmdWordError(
+          "E0286",
+          "a double quote cannot stand in a command string, which runs no shell",
+          "`\"`",
+          "to pass a `\"` as it is, put it in single quotes, `'say \"hi\"'`; a word holding white space goes in single quotes too, or in an interpolation, which is always one word"
+        )
+      )
+    else if shellSyntax.contains(s"$c")
+      return Some(
+        CmdWordError(
+          "E0285",
+          s"`$c` is shell syntax, but a command string runs no shell",
+          s"`$c`",
+          "use `sh\"…\"` for pipes, redirections and expansion, or put the character in single quotes to pass it as it is"
+        )
+      )
+    else
+      buf.writeChar(c)
+      started = true
+    None
+
+  // Reads an interpolation, part of the word it stands in.
+  hole(x: Expr)
+    flushText()
+    pieces += ExprP(x)
+    started = true
+
+  // Ends the word being read, if one has begun.
+  endWord()
+    flushText()
+    if started
+      words += CmdWord(if pieces.isEmpty then [TextP("")] else pieces.toList, quoted)
+    pieces.clear()
+    started = false
+    quoted = false
+
+  private flushText()
+    val t = buf.text
+    if !t.isEmpty
+      pieces += TextP(t)
+    buf.clear()

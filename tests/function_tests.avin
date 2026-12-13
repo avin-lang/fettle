@@ -1,0 +1,382 @@
+module tests
+
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.graph.{StrV}
+
+// The language's built-in functions (design section 3.6): what each gives, its edge cases, and what
+// the checker refuses.
+
+// What the string expression `e` gives as the content of a file the role `r` declares, in a project
+// whose `main.fettle` begins with `decls` and whose host `web1` is in the group `web` (with `vars`,
+// its vars type and its lines, when given); or the check errors, then the evaluation errors, each
+// `code message`, with ` | help` where there is help.
+valueOf(e: string, decls: string = "", group: string = "group web\n  host web1 at \"10.0.0.1\"\n") -> string
+  val main = s"${decls}role r()\n  file \"/a\"\n    content = $e\n\n${group}\napply web -> r()\n"
+  outcome(main)
+
+private outcome(main: string) -> string
+  val p = projectOf([("main.fettle", main)])
+  val checked = checkProject(p).filter(d -> !d.warning)
+  if !checked.isEmpty
+    return checked.map(
+      d -> if d.help.isEmpty then s"${d.code} ${d.message}" else s"${d.code} ${d.message} | ${d.help}"
+    ).mkString("\n")
+  val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  if !e.diagnostics.isEmpty then return e.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n")
+  val content = e.graph.nodes.find(n -> n.id.kind == "file").flatMap(n -> n.fields.find((k, _) -> k == "content"))
+  content match
+    Some((_, StrV(t))) -> t
+    _ -> "(no content)"
+
+// --- Strings ---------------------------------------------------------------------------------
+
+@test("`split` gives the pieces between each separator, empty pieces kept, as Python and Go do")
+splitPieces()
+  assertEq(valueOf("\"a,b,,c\".split(\",\").mkString(\"|\")"), "a|b||c")
+  assertEq(valueOf("\",a,\".split(\",\").mkString(\"|\")"), "|a|")
+  assertEq(valueOf("\"a,,b,\".split(\",\").map(x -> \"[\" + x + \"]\").mkString(\"\")"), "[a][][b][]")
+  assertEq(valueOf("\"a::b::c\".split(\"::\").mkString(\"|\")"), "a|b|c")
+  assertEq(valueOf("\"abc\".split(\",\").mkString(\"|\")"), "abc")
+
+@test("`split` of the empty string is one empty piece; by the empty separator, each character")
+splitEdges()
+  assertEq(valueOf("\"\".split(\",\").length().toString()"), "1")
+  assertEq(valueOf("\"héllo\".split(\"\").mkString(\"|\")"), "h|é|l|l|o")
+  assertEq(valueOf("\"\".split(\"\").length().toString()"), "0")
+  assertEq(valueOf("\"a→b→c\".split(\"→\").mkString(\"|\")"), "a|b|c")
+
+@test("`replace` replaces every occurrence of literal text, left to right, not overlapping")
+replaceAll()
+  assertEq(valueOf("\"a.b.c\".replace(\".\", \"/\")"), "a/b/c")
+  assertEq(valueOf("\"aaa\".replace(\"aa\", \"b\")"), "ba")
+  assertEq(valueOf("\"a*b\".replace(\"*\", \"\")"), "ab")
+  assertEq(valueOf("\"abc\".replace(\"x\", \"y\")"), "abc")
+  assertEq(valueOf("\"é-é\".replace(\"é\", \"e\")"), "e-e")
+
+@test("`replace` with empty text to replace leaves the string as it is")
+replaceEmpty()
+  assertEq(valueOf("\"abc\".replace(\"\", \"-\")"), "abc")
+
+@test("`startsWith`, `endsWith` and a string's `contains` test literal text, the empty text always there")
+stringTests()
+  val yesNo = "then \"yes\" else \"no\""
+  assertEq(valueOf(s"if \"nginx.conf\".startsWith(\"nginx\") $yesNo"), "yes")
+  assertEq(valueOf(s"if \"nginx.conf\".startsWith(\"conf\") $yesNo"), "no")
+  assertEq(valueOf(s"if \"nginx.conf\".endsWith(\".conf\") $yesNo"), "yes")
+  assertEq(valueOf(s"if \"nginx.conf\".endsWith(\"nginx\") $yesNo"), "no")
+  assertEq(valueOf(s"if \"nginx.conf\".contains(\"x.c\") $yesNo"), "yes")
+  assertEq(valueOf(s"if \"nginx.conf\".contains(\"X\") $yesNo"), "no")
+  assertEq(valueOf(s"if \"\".startsWith(\"\") && \"a\".endsWith(\"\") && \"a\".contains(\"\") $yesNo"), "yes")
+  assertEq(valueOf(s"if \"a\".startsWith(\"ab\") $yesNo"), "no")
+
+@test("`trim`, `toLower`, `toUpper` and `length` work on characters, not bytes")
+caseAndLength()
+  assertEq(valueOf("\" \\t a b \\n\".trim()"), "a b")
+  assertEq(valueOf("\"ÉCOLE Mixed\".toLower()"), "école mixed")
+  assertEq(valueOf("\"straße\".toUpper()"), "STRAßE")
+  assertEq(valueOf("\"héllo\".length().toString()"), "5")
+  assertEq(valueOf("\"\".length().toString()"), "0")
+
+// --- Conversion ------------------------------------------------------------------------------
+
+@test("`toInt` reads an optional sign and decimal digits, the whole 64-bit range")
+toIntReads()
+  assertEq(valueOf("(\"42\".toInt() + 1).toString()"), "43")
+  assertEq(valueOf("\"-7\".toInt().toString()"), "-7")
+  assertEq(valueOf("\"+7\".toInt().toString()"), "7")
+  assertEq(valueOf("\"007\".toInt().toString()"), "7")
+  assertEq(valueOf("\"9223372036854775807\".toInt().toString()"), "9223372036854775807")
+  assertEq(valueOf("\"-9223372036854775808\".toInt().toString()"), "-9223372036854775808")
+
+@test("a literal that `toInt` cannot read is a check error, and says why")
+toIntLiteralRefused()
+  val notInt = "which is not an int: an optional sign, then decimal digits"
+  assertEq(valueOf("\"12x\".toInt().toString()"), s"E0268 `toInt` reads `12x`, $notInt")
+  assertEq(valueOf("\" 1\".toInt().toString()"), s"E0268 `toInt` reads ` 1`, $notInt")
+  assertEq(valueOf("\"\".toInt().toString()"), s"E0268 `toInt` reads ``, $notInt")
+  assertEq(valueOf("\"-\".toInt().toString()"), s"E0268 `toInt` reads `-`, $notInt")
+  assertEq(valueOf("\"1.5\".toInt().toString()"), s"E0268 `toInt` reads `1.5`, $notInt")
+  assertEq(valueOf("\"0x1f\".toInt().toString()"), s"E0268 `toInt` reads `0x1f`, $notInt")
+  assertEq(
+    valueOf("\"9223372036854775808\".toInt().toString()"),
+    "E0268 `toInt` reads `9223372036854775808`, which does not fit a 64-bit int"
+  )
+  assertEq(
+    valueOf("\"-9223372036854775809\".toInt().toString()"),
+    "E0268 `toInt` reads `-9223372036854775809`, which does not fit a 64-bit int"
+  )
+
+@test("a computed string that `toInt` cannot read is an evaluation error in the same words")
+toIntComputedRefused()
+  assertEq(
+    valueOf("n(\"12\" + \"x\").toString()", "n(t: string) -> int = t.toInt()\n\n"),
+    "eval E0268 `toInt` reads `12x`, which is not an int: an optional sign, then decimal digits"
+  )
+  assertEq(
+    valueOf("n(\"99999999999\" + \"99999999999\").toString()", "n(t: string) -> int = t.toInt()\n\n"),
+    "eval E0268 `toInt` reads `9999999999999999999999`, which does not fit a 64-bit int"
+  )
+  assertEq(valueOf("n(\"1\" + \"2\").toString()", "n(t: string) -> int = t.toInt()\n\n"), "12")
+
+@test("`toString` writes a scalar as `${…}` would: a mode in octal, a duration and a size in units")
+toStringScalars()
+  assertEq(valueOf("x.toString()", "val x = 8080\n\n"), "8080")
+  assertEq(valueOf("x.toString()", "val x = -1\n\n"), "-1")
+  assertEq(valueOf("x.toString()", "val x = true\n\n"), "true")
+  assertEq(valueOf("x.toString()", "val x = 0o640\n\n"), "0o640")
+  assertEq(valueOf("x.toString() + \"|\" + \"${x}\"", "val x = 30s\n\n"), "30s|30s")
+  assertEq(valueOf("if x.toString() == \"${x}\" then \"same\" else \"different\"", "val x = 512MiB\n\n"), "same")
+  assertEq(valueOf("\"s\".toString()"), "s")
+
+@test("`toString` of a value with no text form, or of a secret, is refused")
+toStringRefused()
+  assertEq(
+    valueOf("[\"a\"].toString()"),
+    "E0270 `toString` writes a string, an int, a bool, a path, a mode, a duration or a size, not a `[string]` | join a list's strings with `mkString(…)`"
+  )
+  assertEq(
+    valueOf("{\"a\": 1}.toString()"),
+    "E0270 `toString` writes a string, an int, a bool, a path, a mode, a duration or a size, not a `{string: int}`"
+  )
+  assertEq(
+    valueOf("secret.env(\"X\").toString()"),
+    "E0210 a secret cannot be converted to a string | pass it as a field that takes a secret; `secret.concat` joins text to a secret"
+  )
+
+// --- Optional values -------------------------------------------------------------------------
+
+@test("`orElse` gives an optional value its default where it is `none`, and the value where not")
+orElseOptional()
+  val pick = "pick(x: string?) -> string = x.orElse(\"default\")\n\n"
+  assertEq(valueOf("pick(none)", pick), "default")
+  assertEq(valueOf("pick(\"given\")", pick), "given")
+  assertEq(valueOf("pick(\"\")", pick), "")
+  assertEq(valueOf("none.orElse(\"d\")"), "d")
+
+@test("a map's `get` is `none` for a missing key, so `orElse` gives a map lookup its default")
+mapGetOrElse()
+  val m = "val m = {\"a\": \"1\", \"b\": \"2\"}\n\n"
+  assertEq(valueOf("m.get(\"a\").orElse(\"0\")", m), "1")
+  assertEq(valueOf("m.get(\"z\").orElse(\"0\")", m), "0")
+  assertEq(valueOf("m.get(\"z\").orElse(m.get(\"b\")).orElse(\"0\")", m), "2")
+  assertEq(valueOf("m.get(\"z\").orElse(m.get(\"y\")).orElse(\"0\")", m), "0")
+  assertEq(valueOf("if m.get(\"z\").orElse(none) == none then \"none\" else \"some\"", m), "none")
+  assertEq(
+    valueOf("m.get(\"z\").orElse(none)", m),
+    "E0207 the field `content` of `file` is a `string or secret`, but this is a `string?`"
+  )
+
+@test("an inventory var declared optional is `none` where no host or group sets it")
+orElseVars()
+  val group = "group web: V\n  host web1 at \"10.0.0.1\"\n"
+  val decls = "data V(alias: string? = none)\n\n"
+  val main = s"${decls}role r(name: string)\n  file \"/a\"\n    content = name\n\n${group}\napply web as h -> r(h.vars.alias.orElse(h.name))\n"
+  assertEq(outcome(main), "web1")
+  val set = "group web: V\n  host web1 at \"10.0.0.1\"\n    alias = \"www\"\n"
+  assertEq(
+    outcome(
+      s"${decls}role r(name: string)\n  file \"/a\"\n    content = name\n\n${set}\napply web as h -> r(h.vars.alias.orElse(h.name))\n"
+    ),
+    "www"
+  )
+
+@test("`orElse` on a value that is never `none`, or with a default of another type, is refused")
+orElseRefused()
+  assertEq(
+    valueOf("\"a\".orElse(\"b\")"),
+    "E0202 a `string` has no function `orElse` | `orElse` gives an optional value, a `T?`, its default; a `string` is never `none`"
+  )
+  assertEq(
+    valueOf("m.get(\"a\").orElse(1)", "val m = {\"a\": \"1\"}\n\n"),
+    "E0267 `orElse`'s default is a `string?`, but this is an `int`"
+  )
+  assertEq(
+    valueOf("m.get(\"a\").orElse()", "val m = {\"a\": \"1\"}\n\n"),
+    "E0267 `orElse` takes one argument, its default (a `string`), and this call gives none"
+  )
+
+// --- Collections -----------------------------------------------------------------------------
+
+val teams: string = "data P(name: string, team: string)\n\nval ps = [P(\"ana\", \"ops\"), P(\"bo\", \"dev\"), P(\"cy\", \"ops\")]\n\n"
+
+@test("`groupBy` makes a map from each key to its elements, keys in first-seen order, elements in theirs")
+groupByKey()
+  val g = "(for (k, xs) in ps.groupBy(p -> p.team) yield k + \"=\" + xs.map(p -> p.name).mkString(\",\")).mkString(\" \")"
+  assertEq(valueOf(g, teams), "ops=ana,cy dev=bo")
+  assertEq(valueOf("ps.groupBy(p -> p.name.length()).keys().map(k -> k.toString()).mkString(\",\")", teams), "3,2")
+
+@test("`groupBy` of an empty list is the empty map")
+groupByEmpty()
+  assertEq(valueOf("n([]).toString()", "n(xs: [string]) -> int = xs.groupBy(x -> x).length()\n\n"), "0")
+
+@test("`groupBy`'s key is a `string` or an `int`, as a map's keys are")
+groupByRefused()
+  assertEq(
+    valueOf("ps.groupBy(p -> p.name == \"ana\").length().toString()", teams),
+    "E0269 `groupBy`'s key is a map's key, a `string` or an `int`, not a `bool` | turn it into one, as `x -> x.port.toString()`"
+  )
+
+@test("`sort` orders strings, ints, paths, modes, durations and sizes; `sortBy` orders by a key, stably")
+sorting()
+  assertEq(valueOf("[\"b\", \"a\", \"c\"].sort().mkString(\",\")"), "a,b,c")
+  assertEq(valueOf("[3, -1, 2].sort().map(x -> x.toString()).mkString(\",\")"), "-1,2,3")
+  assertEq(
+    valueOf("[9223372036854775807, -9223372036854775807, 0].sort().map(x -> x.toString()).mkString(\",\")"),
+    "-9223372036854775807,0,9223372036854775807"
+  )
+  assertEq(valueOf("[1m, 30s].sort().map(x -> x.toString()).mkString(\",\")"), "30s,1m")
+  assertEq(valueOf("ps.sortBy(p -> p.team).map(p -> p.name).mkString(\",\")", teams), "bo,ana,cy")
+  assertEq(valueOf("ps.sortBy(p -> p.name).map(p -> p.name).mkString(\",\")", teams), "ana,bo,cy")
+  assertEq(valueOf("n([]).toString()", "n(xs: [string]) -> int = xs.sort().length()\n\n"), "0")
+  assertEq(valueOf("n([\"b\", \"a\"])", "n(xs: Set[string]) -> string = xs.sort().mkString(\",\")\n\n"), "a,b")
+  assertEq(valueOf("[\"b\", \"B\", \"a\", \"é\"].sort().mkString(\",\")"), "B,a,b,é")
+
+@test("`sort` of records, and `sortBy` with a key that has no order, are refused")
+sortRefused()
+  assertEq(
+    valueOf("ps.sort().length().toString()", teams),
+    "E0269 `sort` orders strings, ints, paths, modes, durations or sizes, and its elements are a `P` | order records with `sortBy(x -> x.field)`"
+  )
+  assertEq(
+    valueOf("ps.sortBy(p -> p.name == \"bo\").length().toString()", teams),
+    "E0269 `sortBy` orders strings, ints, paths, modes, durations or sizes, and its key are a `bool`"
+  )
+
+@test("comparing the extreme ints does not overflow")
+extremeComparison()
+  assertEq(valueOf("if 9223372036854775807 > -9223372036854775807 then \"yes\" else \"no\""), "yes")
+  assertEq(valueOf("if -9223372036854775807 < 9223372036854775807 then \"yes\" else \"no\""), "yes")
+
+@test("`unique` keeps each element at its first place; `flatten` joins a list of lists, one level")
+uniqueAndFlatten()
+  assertEq(valueOf("[\"b\", \"a\", \"b\", \"c\", \"a\"].unique().mkString(\",\")"), "b,a,c")
+  assertEq(valueOf("[[\"a\"], [\"b\", \"c\"], []].flatten().mkString(\",\")"), "a,b,c")
+  assertEq(valueOf("[[[\"a\"]], [[\"b\"]]].flatten().length().toString()"), "2")
+  assertEq(valueOf("n([]).toString()", "n(xs: [string]) -> int = xs.unique().length()\n\n"), "0")
+
+@test("`keys`, `values`, `length` and `contains` of a map; `contains` of a list")
+mapFunctions()
+  val m = "val m = {\"a\": 1, \"b\": 2}\n\n"
+  assertEq(valueOf("m.keys().mkString(\",\")", m), "a,b")
+  assertEq(valueOf("m.values().map(v -> v.toString()).mkString(\",\")", m), "1,2")
+  assertEq(valueOf("m.length().toString()", m), "2")
+  assertEq(valueOf("if m.contains(\"a\") && !m.contains(\"z\") then \"yes\" else \"no\"", m), "yes")
+  assertEq(valueOf("if [\"a\", \"b\"].contains(\"b\") && ![\"a\"].contains(\"c\") then \"yes\" else \"no\""), "yes")
+
+@test("`merge` gives a map another's entries: a shared key keeps its place and takes the new value")
+mergeMaps()
+  val m = "val m = {\"a\": \"1\", \"b\": \"2\"}.merge({\"b\": \"3\", \"c\": \"4\"})\n\n"
+  assertEq(valueOf("(for (k, v) in m yield k + \"=\" + v).mkString(\",\")", m), "a=1,b=3,c=4")
+  assertEq(
+    valueOf("n({}).length().toString()", "n(x: {string: int}) -> {string: int} = x.merge({\"a\": 1})\n\n"),
+    "1"
+  )
+  assertEq(
+    valueOf("m.merge({\"a\": 1}).length().toString()", "val m = {\"a\": \"1\"}\n\n"),
+    "E0267 `merge`'s map to merge is a `{string: string}`, but this is a `{string: int}`"
+  )
+
+// --- Paths -----------------------------------------------------------------------------------
+
+@test("`pathJoin` joins its parts with `/` and normalises the result")
+pathJoins()
+  assertEq(valueOf("\"${pathJoin(\"/etc\", \"nginx\", \"conf.d\")}\""), "/etc/nginx/conf.d")
+  assertEq(valueOf("\"${pathJoin(\"/etc/\", \"nginx/\", \"\")}\""), "/etc/nginx")
+  assertEq(valueOf("\"${pathJoin(\"/srv/app\", \"../etc\", \"./x\")}\""), "/srv/etc/x")
+  assertEq(valueOf("\"${pathJoin(\"/\")}\""), "/")
+  assertEq(valueOf("\"${pathJoin(base, \"x\")}\"", "val base = \"/opt\"\n\n"), "/opt/x")
+
+@test("`pathJoin` with an absolute later part appends it, as Go's `path.Join` does, never replacing the base")
+pathJoinAbsoluteLater()
+  assertEq(valueOf("\"${pathJoin(\"/srv\", \"/etc/passwd\")}\""), "/srv/etc/passwd")
+
+@test("`pathJoin` makes a path: a relative literal first part is a check error, a computed one an evaluation error")
+pathJoinRelative()
+  assertEq(valueOf("\"${pathJoin(\"etc\", \"x\")}\""), "E0220 `etc` is not an absolute path | a path begins with `/`")
+  assertEq(
+    valueOf("\"${pathJoin(base, \"x\")}\"", "val base = \"op\" + \"t\"\n\n"),
+    "eval E0313 `opt/x` is not an absolute path"
+  )
+  assertEq(
+    valueOf("\"${pathJoin()}\""),
+    "E0267 `pathJoin` takes one or more parts, strings or paths, and this call gives none"
+  )
+  assertEq(valueOf("\"${pathJoin(\"/a\", 1)}\""), "E0267 `pathJoin`'s part is a `path`, but this is an `int`")
+
+@test("`basename` and `dirname` are the shell's: trailing slashes do not count")
+baseAndDirName()
+  assertEq(valueOf("\"/etc/nginx/nginx.conf\".basename()"), "nginx.conf")
+  assertEq(valueOf("\"/etc/nginx/\".basename()"), "nginx")
+  assertEq(valueOf("\"/\".basename()"), "/")
+  assertEq(valueOf("\"\".basename()"), ".")
+  assertEq(valueOf("\"name\".basename()"), "name")
+  assertEq(valueOf("\"/etc/nginx/nginx.conf\".dirname()"), "/etc/nginx")
+  assertEq(valueOf("\"/etc\".dirname()"), "/")
+  assertEq(valueOf("\"/etc/nginx/\".dirname()"), "/etc")
+  assertEq(valueOf("\"/\".dirname()"), "/")
+  assertEq(valueOf("\"a\".dirname()"), ".")
+  assertEq(valueOf("\"a/b/\".dirname()"), "a")
+  assertEq(valueOf("\"\".dirname()"), ".")
+  assertEq(valueOf("\"/a//b//\".dirname()"), "/a")
+
+@test("a path's `basename` is a string and its `dirname` a path")
+pathNames()
+  assertEq(valueOf("pathJoin(\"/etc\", \"x.conf\").basename()"), "x.conf")
+  assertEq(valueOf("\"${pathJoin(\"/etc\", \"nginx\", \"x.conf\").dirname()}\""), "/etc/nginx")
+  assertEq(
+    valueOf("pathJoin(\"/etc\").dirname()"),
+    "E0207 the field `content` of `file` is a `string or secret`, but this is a `path`"
+  )
+
+// --- What the checker refuses ----------------------------------------------------------------
+
+@test("a built-in function given the wrong number of arguments, or one of the wrong type, is refused")
+argumentsRefused()
+  assertEq(
+    valueOf("\"a\".split().mkString(\"\")"),
+    "E0267 `split` takes one argument, its separator (a `string`), and this call gives none"
+  )
+  assertEq(valueOf("\"a\".split(1).mkString(\"\")"), "E0267 `split`'s separator is a `string`, but this is an `int`")
+  assertEq(
+    valueOf("\"a\".replace(\"a\")"),
+    "E0267 `replace` takes two arguments, its text to replace and replacement, and this call gives one"
+  )
+  assertEq(valueOf("\"a\".trim(\"x\")"), "E0267 `trim` takes no arguments, and this call gives one")
+  assertEq(
+    valueOf("\"a\".split(sep = \",\").mkString(\"\")"),
+    "E0267 `split` takes its arguments by position, not by name"
+  )
+  assertEq(
+    valueOf("if [\"a\"].contains(1) then \"y\" else \"n\""),
+    "E0267 `contains`'s element is a `string`, but this is an `int`"
+  )
+
+@test("a function a type does not have is refused, naming fettle's name for a Jinja filter's")
+unknownFunctions()
+  assertEq(valueOf("\"A\".lower()"), "E0202 a `string` has no function `lower` | fettle calls it `toLower`")
+  assertEq(valueOf("[\"a\"].join(\",\")"), "E0202 a `[string]` has no function `join` | fettle calls it `mkString`")
+  assertEq(
+    valueOf("\"a\".spilt(\",\").mkString(\"\")"),
+    "E0202 a `string` has no function `spilt` | did you mean `split`?"
+  )
+  assertEq(valueOf("x.toInt().toString()", "val x = 1\n\n"), "E0202 an `int` has no function `toInt`")
+  assertEq(valueOf("[\"a\"].lower()"), "E0202 a `[string]` has no function `lower`")
+
+// --- In `render` and in templates ------------------------------------------------------------
+
+@test("functions work in `render`'s arguments and in a template's interpolations and blocks")
+inTemplates()
+  val t = "@params(hosts: [string], name: string)\n@for h in hosts.sort()\nserver ${h.toUpper()} ${name.basename()};\n@end\n"
+  assertEq(
+    rendered(t, ", hosts = \"b,a\".split(\",\"), name = pathJoin(\"/srv\", \"site\").toString()"),
+    "server A site;\nserver B site;\n"
+  )
+  assertEq(
+    rendered("@params(port: string)\nlisten ${port.toInt() + 1};\n", ", port = \"8079\""),
+    "listen 8080;\n"
+  )
+  assertEq(
+    rendered("@params(port: string)\nlisten ${port.toInt()};\n", ", port = \"80x\""),
+    "t.tmpl:2:10 E0268 `toInt` reads `80x`, which is not an int: an optional sign, then decimal digits"
+  )

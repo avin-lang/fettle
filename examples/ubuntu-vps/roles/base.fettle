@@ -1,0 +1,118 @@
+/* The machine itself: its name, clock, swap, base packages and unattended
+   security upgrades. Every file in `roles/` is in the module `roles`, which
+   the inventory imports from.
+   */
+module roles
+
+import kinds.{hostname, sysctl}
+
+val basePackages = [
+  "ca-certificates",
+  "curl",
+  "git",
+  "htop",
+  "rsync",
+  "unzip",
+  "vim",
+]
+
+// The kernel settings, applied now and at every boot: swap only under real
+// memory pressure, and keep the file system's caches a little longer.
+val kernelSettings = { "vm.swappiness": "10", "vm.vfs_cache_pressure": "50" }
+
+role baseSystem(name: string, timezone: string, swap: size)
+  /* The paths and package names below are Ubuntu's. `host.distro` is a fact
+     gathered when fettle connects; on any other system the run stops here
+     with this message, before anything changes.
+     */
+  assert host.distro is Ubuntu(_) else "written for Ubuntu, not ${host.distro}"
+
+  /* The host name. On a cloud image cloud-init sets it back from the
+     provider's metadata at every boot unless told to keep it.
+     */
+  file "/etc/cloud/cloud.cfg.d/99-fettle-hostname.cfg"
+    content = "preserve_hostname: true\n"
+
+  /* The name resolves locally first, so `sudo` never waits on DNS for it.
+     `replaces` takes the place of the image's own 127.0.1.1 line rather than
+     adding a second one.
+     */
+  lineInFile "/etc/hosts"
+    line = "127.0.1.1 ${name}"
+    replaces = "127\\.0\\.1\\.1[[:space:]].*"
+
+  hostname name
+
+  /* The time zone is what `timedatectl set-timezone` writes: a link and a
+     file.
+     */
+  symlink "/etc/localtime"
+    target = "/usr/share/zoneinfo/${timezone}"
+
+  file "/etc/timezone"
+    content = "${timezone}\n"
+
+  /* Packages next to each other install in one apt transaction, and the
+     index is refreshed at most once a run.
+     */
+  for p in basePackages
+    package p
+
+  /* A swap file, so a burst of memory use slows the machine down rather than
+     killing a process. `creates` makes the command idempotent: it runs only
+     while /swapfile does not exist.
+     */
+  val swapfile = command "swapfile"
+    run = sh"fallocate -l ${swap.toString()} /swapfile && chmod 600 /swapfile"
+    creates = "/swapfile"
+
+  /* `on swapfile -> run` is this command's guard: it runs only in a run that
+     made the file, to format it as swap and switch it on.
+     */
+  command "swapon"
+    run = sh"mkswap /swapfile && swapon /swapfile"
+    on swapfile -> run
+
+  lineInFile "/etc/fstab"
+    line = "/swapfile none swap sw 0 0"
+
+  /* Each setting twice: `sysctl` (kinds/system.fettle) for the running
+     kernel, the file for the next boot. Ansible's sysctl module does both in
+     one task.
+     */
+  for (key, value) in kernelSettings
+    sysctl key
+      value = value
+
+  file "/etc/sysctl.d/90-fettle.conf"
+    content = lines(
+      for (key, value) in kernelSettings yield "${key} = ${value}",
+    )
+
+  // Security updates installed every day, unattended. Which updates count is
+  // Ubuntu's own `50unattended-upgrades`, which allows only the security
+  // pocket; the files below add a nightly reboot when an update needs one (a
+  // new kernel), at a quiet hour.
+  package "unattended-upgrades"
+
+  file "/etc/apt/apt.conf.d/20auto-upgrades"
+    content = lines(
+      [
+        """APT::Periodic::Update-Package-Lists "1";""",
+        """APT::Periodic::Unattended-Upgrade "1";""",
+        """APT::Periodic::AutocleanInterval "7";""",
+      ],
+    )
+
+  file "/etc/apt/apt.conf.d/52fettle-unattended"
+    content = lines(
+      [
+        """Unattended-Upgrade::Remove-Unused-Dependencies "true";""",
+        """Unattended-Upgrade::Automatic-Reboot "true";""",
+        """Unattended-Upgrade::Automatic-Reboot-Time "04:30";""",
+      ],
+    )
+
+  service "unattended-upgrades"
+    running = true
+    enabled = true

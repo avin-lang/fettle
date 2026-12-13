@@ -1,6 +1,7 @@
 module dev.avinlang.fettle.engine
 
 import dev.avinlang.fettle.graph.{BoolV, CommandV, Node, SecretV, StrV, Value}
+import dev.avinlang.fettle.kinds.{sha256Error}
 import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
 
 // The providers of `command` and `download`.
@@ -27,7 +28,7 @@ commandLine(c: Value, user: string) -> Result[string, string]
   if user.isEmpty then Ok(line) else Ok(s"su -s /bin/sh ${quote(accountName(user)?)?} -c ${quote(line)?}")
 
 // The bytes the command `c` takes on its standard input, and whether they are a secret.
-private stdinOf(c: Value, ctx: Context) -> Result[(Array[byte], bool), string] = c match
+stdinOf(c: Value, ctx: Context) -> Result[(Array[byte], bool), string] = c match
   CommandV(_, _, None, _) -> Ok((Array.empty[byte](), false))
   CommandV(_, _, Some(StrV(t)), _) -> Ok((t.utf8, false))
   CommandV(_, _, Some(SecretV(source, parts)), _) -> Ok((ctx.secretOf(SecretV(source, parts))?.utf8, true))
@@ -143,12 +144,12 @@ private urlOf(node: Node) -> Result[string, string]
   )
   Ok(url)
 
-// The `sha256` of a download, checked as 64 hexadecimal digits, in lower case.
+// The `sha256` of a download or an archive, checked as 64 hexadecimal digits and written in lower case.
 private sha256Of(node: Node) -> Result[string, string]
-  val h = text(node, "sha256").getOrElse("").toLower
-  val hex = h.forall(c -> '0' <= c <= '9' || 'a' <= c <= 'f')
-  if h.byteLength != 64 || !hex then return Err("`sha256` is 64 hexadecimal digits")
-  Ok(h)
+  val h = text(node, "sha256").getOrElse("")
+  sha256Error(h) match
+    Some(e) -> Err(e)
+    None -> Ok(h.toLower)
 
 // Whether the host can fetch: the probe found `curl` or `wget`.
 private fetchable(fetcher: string) -> Result[string, string] =

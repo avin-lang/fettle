@@ -6,11 +6,14 @@ import dev.avinlang.fettle.check.{Unopened}
 import dev.avinlang.fettle.engine.{reveal}
 import dev.avinlang.fettle.eval.{Evaluator}
 import dev.avinlang.fettle.graph.{IntV, SecretV, StrV, Value, VariantV}
+import dev.avinlang.fettle.runner.{Rollout}
 import dev.avinlang.fettle.syntax.{GroupD, SourceFile}
-import dev.avinlang.fettle.transport.{Become, Doas, NoBecome, SshTarget, Sudo, SudoPassword}
+import dev.avinlang.fettle.transport.{Become, Doas, NoBecome, SshTarget, Sudo, SudoPassword, loginUser}
+import dev.avinlang.ssh
 
-// A host as fettle reaches it: where and how it logs in, and how its scripts become root.
-data Reach(target: SshTarget, become: Become)
+// A host as fettle reaches it: where and how it logs in, how its scripts become root, and how a run
+// applies it among other hosts (its `rollout`).
+data Reach(target: SshTarget, become: Become, rollout: Rollout = Rollout())
 
 // Whether a group of `files` holds a host named `name`.
 inInventory(files: List[SourceFile], name: string) -> bool =
@@ -19,7 +22,7 @@ inInventory(files: List[SourceFile], name: string) -> bool =
     _ -> false))
 
 // How to reach the inventory host `name`: its address, and its settings (`user`, `port`, `key`,
-// `password`, `hostKey`, `become`) from `connect all`, its groups' `connect`, its own, its groups and
+// `password`, `hostKey`, `become`, `rollout`) from `connect all`, its groups' `connect`, its own, its groups and
 // itself, a later one over an earlier. A host with no `become` runs as the login user. Secrets are
 // read as a run reads them (`reveal`), a vault's through `vault`.
 reachOf(
@@ -33,6 +36,7 @@ reachOf(
     StrV(a) if a.nonEmpty -> SshTarget(a)
     _ -> return Err(s"the address of host `$name` is not a host name")
   var become: Become = NoBecome
+  var rollout = Rollout()
   for (setting, value) in settings
     (setting, value) match
       ("user", StrV(u)) -> target = target with {user = Some(u)}
@@ -42,6 +46,16 @@ reachOf(
       ("key", StrV(k)) -> target = target with {keys = [k]}
       ("password", SecretV(s, parts)) -> target = target with {password = Some(secretText(SecretV(s, parts))?)}
       ("hostKey", StrV(fp)) -> target = target with {hostKey = Some(fp)}
+      ("rollout", VariantV(_, "Batches", fields)) ->
+        val number = (field: string) -> fields.find((f, _) -> f == field) match
+          Some((_, IntV(v))) -> v
+          _ -> -1
+        val size = number("size")
+        val most = number("maxFailures")
+        if size < 1 then return Err(s"host `$name`: a rollout's batches hold at least 1 host, not $size")
+        if most < 0 then return Err(s"host `$name`: a rollout's `maxFailures` is a number of hosts from 0, not $most")
+        rollout = Rollout(int(size), Some(int(most)))
+      ("rollout", VariantV(_, "AllAtOnce", _)) -> rollout = Rollout()
       ("become", VariantV(_, variant, fields)) ->
         become = variant match
           "Sudo" -> Sudo
@@ -52,7 +66,21 @@ reachOf(
             _ -> return Err(s"host `$name`: `SudoPassword` needs a secret")
           other -> return Err(s"host `$name`: `$other` is not a way to become root")
       _ -> ()
-  Ok(Reach(target, become))
+  Ok(Reach(target, become, rollout))
+
+// The account fettle logs in to the inventory host `name` as, without connecting: its `user` setting
+// (the same precedence as `reachOf`), else what a connection under the SSH configuration `config`
+// falls back to (`loginUser`). An error when no group holds the host or its address is not a name.
+loginOf(files: List[SourceFile], name: string, config: ssh.SshConfig) -> Result[string, string]
+  val (address, settings) = Evaluator(files, _ -> None, [], _ -> Unopened).connectionOf(name)?
+  var target = address match
+    StrV(a) if a.nonEmpty -> SshTarget(a)
+    _ -> return Err(s"the address of host `$name` is not a host name")
+  for (setting, value) in settings
+    (setting, value) match
+      ("user", StrV(u)) -> target = target with {user = Some(u)}
+      _ -> ()
+  loginUser(target, config).mapErr(e -> e.message)
 
 // The target `[user@]host[:port]` names, `[address]:port` for an IPv6 address, or why it names none.
 adHoc(spec: string) -> Result[SshTarget, string]

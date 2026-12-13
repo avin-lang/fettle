@@ -27,7 +27,30 @@ parseSource(file: string, text: string) -> Parsed
   val (moduleName, imports, decls) = tree match
     Success((m, (ims, ds)), _) -> (m, ims, ds)
     _ -> ("", List[Import](), List[Decl]())
-  Parsed(SourceFile(file, moduleName, imports, decls, lexed.comments.toList, lexed.blankLines.toList), out.toVector)
+  for d in decls
+    d match
+      DataD(x) ->
+        oldCollectionTypes(x.params, out)
+        for v in x.variants
+          oldCollectionTypes(v.params, out)
+      FnD(x) ->
+        oldCollectionTypes(x.params, out)
+        oldCollectionType(x.result, out)
+      RoleD(x) -> oldCollectionTypes(x.params, out)
+      KindD(x) -> oldCollectionTypes(x.params, out)
+      _ -> ()
+  Parsed(
+    SourceFile(
+      file,
+      moduleName,
+      imports,
+      decls,
+      lexed.comments.toList,
+      lexed.blankLines.toList,
+      lexed.trailingCommas.toList
+    ),
+    out.toVector
+  )
 
 // What parsing a template gave.
 data ParsedTemplate(template: Template, diagnostics: Vector[Diagnostic])
@@ -56,11 +79,212 @@ parseTemplate(file: string, moduleName: string, text: string) -> ParsedTemplate
         "a template begins with `@params(name: Type, …)`"
       )
       []
-  for p in lexed.body
-    p match
-      Hole(ts, _) -> holeErrors(file, [StringLit([p], true, start)], out)
-      _ -> ()
-  ParsedTemplate(Template(file, moduleName, params, strParts(lexed.body), start), out.toVector)
+  for item in lexed.body
+    item match
+      TextT(ps) ->
+        for p in ps
+          p match
+            Hole(ts, _) -> holeErrors(file, [StringLit([p], true, start)], out)
+            _ -> ()
+      DirectiveT(ts, _) -> holeErrors(file, ts.toList, out)
+  oldCollectionTypes(params, out)
+  val parts = TemplateBlocks(file, lexed.body.toVector, out).run()
+  ParsedTemplate(Template(file, moduleName, params, parts, start), out.toVector)
+
+// A template directive as parsed, without its span.
+private data DirectiveForm
+  ForF(pattern: Pattern, over: Expr)
+  IfF(cond: Expr)
+  ElseIfF(cond: Expr)
+  ElseF
+  EndF
+  // A directive that does not parse, its error reported: `word` is its directive word.
+  BadF(word: string)
+
+// A template directive line and where it stands.
+private data Directive(form: DirectiveForm, span: Span)
+
+// The directive word of a directive line's tokens: the word after its `@`.
+private directiveWord(ts: Vector[Token]) -> string
+  if ts.length < 2 then return ""
+  ts(1) match
+    Word(w, _) -> w
+    _ -> ""
+
+// A directive's tokens end at the end of its line.
+private lineEnd(msg: string) -> string = msg.replace("the end of the file", "the end of the line")
+
+// The position of the last of `ts`, which ends a directive's tokens.
+private endOf(ts: Vector[Token]) -> Position
+  val s = ts.last.extent.start
+  Position(s.offset, s.line, s.column)
+
+// Reads a template body's items into its parts, each `@for` and `@if` block one interpolation of the
+// expression it stands for: `@for p in xs` with its body `b` is `${(for p in xs yield "b").mkString()}`
+// and `@if c` with `b`, `@else` and `e` is `${if c then "b" else "e"}`, so the checker and the
+// evaluator read a block as the expression it is. Each mistake in the block structure is reported,
+// and reading carries on past it.
+private class TemplateBlocks(val file: string, val items: Vector[TemplateItem], val out: Buffer[Diagnostic])
+  private var i = 0
+
+  run() -> List[StrPart]
+    val parts = Buffer[StrPart]()
+    while true
+      val (ps, close) = body()
+      parts ++= ps
+      close match
+        None -> break
+        Some(Directive(BadF(_), _)) -> ()
+        Some(Directive(EndF, s)) -> structure("E0153", "`@end` closes no block", s, "nothing to close", "")
+        Some(Directive(_, s)) -> structure(
+          "E0155",
+          "`@else` is outside an `@if`",
+          s,
+          "no `@if` open",
+          "an `@else` follows an `@if` or an `@else if`, before its `@end`"
+        )
+    parts.toList
+
+  // The parts up to the next `@else`, `@else if` or `@end` outside a nested block, with that
+  // directive; none at the end of the template.
+  private body() -> (List[StrPart], Option[Directive])
+    val parts = Buffer[StrPart]()
+    while i < items.length
+      val item = items(i)
+      i += 1
+      item match
+        TextT(ps) -> parts ++= strParts(ps)
+        DirectiveT(ts, s) ->
+          val form = directive(ts)
+          form match
+            ForF(p, over) -> parts += ExprP(forBlock(p, over, s))
+            IfF(c) -> parts += ExprP(ifBlock(c, s))
+            BadF(w) ->
+              // The block of a block directive that does not parse is read, so its `@end` closes it.
+              if w == "for" || w == "if"
+                _ = ifBlock(BoolE(false, s), s)
+              else
+                return (parts.toList, Some(Directive(form, s)))
+            _ -> return (parts.toList, Some(Directive(form, s)))
+    (parts.toList, None)
+
+  private forBlock(p: Pattern, over: Expr, s: Span) -> Expr
+    val parts = Buffer[StrPart]()
+    while true
+      val (ps, close) = body()
+      parts ++= ps
+      close match
+        Some(Directive(EndF, _)) -> break
+        Some(Directive(BadF("end"), _)) -> break
+        Some(Directive(BadF(_), _)) -> ()
+        None ->
+          unclosed("@for", s)
+          break
+        Some(Directive(_, e)) -> structure(
+          "E0155",
+          "`@else` belongs to an `@if`, and this is in a `@for`",
+          e,
+          "in a `@for`",
+          "close the `@for` with `@end`"
+        )
+    val text = StrE(parts.toList, true, s)
+    CallE(FieldE(ForE(p, over, None, text, s), "mkString", s), [], s)
+
+  private ifBlock(c: Expr, s: Span) -> Expr
+    val (thenParts, close) = body()
+    val elseE: Expr = close match
+      Some(Directive(ElseIfF(c2), s2)) -> ifBlock(c2, s2)
+      Some(Directive(ElseF, s2)) -> elseBlock(s, s2)
+      Some(Directive(BadF("else"), s2)) -> elseBlock(s, s2)
+      Some(Directive(_, _)) -> StrE([], true, s)
+      None ->
+        unclosed("@if", s)
+        StrE([], true, s)
+    IfE(c, StrE(thenParts, true, s), elseE, s)
+
+  // The `@else` part of the `@if` at `s`, its `@else` at `e`, up to the block's `@end`.
+  private elseBlock(s: Span, e: Span) -> Expr
+    val parts = Buffer[StrPart]()
+    while true
+      val (ps, close) = body()
+      parts ++= ps
+      close match
+        Some(Directive(EndF, _)) -> break
+        Some(Directive(BadF("end"), _)) -> break
+        Some(Directive(BadF(_), _)) -> ()
+        None ->
+          unclosed("@if", s)
+          break
+        Some(Directive(_, x)) -> structure(
+          "E0155",
+          "an `@if`'s `@else` comes last, and this follows it",
+          x,
+          "after `@else`",
+          "close the block with `@end`"
+        )
+    StrE(parts.toList, true, e)
+
+  private unclosed(word: string, s: Span)
+    structure("E0154", s"this `$word` is never closed", s, "opened here", "close it with `@end`")
+
+  private structure(code: string, message: string, s: Span, label: string, help: string)
+    out += Diagnostic(code, message, s, label, [], help)
+
+  // The directive the line's tokens `ts` hold, or `BadF` with its syntax error reported.
+  private directive(ts: Vector[Token]) -> DirectiveForm = Grammar.parse(Grammar.templateDirective, ts, endOf(ts)) match
+    Success(f, _) -> f
+    Failure(msg, next) ->
+      out += syntaxError(file, ParseError(lineEnd(msg), next.pos(), false), ts)
+      BadF(directiveWord(ts))
+    Error(msg, next) ->
+      out += syntaxError(file, ParseError(lineEnd(msg), next.pos(), true), ts)
+      BadF(directiveWord(ts))
+
+// Reports each parameter type among `params` written in the bracket form a list or a map does not
+// take.
+private oldCollectionTypes(params: List[Param], out: Buffer[Diagnostic])
+  for p in params
+    oldCollectionType(p.declared, out)
+
+// Whether `t` is a list or a map type written in the bracket form, `List[T]` or `Map[K, V]`.
+private isOldCollection(t: TypeExpr) -> bool = t match
+  NamedT(n, args, _) -> (n == "List" || n == "Map") && !args.isEmpty
+  _ -> false
+
+// Reports `t`, or the outermost types inside it, where it is written `List[T]` or `Map[K, V]`: a list
+// type is written `[T]` and a map type `{K: V}`, as their literals are. E0159's help writes the
+// whole type in the form it takes.
+private oldCollectionType(t: TypeExpr, out: Buffer[Diagnostic])
+  t match
+    NamedT(n, args, s) ->
+      if isOldCollection(t)
+        val (word, form) = if n == "List" then ("list", "[T]") else ("map", "{K: V}")
+        val fits = (n == "List" && args.length == 1) || (n == "Map" && args.length == 2)
+        out += Diagnostic(
+          "E0159",
+          s"`${t.written}` is not a type: a $word type is written `$form`",
+          s,
+          "not a type",
+          [],
+          if fits then s"write `${converted(t).written}`" else s"write `$form`"
+        )
+      else
+        for a in args
+          oldCollectionType(a, out)
+    ListOfT(e, _) -> oldCollectionType(e, out)
+    MapOfT(k, v, _) ->
+      oldCollectionType(k, out)
+      oldCollectionType(v, out)
+    OptionalT(inner, _) -> oldCollectionType(inner, out)
+
+// `t` with each `List[T]` in it written `[T]` and each `Map[K, V]` written `{K: V}`.
+private converted(t: TypeExpr) -> TypeExpr = t match
+  NamedT("List", [e], s) -> ListOfT(converted(e), s)
+  NamedT("Map", [k, v], s) -> MapOfT(converted(k), converted(v), s)
+  NamedT(n, args, s) -> NamedT(n, args.map(a -> converted(a)), s)
+  ListOfT(e, s) -> ListOfT(converted(e), s)
+  MapOfT(k, v, s) -> MapOfT(converted(k), converted(v), s)
+  OptionalT(inner, s) -> OptionalT(converted(inner), s)
 
 // The position just past the end of `text`.
 private endOfText(text: string) -> Position
@@ -74,17 +298,40 @@ private endOfText(text: string) -> Position
       column += 1
   Position(text.byteLength, line, column)
 
-// A syntax error as a diagnostic, spanning the token it was found at.
+// A syntax error as a diagnostic, spanning the token it was found at. An error on a line that
+// declares a host where no host can be declared is E0156 at the line's `host`, saying where hosts go.
 private syntaxError(file: string, e: ParseError, tokens: Vector[Token], help: string = "") -> Diagnostic
   val at = Pos(e.pos.offset, e.pos.line, e.pos.column)
-  val span = tokens.find(
+  val i = tokens.indexWhere(
     t -> t.extent.start.offset == e.pos.offset && !(t is Dedent(_)) && !(t is Indent(_))
-  ).map(t -> t.extent).getOrElse(Span(file, at, at))
-  Diagnostic("E0150", e.msg, span, "", [], help)
+  )
+  strayHost(tokens, i) match
+    Some(h) -> Diagnostic(
+      "E0156",
+      "a host must be declared inside a group",
+      h.extent,
+      "not in a group",
+      [],
+      "indent the host under a group: `group <name>`, then `host <name> at <address>` on the lines below it"
+    )
+    None ->
+      val span = if i < 0 then Span(file, at, at) else tokens(i).extent
+      Diagnostic("E0150", e.msg, span, "", [], help)
+
+// The `host` of the line a syntax error at token `i` stands on, where that line declares a host
+// outside a group: `host <name>` beginning a line the grammar could not read at its name (at the top
+// level, where `host` is no declaration), or `host <name> at` read up to its `at` (in a block, where
+// `host <name>` is a statement). In a group a host line is read as a host, so its errors are never at
+// these places.
+private strayHost(tokens: Vector[Token], i: int) -> Option[Token]
+  val hostAt = (j: int) -> 0 <= j && isWord(tokens(j), "host") && beginsLine(tokens, j) && isName(tokens(j + 1))
+  if i >= 1 && hostAt(i - 1) then return Some(tokens(i - 1))
+  if i >= 2 && isWord(tokens(i), "at") && hostAt(i - 2) then return Some(tokens(i - 2))
+  None
 
 // The words that begin a line whose next word is a name: a declaration's, or the target of an
 // `apply` or a `connect`.
-private val naming: Vector[string] = ["host", "group", "role", "data", "val", "apply", "connect"]
+private val naming: Vector[string] = ["host", "group", "role", "kind", "data", "val", "apply", "connect"]
 
 // Whether the token at `i` begins its line, a `private` before it aside.
 private beginsLine(tokens: Vector[Token], i: int) -> bool
@@ -149,7 +396,8 @@ private holeErrors(file: string, tokens: List[Token], out: Buffer[Diagnostic])
   for t in tokens
     val parts: List[Piece] = t match
       StringLit(ps, _, _) -> ps
-      ShellLit(ps, _) -> ps
+      ShellLit(ps, _, _) -> ps
+      CmdLit(ps, _, _) -> ps
       _ -> []
     for p in parts
       p match
@@ -174,8 +422,8 @@ private holeErrors(file: string, tokens: List[Token], out: Buffer[Diagnostic])
 
 // The words that are never names.
 val keywords: Vector[string] = [
-  "module", "import", "data", "role", "private", "val", "apply", "group", "connect", "if", "then", "else", "match",
-  "for", "in", "yield", "with", "as", "on", "after", "fail", "true", "false", "none", "_"
+  "module", "import", "data", "role", "kind", "private", "val", "apply", "group", "connect", "if", "then", "else",
+  "match", "for", "in", "yield", "with", "as", "on", "after", "fail", "assert", "is", "true", "false", "none", "_"
 ]
 
 private isWord(t: Token, w: string) -> bool = t match
@@ -197,7 +445,7 @@ private textOf(t: Token) -> string = t match
 
 // Whether `t` can begin a resource's title: a string, a name or a number.
 private isTitleStart(t: Token) -> bool = t match
-  StringLit(_, _, _) | ShellLit(_, _) | IntLit(_, _) -> true
+  StringLit(_, _, _) | ShellLit(_, _, _) | CmdLit(_, _, _) | IntLit(_, _) -> true
   Word(x, _) -> !keywords.contains(x) || x == "true" || x == "false" || x == "none"
   _ -> false
 
@@ -235,7 +483,8 @@ object Grammar: TokenParsers[Token]
     Word(w, _) -> s"`$w`"
     Symbol(x, _) -> s"`$x`"
     StringLit(_, _, _) -> "a string"
-    ShellLit(_, _) -> "a shell string"
+    ShellLit(_, _, _) -> "a shell string"
+    CmdLit(_, _, _) -> "a command string"
     Newline(_) -> "the end of the line"
     Indent(_) -> "an indented block"
     Dedent(_) -> "the end of the block"
@@ -293,14 +542,28 @@ object Grammar: TokenParsers[Token]
 
   // --- Types and parameters -------------------------------------------------------------------
 
-  lazy val typeExpr: P[TypeExpr] = name ~ opt(sym("[") ~> rep1sep(typeExpr, sym(",")) ~ sym("]")) ~ opt(sym("?")) ^^ (match (((n, s), args), q) ->
-    val (list, end) = args match
-      Some((ts, close)) -> (ts, s.through(close.extent))
-      None -> (List[TypeExpr](), s)
-    val named = NamedT(n, list, end)
+  // A type: a name (`string`, `Person`, `Set[string]`), a list `[T]` or a map `{K: V}`, each made
+  // optional by a `?` after it. A type is read only where one is written, after a parameter's `:`
+  // and a function's `->`, so a `[` or a `{` there begins a type, never a list or map literal.
+  lazy val typeExpr: P[TypeExpr] = baseType ~ opt(sym("?")) ^^ (match (t, q) ->
     q match
-      Some(t) -> OptionalT(named, end.through(t.extent))
-      None -> named)
+      Some(m) -> OptionalT(t, t.extent.through(m.extent))
+      None -> t)
+
+  lazy val baseType: P[TypeExpr] = guard(token("a type", t -> isSym(t, "[") || isSym(t, "{") || isName(t))) ~> (
+    listType | mapType | namedType
+  )
+
+  lazy val listType: P[TypeExpr] = sym("[") ~ typeExpr ~ sym("]") ^^ (match ((o, e), c) ->
+    ListOfT(e, o.extent.through(c.extent)))
+
+  lazy val mapType: P[TypeExpr] = sym("{") ~ typeExpr ~ (sym(":") ~> typeExpr) ~ sym("}") ^^ (match (((o, k), v), c) ->
+    MapOfT(k, v, o.extent.through(c.extent)))
+
+  lazy val namedType: P[TypeExpr] = name ~ opt(sym("[") ~> rep1sep(typeExpr, sym(",")) ~ sym("]")) ^^ (match ((n, s), args) ->
+    args match
+      Some((ts, close)) -> NamedT(n, ts, s.through(close.extent))
+      None -> NamedT(n, [], s))
 
   lazy val param: P[Param] = name ~ (sym(":") ~> typeExpr) ~ opt(sym("=") ~> expr) ^^ (match (((n, s), t), d) ->
     val end = d match
@@ -357,7 +620,12 @@ object Grammar: TokenParsers[Token]
 
   lazy val andExpr: P[Expr] = chainl1(compareExpr, binary(["&&"]))
 
-  lazy val compareExpr: P[Expr] = chainl1(rangeExpr, binary(["==", "!=", "<", "<=", ">", ">="]))
+  lazy val compareExpr: P[Expr] = chainl1(isExpr, binary(["==", "!=", "<", "<=", ">", ">="]))
+
+  // `x is pattern`, binding more tightly than a comparison and more loosely than a range.
+  lazy val isExpr: P[Expr] = rangeExpr ~ opt(kw("is") ~! pattern) ^^ (match (x, test) -> test match
+    Some((_, p)) -> IsE(x, p, x.extent.through(p.extent))
+    None -> x)
 
   lazy val rangeExpr: P[Expr] = chainl1(addExpr, binary(["..", "..<"]))
 
@@ -418,7 +686,8 @@ object Grammar: TokenParsers[Token]
     DurationLit(v, t, s) -> DurationE(v, t, s)
     SizeLit(v, t, s) -> SizeE(v, t, s)
     StringLit(ps, multi, s) -> StrE(strParts(ps), multi, s)
-    ShellLit(ps, s) -> ShE(strParts(ps), s)
+    ShellLit(ps, multi, s) -> ShE(strParts(ps), multi, s)
+    CmdLit(ps, multi, s) -> CmdE(strParts(ps), multi, s)
     Word("true", s) -> BoolE(true, s)
     Word("false", s) -> BoolE(false, s)
     Word("none", s) -> NoneE(s))
@@ -450,7 +719,12 @@ object Grammar: TokenParsers[Token]
 
   lazy val stmt: P[
     Stmt
-  ] = valStmt | ifStmt | forStmt | matchStmt | asStmt | onStmt | afterStmt | fieldStmt | callStmt | resourceStmt
+  ] = valStmt | ifStmt | forStmt | matchStmt | asStmt | onStmt | afterStmt | assertStmt | fieldStmt | callStmt | resourceStmt
+
+  // `assert cond`, or `assert cond else message`.
+  lazy val assertStmt: P[Stmt] = kw("assert") ~! (orExpr ~ opt(kw("else") ~! expr) <~ lineEnd) ^^ (match (a, (c, m)) ->
+    val message = m.map((_, x) -> x)
+    AssertS(c, message, a.extent.through(message.map(x -> x.extent).getOrElse(c.extent))))
 
   // `field = value`. A field may be named `group` (a user's primary group, a file's group), which is
   // also the inventory's word.
@@ -547,7 +821,7 @@ object Grammar: TokenParsers[Token]
 
   lazy val declLine: P[Option[Decl]] = not(eof) ~> recover(decl ^^ (d -> Some(d)), skipLine, (msg, at) -> None)
 
-  lazy val decl: P[Decl] = dataDecl | roleDecl | valDecl | applyDecl | groupDecl | connectDecl | fnDecl
+  lazy val decl: P[Decl] = dataDecl | roleDecl | kindDecl | valDecl | applyDecl | groupDecl | connectDecl | fnDecl
 
   lazy val dataDecl: P[Decl] = kw("data") ~! (name ~ opt(params) ~ (newline ~> opt(indent ~> rep1(variant) <~ dedent))) ^^ (match (d, (((n, s), ps), vs)) ->
     val variants = vs.getOrElse(List[Variant]())
@@ -563,6 +837,34 @@ object Grammar: TokenParsers[Token]
   lazy val roleDecl: P[Decl] = opt(kw("private")) ~ (kw("role") ~! (name ~ params ~ (newline ~> block))) ^^ (match (p, (r, (((n, s), ps), body))) ->
     val start = p.map(t -> t.extent).getOrElse(r.extent)
     RoleD(RoleDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
+
+  // `[private] kind name(params)` and its block of `part = value` and `action name = value` lines.
+  // `apply` names a part here although it is a keyword; which parts a kind has is the checker's to
+  // say. `action` starts a line only where a name follows it, so it stays a name everywhere else.
+  lazy val kindDecl: P[Decl] = opt(kw("private")) ~ (kw("kind") ~! (name ~ params ~ (newline ~> kindBody))) ^^ (match (p, (k, (((n, s), ps), body))) ->
+    val start = p.map(t -> t.extent).getOrElse(k.extent)
+    KindD(KindDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
+
+  lazy val kindBody: P[List[Stmt]] = indent ~> rep(kindLine) <~ dedent ^^ (ss -> ss.flatMap(s -> s.toList))
+
+  lazy val kindLine: P[Option[Stmt]] = not(dedent | eof) ~> recover(
+    (kindAction | kindPart) ^^ (s -> Some(s)),
+    skipLine,
+    (msg, at) -> None
+  )
+
+  lazy val kindAction: P[Stmt] = guard(kw("action") ~ nameTok) ~> kw("action") ~ name ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+    match ((a, (n, _)), (_, v)) -> ActionS(n, v, a.extent.through(v.extent))
+  )
+
+  lazy val kindPart: P[Stmt] = kindPartName ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+    match ((n, s), (_, v)) -> FieldS(n, v, s.through(v.extent))
+  )
+
+  lazy val kindPartName: P[(string, Span)] = token(
+    "a kind's part (`probe`, `ok`, `apply` or `show`)",
+    t -> isName(t) || isWord(t, "apply")
+  ) ^^ (t -> (textOf(t), t.extent))
 
   lazy val valDecl: P[Decl] = kw("val") ~! (pattern ~ (sym("=") ~> expr) <~ lineEnd) ^^ (
     match (v, (p, e)) -> ValD(ValDecl(p, e, v.extent.through(e.extent)))
@@ -583,13 +885,13 @@ object Grammar: TokenParsers[Token]
     HostDecl(n, address, list, blockSpan(h.extent.through(address.extent), list)))
 
   // A host that does not parse is reported and skipped, and the group's other lines still read.
-  lazy val hostLine: P[Option[GroupPart]] = guard(kw("host")) ~> recover(
+  private lazy val hostLine: P[Option[GroupPart]] = guard(kw("host")) ~> recover(
     hostDecl ^^ (h -> Some(HostPart(h))),
     skipLine,
     (msg, at) -> None
   )
 
-  lazy val groupPart: P[Option[GroupPart]] = hostLine | stmtLine ^^ (s -> s.map(x -> SettingPart(x)))
+  private lazy val groupPart: P[Option[GroupPart]] = hostLine | stmtLine ^^ (s -> s.map(x -> SettingPart(x)))
 
   lazy val groupDecl: P[Decl] = kw("group") ~! (name ~ opt(sym(":") ~> name) ~ (newline ~> opt(indent ~> rep(not(dedent | eof) ~> groupPart) <~ dedent))) ^^ (match (g, (((n, s), vars), parts)) ->
     val fields = Buffer[Stmt]()
@@ -613,3 +915,21 @@ object Grammar: TokenParsers[Token]
 
   // A template's first line: `@params(name: Type, …)`.
   lazy val templateHeader: P[List[Param]] = sym("@") ~> kw("params") ~> params <~ eof
+
+  // A template's directive line: `@for p in xs`, `@if c`, `@else if c`, `@else` or `@end`, and nothing
+  // after it on the line.
+  private lazy val templateDirective: P[DirectiveForm] = sym("@") ~> (
+    forDirective | ifDirective | elseDirective | endDirective
+  ) <~ eof
+
+  private lazy val forDirective: P[DirectiveForm] = kw("for") ~! (pattern ~ (kw("in") ~> expr)) ^^ (
+    match (_, (p, over)) -> ForF(p, over)
+  )
+
+  private lazy val ifDirective: P[DirectiveForm] = kw("if") ~! expr ^^ (match (_, c) -> IfF(c))
+
+  private lazy val elseDirective: P[DirectiveForm] = kw("else") ~! opt(kw("if") ~! expr) ^^ (match (_, c) -> c match
+    Some((_, e)) -> ElseIfF(e)
+    None -> ElseF)
+
+  private lazy val endDirective: P[DirectiveForm] = kw("end") ^^ (_ -> EndF)

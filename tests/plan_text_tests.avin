@@ -9,8 +9,8 @@ import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.graph.{GraphBuilder, ModeV, Node, ResourceId, SecretV, StrV}
 
 import dev.avinlang.fettle.report.{
-  Unplanned, diffHunks, hostHeading, planStatus, progressLine, runApplyStatus, runPlanStatus, showApplied, showPlan,
-  showRunApplied, showRunPlan
+  NotPlanned, NotRun, TimedOut, Unplanned, Unreached, diffHunks, hostHeading, planStatus, progressLine, runApplyStatus,
+  runPlanStatus, showApplied, showPlan, showRunApplied, showRunPlan
 }
 
 import dev.avinlang.fettle.shell.{Output}
@@ -130,8 +130,8 @@ applyFailureText()
 
 @test("a run's plan: a host not reached and one not planned under their headings, counted in the summary")
 runPlanText()
-  val down = Err(Unplanned("db1", true, "unreachable: ssh d@10.0.0.3:22: cannot connect"))
-  val sick = Err(Unplanned("db2", false, "its facts could not be gathered: no shell"))
+  val down = Err(Unplanned("db1", Unreached, "unreachable: ssh d@10.0.0.3:22: cannot connect"))
+  val sick = Err(Unplanned("db2", NotPlanned, "its facts could not be gathered: no shell"))
   val run = [Ok(web1Plan()), down, Ok(web2Plan()), sick]
   assertEq(
     showRunPlan(run),
@@ -172,9 +172,9 @@ runApplyText()
   val two = Applied(web2Plan(), [Changed, Unchanged], [ActionRun(1, "reload", Changed)])
   val run = [
     Ok(one),
-    Err(Unplanned("db1", true, "unreachable: no route")),
+    Err(Unplanned("db1", Unreached, "unreachable: no route")),
     Ok(two),
-    Err(Unplanned("db10", false, "a resource cannot be planned"))
+    Err(Unplanned("db10", NotPlanned, "a resource cannot be planned"))
   ]
   assertEq(
     showRunApplied(run, 7),
@@ -190,7 +190,79 @@ runApplyText()
   )
   assertEq(runApplyStatus(run), 1)
   assertEq(runApplyStatus([Ok(one), Ok(two)]), 0)
-  assertEq(runApplyStatus([Err(Unplanned("db1", true, "x"))]), 1)
+  assertEq(runApplyStatus([Err(Unplanned("db1", Unreached, "x"))]), 1)
+
+@test("a run's plan: a host that timed out is under its heading and counted only when there is one")
+runPlanTimedOutText()
+  val late = Err(Unplanned("db1", TimedOut, "it did not finish planning in 30s"))
+  assertEq(
+    showRunPlan([Ok(web1Plan()), late]).lines.slice(4, 8),
+    [
+      "db1",
+      "  it did not finish planning in 30s",
+      "",
+      "Plan: 2 hosts; 3 to create, 0 to change, 0 to remove, 0 actions. 1 host timed out."
+    ]
+  )
+  val down = Err(Unplanned("db2", Unreached, "unreachable: no route"))
+  assertEq(
+    showRunPlan([late, down, late]).lines.last,
+    "Plan: 3 hosts; 0 to create, 0 to change, 0 to remove, 0 actions. 1 host unreachable. 2 hosts timed out."
+  )
+  assertEq(runPlanStatus([Ok(web1Plan()), late]), 1)
+  assertEq(showRunPlan([Ok(web1Plan())]).lines.last.contains("timed out"), false)
+
+@test(
+  "a run's apply: hosts timed out and not run say so in their lines, and the summary counts each kind after the others"
+)
+runApplyRolloutText()
+  val one = Applied(web1Plan(), [Changed, Changed, Changed], [])
+  val run = [
+    Ok(one),
+    Err(Unplanned("db1", TimedOut, "it did not finish applying in 30s")),
+    Err(Unplanned("db10", NotPlanned, "a resource cannot be planned")),
+    Err(Unplanned("web2", NotRun, "it was not run: more hosts failed than the run allows")),
+    Err(Unplanned("web3", NotRun, "it was not run: more hosts failed than the run allows")),
+    Err(Unplanned("db2", Unreached, "unreachable: no route"))
+  ]
+  assertEq(
+    showRunApplied(run, 3),
+    src(
+      [
+        "web1  [3/3]  changed 3",
+        "db1   timed out",
+        "db10  not applied",
+        "web2  not run",
+        "web3  not run",
+        "db2   unreachable",
+        "web1, db1, db10, web2, web3, db2: done in 3 s. 3 changed, 0 failed, 1 unreachable. 1 host not applied. 1 host timed out. 2 hosts not run."
+      ]
+    )
+  )
+  assertEq(runApplyStatus([Ok(one), Err(Unplanned("web2", NotRun, "x"))]), 1)
+  assertEq(runApplyStatus([Ok(one), Err(Unplanned("db1", TimedOut, "x"))]), 1)
+  // Only the kinds a run had are counted.
+  assertEq(
+    showRunApplied([Ok(one), Err(Unplanned("web2", NotRun, "x"))], 1).lines.last,
+    "web1, web2: done in 1 s. 3 changed, 0 failed, 0 unreachable. 1 host not run."
+  )
+
+@test("a resource that ran longer than its timeout: its progress word, its failure, and a host's counts")
+timedOutResourceText()
+  val late = Failed(Failure("it ran longer than its timeout, 10m", "sleep 900", "", [], true))
+  assertEq(progressLine("web1", node("file", "/x", 1), "", late), "web1  timed out file /x\n")
+  assertEq(
+    progressLine("web1", node("service", "nginx", 1), "reload", late),
+    "web1  timed out service nginx: reload\n"
+  )
+  val applied = Applied(web1Plan(), [late, Changed, Changed], [])
+  val text = showRunApplied([Ok(applied)], 1)
+  assertEq(text.lines(0), "web1  [3/3]  changed 2, failed 1")
+  assertEq(text.lines(1), "web1: done in 1 s. 2 changed, 1 failed, 0 unreachable.")
+  assertEq(text.lines(3).startsWith("timed out: web1 directory /etc/nginx/tls ("), true)
+  assertEq(text.lines(3).endsWith("): it ran longer than its timeout, 10m"), true)
+  assertEq(text.lines(4), "  command: sleep 900")
+  assertEq(text.lines.length, 5)
 
 @test("a plan with nothing to do, its status, and a long title")
 quietPlans()

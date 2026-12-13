@@ -1,0 +1,46 @@
+## edit /etc/ssh/sshd_config
+set -e
+p=/etc/ssh/sshd_config
+if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf '%s\n' 'there is no file `/etc/ssh/sshd_config` on the host, and a `blockInFile` does not create one' >&2; exit 1; fi
+if [ -L "$p" ] || [ ! -f "$p" ]; then echo 'blockInFile: there is no such regular file' >&2; exit 1; fi
+a=$(stat -c '%u:%g %a' "$p" 2>/dev/null || stat -f '%u:%g %Mp%Lp' "$p")
+t=$(mktemp /etc/ssh/.fettle.XXXXXX)
+trap 'rm -f "$t"' EXIT
+B='Match Group sftp
+  ChrootDirectory %h' M=2 BM='# BEGIN fettle sftp' EM='# END fettle sftp' A='' F='Match .*' S=0 P=1 W=1 LC_ALL=C awk 'function put(at, x) { np[at]++; q[at, np[at]] = x }
+BEGIN { bm = ENVIRON["BM"] ""; em = ENVIRON["EM"] ""; blk = ENVIRON["B"] ""; m = ENVIRON["M"] + 0; a = ENVIRON["A"] ""; f = ENVIRON["F"] ""; top = ENVIRON["S"] == "1"; want = ENVIRON["P"] == "1"; out = ENVIRON["W"] == "1"; if (m == 1) b[1] = blk; else if (m > 1) split(blk, b, "\n"); ra = "^(" a ")$"; rf = "^(" f ")$"; n = 0 }
+{ n++; t = $0 ""; c[n] = ""; if (t ~ /\r$/) { t = substr(t, 1, length(t) - 1); c[n] = "\r" } l[n] = t }
+END {
+  o = 0; k = 0; bad = ""
+  for (i = 1; i <= n && bad == ""; i++) {
+    if (l[i] == bm) { if (o) bad = "line " i " begins the block again before the block begun at line " o " ends"; else o = i }
+    else if (l[i] == em) { if (o) { k++; s[k] = o; e[k] = i; o = 0 } else bad = "line " i " ends the block, and no line before it begins it" }
+  }
+  if (bad == "" && o) bad = "line " o " begins the block, and no line after it ends it"
+  if (bad != "") { if (out) { print bad | "cat 1>&2"; close("cat 1>&2"); exit 1 } print "!" bad; exit 0 }
+  lc = c[n]; added = 0; changed = 0; gone = 0
+  if (want && k > 0) {
+    same = (e[1] - s[1] - 1 == m)
+    for (j = 1; same && j <= m; j++) if (l[s[1] + j] != b[j]) same = 0
+    if (!same) { changed = 1; for (i = s[1] + 1; i < e[1]; i++) d[i] = 1; for (j = 1; j <= m; j++) put(e[1] - 1, b[j]) }
+    for (r = 2; r <= k; r++) { gone++; for (i = s[r]; i <= e[r]; i++) d[i] = 1 }
+  } else if (want) {
+    added = 1; at = n; h = 0
+    if (top) at = 0
+    else if (a != "") { for (i = 1; i <= n; i++) if (l[i] ~ ra) h = i; if (h) at = h }
+    else if (f != "") { for (i = 1; i <= n; i++) if (l[i] ~ rf) h = i; if (h) at = h - 1 }
+    put(at, bm); for (j = 1; j <= m; j++) put(at, b[j]); put(at, em)
+  } else for (r = 1; r <= k; r++) { gone++; for (i = s[r]; i <= e[r]; i++) d[i] = 1 }
+  if (!out && (added || changed || gone)) print "=" added " " changed " " gone
+  for (i = 0; i <= n; i++) {
+    if (i > 0 && d[i]) { if (!out) print "-" i ":" l[i] } else if (i > 0 && out) print l[i] c[i]
+    for (j = 1; j <= np[i]; j++) { if (out) print q[i, j] lc; else print "+" i ":" q[i, j] }
+  }
+}' "$p" >"$t"
+chown "${a% *}" "$t"
+chmod "${a#* }" "$t"
+sshd -t -f ''"$t"'' </dev/null
+mv -f "$t" "$p"
+trap - EXIT
+## input
+## end

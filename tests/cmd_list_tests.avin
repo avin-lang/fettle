@@ -1,0 +1,117 @@
+module tests
+
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.graph.{CommandV}
+import dev.avinlang.fettle.engine.{commandLine}
+
+// `cmd(…)` takes lists of strings or paths as well as single words: each element of a list is a word
+// of its own, quoted as a single argument is, in order; an empty list gives no words.
+
+// The line of shell the command `e` runs as, in a role whose first resource is `command "c"` with
+// `run = e`, and `decls` before the role; or the check errors, then the evaluation errors.
+lineOf(e: string, decls: string = "") -> string
+  val main =
+    s"${decls}role r()\n  command \"c\"\n    run = $e\n    always = true\n\ngroup web\n  host web1 at \"10.0.0.1\"\napply web -> r()\n"
+  val p = projectOf([("main.fettle", main)])
+  val checked = checkProject(p).filter(d -> !d.warning)
+  if !checked.isEmpty
+    return checked.map(d -> s"${d.code} ${d.message}").mkString("\n")
+  val r = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  if !r.diagnostics.isEmpty then return r.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n")
+  r.graph.nodes.find(n -> n.id.kind == "command").flatMap(n -> n.fields.find((k, _) -> k == "run")) match
+    Some((_, c)) -> commandLine(c, "").getOrElse("(not a command)")
+    None -> "(no command)"
+
+@test("a list of strings is spliced in as separate words, wherever it stands")
+listSplices()
+  assertEq(lineOf("cmd(\"echo\", [\"a\", \"b\"])"), "echo a b")
+  assertEq(lineOf("cmd(\"echo\", \"x\", [\"a\", \"b\"], \"y\")"), "echo x a b y")
+  assertEq(lineOf("cmd(\"echo\", [\"a\"], [\"b\", \"c\"])"), "echo a b c")
+
+@test("a list as the first argument gives the program and its words")
+listFirst()
+  assertEq(lineOf("cmd([\"echo\", \"a\", \"b\"])"), "echo a b")
+  assertEq(lineOf("cmd([\"echo\"], \"z\")"), "echo z")
+
+@test("an empty list contributes no words")
+listEmpty()
+  assertEq(lineOf("cmd(\"echo\", [], \"y\")"), "echo y")
+  assertEq(lineOf("cmd(\"echo\", \"x\", [])"), "echo x")
+  assertEq(lineOf("cmd(\"echo\", [])"), "echo")
+
+@test("a list of paths, and of ints, is spliced as words")
+listOfPaths()
+  val dirs = "dirs() -> [path] = [\"/etc\", \"/var/log\"]\n\n"
+  assertEq(lineOf("cmd(\"ls\", dirs())", dirs), "ls /etc /var/log")
+  assertEq(lineOf("cmd(\"seq\", [1, 2])"), "seq 1 2")
+
+@test("a list built by `if`, `+`, `map` or `for … yield` is spliced")
+listBuilt()
+  assertEq(
+    lineOf(
+      "cmd(\"certbot\", [\"certonly\"] + (if true then [\"--email\", \"a@b\"] else [\"--register-unsafely-without-email\"]))"
+    ),
+    "certbot certonly --email a@b"
+  )
+  assertEq(
+    lineOf(
+      "cmd(\"certbot\", [\"certonly\"] + (if false then [\"--email\", \"a@b\"] else [\"--register-unsafely-without-email\"]))"
+    ),
+    "certbot certonly --register-unsafely-without-email"
+  )
+  assertEq(lineOf("cmd(\"echo\", [\"a\", \"b\"].map(x -> x + \"1\"))"), "echo a1 b1")
+  assertEq(lineOf("cmd(\"echo\", for x in [\"a\", \"b\"] yield \"-d\" + x)"), "echo -da -db")
+
+@test("each word of a list is quoted as a single argument is")
+listQuoting()
+  assertEq(lineOf("cmd(\"echo\", [\"a b\", \"it's\", \"\"])"), "echo 'a b' 'it'\\''s' ''")
+  assertEq(lineOf("cmd(\"echo\", [\"$HOME\", \"a;b\"])"), "echo '$HOME' 'a;b'")
+
+@test("a list nested in a list, or of a type that is no word, is refused")
+listRefused()
+  assertEq(
+    lineOf("cmd(\"echo\", [[\"a\"]])"),
+    "E0203 a command's arguments are strings or paths, or lists of them, not `[[string]]`"
+  )
+  assertEq(
+    lineOf("cmd(\"echo\", [true])"),
+    "E0203 a command's arguments are strings or paths, or lists of them, not `[bool]`"
+  )
+  assertEq(
+    lineOf("cmd(\"echo\", {\"a\": 1})"),
+    "E0203 a command's arguments are strings or paths, or lists of them, not `{string: int}`"
+  )
+
+@test("a secret in a list in a command's arguments is refused, as a single one is")
+listSecret()
+  assertEq(
+    errorsIn(["role r(k: secret)", "  command \"c\"", "    run = cmd(\"login\", [k])", "    always = true"]),
+    "main.fettle:3:24 E0209 a secret cannot be in a command's argument list"
+  )
+  assertEq(
+    errorsIn(["role r(k: secret)", "  command \"c\"", "    run = cmd(\"login\", [\"a\", k])", "    always = true"]),
+    "main.fettle:3:30 E0203 a list's items are all one type: this is a `secret` in a list of `string`"
+  )
+  assertEq(
+    errorsIn(["role r(ks: [secret])", "  command \"c\"", "    run = cmd(\"login\", ks)", "    always = true"]),
+    "main.fettle:3:24 E0209 a secret cannot be in a command's argument list"
+  )
+
+@test("a list is still refused in an `sh` string")
+listInShell()
+  assertEq(
+    errorsIn(
+      ["role r()", "  command \"c\"", "    run = sh\"echo ${[\"a\"]}\"", "    always = true"]
+    ).startsWith("main.fettle:3:"),
+    true
+  )
+
+@test("a list works in the other command fields: `unless` and `validate`")
+listInFields()
+  assertEq(
+    errorsIn(
+      ["role r()", "  command \"c\"", "    run = cmd(\"x\", [\"a b\"])", "    unless = cmd(\"test\", [\"-f\", \"/y\"])"]
+    ),
+    ""
+  )

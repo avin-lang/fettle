@@ -1,0 +1,209 @@
+module tests
+
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.graph.{Value}
+import dev.avinlang.fettle.engine.{commandLine}
+import dev.avinlang.fettle.syntax.{ExprP, NameE, StrPart, TextP, commandWords}
+import dev.avinlang.fettle.fmt.{showExpr}
+
+// `cmd"…"` is a `cmd(…)` written as one string: its literal text split at white space, each
+// interpolation one word or part of one, a list a whole word spliced in, no shell run.
+
+// The value of `run = e` in a role whose first resource is `command "c"`, with `decls` before the
+// role; or the check errors, then the evaluation errors, as text.
+cmdStringRun(e: string, decls: string = "") -> Result[Value, string]
+  val main =
+    s"${decls}role r()\n  command \"c\"\n    run = $e\n    always = true\n\ngroup web\n  host web1 at \"10.0.0.1\"\napply web -> r()\n"
+  val p = projectOf([("main.fettle", main)])
+  val checked = checkProject(p).filter(d -> !d.warning)
+  if !checked.isEmpty
+    return Err(checked.map(d -> s"${d.code} ${d.message}").mkString("\n"))
+  val r = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  if !r.diagnostics.isEmpty then return Err(r.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n"))
+  r.graph.nodes.find(n -> n.id.kind == "command").flatMap(n -> n.fields.find((k, _) -> k == "run")) match
+    Some((_, c)) -> Ok(c)
+    None -> Err("(no command)")
+
+// The line of shell `run = e` runs as, or the errors.
+cmdStringLine(e: string, decls: string = "") -> string = cmdStringRun(e, decls) match
+  Ok(c) -> commandLine(c, "").getOrElse("(not a command)")
+  Err(m) -> m
+
+// Whether `a` and `b` evaluate to the same command value.
+sameCommand(a: string, b: string, decls: string = "")
+  val x = cmdStringRun(a, decls)
+  x match
+    Ok(_) -> ()
+    Err(m) -> assertEq(m, "")
+  assertEq(x, cmdStringRun(b, decls))
+
+// The words `commandWords` reads from `parts`, each `<text>` with an interpolation as `${name}`,
+// marked `quoted` or `alone` (the one place a list may splice); or the error's code.
+cmdStringWords(parts: List[StrPart]) -> string = commandWords(parts) match
+  Ok(ws) -> ws.map(w ->
+    val mark = if w.quoted then "quoted" else if w.alone.isDefined then "alone" else ""
+    val text = w.pieces.map(p -> p match
+      TextP(t) -> t
+      ExprP(x) -> s"$${${showExpr(x)}}"
+    ).mkString("")
+    s"$mark<$text>"
+  ).mkString(" ")
+  Err(e) -> e.code
+
+// A role whose command runs `e`, unless `/y` exists.
+cmdStringRole(e: string) -> Vector[string] =
+  ["role r()", "  command \"c\"", s"    run = $e", "    unless = cmd\"test -f /y\""]
+
+// The errors of a role with the parameters `params` whose command runs `e`, each `line:column code message`.
+cmdStringErrors(e: string, params: string = "") -> string =
+  errorsIn([s"role r($params)", "  command \"c\"", s"    run = $e", "    always = true"])
+
+@test("literal text splits into words at white space, however much of it")
+cmdStringSplits()
+  assertEq(cmdStringLine("cmd\"ls -l /etc\""), "ls -l /etc")
+  assertEq(cmdStringLine("cmd\"  ls   -l\\t/etc  \""), "ls -l /etc")
+  assertEq(cmdStringLine("cmd\"true\""), "true")
+
+@test("an interpolation is one word, white space and shell characters in it included")
+cmdStringHoleIsOneWord()
+  assertEq(cmdStringLine("cmd\"echo ${\"a b\"} c\""), "echo 'a b' c")
+  assertEq(cmdStringLine("cmd\"echo ${\"  \"}\""), "echo '  '")
+  assertEq(cmdStringLine("cmd\"echo ${\"\"}\""), "echo ''")
+  assertEq(cmdStringLine("cmd\"echo ${\"a;b | c\"} ${\"$HOME\"}\""), "echo 'a;b | c' '$HOME'")
+  assertEq(cmdStringLine("cmd\"seq ${1} ${2 + 3}\""), "seq 1 5")
+
+@test("an interpolation touching text or another interpolation joins it in one word")
+cmdStringGlued()
+  assertEq(cmdStringLine("cmd\"tar --dir=${\"/a b\"} x\""), "tar '--dir=/a b' x")
+  assertEq(cmdStringLine("cmd\"echo ${\"a\"}${\"b\"}\""), "echo ab")
+  assertEq(cmdStringLine("cmd\"echo x${\"a b\"}y z\""), "echo 'xa by' z")
+  assertEq(cmdStringLine("cmd\"echo ${1}k\""), "echo 1k")
+
+@test("a list that is a whole word splices its elements in as words; the first may be the program")
+cmdStringListSplices()
+  assertEq(cmdStringLine("cmd\"echo ${[\"a\", \"b c\"]} z\""), "echo a 'b c' z")
+  assertEq(cmdStringLine("cmd\"${[\"echo\", \"a\"]} b\""), "echo a b")
+  assertEq(cmdStringLine("cmd\"seq ${[1, 2]}\""), "seq 1 2")
+  val dirs = "dirs() -> [path] = [\"/etc\", \"/var/log\"]\n\n"
+  assertEq(cmdStringLine("cmd\"ls ${dirs()}\"", dirs), "ls /etc /var/log")
+
+@test("an empty list adds no words")
+cmdStringEmptyList()
+  assertEq(cmdStringLine("cmd\"echo ${[]} y\""), "echo y")
+  assertEq(cmdStringLine("cmd\"echo ${[]}\""), "echo")
+  assertEq(cmdStringRun("cmd\"${[]}\""), cmdStringRun("cmd([])"))
+
+@test("a list joined to other text, or in single quotes, is refused: it could be no one word")
+cmdStringListGlued()
+  val message = "E0287 a list in a command string splices its elements in as words, so it must be a whole word"
+  assertEq(cmdStringErrors("cmd\"echo -d${[\"a\"]}\""), s"main.fettle:3:24 $message")
+  assertEq(cmdStringErrors("cmd\"echo ${[\"a\"]}${\"b\"}\""), s"main.fettle:3:22 $message")
+  assertEq(cmdStringErrors("cmd\"echo '${[\"a\"]}'\""), s"main.fettle:3:23 $message")
+  assertEq(cmdStringErrors("cmd\"echo ${xs}x\"", "xs: [string]"), s"main.fettle:3:22 $message")
+
+@test("a secret, or a list of them, is refused as `cmd(…)` refuses it; standard input takes one")
+cmdStringSecret()
+  val refused = "E0209 a secret cannot be in a command's argument list"
+  assertEq(cmdStringErrors("cmd\"login ${k}\"", "k: secret"), s"main.fettle:3:23 $refused")
+  assertEq(cmdStringErrors("cmd\"login --key=${k}\"", "k: secret"), s"main.fettle:3:29 $refused")
+  assertEq(cmdStringErrors("cmd\"login ${ks}\"", "ks: [secret]"), s"main.fettle:3:23 $refused")
+  assertEq(cmdStringErrors("cmd\"login\".stdin(k)", "k: secret"), "")
+
+@test("an interpolation that is no word, a bool or a map, is refused as in `cmd(…)`")
+cmdStringNoWord()
+  assertEq(
+    cmdStringErrors("cmd\"echo ${true}\""),
+    "main.fettle:3:22 E0203 a command's arguments are strings or paths, or lists of them, not `bool`"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"echo ${[[\"a\"]]}\""),
+    "main.fettle:3:22 E0203 a command's arguments are strings or paths, or lists of them, not `[[string]]`"
+  )
+  assert(cmdStringErrors("cmd\"echo ${nope}\"").contains("nope"))
+
+@test("a shell character outside single quotes is refused, pointing at `sh` strings")
+cmdStringShellSyntax()
+  for c in ["|", "<", ">", ";", "&", "`", "$"]
+    assertEq(
+      cmdStringErrors(s"cmd\"ls $c x\""),
+      s"main.fettle:3:11 E0285 `$c` is shell syntax, but a command string runs no shell"
+    )
+  assertEq(
+    cmdStringErrors("cmd\"echo $(date)\""),
+    "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"ls a&&b\""),
+    "main.fettle:3:11 E0285 `&` is shell syntax, but a command string runs no shell"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"echo \\${x}\""),
+    "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell"
+  )
+  // In single quotes each is text, passed as it is.
+  assertEq(cmdStringLine("cmd\"grep 'a|b' f\""), "grep 'a|b' f")
+  assertEq(cmdStringLine("cmd\"echo '$HOME; x > y'\""), "echo '$HOME; x > y'")
+  assertEq(cmdStringLine("cmd\"echo '$'\""), "echo '$'")
+
+@test("a double quote is text inside single quotes, so a word can hold one")
+cmdStringDoubleQuoteInSingle()
+  assertEq(cmdStringLine("cmd\"echo 'say \\\"hi\\\"'\""), "echo 'say \"hi\"'")
+  assertEq(cmdStringLine("cmd\"echo '\\\"'\""), "echo '\"'")
+  assertEq(cmdStringLine("cmd\"psql -c 'select \\\"id\\\" from t'\""), "psql -c 'select \"id\" from t'")
+  // Joined to an interpolation, the quoted text stays part of the word.
+  assertEq(cmdStringLine("cmd\"echo '\\\"'${\"x\"}'\\\"'\""), "echo '\"x\"'")
+
+@test("an empty or blank command string is refused: there is no program")
+cmdStringEmpty()
+  assertEq(cmdStringErrors("cmd\"\""), "main.fettle:3:11 E0284 a command string needs a program")
+  assertEq(cmdStringErrors("cmd\"   \""), "main.fettle:3:11 E0284 a command string needs a program")
+  assertEq(cmdStringErrors("cmd\" \\t \""), "main.fettle:3:11 E0284 a command string needs a program")
+
+@test("single quotes make one word of literal text, with no escape inside; nothing else quotes")
+cmdStringQuoting()
+  assertEq(cmdStringLine("cmd\"grep 'a b' f\""), "grep 'a b' f")
+  assertEq(cmdStringLine("cmd\"echo 'a'b c'd e'\""), "echo ab 'cd e'")
+  assertEq(cmdStringLine("cmd\"echo '' x\""), "echo '' x")
+  assertEq(cmdStringLine("cmd\"echo 'a\\\\b'\""), "echo 'a\\b'")
+  assertEq(cmdStringLine("cmd\"git commit -m 'deploy ${\"v1\"} now'\""), "git commit -m 'deploy v1 now'")
+  // A backslash is an ordinary character, not an escape.
+  assertEq(cmdStringLine("cmd\"grep a\\\\.b f\""), "grep 'a\\.b' f")
+  assertEq(
+    cmdStringErrors("cmd\"echo 'a b\""),
+    "main.fettle:3:11 E0286 a single quote in a command string is never closed"
+  )
+  assertEq(
+    cmdStringErrors("cmd\"echo \\\"a b\\\"\""),
+    "main.fettle:3:11 E0286 a double quote cannot stand in a command string, which runs no shell"
+  )
+
+@test("the words of a command string, by `commandWords`")
+cmdStringWords()
+  assertEq(cmdStringWords([TextP(" a  'b c'd ")]), "<a> quoted<b cd>")
+  assertEq(cmdStringWords([TextP("'' ")]), "quoted<>")
+  assertEq(cmdStringWords([TextP("x="), ExprP(NameE("v", sp(1))), TextP(" y")]), "<x=${v}> <y>")
+  assertEq(cmdStringWords([ExprP(NameE("v", sp(1)))]), "alone<${v}>")
+  assertEq(cmdStringWords([]), "E0284")
+  assertEq(cmdStringWords([TextP("'a")]), "E0286")
+
+@test("a command string is the same value as the `cmd(…)` of its words")
+cmdStringEqualsCall()
+  sameCommand("cmd\"ls -l /etc\"", "cmd(\"ls\", \"-l\", \"/etc\")")
+  sameCommand("cmd\"seq ${1} ${2}\"", "cmd(\"seq\", 1, 2)")
+  sameCommand("cmd\"tar --dir=${\"/a b\"} ${[\"x\", \"y\"]}\"", "cmd(\"tar\", \"--dir=/a b\", [\"x\", \"y\"])")
+  val dir = "d() -> path = \"/srv/a b\"\n\n"
+  sameCommand("cmd\"ls ${d()}\"", "cmd(\"ls\", d())", dir)
+  sameCommand("cmd\"cat\".stdin(\"x\")", "cmd(\"cat\").stdin(\"x\")")
+
+@test("the graph a plan is made from shows a command string as it shows the `cmd(…)` call")
+cmdStringPlanShown()
+  val shown = graphText(cmdStringRole("cmd\"echo ${\"a b\"} c\""))
+  assertEq(shown, graphText(cmdStringRole("cmd(\"echo\", \"a b\", \"c\")")))
+  assert(shown.contains("run = cmd(\"echo\", \"a b\", \"c\")"))
+
+@test("the formatter writes a command string back as it was written")
+cmdStringFormats()
+  val text = "role r(d: string)\n  command \"c\"\n    run = cmd\"tar --dir=${d} -x 'a b' ${[d]}\"\n"
+  assertEq(reformat(text), text)
+  assertEq(reformat(reformat(text)), text)

@@ -2,47 +2,59 @@ module dev.avinlang.fettle.eval
 
 import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.facts.{Facts}
+import dev.avinlang.fettle.fmt.{showExpr}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
-  Names, Unopened, Unreadable, VaultNames, builtinData, connectionFields, templatePath, vaultPath
+  Names, Unopened, Unreadable, VaultNames, base64Of, base64Text, baseName, builtinData, connectionFields, dirName,
+  intOf, joinPaths, leavesPackage, packageOf, sha256Hex, splitText, templatePath, vaultPath
 }
 
-import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed}
+import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
+import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
 
 import dev.avinlang.fettle.graph.{
-  After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, ListV, MapV, ModeV, Node, NoneV, PathV, RecordV,
-  RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV
+  After, BoolV, CommandV, DurationV, Graph, GraphBuilder, GroupV, IntV, identityOf, Judged, ListV, MapV, ModeV, Node,
+  NoneV, NoOwnKinds, OwnKinds, PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV
 }
 
 import dev.avinlang.fettle.syntax.{
-  AfterS, AltP, ApplyD, Arg, Arm, AsS, BinaryE, BindP, BoolE, CallE, CallS, ConnectD, DataD, DataDecl, Decl, Diagnostic,
-  DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD, FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE,
-  IfS, IntE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NoneE, OnS, Param, Pattern, Pos, ResourceDecl,
+  ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
+  commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
+  FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
+  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ResourceDecl,
   ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
-  UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+  TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
-// desired-state graph. Evaluation is pure: its only inputs are the program, the files `local` reads
-// and the facts. An error stops evaluation for the host, at the span of the expression at fault.
+// desired-state graph. Evaluation is pure: its only inputs are the program, the files `local` reads,
+// the local trees a `directory`'s `source` lists, and the facts. An error stops evaluation for the host, at the span of the expression at fault.
 
-// What evaluating for one host gave: the graph, and every error (evaluation's and the graph's).
-data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic])
+// What evaluating for one host gave: the graph, every error (evaluation's and the graph's), and the
+// kinds the program declares, which applying the graph asks.
+data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic], kinds: OwnKinds = NoOwnKinds)
 
 // Evaluates `files` for the host `hostName` of the inventory, with `facts`; `readLocal` reads a file
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
-// for `secret.vault(…)`.
+// for `secret.vault(…)`; `listTree` lists the local tree a `directory`'s `source` copies; `login` the
+// account fettle logs in to the host as (`host.login`), the facts' `user` where it is `None` (a run
+// with no `become`, which logs in as the user it applies as). `packages` are the prefixes of the
+// packages' files (`ufw@v1.2.0`), each with the directory it is read from: a file in a package reads
+// `local(…)` inside the package, and its `source` is a path relative to the package.
 evaluate(
     files: List[SourceFile],
     hostName: string,
     facts: Facts,
     readLocal: (string) -> Option[string] = _ -> None,
     templates: List[Template] = [],
-    vaults: (string) -> VaultNames = _ -> Unopened
+    vaults: (string) -> VaultNames = _ -> Unopened,
+    listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree,
+    login: Option[string] = None,
+    packages: List[(string, string)] = []
 ) -> Evaluated
-  val e = Evaluator(files, readLocal, templates, vaults)
-  e.run(hostName, facts)
+  val e = Evaluator(files, readLocal, templates, vaults, listTree, packages)
+  e.run(hostName, facts, login)
 
 private val maxLong: long = 9223372036854775807
 
@@ -55,11 +67,14 @@ class Evaluator(
     val files: List[SourceFile],
     val readLocal: (string) -> Option[string],
     val templates: List[Template],
-    val vaults: (string) -> VaultNames
-)
+    val vaults: (string) -> VaultNames,
+    val listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree,
+    val packages: List[(string, string)] = []
+): OwnKinds
   private val diagnostics = Buffer[Diagnostic]()
   private val builder = GraphBuilder()
   private val roles = Table[string, RoleDecl]()
+  private val ownKinds = Table[string, KindDecl]()
   private val fns = Table[string, FnDecl]()
   private val datas = Table[string, DataDecl]()
   private val variants = Table[string, (string, Variant)]()
@@ -74,7 +89,7 @@ class Evaluator(
   // The resources the role being called has declared, for `after` and `val g = role(…)`.
   private var made = Buffer[ResourceId]()
 
-  run(hostName: string, facts: Facts) -> Evaluated
+  run(hostName: string, facts: Facts, login: Option[string] = None) -> Evaluated
     declare()
     val memberships = groups.filter(g -> g.hosts.exists(h -> h.name == hostName))
     if memberships.isEmpty
@@ -95,15 +110,88 @@ class Evaluator(
               if a.target == "all" || a.target == hostName then memberships.headOption
               else memberships.find(g -> g.name == a.target)
             for g in group.toList
-              val h = hostOf(g, hostName, facts, a.target == "all")
+              val h = hostOf(g, hostName, facts, login.getOrElse(facts.user), a.target == "all")
               hostValue = h
               val env: List[(string, Value)] = if a.alias.isEmpty then [] else [(a.alias, h)]
               for c in a.calls
                 callStatement(c, env, "")
           _ -> ()
+    if !stopped then builder.expandTrees(listTree)
     val g = builder.finish()
     diagnostics ++= builder.diagnostics
-    Evaluated(g, diagnostics.toVector)
+    Evaluated(g, diagnostics.toVector, self)
+
+  // --- The kinds the program declares, as applying asks them ----------------------------------
+
+  override declares(kind: string) -> bool
+    declare()
+    ownKinds.contains(kind)
+
+  override probe(node: Node) -> Result[Value, string]
+    val k = kindOf(node)?
+    part(k, "probe", partScope(k, node))
+
+  override judge(node: Node, stdout: string, stderr: string, exit: int) -> Result[Judged, string]
+    val k = kindOf(node)?
+    val probed = RecordV("Probe", [("stdout", StrV(stdout)), ("stderr", StrV(stderr)), ("exit", IntV(long(exit)))])
+    val env = ("probe", probed) :: partScope(k, node)
+    part(k, "ok", env)? match
+      BoolV(true) -> Ok(Judged(true, NoneV, ""))
+      BoolV(false) -> Ok(Judged(false, part(k, "apply", env)?, text(part(k, "show", env)?)))
+      other -> Err(s"its `ok` is `${other.shown}`, not a `bool`")
+
+  override offers(kind: string, name: string) -> bool
+    declare()
+    ownKinds.get(kind).exists(k -> k.body.exists(s -> s match
+      ActionS(n, _, _) -> n == name
+      _ -> false))
+
+  override action(node: Node, name: string) -> Result[Value, string]
+    val k = kindOf(node)?
+    var found: Option[Expr] = None
+    for s in k.body
+      s match
+        ActionS(n, x, _) if n == name && found.isEmpty -> found = Some(x)
+        _ -> ()
+    found match
+      Some(e) -> evaluated(e, s"action `$name`", partScope(k, node))
+      None -> Err(s"`${k.name}` has no action `$name`")
+
+  private kindOf(node: Node) -> Result[KindDecl, string]
+    declare()
+    ownKinds.get(node.id.kind) match
+      Some(k) -> Ok(k)
+      None -> Err(s"`${node.id.kind}` is not a declared kind")
+
+  // The scope of a kind's parts for `node`: each parameter bound to the resource's field.
+  private partScope(k: KindDecl, node: Node) -> List[(string, Value)] =
+    k.params.map(p -> (p.name, node.field(p.name).getOrElse(NoneV)))
+
+  // The value of the part `name` of `k` in `env`. An evaluation error in it (a `fail`, a step past
+  // the budget) is answered as the error and leaves the evaluator as it was.
+  private part(k: KindDecl, name: string, env: List[(string, Value)]) -> Result[Value, string]
+    var found: Option[Expr] = None
+    for s in k.body
+      s match
+        FieldS(n, x, _) if n == name -> found = Some(x)
+        _ -> ()
+    found match
+      Some(e) -> evaluated(e, s"`$name`", env)
+      None -> Err(s"`${k.name}` has no `$name`")
+
+  // The value of `e`, the expression of a kind's part or action called `what`, in `env`, an
+  // evaluation error answered as the error, the evaluator left as it was.
+  private evaluated(e: Expr, what: string, env: List[(string, Value)]) -> Result[Value, string]
+    val before = diagnostics.length
+    stopped = false
+    steps = 0
+    val v = expr(e, env)
+    if diagnostics.length == before then return Ok(v)
+    val why = diagnostics(before).message
+    while diagnostics.length > before
+      diagnostics.remove(diagnostics.length - 1)
+    stopped = false
+    Err(s"its $what stopped: $why")
 
   // The connection settings of the host `hostName` and its address: `connect all`, then the `connect`
   // of each group holding it, then its own `connect`, then the settings of its groups, then its own,
@@ -158,6 +246,7 @@ class Evaluator(
           DataD(x) -> register(x)
           FnD(x) -> fns(x.name) = x
           RoleD(x) -> roles(x.name) = x
+          KindD(x) -> ownKinds(x.name) = x
           ValD(x) -> x.pattern match
             BindP(n, _) -> vals(n) = x
             _ -> ()
@@ -182,8 +271,9 @@ class Evaluator(
 
   // --- The host --------------------------------------------------------------------------------
 
-  // The host value of `name` as `g` sees it: its facts, and `g`'s vars with the host's own over them.
-  private hostOf(g: GroupDecl, name: string, facts: Facts, all: bool) -> Value
+  // The host value of `name` as `g` sees it: its facts, the account fettle logs in as (`login`), and
+  // `g`'s vars with the host's own over them.
+  private hostOf(g: GroupDecl, name: string, facts: Facts, login: string, all: bool) -> Value
     val h = g.hosts.find(x -> x.name == name).get
     val given = Table[string, Value]()
     for s in g.fields ++ h.fields
@@ -193,7 +283,9 @@ class Evaluator(
     val vars: Value = if all || g.varsType.isEmpty then RecordV("", []) else datas.get(g.varsType) match
       Some(d) -> RecordV(
         d.name,
-        d.params.map(p -> (p.name, given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV)))
+        d.params.map(
+          p -> (p.name, conform(given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV), p.declared))
+        )
       )
       None -> RecordV("", [])
     val version: Value = facts.distro match
@@ -217,6 +309,7 @@ class Evaluator(
         ("memory", SizeV(facts.memory)),
         ("hostname", StrV(facts.hostname)),
         ("user", StrV(facts.user)),
+        ("login", StrV(login)),
         ("root", BoolV(facts.root))
       ]
     )
@@ -257,8 +350,26 @@ class Evaluator(
       val v = given.get(p.name) match
         Some(x) -> x
         None -> p.default.map(d -> expr(d, out)).getOrElse(NoneV)
-      out = (p.name, v) :: out
+      out = (p.name, conform(v, p.declared)) :: out
     out
+
+  // `v` as the value of the field `k` of the record type `n`, as `conform` makes it.
+  private conformField(n: string, k: string, v: Value) -> Value
+    datas.get(n) match
+      Some(d) -> d.params.find(p -> p.name == k) match
+        Some(p) -> conform(v, p.declared)
+        None -> v
+      None -> v
+
+  // `v` as a value of the declared type `t`: a list given where a set is declared, at any depth,
+  // becomes that set, each element once, in the order of its first place.
+  private conform(v: Value, t: TypeExpr) -> Value = (v, t) match
+    (_, OptionalT(inner, _)) -> conform(v, inner)
+    (ListV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
+    (SetV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
+    (ListV(xs), ListOfT(e, _)) -> ListV(xs.map(x -> conform(x, e)))
+    (MapV(es), MapOfT(_, e, _)) -> MapV(es.map((k, x) -> (k, conform(x, e))))
+    _ -> v
 
   private block(stmts: List[Stmt], outer: List[(string, Value)], user: string)
     var env = outer
@@ -315,17 +426,24 @@ class Evaluator(
       val who = text(expr(u, env))
       block(body, env, who)
       env
+    AssertS(c, message, sp) ->
+      // A condition or a message that stops on its own (`fail`, an overflow) has reported already.
+      if !truth(expr(c, env)) && !stopped
+        val m = message.map(x -> text(expr(x, env))).getOrElse(s"assertion failed: ${showExpr(c)}")
+        if !stopped then error("E0315", m, sp, "`assert`")
+      env
     _ -> env
 
   // Declares a resource: its title and fields evaluated, its references, triggers and `after`s made
   // edges. Answers its identity.
   private resource(r: ResourceDecl, env: List[(string, Value)], user: string) -> ResourceId
-    val spec = kindNamed(r.kind).get
+    val spec = kindNamed(r.kind) match
+      Some(k) -> k
+      None -> return ownResource(r, ownKinds(r.kind), env, user)
     touched.clear()
     val titleValue = expr(r.title, env)
     val titleRefs = touched.toList
     val title = if spec.title == PathT then normalPath(text(titleValue), r.title.extent) else text(titleValue)
-    val id = ResourceId(r.kind, title)
     val given = Table[string, (Value, List[ResourceId])]()
     val ons = Buffer[(List[ResourceId], string, Span)]()
     val afters = Buffer[(List[ResourceId], Span)]()
@@ -336,13 +454,16 @@ class Evaluator(
           val inner = if n == "validate" then ("staged", PathV("${staged}")) :: env else env
           var value = expr(v, inner)
           spec.field(n) match
+            Some(f) if n == "source" && f.kind == PathT && mountOf(v.extent.file).isDefined ->
+              value = packageSource(text(value), mountOf(v.extent.file).get, v.extent)
             Some(f) -> if f.kind == PathT then value = PathV(normalPath(text(value), v.extent))
             None -> ()
           given(n) = (value, touched.toList)
         OnS(sources, action, sp) -> ons += (sources.flatMap(x -> refsOf(expr(x, env))), action, sp)
         AfterS(refs, sp) -> afters += (refs.flatMap(x -> refsOf(expr(x, env))), sp)
         _ -> ()
-    val fields = spec.fields.flatMap(f -> given.get(f.name).map((v, _) -> (f.name, v)).toList)
+    val fields = spec.allFields.flatMap(f -> given.get(f.name).map((v, _) -> (f.name, v)).toList)
+    val id = identityOf(r.kind, title, fields)
     val index = builder.add(Node(id, fields, r.span, user))
     made += id
     for t in titleRefs
@@ -358,6 +479,61 @@ class Evaluator(
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
     id
 
+  // Declares a resource of `k`, a kind the program declares: its title is its first parameter's value
+  // and its fields every parameter's, the title's among them, a parameter not set taking its
+  // default, then `timeout` where it is set. A field that reads a resource orders it after that
+  // resource, and `after` orders it too; `on` makes a trigger of one of `k`'s actions. Answers its
+  // identity.
+  private ownResource(r: ResourceDecl, k: KindDecl, env: List[(string, Value)], user: string) -> ResourceId
+    val titleParam = k.params.head
+    touched.clear()
+    val titleValue = conform(expr(r.title, env), titleParam.declared)
+    val refs = Buffer[(string, ResourceId)]()
+    for t in touched
+      refs += ("title", t)
+    val isPath = isPathType(titleParam.declared)
+    val title = if isPath then normalPath(text(titleValue), r.title.extent) else text(titleValue)
+    val given = Table[string, Value]()
+    val ons = Buffer[(List[ResourceId], string, Span)]()
+    val afters = Buffer[(List[ResourceId], Span)]()
+    for s in r.body
+      s match
+        FieldS(n, v, _) ->
+          touched.clear()
+          given(n) = expr(v, env)
+          for t in touched
+            refs += (n, t)
+        OnS(sources, action, sp) -> ons += (sources.flatMap(x -> refsOf(expr(x, env))), action, sp)
+        AfterS(list, sp) -> afters += (list.flatMap(x -> refsOf(expr(x, env))), sp)
+        _ -> ()
+    var bound: List[(string, Value)] = [(titleParam.name, if isPath then PathV(title) else titleValue)]
+    for p in k.params.drop(1)
+      val v = given.get(p.name) match
+        Some(x) -> x
+        None -> p.default.map(d -> expr(d, bound)).getOrElse(NoneV)
+      val value = (conform(v, p.declared), isPathType(p.declared)) match
+        (StrV(t), true) -> PathV(normalPath(t, r.span))
+        (other, _) -> other
+      bound = bound ++ [(p.name, value)]
+    val fields = bound ++ given.get("timeout").map(v -> ("timeout", v)).toList
+    val id = ResourceId(r.kind, title)
+    val index = builder.add(Node(id, fields, r.span, user))
+    made += id
+    for (field, t) in refs
+      builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))
+    for (sources, action, sp) in ons
+      builder.trigger(sources.flatMap(x -> builder.find(x).toList), index, action, sp)
+    for (list, sp) in afters
+      for t in list
+        builder.find(t).foreach(from -> builder.order(from, index, After, sp))
+    id
+
+  // Whether `t` is `path` or `path?`.
+  private isPathType(t: TypeExpr) -> bool = t match
+    NamedT("path", [], _) -> true
+    OptionalT(inner, _) -> isPathType(inner)
+    _ -> false
+
   // The resources a reference or a group names.
   private refsOf(v: Value) -> List[ResourceId] = v match
     RefV(id) -> [id]
@@ -365,15 +541,22 @@ class Evaluator(
     _ -> []
 
   // `p` made absolute and normal: `//` and `/./` folded, `..` taken back, no trailing `/`.
+  // The directory of the package whose files hold `path`.
+  private mountOf(path: string) -> Option[string] =
+    packages.find((p, _) -> path.startsWith(s"$p/")).map((_, dir) -> dir)
+
+  // A `source` written in a package: `rel`, relative to the package at `dir`, which it may not leave.
+  private packageSource(rel: string, dir: string, at: Span) -> Value
+    if leavesPackage(rel)
+      error("E0324", s"`source` in a package names `$rel`, which is outside the package", at, "leaves the package")
+      return NoneV
+    PathV(normalAbsolute(s"$dir/$rel"))
+
   private normalPath(p: string, at: Span) -> string
     if !p.startsWith("/")
       error("E0313", s"`$p` is not an absolute path", at, "relative path")
       return p
-    val parts = Buffer[string]()
-    for seg in p.split("/")
-      if seg == ".." && !parts.isEmpty then parts.remove(parts.length - 1)
-      else if !(seg.isEmpty || seg == "." || seg == "..") then parts += seg
-    s"/${parts.mkString("/")}"
+    normalAbsolute(p)
 
   // --- Expressions -----------------------------------------------------------------------------
 
@@ -393,7 +576,8 @@ class Evaluator(
       BoolE(b, _) -> BoolV(b)
       NoneE(_) -> NoneV
       StrE(parts, _, _) -> StrV(interpolate(parts, env))
-      ShE(parts, s) -> CommandV(shellText(parts, env, s), [], None, true)
+      ShE(parts, _, s) -> CommandV(shellText(parts, env, s), [], None, true)
+      CmdE(parts, _, _) -> commandString(parts, env)
       NameE(n, s) -> name(n, s, env)
       FieldE(t, f, s) -> fieldOf(expr(t, env), f, s)
       CallE(callee, args, s) -> call(callee, args, s, env)
@@ -426,12 +610,13 @@ class Evaluator(
             None -> ()
         ListV(out.toList)
       WithE(t, fields, _) -> expr(t, env) match
-        RecordV(n, fs) -> RecordV(n, fs.map((k, v) -> (k, updated(k, v, fields, env))))
+        RecordV(n, fs) -> RecordV(n, fs.map((k, v) -> (k, conformField(n, k, updated(k, v, fields, env)))))
         other -> other
       LambdaE(_, _, _) -> NoneV
       FailE(m, s) ->
         error("E0315", text(expr(m, env)), s, "`fail`")
         NoneV
+      IsE(x, p, _) -> BoolV(matchPattern(p, expr(x, env)).isDefined)
 
   // A record field's value after `with`: the new one where `fields` sets it.
   private updated(
@@ -475,7 +660,10 @@ class Evaluator(
     VariantV(_, _, fs) -> fs.find((k, _) -> k == f).map((_, v) -> v).getOrElse(NoneV)
     RefV(id) ->
       touched += id
-      val spec = kindNamed(id.kind).get
+      // A declared kind's resource holds every parameter, its title's too, as a field.
+      val spec = kindNamed(id.kind) match
+        Some(k) -> k
+        None -> return builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(NoneV)
       val titleName = if spec.title == PathT then "path" else "name"
       if f == titleName then (if spec.title == PathT then PathV(id.title) else StrV(id.title))
       else builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(NoneV)
@@ -515,6 +703,22 @@ class Evaluator(
             error("E0320", e, x.extent, "not a shell word")
             return ""
     out.text
+
+  // The command a `cmd"…"` stands for, as the `cmd(…)` of its words: a word that is one interpolation
+  // keeps its value, a list's elements spliced in, and any other word is its text joined.
+  private commandString(parts: List[StrPart], env: List[(string, Value)]) -> Value
+    val words = commandWords(parts) match
+      Ok(ws) -> ws
+      Err(_) -> return NoneV
+    val vs = words.flatMap(w -> w.alone match
+      Some(x) -> expr(x, env) match
+        ListV(xs) -> xs
+        v -> [v]
+      None -> [StrV(interpolate(w.pieces, env))]
+    )
+    vs match
+      [] -> NoneV
+      p :: rest -> CommandV(text(p), rest, None, false)
 
   private truth(v: Value) -> bool = v match
     BoolV(b) -> b
@@ -577,12 +781,7 @@ class Evaluator(
     ListV(out.toList)
 
   private compare(op: string, a: Value, b: Value) -> bool
-    val c: long = (a, b) match
-      (IntV(x), IntV(y)) -> x - y
-      (DurationV(x), DurationV(y)) -> x - y
-      (SizeV(x), SizeV(y)) -> x - y
-      (StrV(x), StrV(y)) -> long(x.compare(y))
-      _ -> 0
+    val c = order(a, b)
     op match
       "<" -> c < 0
       "<=" -> c <= 0
@@ -591,10 +790,14 @@ class Evaluator(
 
   private call(callee: Expr, args: List[Arg], s: Span, env: List[(string, Value)]) -> Value = callee match
     NameE("cmd", _) ->
-      val vs = args.map(a -> expr(a.value, env))
+      val vs = args.flatMap(a -> expr(a.value, env) match
+        ListV(xs) -> xs
+        v -> [v]
+      )
       vs match
         [] -> NoneV
         p :: rest -> CommandV(text(p), rest, None, false)
+    NameE("pathJoin", _) -> pathJoin(args, s, env)
     NameE("lines", _) -> args match
       [a] -> expr(a.value, env) match
         ListV(xs) -> StrV(xs.map(x -> s"${text(x)}\n").mkString(""))
@@ -602,7 +805,17 @@ class Evaluator(
       _ -> StrV("")
     NameE("local", _) -> args match
       [a] ->
-        val file = text(expr(a.value, env))
+        val given = text(expr(a.value, env))
+        val pkg = packageOf(a.value.extent.file, packages.map((p, _) -> p))
+        if pkg.isDefined && leavesPackage(given)
+          error(
+            "E0324",
+            s"`local` in a package names `$given`, which is outside the package",
+            a.value.extent,
+            "leaves the package"
+          )
+          return NoneV
+        val file = pkg.map(p -> s"$p/$given").getOrElse(given)
         readLocal(file) match
           Some(t) -> StrV(t)
           None ->
@@ -663,20 +876,122 @@ class Evaluator(
     (StrV(t), "trim") -> StrV(t.trim)
     (StrV(t), "toLower") -> StrV(t.toLower)
     (StrV(t), "toUpper") -> StrV(t.toUpper)
-    (StrV(t), "length") -> IntV(long(t.count(_ -> true)))
+    (StrV(t), "length") -> IntV(long(t.charCount))
+    (StrV(t), "split") -> ListV(splitText(t, argText(args, 0, env)).map(x -> StrV(x)))
+    (StrV(t), "replace") -> StrV(t.replace(argText(args, 0, env), argText(args, 1, env)))
+    (StrV(t), "startsWith") -> BoolV(t.startsWith(argText(args, 0, env)))
+    (StrV(t), "endsWith") -> BoolV(t.endsWith(argText(args, 0, env)))
+    (StrV(t), "contains") -> BoolV(t.contains(argText(args, 0, env)))
+    (StrV(t), "toInt") -> intOf(t) match
+      Ok(n) -> IntV(n)
+      Err(why) ->
+        error("E0268", why, s, "not an int")
+        NoneV
+    (StrV(t), "basename") -> StrV(baseName(t))
+    (PathV(t), "basename") -> StrV(baseName(t))
+    (StrV(t), "dirname") -> StrV(dirName(t))
+    (PathV(t), "dirname") -> PathV(dirName(t))
     (ListV(xs), "length") -> IntV(long(xs.length))
     (SetV(xs), "length") -> IntV(long(xs.length))
     (MapV(es), "length") -> IntV(long(es.length))
     (ListV(xs), "contains") -> BoolV(args.headOption.exists(a -> xs.contains(expr(a.value, env))))
     (SetV(xs), "contains") -> BoolV(args.headOption.exists(a -> xs.contains(expr(a.value, env))))
+    (MapV(es), "contains") ->
+      val k = arg(args, 0, env)
+      BoolV(es.exists((x, _) -> x == k))
+    (MapV(es), "get") ->
+      val k = arg(args, 0, env)
+      es.find((x, _) -> x == k).map((_, v) -> v).getOrElse(NoneV)
     (MapV(es), "keys") -> ListV(es.map((k, _) -> k))
     (MapV(es), "values") -> ListV(es.map((_, v) -> v))
+    (MapV(es), "merge") -> arg(args, 0, env) match
+      MapV(more) -> MapV(merged(es, more))
+      _ -> target
     (ListV(xs), "map") -> ListV(xs.map(x -> apply1(args, x, env)))
     (ListV(xs), "filter") -> ListV(xs.filter(x -> truth(apply1(args, x, env))))
+    (ListV(xs), "sortBy") -> ListV(sortedBy(xs.map(x -> (apply1(args, x, env), x))))
+    (ListV(xs), "groupBy") -> MapV(grouped(xs.map(x -> (apply1(args, x, env), x))))
+    (ListV(xs), "sort") -> ListV(sortedBy(xs.map(x -> (x, x))))
+    (SetV(xs), "sort") -> ListV(sortedBy(xs.map(x -> (x, x))))
+    (ListV(xs), "unique") -> ListV(distinct(xs))
+    (ListV(xs), "flatten") -> ListV(xs.flatMap(x -> items(x, s)))
     (ListV(xs), "mkString") -> StrV(
       xs.map(x -> text(x)).mkString(args.headOption.map(a -> text(expr(a.value, env))).getOrElse(""))
     )
+    (NoneV, "orElse") -> arg(args, 0, env)
+    (_, "orElse") -> target
+    (_, "toString") -> StrV(text(target))
+    (_, "toJson") -> encoded(encodeJson(target, false), s)
+    (_, "toPrettyJson") -> encoded(encodeJson(target, true), s)
+    (_, "toYaml") -> encoded(encodeYaml(target), s)
+    (_, "toToml") -> encoded(encodeToml(target), s)
+    (_, "toIni") -> encoded(encodeIni(target), s)
+    (StrV(t), "toBase64") -> StrV(base64Of(t))
+    (StrV(t), "fromBase64") -> base64Text(t) match
+      Ok(decoded) -> StrV(decoded)
+      Err(why) ->
+        error("E0273", why, s, "not base64")
+        NoneV
+    (StrV(t), "sha256") -> StrV(sha256Hex(t))
     _ -> NoneV
+
+  // An encoder's text, or its refusal as an error for this host at the call.
+  private encoded(r: Result[string, Refusal], s: Span) -> Value = r match
+    Ok(t) -> StrV(t)
+    Err(Refusal(code, message)) ->
+      error(code, message, s, "no encoding")
+      NoneV
+
+  private arg(args: List[Arg], i: int, env: List[(string, Value)]) -> Value =
+    if i < args.length then expr(args(i).value, env) else NoneV
+
+  private argText(args: List[Arg], i: int, env: List[(string, Value)]) -> string = text(arg(args, i, env))
+
+  // `pathJoin(a, b, …)`: the parts joined, normalised, and absolute.
+  private pathJoin(args: List[Arg], s: Span, env: List[(string, Value)]) -> Value
+    val joined = joinPaths(args.map(a -> text(expr(a.value, env))))
+    PathV(normalPath(joined, s))
+
+  // `es` with each entry of `more`: a key both have keeps its place in `es` and takes `more`'s value,
+  // a new key comes after, in `more`'s order.
+  private merged(es: List[(Value, Value)], more: List[(Value, Value)]) -> List[(Value, Value)]
+    val out = Buffer[(Value, Value)]()
+    for (k, v) in es
+      out += (k, more.find((x, _) -> x == k).map((_, w) -> w).getOrElse(v))
+    for (k, v) in more
+      if !es.exists((x, _) -> x == k) then out += (k, v)
+    out.toList
+
+  // The values of `keyed` in the order of their keys, values with equal keys in their own order.
+  private sortedBy(keyed: List[(Value, Value)]) -> List[Value] =
+    keyed.sortWith((a, b) -> order(a.0, b.0)).map((_, v) -> v)
+
+  // The values of `keyed` grouped by key, the groups in the order their keys first appear.
+  private grouped(keyed: List[(Value, Value)]) -> List[(Value, Value)]
+    val keys = Buffer[Value]()
+    for (k, _) in keyed
+      if !keys.contains(k) then keys += k
+    keys.toList.map(k -> (k, ListV(keyed.filter((x, _) -> x == k).map((_, v) -> v))))
+
+  // `xs` with each value kept at its first place only.
+  private distinct(xs: List[Value]) -> List[Value]
+    val out = Buffer[Value]()
+    for x in xs
+      if !out.contains(x) then out += x
+    out.toList
+
+  // Which of two values of one ordered type comes first: below zero for `a`, above for `b`.
+  private order(a: Value, b: Value) -> int = (a, b) match
+    (IntV(x), IntV(y)) -> sign(x, y)
+    (DurationV(x), DurationV(y)) -> sign(x, y)
+    (SizeV(x), SizeV(y)) -> sign(x, y)
+    (ModeV(x), ModeV(y)) -> sign(x, y)
+    (StrV(x), StrV(y)) -> x.compare(y)
+    (PathV(x), PathV(y)) -> x.compare(y)
+    _ -> 0
+
+  // Compared without subtracting, which could overflow.
+  private sign(x: long, y: long) -> int = if x < y then -1 else if x > y then 1 else 0
 
   private apply1(args: List[Arg], x: Value, env: List[(string, Value)]) -> Value = args match
     [Arg(_, LambdaE([p], body, _), _)] -> expr(body, (p, x) :: env)
@@ -690,6 +1005,8 @@ class Evaluator(
         VariantV(_, name, _) -> if name == n then Some([]) else None
         _ -> Some([(n, v)])
       None -> Some([(n, v)])
+    // A present optional value is the value itself, so `Some(p)` is `p` on anything but `none`.
+    VariantP("Some", [inner], _) -> if v == NoneV then None else matchPattern(inner, v)
     VariantP(n, fields, _) -> v match
       VariantV(_, name, fs) ->
         if name != n || fs.length != fields.length then return None

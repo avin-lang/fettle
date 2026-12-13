@@ -14,13 +14,13 @@ people()
       "Person",
       [
         param("name", ty("string")),
-        param("keys", tyOf("List", [ty("string")])),
+        param("keys", listOf(ty("string"))),
         paramD("admin", ty("bool"), nm("false"))
       ]
     ),
     role(
       "people",
-      [param("members", tyOf("List", [ty("Person")])), param("departed", tyOf("List", [ty("string")]))],
+      [param("members", listOf(ty("Person"))), param("departed", listOf(ty("string")))],
       [
         res("group", str("admins"), []),
         ForS(
@@ -57,7 +57,7 @@ people()
   ]
   assertEq(
     format(source(decls, "roles")),
-    "module roles\n\ndata Person(name: string, keys: List[string], admin: bool = false)\n\nrole people(members: List[Person], departed: List[string])\n  group \"admins\"\n  for p in members\n    user p.name\n      shell = \"/bin/bash\"\n      groups = if p.admin then [\"admins\"] else []\n      authorizedKeys = p.keys\n  for name in departed\n    user name\n      present = false\n  file \"/etc/sudoers.d/admins\"\n    content = \"%admins ALL=(ALL) NOPASSWD: ALL\\n\"\n    mode = 0o440\n    validate = cmd(\"visudo\", \"-cf\", staged)\n"
+    "module roles\n\ndata Person(name: string, keys: [string], admin: bool = false)\n\nrole people(members: [Person], departed: [string])\n  group \"admins\"\n  for p in members\n    user p.name\n      shell = \"/bin/bash\"\n      groups = if p.admin then [\"admins\"] else []\n      authorizedKeys = p.keys\n  for name in departed\n    user name\n      present = false\n  file \"/etc/sudoers.d/admins\"\n    content = \"%admins ALL=(ALL) NOPASSWD: ALL\\n\"\n    mode = 0o440\n    validate = cmd(\"visudo\", \"-cf\", staged)\n"
   )
 
 @test("imports print with their names, and declarations are separated by one blank line")
@@ -120,7 +120,7 @@ formattedBlankLines()
     src(["apply all -> a()", "apply all -> b()", "", "val c = 1"])
   )
 
-@test("a line over 100 characters breaks at its call, list or map, one item a line")
+@test("a line over 80 characters breaks at its call, list or map, one item a line, each with a comma")
 formattedLongLines()
   val list = "val team = [Person(\"ana\", [\"ssh-ed25519 AAAA ana@laptop\"], admin = true), Person(\"bo\", [\"ssh-ed25519 BBBB bo@desk\"])]\n"
   assertEq(
@@ -143,20 +143,16 @@ formattedLongLines()
         "  webServer(",
         "    Site(h.vars.domain),",
         "    certificate = local(\"certs/${h.vars.domain}.crt\"),",
-        "    key = secret.file(\"~/secrets/${h.vars.domain}.key\")",
+        "    key = secret.file(\"~/secrets/${h.vars.domain}.key\"),",
         "  )"
       ]
     )
   )
-  val fitsBelow = "apply web as h -> webServer(Site(h.vars.domain), certificate = local(\"certs/${h.vars.domain}.crt\"), k = 1)\n"
+  // 92 characters after `apply web as h ->`, 76 on a line of its own.
+  val fitsBelow = "apply web as h -> webServer(Site(h.vars.domain), cert = local(\"certs/${h.vars.domain}.crt\"))\n"
   assertEq(
     reformat(fitsBelow),
-    src(
-      [
-        "apply web as h ->",
-        "  webServer(Site(h.vars.domain), certificate = local(\"certs/${h.vars.domain}.crt\"), k = 1)"
-      ]
-    )
+    src(["apply web as h ->", "  webServer(Site(h.vars.domain), cert = local(\"certs/${h.vars.domain}.crt\"))"])
   )
   val map = "val m = { \"aaaaaaaaaaaaaaaaaaaa\": 1, \"bbbbbbbbbbbbbbbbbbbbbbbbbbbb\": 2, \"cccccccccccccccccccccccccc\": 3, \"d\": 4 }\n"
   assertEq(
@@ -172,10 +168,33 @@ formattedLongLines()
       ]
     )
   )
-  val exact = s"val x = \"${"a".repeat(89)}\"\n"
-  assertEq(reformat(exact), exact)
-  for t in [list, call, map]
+  for t in [list, call, fitsBelow, map]
     assertEq(reformat(reformat(t)), reformat(t))
+
+@test("a line of exactly 80 characters stays whole, and one of 81 breaks")
+formattedWidthBoundary()
+  // `val x = [` and `, "b"]` are 15 characters, the first string 2 more than its letters.
+  val exact = s"val x = [\"${"a".repeat(63)}\", \"b\"]\n"
+  assertEq(exact.charCount, 81)
+  assertEq(reformat(exact), exact)
+  val over = s"val x = [\"${"a".repeat(64)}\", \"b\"]\n"
+  val broken = src(["val x = [", s"  \"${"a".repeat(64)}\",", "  \"b\",", "]"])
+  assertEq(reformat(over), broken)
+  assertEq(reformat(broken), broken)
+  // The indentation counts: 76 characters four spaces in make 80, and a call of 79 two spaces in 81.
+  val inBlock = s"role r()\n  file \"/f\"\n    content = [\"${"c".repeat(57)}\", \"d\"]\n"
+  assertEq(reformat(inBlock), inBlock)
+  val call = s"role r()\n  f(\"${"c".repeat(71)}\", 1)\n"
+  assertEq(reformat(call), src(["role r()", "  f(", s"    \"${"c".repeat(71)}\",", "    1,", "  )"]))
+  assertEq(reformat(s"role r()\n  f(\"${"c".repeat(70)}\", 1)\n"), s"role r()\n  f(\"${"c".repeat(70)}\", 1)\n")
+
+@test("a string never splits: a line holding one too long to fit stays long")
+formattedLongString()
+  val whole = s"val x = \"${"a".repeat(89)}\"\n"
+  assertEq(reformat(whole), whole)
+  val inCall = s"val x = f(\"${"a".repeat(89)}\")\n"
+  assertEq(reformat(inCall), src(["val x = f(", s"  \"${"a".repeat(89)}\",", ")"]))
+  assertEq(reformat(reformat(inCall)), reformat(inCall))
 
 @test("settings and hosts of a group stay in the order written")
 formattedGroupOrder()
@@ -183,3 +202,431 @@ formattedGroupOrder()
     ["group web", "  workers = 8", "  host web1 at \"10.0.0.1\"", "    domain = \"a\"", "  rollout = AllAtOnce"]
   )
   assertEq(reformat(text), text)
+
+@test("a data, variant, role, kind or function header over 80 characters breaks one parameter a line, as a call does")
+formattedLongParams()
+  val wide = "data VpsVars(hostname: string, domain: string, timezone: string = \"UTC\", swap: size = 1GiB, admin: string = \"deploy\")\n"
+  val broken = src(
+    [
+      "data VpsVars(", "  hostname: string,", "  domain: string,", "  timezone: string = \"UTC\",",
+      "  swap: size = 1GiB,", "  admin: string = \"deploy\",", ")"
+    ]
+  )
+  assertEq(reformat(wide), broken)
+  assertEq(reformat(broken), broken)
+  // 81 characters.
+  val just = "data Site(domain: string, port: int = 443, user: string = \"www-data\", root: path)\n"
+  assertEq(
+    reformat(just),
+    src(
+      ["data Site(", "  domain: string,", "  port: int = 443,", "  user: string = \"www-data\",", "  root: path,", ")"]
+    )
+  )
+  val kind = "kind sysctlValue(parameterKey: string, expectedValue: string, persistent: bool = true)\n  probe = cmd(\"sysctl\")\n  ok = true\n  apply = cmd(\"sysctl\")\n"
+  assertEq(
+    reformat(kind),
+    src(
+      [
+        "kind sysctlValue(", "  parameterKey: string,", "  expectedValue: string,", "  persistent: bool = true,", ")",
+        "  probe = cmd(\"sysctl\")", "  ok = true", "  apply = cmd(\"sysctl\")"
+      ]
+    )
+  )
+  val fn = "siteAddress(siteDomain: string, port: int, secure: bool = true, prefix: string = \"/\") -> string = siteDomain\n"
+  val fnBroken = src(
+    [
+      "siteAddress(", "  siteDomain: string,", "  port: int,", "  secure: bool = true,", "  prefix: string = \"/\",",
+      ") -> string = siteDomain"
+    ]
+  )
+  assertEq(reformat(fn), fnBroken)
+  assertEq(reformat(fnBroken), fnBroken)
+  // A function whose header fits keeps its parameters on it, and its body breaks instead.
+  val body = "label(x: int) -> string = join([\"first part of it\", \"second part of it\", \"third part\"], \"-\")\n"
+  assertEq(
+    reformat(body),
+    src(
+      [
+        "label(x: int) -> string = join(",
+        "  [\"first part of it\", \"second part of it\", \"third part\"],",
+        "  \"-\",",
+        ")"
+      ]
+    )
+  )
+  val role = "role webServer(siteDomain: string, certificatePath: path, keyPath: path, workers: int = 4, canary: bool = false)\n  package \"nginx\"\n"
+  assertEq(
+    reformat(role),
+    src(
+      [
+        "role webServer(", "  siteDomain: string,", "  certificatePath: path,", "  keyPath: path,",
+        "  workers: int = 4,", "  canary: bool = false,", ")", "  package \"nginx\""
+      ]
+    )
+  )
+  val variant = "data Shape\n  Rectangle(leftEdge: int, topEdge: int, rightEdge: int, bottomEdge: int, label: string = \"unnamed shape\")\n"
+  assertEq(
+    reformat(variant),
+    src(
+      [
+        "data Shape",
+        "  Rectangle(",
+        "    leftEdge: int,",
+        "    topEdge: int,",
+        "    rightEdge: int,",
+        "    bottomEdge: int,",
+        "    label: string = \"unnamed shape\",",
+        "  )"
+      ]
+    )
+  )
+
+@test("a comment between the parameters of a broken header stays above its parameter")
+formattedParamComments()
+  val text = src(
+    [
+      "data VpsVars(",
+      "  hostname: string,",
+      "  // A DNS name that points at the machine.",
+      "  domain: string,",
+      "  adminKeys: [string],",
+      "  // How many days of dumps to keep.",
+      "  backupDays: int = 14",
+      ")"
+    ]
+  )
+  // Written without a comma after its last parameter, the header is broken for its comments and
+  // gets that comma.
+  val formatted = text.replace("backupDays: int = 14\n", "backupDays: int = 14,\n")
+  assertEq(reformat(text), formatted)
+  assertEq(reformat(formatted), formatted)
+  val imported = src(["import roles.{", "  Site,", "  // the web server", "  web", "}"])
+  val importFormatted = src(["import roles.{", "  Site,", "  // the web server", "  web,", "}"])
+  assertEq(reformat(imported), importFormatted)
+  assertEq(reformat(importFormatted), importFormatted)
+
+@test("a header that fits stays on one line, even when the source broke it")
+formattedShortParams()
+  assertEq(
+    reformat(src(["data Site(", "  domain: string,", "  port: int = 443", ")"])),
+    "data Site(domain: string, port: int = 443)\n"
+  )
+  assertEq(reformat(src(["import roles.{", "  Site,", "  web", "}"])), "import roles.{Site, web}\n")
+
+@test("an import over 80 characters lists its names one a line between braces, each with a comma")
+formattedLongImport()
+  val wide = "import roles.{App, Database, Site, appServer, baseSystem, database, firewall, nginxSite, operator, postgresServer}\n"
+  val broken = src(
+    [
+      "import roles.{", "  App,", "  Database,", "  Site,", "  appServer,", "  baseSystem,", "  database,",
+      "  firewall,", "  nginxSite,", "  operator,", "  postgresServer,", "}"
+    ]
+  )
+  assertEq(reformat(wide), broken)
+  assertEq(reformat(broken), broken)
+
+@test("block comments are kept as written, their inner lines and indentation too, and formatting is idempotent")
+formattedBlockComments()
+  val kept = src(
+    [
+      "/* a file",
+      "   of roles */",
+      "module roles",
+      "",
+      "/*",
+      " * a role",
+      " */",
+      "role r()",
+      "  /* first */",
+      "  package \"a\" /* the editor */",
+      "  /* spans",
+      "        lines */",
+      "  package \"b\" // c",
+      "/* at the end */"
+    ]
+  )
+  assertEq(reformat(kept), kept)
+
+@test("a block comment before a declaration keeps its later lines and `*/` three past the `/*`")
+formattedDeclarationComments()
+  val laidOut = src(
+    [
+      "/* the roles", "   of the machine", "   */", "module roles", "", "/* a role", "", "   with a blank line inside",
+      "   */", "role r()", "  /* the package", "     and why", "     */", "  package \"a\"", "    on x -> reload"
+    ]
+  )
+  assertEq(reformat(laidOut), laidOut)
+
+@test("a block comment deeper than its level moves left, its later lines and `*/` with it")
+formattedDeeperBlockComment()
+  val moved = reformat(
+    src(["role r()", "  package \"a\"", "      /* under", "         still", "         */", "  package \"b\""])
+  )
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "     still", "     */", "  package \"b\""]))
+  assertEq(reformat(moved), moved)
+
+@test("a block comment shallower than its level moves right, its later lines and `*/` with it")
+formattedShallowerBlockComment()
+  val moved = reformat(src(["role r()", "  package \"a\"", "/* under", "   still", "   */", "  package \"b\""]))
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "     still", "     */", "  package \"b\""]))
+  assertEq(reformat(moved), moved)
+
+@test("a `\"\"\"…\"\"\"` text written over lines keeps its lines under a margin one level past its line")
+formattedMarginText()
+  val laidOut = src(
+    [
+      "role r()", "  file \"/x\"", "    content = \"\"\"", "      one", "", "        two, further in", "      \"\"\""
+    ]
+  )
+  assertEq(reformat(laidOut), laidOut)
+  assertEq(toks(reformat(laidOut)), toks(laidOut))
+
+@test("a `\"\"\"…\"\"\"` text over lines moves to one level past its line, and its value stays")
+formattedMovedMarginText()
+  val deep = src(
+    ["role r()", "  file \"/x\"", "    content = \"\"\"", "            one", "              two", "            \"\"\""]
+  )
+  val moved = reformat(deep)
+  assertEq(
+    moved,
+    src(["role r()", "  file \"/x\"", "    content = \"\"\"", "      one", "        two", "      \"\"\""])
+  )
+  assertEq(toks(moved), toks(deep))
+  val shallow = src(["role r()", "  file \"/x\"", "    content = \"\"\"", "one", "\"\"\""])
+  assertEq(reformat(shallow), src(["role r()", "  file \"/x\"", "    content = \"\"\"", "      one", "      \"\"\""]))
+  assertEq(toks(reformat(shallow)), toks(shallow))
+
+@test("a `\"\"\"…\"\"\"` text over lines stays hugged by a call that fits, though its lines are long")
+formattedHuggedMarginText()
+  val hugged = src(
+    [
+      "kind k(name: string)",
+      "  probe = cmd\"psql -tA\".stdin(\"\"\"",
+      "    SELECT ${name} FROM t;",
+      "    " + "y".repeat(90),
+      "    \"\"\")"
+    ]
+  )
+  assertEq(reformat(hugged), hugged)
+  assertEq(toks(reformat(hugged)), toks(hugged))
+
+@test("a `\"\"\"…\"\"\"` text written on one line stays on one line, its quotes escaped only where they could close it")
+formattedOneLineText()
+  val one = src(["val t = \"\"\"say \"hi\" to :\"r\\\"\"\"\""])
+  assertEq(reformat(one), src(["val t = \"\"\"say \"hi\" to :\"r\"\"\"\""]))
+  assertEq(toks(reformat(one)), toks(one))
+  val escaped = src(["val t = \"\"\"say \\\"hi\\\" ${x}\"\"\""])
+  assertEq(reformat(escaped), src(["val t = \"\"\"say \"hi\" ${x}\"\"\""]))
+  assertEq(toks(reformat(escaped)), toks(escaped))
+  val runs = src(["val t = \"\"\"a\\\"\\\"\\\"b\\\"\\\"\"\"\""])
+  assertEq(reformat(runs), src(["val t = \"\"\"a\"\"\\\"b\"\"\"\"\""]))
+  assertEq(toks(reformat(runs)), toks(runs))
+  assertEq(reformat(reformat(runs)), reformat(runs))
+  val plain = src(["val t = \"say \\\"hi\\\"\""])
+  assertEq(reformat(plain), plain)
+
+@test("a `\"\"\"…\"\"\"` argument of a broken call lines up one level past its own line")
+formattedMarginTextInBrokenCall()
+  val broken = src(
+    [
+      "val t = f(",
+      "  \"" + "a".repeat(70) + "\",",
+      "  \"\"\"",
+      "    one",
+      "    \"\"\",",
+      ")"
+    ]
+  )
+  assertEq(reformat(broken), broken)
+  assertEq(toks(reformat(broken)), toks(broken))
+
+@test("a block comment moved left takes off only the leading spaces a later line has, and keeps blank lines")
+formattedRaggedBlockComment()
+  val moved = reformat(
+    src(["role r()", "  package \"a\"", "      /* under", "    still", "", "  */", "  package \"b\""])
+  )
+  assertEq(moved, src(["role r()", "  package \"a\"", "  /* under", "still", "", "*/", "  package \"b\""]))
+  assertEq(reformat(moved), moved)
+
+@test("a one-line block comment and `//` lines above a line of code are written as they stand")
+formattedLineComments()
+  val text = src(["role r()", "  // one", "  // two", "  package \"a\"", "  /* three */", "  package \"b\""])
+  assertEq(reformat(text), text)
+  val deep = reformat(src(["role r()", "      // one", "    // two", "  package \"a\""]))
+  assertEq(deep, src(["role r()", "  // one", "  // two", "  package \"a\""]))
+
+@test("a block comment before code on its line stays before it; one after code goes to the line's end")
+formattedInlineBlockComments()
+  val leading = src(["/* a */ val x = 1", "role r()", "  /* b */ /* c */ package \"a\" /* d */ // e"])
+  assertEq(
+    reformat(leading),
+    src(["/* a */ val x = 1", "", "role r()", "  /* b */ /* c */ package \"a\" /* d */ // e"])
+  )
+  val between = reformat(src(["val x = [1, /* one */ 2]", "val y = /* a", "  b */ 3"]))
+  // One moved to the line's end takes its later lines with its `/*`: two columns right here.
+  assertEq(between, src(["val x = [1, 2] /* one */", "val y = 3 /* a", "    b */"]))
+  assertEq(reformat(between), between)
+  // A comment that begins its line and ends on another before code stands on its own lines.
+  val ending = reformat(src(["role r()", "  /* a", "  */ package \"a\""]))
+  assertEq(ending, src(["role r()", "  /* a", "  */", "  package \"a\""]))
+  assertEq(reformat(ending), ending)
+  // Moved to its level, such a comment's later lines move with it.
+  val endingDeep = reformat(src(["role r()", "      /* a", "         b", "         */ package \"a\""]))
+  assertEq(endingDeep, src(["role r()", "  /* a", "     b", "     */", "  package \"a\""]))
+  assertEq(reformat(endingDeep), endingDeep)
+  // So does one followed by another comment before the code: the second stays before the code.
+  val before = reformat(src(["role r()", "    /* a", "       b */ /* c */ package \"a\""]))
+  assertEq(before, src(["role r()", "  /* a", "     b */", "  /* c */ package \"a\""]))
+  assertEq(reformat(before), before)
+
+@test("a comment after code on the module line stays on it")
+formattedModuleLineComment()
+  val text = src(["module roles // the roles", "", "val x = 1"])
+  assertEq(reformat(text), text)
+  val block = src(["/* head */ module roles /* a", "  b */", "", "val x = 1"])
+  assertEq(reformat(block), block)
+
+// `text` formatted, after checking that what is written parses and formats to itself.
+stable(text: string) -> string
+  val once = reformat(text)
+  assertEq(syntaxOf(once), "")
+  assertEq(reformat(once), once)
+  once
+
+@test("a bracketed list written with a comma after its last item stays broken, though it would fit")
+formattedTrailingComma()
+  val kept = [
+    src(["val basePackages = [", "  \"curl\",", "  \"git\",", "]"]),
+    src(["val x = f(", "  1,", "  2,", ")"]),
+    src(["val s = Site(", "  domain = \"a\",", ")"]),
+    src(["val m = {", "  \"a\": 1,", "}"]),
+    src(["val t = (", "  1,", "  2,", ")"]),
+    src(["val s = site with {", "  port = 1,", "}"]),
+    src(["data Site(", "  domain: string,", ")"]),
+    src(["data Shape", "  Box(", "    w: int,", "  )"]),
+    src(["role r(", "  a: int,", ")", "  package \"x\""]),
+    src(["kind k(", "  a: int,", ")", "  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")"]),
+    src(["f(", "  x: int,", ") -> int = x"]),
+    src(["import roles.{", "  Site,", "}"]),
+    src(["role r()", "  f(", "    1,", "  )"])
+  ]
+  for t in kept
+    assertEq(stable(t), t)
+  // Written on one line with that comma, a list breaks as well.
+  assertEq(stable("val xs = [1, 2,]\n"), src(["val xs = [", "  1,", "  2,", "]"]))
+  assertEq(stable("data Site(domain: string,)\n"), src(["data Site(", "  domain: string,", ")"]))
+  // An `apply` whose one call keeps its breaks goes under its head.
+  assertEq(stable("apply web -> f(\n  1,\n)\n"), src(["apply web ->", "  f(", "    1,", "  )"]))
+
+@test("a bracketed list broken without a comma after its last item is joined where it fits")
+formattedNoTrailingComma()
+  assertEq(stable(src(["val x = f(", "  1,", "  2", ")"])), "val x = f(1, 2)\n")
+  assertEq(stable(src(["val xs = [", "  1,", "  2", "]"])), "val xs = [1, 2]\n")
+  assertEq(stable(src(["val m = {", "  \"a\": 1", "}"])), "val m = { \"a\": 1 }\n")
+  assertEq(stable(src(["val t = (", "  1,", "  2", ")"])), "val t = (1, 2)\n")
+  assertEq(stable(src(["val s = site with {", "  port = 1", "}"])), "val s = site with { port = 1 }\n")
+  assertEq(stable(src(["role r(", "  a: int", ")", "  package \"x\""])), src(["role r(a: int)", "  package \"x\""]))
+  assertEq(stable(src(["f(", "  x: int", ") -> int = x"])), "f(x: int) -> int = x\n")
+
+@test("a list kept broken inside another breaks the one around it; one inside a kept list is free to join")
+formattedNestedTrailingComma()
+  assertEq(
+    stable(src(["val xs = [[", "  1,", "], [2]]"])),
+    src(["val xs = [", "  [", "    1,", "  ],", "  [2],", "]"])
+  )
+  val outer = src(["val xs = [", "  [1, 2],", "  [3],", "]"])
+  assertEq(stable(outer), outer)
+  assertEq(stable(src(["val xs = [", "  [", "    1,", "    2", "  ],", "]"])), outer.replace("  [3],\n", ""))
+  assertEq(
+    stable(src(["val x = f(a, [", "  1,", "])"])),
+    src(["val x = f(", "  a,", "  [", "    1,", "  ],", ")"])
+  )
+  // Where no line may break, in a lambda's body, the list is joined and its comma dropped.
+  assertEq(stable(src(["val f = xs.map(x -> [", "  x,", "])"])), "val f = xs.map(x -> [x])\n")
+
+@test("an empty bracketed list written with a comma is written empty")
+formattedEmptyTrailingComma()
+  assertEq(stable("val xs = [,]\n"), "val xs = []\n")
+  assertEq(stable("val m = {,}\n"), "val m = {}\n")
+  assertEq(stable("val x = f(,)\n"), "val x = f()\n")
+
+@test("a comment inside a broken list keeps it broken and stays above its item")
+formattedCommentInList()
+  val kept = src(["val xs = [", "  \"a\",", "  // the second", "  \"b\",", "]"])
+  assertEq(stable(kept), kept)
+  assertEq(stable(src(["val xs = [", "  \"a\",", "  // the second", "  \"b\"", "]"])), kept)
+  val atEnd = src(["val xs = [", "  \"a\", // first", "  \"b\",", "]"])
+  assertEq(stable(atEnd), atEnd)
+  val call = src(["role r()", "  f(", "    1,", "    // then", "    2", "  )"])
+  assertEq(stable(call), src(["role r()", "  f(", "    1,", "    // then", "    2,", "  )"]))
+
+@test("a one-item tuple keeps its comma, so it stays a tuple")
+formattedOneTuple()
+  assertEq(stable("val t = (1,)\n"), "val t = (1,)\n")
+  assertEq(stable("val t = ((1,), 2)\n"), "val t = ((1,), 2)\n")
+  assertEq(stable("val t = (1)\n"), "val t = 1\n")
+
+@test("an operator chain too long to fit breaks one operand a line, the operator leading each line after the first")
+formattedLongChain()
+  val key = s"val key = \"ssh-ed25519 \" + \"${"A".repeat(60)}\" + \" deploy@x\"\n"
+  assertEq(stable(key), src(["val key = \"ssh-ed25519 \"", s"  + \"${"A".repeat(60)}\"", "  + \" deploy@x\""]))
+  val a = "a".repeat(30)
+  val b = "b".repeat(30)
+  val c = "c".repeat(30)
+  assertEq(stable(s"val n = $a - $b + $c\n"), src([s"val n = $a", s"  - $b", s"  + $c"]))
+  // An operand binding more loosely stays whole in its parentheses.
+  assertEq(stable(s"val n = $a - ($b + $c)\n"), src([s"val n = $a", s"  - ($b + $c)"]))
+  val check = s"val ok = check(\"$a\") && check(\"$b\") && check(\"ccc\")\n"
+  assertEq(stable(check), src([s"val ok = check(\"$a\")", s"  && check(\"$b\")", "  && check(\"ccc\")"]))
+  // Only the outermost chain breaks while the rest fits.
+  assertEq(stable(s"val ok = $a && $b || $c && d\n"), src([s"val ok = $a && $b", s"  || $c && d"]))
+  // In a block, the lines after the first go one level in from the line they carry on.
+  val field = s"role r()\n  file \"/f\"\n    content = \"${"x".repeat(40)}\" + \"${"y".repeat(40)}\"\n"
+  assertEq(
+    stable(field),
+    src(["role r()", "  file \"/f\"", s"    content = \"${"x".repeat(40)}\"", s"      + \"${"y".repeat(40)}\""])
+  )
+  // A list kept broken in an operand breaks the chain, and the list under its operator.
+  assertEq(
+    stable(src(["val xs = base + [", "  \"a\",", "]"])),
+    src(["val xs = base", "  + [", "    \"a\",", "  ]"])
+  )
+
+@test("an operator chain that fits stays on one line, though the source broke it")
+formattedShortChain()
+  assertEq(stable("val key = \"a\" + b + \"c\"\n"), "val key = \"a\" + b + \"c\"\n")
+  assertEq(stable(src(["val key = \"a\"", "  + b", "  + \"c\""])), "val key = \"a\" + b + \"c\"\n")
+
+@test("a method call whose line up to its `(` does not fit goes on a continued line from its `.`")
+formattedMethodChain()
+  val args = "\"psql\", \"--quiet\", \"-v\", \"ON_ERROR_STOP=1\", \"-v\", \"r=${owner}\""
+  // `run = cmd(…)` fits in 77 characters, with `.stdin(` after it it does not.
+  val text = s"role r()\n  command \"c\"\n    run = cmd($args).stdin(secret.concat(\"ALTER ROLE\", pw))\n"
+  assertEq(
+    stable(text),
+    src(
+      [
+        "role r()",
+        "  command \"c\"",
+        s"    run = cmd($args)",
+        "      .stdin(secret.concat(\"ALTER ROLE\", pw))"
+      ]
+    )
+  )
+  // A call before the `.` kept broken by its comma breaks there too, its method on the line after.
+  assertEq(
+    stable(src(["val c = cmd(", "  \"x\",", ").stdin(pw)"])),
+    src(["val c = cmd(", "  \"x\",", ")", "  .stdin(pw)"])
+  )
+  // A method call whose opening line fits keeps its `.` on it, and breaks its arguments instead.
+  val fitsOpen = s"val c = cmd(\"x\").stdin(\"${"s".repeat(70)}\")\n"
+  assertEq(stable(fitsOpen), src(["val c = cmd(\"x\").stdin(", s"  \"${"s".repeat(70)}\",", ")"]))
+
+@test("an operator chain among a call's arguments breaks under its argument")
+formattedChainInCall()
+  val x = "x".repeat(40)
+  val y = "y".repeat(40)
+  assertEq(
+    stable(s"val v = f(\"$x\" + \"$y\", 1)\n"),
+    src(["val v = f(", s"  \"$x\"", s"    + \"$y\",", "  1,", ")"])
+  )

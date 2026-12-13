@@ -3,23 +3,32 @@ module dev.avinlang.fettle.project
 import avin.fs
 
 import dev.avinlang.fettle.syntax.{
-  AsS, BindP, CallE, CallS, Decl, Diagnostic, ForS, IfS, MatchS, NameE, Parsed, Pos, ResourceDecl, ResourceS, RoleD,
-  RoleDecl, SourceFile, Span, Stmt, StmtArm, Template, ValS, parseSource, parseTemplate
+  ApplyD, AsS, BindP, CallE, CallS, ConnectD, Decl, Diagnostic, ForS, GroupD, IfS, Import, MatchS, NameE, Parsed, Pos,
+  ResourceDecl, ResourceS, RoleD, RoleDecl, SourceFile, Span, Stmt, StmtArm, Template, ValS, parseSource, parseTemplate
 }
 
-import dev.avinlang.fettle.check.{Unopened, VaultNames, check}
+import dev.avinlang.fettle.check.{Unopened, VaultNames, check, leavesPackage}
 import dev.avinlang.fettle.localfile.{notRegular, readText as readLocal, whyNotFile}
+import dev.avinlang.fettle.pkg.{Package, defaultCache, projectPackages, vendorDir}
 
-// A project: a directory of `.fettle` files and `.tmpl` templates, its subdirectories its modules.
+// A project: a directory of `.fettle` files and `.tmpl` templates, its subdirectories its modules,
+// and the packages its `fettle.hocon` depends on.
+//
+// A package's files stand among the project's under its prefix, `ufw@v1.2.0/main.fettle`, and its
+// modules under its name: the package's root module is `ufw`, its directory `kinds/` the module
+// `ufw.kinds`. An import in a package names the package's own modules as the package sees them, so
+// `import kinds.{x}` there is `ufw.kinds`; an import whose first name is a package the package depends
+// on names that package.
 
 // A project as read: every file parsed, every template, the text of each by its path relative to the
-// root (to render diagnostics), and the lexical and syntax errors found.
+// root (to render diagnostics), the lexical and syntax errors found, and its packages.
 data Project(
     root: string,
     files: List[SourceFile],
     templates: List[Template],
     texts: List[(string, string)],
-    diagnostics: Vector[Diagnostic]
+    diagnostics: Vector[Diagnostic],
+    packages: List[Package] = []
 )
 
 impl Project
@@ -27,11 +36,37 @@ impl Project
   textOf(path: string) -> string = texts.find((p, _) -> p == path).map((_, t) -> t).getOrElse("")
 
   // Why `path`, relative to the root, is no file to read, as `whyNotFile` words it (`does not exist`,
-  // `is a FIFO, not a regular file`); `None` for a regular file or a link that resolves to one.
-  lacks(path: string) -> Option[string] = whyNotFile(under(root, path))
+  // `is a FIFO, not a regular file`); `None` for a regular file or a link that resolves to one. A path
+  // in a package is read inside it, and one that leaves it is no file.
+  lacks(path: string) -> Option[string] = located(path) match
+    Ok(at) -> whyNotFile(at)
+    Err(why) -> Some(why)
 
   // Reads the file at `path`, relative to the root.
-  read(path: string) -> Option[string] = readLocal(under(root, path)).ok
+  read(path: string) -> Option[string] = located(path).ok.flatMap(at -> readLocal(at).ok)
+
+  // The prefixes of the packages' files, `ufw@v1.2.0`.
+  packageRoots -> List[string] = packages.map(p -> p.prefix)
+
+  // The packages' prefixes, each with the directory it is read from.
+  mounts -> List[(string, string)] = packages.map(p -> (p.prefix, p.dir))
+
+  // Where the file system has the file at `path`: under the root, or for a path in a package, in the
+  // package's directory, where a link that leads out of it is refused.
+  private located(path: string) -> Result[string, string] =
+    packages.find(p -> path.startsWith(s"${p.prefix}/")) match
+      None -> Ok(under(root, path))
+      Some(p) -> inside(p.dir, path.slice(p.prefix.byteLength + 1, path.byteLength))
+
+// `rel` in the package directory `dir`, or why it is not in it: a path that is absolute, holds `..`
+// or leads through a link out of the directory.
+inside(dir: string, rel: string) -> Result[string, string]
+  if leavesPackage(rel) then return Err("is outside the package")
+  val at = fs.join(dir, rel)
+  if !fs.exists(at) then return Ok(at)
+  val resolved = fs.canonicalize(at).mapErr(e -> e.message)?
+  val base = fs.canonicalize(dir).mapErr(e -> e.message)?
+  if resolved == base || resolved.startsWith(s"$base/") then Ok(at) else Err("leads out of the package through a link")
 
 // `rel` under `root`, a path the file system reads: the root itself for an empty `rel` (`.` where the
 // root is empty too, never the empty path), `rel` alone under the current directory, and otherwise
@@ -54,7 +89,8 @@ moduleOfDir(dir: string) -> string = dir.replace("/", ".")
 // itself. A hidden name (one that starts with `.`) is not looked at. A symbolic link to a directory is
 // not gone into, so the walk never leaves the tree and a link back up it is no loop; a link to a
 // file is that file under the link's name; a link that names nothing is skipped. The root itself may
-// be a link. A directory is a directory whatever its name, so one named `x.fettle` is gone into. An
+// be a link. The root's `vendor/` holds the project's packages, not its modules, and is not gone into.
+// A directory is a directory whatever its name, so one named `x.fettle` is gone into. An
 // entry with the suffix that is a FIFO, a socket or a device, or a link to one, is no file: it is
 // never opened, and adds to `unread` the reason it cannot be read, naming it.
 private walk(root: string, dir: string, suffix: string, out: Buffer[string], unread: Buffer[string]) -> unit
@@ -64,7 +100,7 @@ private walk(root: string, dir: string, suffix: string, out: Buffer[string], unr
       unread += s"$e"
       []
   for n in names
-    if n.startsWith(".") then continue
+    if n.startsWith(".") || dir.isEmpty && n == vendorDir then continue
     val rel = if dir.isEmpty then n else s"$dir/$n"
     val at = under(root, rel)
     if fs.isLink(at)
@@ -103,7 +139,9 @@ private dirOf(rel: string) -> string
 // Reads and parses the project at `root`. A file's module is its directory's; a `module` line naming
 // another is an error. A root that is no directory, or holds no `.fettle` file, is no project, and the
 // error names it; a directory below it that cannot be listed is an error that names that directory.
-load(root: string) -> Result[Project, string]
+// With a `fettle.hocon`, the packages `fettle.sum` records are read too, from `vendor/` where the
+// project has one and else from `cache`, each checked against its recorded hash (`pkg.recorded`).
+load(root: string, cache: string = defaultCache()) -> Result[Project, string]
   if !fs.isDir(under(root, "")) then return Err(s"`${named(root)}` is not a directory")
   val sources = findFiles(root, ".fettle")?
   if sources.isEmpty then return Err(s"`${named(root)}` holds no `.fettle` files")
@@ -112,44 +150,113 @@ load(root: string) -> Result[Project, string]
     readLocal(under(root, rel)) match
       Ok(t) -> texts += (rel, t)
       Err(e) -> return Err(s"$e")
-  Ok(fromTexts(root, texts.toList))
+  val packages = projectPackages(root, cache)?
+  for p in packages
+    for rel in findFiles(p.dir, ".fettle")? ++ findFiles(p.dir, ".tmpl")?
+      val at = fs.join(p.dir, rel)
+      if fs.isLink(at)
+        return Err(s"the package `${p.url}` holds `$rel`, a symbolic link; a package's files are its own, not links")
+      readLocal(at) match
+        Ok(t) -> texts += (s"${p.prefix}/$rel", t)
+        Err(e) -> return Err(s"$e")
+  Ok(fromTexts(root, texts.toList, packages))
 
 // The project at `root` whose files, by their paths relative to it, hold `texts`: `.fettle` files
-// and `.tmpl` templates.
-fromTexts(root: string, texts: List[(string, string)]) -> Project
+// and `.tmpl` templates, those of `packages` under each one's prefix.
+fromTexts(root: string, texts: List[(string, string)], packages: List[Package] = []) -> Project
   val diagnostics = Buffer[Diagnostic]()
   val files = Buffer[SourceFile]()
+  val names = packages.map(p -> p.name)
+  // The modules already reported as named like a package, so each is reported once.
+  val clashed = Buffer[string]()
   for (rel, text) in texts
     if !rel.endsWith(".fettle") then continue
+    val pkg = packages.find(p -> rel.startsWith(s"${p.prefix}/"))
+    // The path as the package sees it, from its own root.
+    val own = pkg.map(p -> rel.slice(p.prefix.byteLength + 1, rel.byteLength)).getOrElse(rel)
     val p = parseSource(rel, text)
     diagnostics ++= p.diagnostics
-    val m = moduleOfDir(dirOf(rel))
+    val m = moduleOfDir(dirOf(own))
     val f = p.file
+    val first = Span(rel, Pos(0, 1, 1), Pos(0, 1, 1))
     if !f.moduleName.isEmpty && f.moduleName != m
-      val first = Span(rel, Pos(0, 1, 1), Pos(0, 1, 1))
       diagnostics += Diagnostic(
         "E0151",
-        s"this file is in ${if m.isEmpty then "the project's root" else s"`${dirOf(rel)}/`"}, so its module is ${if m.isEmpty then "the root module" else s"`$m`"}, not `${f.moduleName}`",
+        s"this file is in ${if m.isEmpty then (if pkg.isDefined then "the package's root" else "the project's root") else s"`${dirOf(rel)}/`"}, so its module is ${if m.isEmpty then "the root module" else s"`$m`"}, not `${f.moduleName}`",
         first,
         "module line",
         [],
         if m.isEmpty then "remove the `module` line" else s"write `module $m`"
       )
-    files += SourceFile(f.path, m, f.imports, f.decls, f.comments, f.blankLines)
+    // A module whose first name is a package's would be read as the package.
+    val clashing = pkg.map(x -> x.deps).getOrElse(names)
+    val top = m.split(".")(0)
+    val module = pkg.map(x -> inPackage(x.name, m)).getOrElse(m)
+    if !m.isEmpty && clashing.contains(top) && !clashed.contains(module)
+      clashed += module
+      diagnostics += Diagnostic(
+        "E0157",
+        s"the module `$m` has the name of the package `$top`, so an import of `$top` could not tell them apart",
+        first,
+        "module named as a package",
+        [],
+        s"rename the directory `$top/`, or give the package another `name` in fettle.hocon"
+      )
+    pkg match
+      None -> files += SourceFile(f.path, m, f.imports, f.decls, f.comments, f.blankLines, f.trailingCommas)
+      Some(x) ->
+        for d in f.decls
+          hostsInPackage(d, x.url) match
+            Some(diag) -> diagnostics += diag
+            None -> ()
+        val imports = f.imports.map(
+          i -> if x.deps.contains(i.moduleName.split(".")(0)) then i else Import(
+            inPackage(x.name, i.moduleName),
+            i.names,
+            i.span
+          )
+        )
+        files += SourceFile(f.path, inPackage(x.name, m), imports, f.decls, f.comments, f.blankLines, f.trailingCommas)
   val templates = Buffer[Template]()
   for (rel, text) in texts
     if !rel.endsWith(".tmpl") then continue
-    val p = parseTemplate(rel, moduleOfDir(dirOf(rel)), text)
+    val m = packages.find(p -> rel.startsWith(s"${p.prefix}/")) match
+      Some(p) -> inPackage(p.name, moduleOfDir(dirOf(rel.slice(p.prefix.byteLength + 1, rel.byteLength))))
+      None -> moduleOfDir(dirOf(rel))
+    val p = parseTemplate(rel, m, text)
     diagnostics ++= p.diagnostics
     templates += p.template
-  Project(root, resolveRoleCalls(files.toList), templates.toList, texts, diagnostics.toVector)
+  Project(root, resolveRoleCalls(files.toList), templates.toList, texts, diagnostics.toVector, packages)
+
+// The module `m` of the package `name` as the project names it: `name` for the package's root
+// module, `name.m` for another.
+private inPackage(name: string, m: string) -> string = if m.isEmpty then name else s"$name.$m"
+
+// The error of a declaration in the package `url` that only a project may make: hosts (`group`),
+// what applies to them (`apply`) and how they are reached (`connect`).
+private hostsInPackage(d: Decl, url: string) -> Option[Diagnostic]
+  val (what, span) = d match
+    GroupD(x) -> ("group", x.span)
+    ApplyD(x) -> ("apply", x.span)
+    ConnectD(x) -> ("connect", x.span)
+    _ -> return None
+  Some(
+    Diagnostic(
+      "E0158",
+      s"a package declares no `$what`: hosts, and what applies to them, are the project's",
+      span,
+      s"`$what` in the package `$url`",
+      [],
+      "declare roles and kinds in the package, and the hosts in the project that uses it"
+    )
+  )
 
 // Checks a loaded project: its lexical and syntax errors, then the checker's diagnostics. `vaults`
 // says what a vault holds, by its path relative to the root.
 checkProject(p: Project, vaults: (string) -> VaultNames = _ -> Unopened) -> Vector[Diagnostic]
   val out = Buffer[Diagnostic]()
   out ++= p.diagnostics
-  out ++= check(p.files, f -> p.lacks(f), p.templates, vaults)
+  out ++= check(p.files, f -> p.lacks(f), p.templates, vaults, p.packageRoots)
   out.toVector
 
 // `val x = r(…)` in a block, where `r` is a role of the project, binds the group of resources the call
@@ -164,7 +271,7 @@ resolveRoleCalls(files: List[SourceFile]) -> List[SourceFile]
   val names = roles.toVector
   files.map(f -> SourceFile(f.path, f.moduleName, f.imports, f.decls.map(d -> d match
     RoleD(r) -> RoleD(RoleDecl(r.name, r.params, stmts(r.body, names), r.isPrivate, r.span))
-    other -> other), f.comments, f.blankLines))
+    other -> other), f.comments, f.blankLines, f.trailingCommas))
 
 private stmts(body: List[Stmt], roles: Vector[string]) -> List[Stmt] = body.map(s -> resolved(s, roles))
 

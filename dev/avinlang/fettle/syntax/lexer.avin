@@ -6,26 +6,57 @@ module dev.avinlang.fettle.syntax
 // Line structure follows the indentation, two spaces a level. A line indented further than the line
 // before opens a block (`Indent`), one indented less closes blocks (`Dedent`) back to a level it
 // lines up with, and the end of a line that holds something ends a statement (`Newline`). Blank
-// lines and lines holding only a comment do not count. Inside `(`, `[` and `{` a line end is white
+// lines and lines holding only comments do not count. Inside `(`, `[` and `{` a line end is white
 // space. A line indented further than the one before and beginning with `.` continues it, so a call
-// chain may be broken across lines.
+// chain may be broken across lines; so does one beginning with a binary operator other than a range,
+// spaced from what follows it, so a long sum or condition may be. A comment is `//` to the line end
+// or `/* … */`, which nests; a block comment is white space, its line ends too, so a line's
+// indentation is the blanks before any comment and the code after a `*/` carries on the line the
+// comment began.
 
 // What lexing a file gave: its tokens, ending with `EndOfFile`, and every mistake found; its
-// comments, and the numbers of its blank lines, which the formatter keeps.
-data Lexed(tokens: Vector[Token], diagnostics: Vector[Diagnostic], comments: Vector[Comment], blankLines: Vector[int])
+// comments, the numbers of its blank lines, and the brackets closed right after a comma (as the
+// offsets of each opening and closing bracket), which the formatter keeps.
+data Lexed(
+    tokens: Vector[Token],
+    diagnostics: Vector[Diagnostic],
+    comments: Vector[Comment],
+    blankLines: Vector[int],
+    trailingCommas: Vector[(int, int)] = []
+)
 
 // Lexes `text`, the contents of `file`.
 lex(file: string, text: string) -> Lexed
   val l = Lexer(file, text)
   l.run()
-  Lexed(l.tokens.toVector, l.diagnostics.toVector, l.comments.toVector, l.blankLines.toVector)
+  Lexed(
+    l.tokens.toVector,
+    l.diagnostics.toVector,
+    l.comments.toVector,
+    l.blankLines.toVector,
+    l.trailingCommas.toVector
+  )
 
-// What lexing a template gave: the tokens of its `@params(…)` line, its text and interpolations, and
-// every mistake found.
-data LexedTemplate(header: Vector[Token], body: List[Piece], diagnostics: Vector[Diagnostic])
+// What a template's body holds, in order: runs of text and interpolations, and directive lines.
+data TemplateItem
+  TextT(pieces: List[Piece])
+  // A directive line: the tokens of the line from its `@`, ending with `EndOfFile` at the end of the
+  // line, and the span of the directive (its leading blanks and line end outside it).
+  DirectiveT(tokens: Vector[Token], span: Span)
+
+// What lexing a template gave: the tokens of its `@params(…)` line, its body, and every mistake found.
+data LexedTemplate(header: Vector[Token], body: List[TemplateItem], diagnostics: Vector[Diagnostic])
+
+// The words that make a line beginning with `@` a template directive.
+val directiveWords: Vector[string] = ["for", "if", "else", "end"]
 
 // Lexes the template `text`, the contents of `file`. Its first line is `@params(…)`; the rest is text
-// in which `${expr}` is an interpolation and `$${` writes `${`. Nothing else is an escape.
+// in which `${expr}` is an interpolation and `$${` writes `${`. A line whose first non-blank
+// characters are `@` and one of `for`, `if`, `else`, `end` (not followed by a name character) is a
+// directive line, lexed as tokens, its blanks and line end no text; `@@` at the start of a line,
+// after any blanks, writes one `@`, and `@@/*` anywhere writes `@/*`. `@/*` opens a comment, nesting
+// and running over lines, to the `*/` that closes it; it is dropped, and a line holding only comments
+// is dropped with its line end. Any other `@` is text, and nothing else is an escape.
 lexTemplate(file: string, text: string) -> LexedTemplate
   val l = Lexer(file, text)
   val (header, body) = l.runTemplate()
@@ -71,11 +102,16 @@ private val singleSymbols: string = "()[]{},.:;=+-*/%<>!|?@"
 // The largest value a `long` holds.
 private val maxLong: long = 9223372036854775807
 
+// The binary operators a line may begin with to carry on the line before.
+private val continuingOperators: List[string] = ["||", "&&", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%"]
+
 class Lexer(val file: string, val text: string)
   val tokens = Buffer[Token]()
   val diagnostics = Buffer[Diagnostic]()
   val comments = Buffer[Comment]()
   val blankLines = Buffer[int]()
+  // The brackets closed right after a comma, each as the offsets of its opening and closing bracket.
+  val trailingCommas = Buffer[(int, int)]()
   private val n: int = text.byteLength
   private var at = 0
   private var line = 1
@@ -84,6 +120,8 @@ class Lexer(val file: string, val text: string)
   private val levels = Buffer[int]()
   // The brackets open on the current logical line, each with where it opened.
   private val open = Buffer[(char, Span)]()
+  // Whether this is a template, whose header and directive lines end with their line.
+  private var inTemplate = false
 
   // --- Reading characters -------------------------------------------------------------------
 
@@ -125,7 +163,7 @@ class Lexer(val file: string, val text: string)
         width += 1
         advance()
       if atEnd then break
-      val c = peek()
+      var c = peek()
       if c == '\n' || c == '\r'
         blankLines += line
         skipLineEnd()
@@ -133,16 +171,21 @@ class Lexer(val file: string, val text: string)
       if c == '/' && peekAt(1) == '/'
         skipComment(true)
         continue
+      // The indentation is the blanks before any comment; a line holding only comments does not count.
+      val indentation = spanFrom(start)
+      if c == '/' && peekAt(1) == '*'
+        if skipLeadingComments() then continue
+        c = peek()
       if tab
-        error("E0101", "indentation uses a tab", spanFrom(start), "a tab", "indent with two spaces a level")
+        error("E0101", "indentation uses a tab", indentation, "a tab", "indent with two spaces a level")
         // Read as one level in where it is indented at all, so the one mistake is reported once.
         width = if width > levels.last then levels.last + 2 else levels.last
-      if !first && c == '.' && peekAt(1) != '.' && width > levels.last
+      if !first && (c == '.' && peekAt(1) != '.' || leadingOperator()) && width > levels.last
         // A continuation: the line carries on the statement before.
         lexLine()
         continue
       if !first then emitNewline()
-      indentTo(width, start)
+      indentTo(width, indentation)
       first = false
       lexLine()
     if !first then emitNewline()
@@ -151,6 +194,17 @@ class Lexer(val file: string, val text: string)
       levels.remove(levels.length - 1)
       tokens += Dedent(Span(file, end, end))
     tokens += EndOfFile(Span(file, end, end))
+
+  // Whether the line goes on, at `at`, with a binary operator and a blank or the line's end after it:
+  // `-` alone is a negation too, and `-1` a pattern, so only the spaced form continues a line.
+  private leadingOperator() -> bool
+    // Every operator begins with one of these, each a byte long, so what follows is a character.
+    if !"|&=!<>+-*/%".contains(s"${peek()}") then return false
+    val two = s"${peek()}${peekAt(1)}"
+    val k = if continuingOperators.contains(two) then 2 else if continuingOperators.contains(s"${peek()}") then 1 else 0
+    if k == 0 then return false
+    val after = peekAt(k)
+    after == ' ' || after == '\n' || after == '\r' || after == '\u{0}'
 
   private skipLineEnd()
     if peek() == '\r' then advance()
@@ -162,19 +216,120 @@ class Lexer(val file: string, val text: string)
     val from = at
     while !atEnd && peek() != '\n' && peek() != '\r'
       advance()
-    comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine)
+    comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine, ownLine)
 
-  // Lexes a template: the tokens of its first line, then its text and interpolations.
-  runTemplate() -> (Vector[Token], List[Piece])
+  // Reads a block comment from its `/*` to the `*/` that closes it, keeping it for the formatter.
+  // Block comments nest, so `/* a /* b */ c */` is one. The comment is white space, its line ends
+  // too, so the line it began on goes on after it; on a template's header or directive line, outside
+  // brackets, it ends with the line. One never closed is an error at its `/*`.
+  private skipBlockComment(ownLine: bool)
+    val start = pos()
+    val from = at
+    val stopAtLineEnd = inTemplate && open.isEmpty
+    advance()
+    advance()
+    var depth = 1
+    while depth > 0
+      if atEnd || (stopAtLineEnd && (peek() == '\n' || peek() == '\r'))
+        val opening = Span(file, start, Pos(start.offset + 2, start.line, start.column + 2))
+        if stopAtLineEnd && !atEnd
+          error(
+            "E0115",
+            "this block comment is not closed on its line",
+            opening,
+            "opened here",
+            "close it with `*/` before the line ends; a template's text holds no comments"
+          )
+        else
+          error("E0115", "this block comment is never closed", opening, "opened here", "close it with `*/`")
+        break
+      if peek() == '/' && peekAt(1) == '*'
+        advance()
+        advance()
+        depth += 1
+      else if peek() == '*' && peekAt(1) == '/'
+        advance()
+        advance()
+        depth -= 1
+      else
+        advance()
+    comments += Comment(text.slice(from, at).trim, spanFrom(start), ownLine, false)
+
+  // Reads the block comments that begin a line, after its indentation, with the blanks and any `//`
+  // comment after them; whether the line held nothing else, so it does not count and they stand alone.
+  private skipLeadingComments() -> bool
+    val first = comments.length
+    while true
+      if peek() == '/' && peekAt(1) == '*'
+        skipBlockComment(true)
+      else if peek() == '/' && peekAt(1) == '/'
+        skipComment(true)
+      else
+        return false
+      while !atEnd && (peek() == ' ' || peek() == '\t')
+        advance()
+      if atEnd || peek() == '\n' || peek() == '\r'
+        if !atEnd then skipLineEnd()
+        for i in first ..< comments.length
+          val c = comments(i)
+          comments(i) = Comment(c.text, c.span, c.ownLine, true)
+        return true
+    false
+
+  // Lexes a template: the tokens of its first line, then its text, interpolations and directive lines.
+  runTemplate() -> (Vector[Token], List[TemplateItem])
+    inTemplate = true
     lexLine()
     val e = pos()
     tokens += EndOfFile(Span(file, e, e))
+    val header = tokens.toVector
+    val items = Buffer[TemplateItem]()
     val parts = Buffer[Piece]()
     val buf = StringWriter()
     var chunkStart = pos()
+    var lineStart = true
     while !atEnd
+      if lineStart
+        lineStart = false
+        var blanks = 0
+        while peekAt(blanks) == ' ' || peekAt(blanks) == '\t'
+          blanks += 1
+        if peekAt(blanks) == '@' && peekAt(blanks + 1) == '/' && peekAt(blanks + 2) == '*'
+          if skipCommentLines(blanks)
+            lineStart = true
+            continue
+        if peekAt(blanks) == '@' && peekAt(blanks + 1) == '@' && !atCommentEscape(blanks)
+          for _ in 0 ..< blanks
+            buf.writeChar(peek())
+            advance()
+          advance()
+          continue
+        if isDirectiveAt(blanks)
+          flushChunk(parts, buf, chunkStart)
+          if !parts.isEmpty
+            items += TextT(parts.toList)
+            parts.clear()
+          for _ in 0 ..< blanks
+            advance()
+          val start = pos()
+          tokens.clear()
+          lexLine()
+          val end = if tokens.isEmpty then start else tokens.last.extent.end
+          tokens += EndOfFile(Span(file, end, end))
+          items += DirectiveT(tokens.toVector, Span(file, start, end))
+          chunkStart = pos()
+          lineStart = true
+          continue
       val c = peek()
-      if c == '$' && peekAt(1) == '$' && peekAt(2) == '{'
+      if atCommentEscape(0)
+        advance()
+        advance()
+        advance()
+        advance()
+        buf.write("@/*")
+      else if c == '@' && peekAt(1) == '/' && peekAt(2) == '*'
+        if !skipTemplateComment() then break
+      else if c == '$' && peekAt(1) == '$' && peekAt(2) == '{'
         advance()
         advance()
         advance()
@@ -187,9 +342,71 @@ class Lexer(val file: string, val text: string)
         if !closed then break
       else
         if c != '\r' then buf.writeChar(c)
+        if c == '\n' then lineStart = true
         advance()
     flushChunk(parts, buf, chunkStart)
-    (tokens.toVector, parts.toList)
+    if !parts.isEmpty then items += TextT(parts.toList)
+    (header, items.toList)
+
+  // Whether the text `k` bytes on is `@@/*`, which writes `@/*`.
+  private atCommentEscape(k: int) -> bool =
+    peekAt(k) == '@' && peekAt(k + 1) == '@' && peekAt(k + 2) == '/' && peekAt(k + 3) == '*'
+
+  // Reads a template comment from its `@/*` to the `*/` that closes it; whether it was closed. It runs
+  // over lines and nests as a block comment does, an inner one opening with `/*`. One never closed is
+  // an error at its `@/*`.
+  private skipTemplateComment() -> bool
+    val start = pos()
+    for _ in 0 ..< 3
+      advance()
+    var depth = 1
+    while depth > 0
+      if atEnd
+        val opening = Span(file, start, Pos(start.offset + 3, start.line, start.column + 3))
+        error("E0117", "this template comment is never closed", opening, "opened here", "close it with `*/`")
+        return false
+      if peek() == '/' && peekAt(1) == '*'
+        advance()
+        advance()
+        depth += 1
+      else if peek() == '*' && peekAt(1) == '/'
+        advance()
+        advance()
+        depth -= 1
+      else
+        advance()
+    true
+
+  // At the start of a line holding blanks, then `@/*`: reads the line away, blanks, comments and
+  // line end, if nothing but comments and blanks is on it where the last one closes; whether it did.
+  // A line with text after a comment is left untouched, for the comments to be read as text goes.
+  private skipCommentLines(blanks: int) -> bool
+    val savedAt = at
+    val savedLine = line
+    val savedColumn = column
+    for _ in 0 ..< blanks
+      advance()
+    while true
+      if !skipTemplateComment() then return true
+      while !atEnd && (peek() == ' ' || peek() == '\t')
+        advance()
+      if peekAt(0) == '@' && peekAt(1) == '/' && peekAt(2) == '*'
+        continue
+      if atEnd || peek() == '\n' || peek() == '\r'
+        if !atEnd then skipLineEnd()
+        return true
+      at = savedAt
+      line = savedLine
+      column = savedColumn
+      return false
+    false
+
+  // Whether the text `blanks` bytes on is `@` and a directive word not followed by a name character.
+  private isDirectiveAt(blanks: int) -> bool
+    if peekAt(blanks) != '@' then return false
+    directiveWords.exists(
+      w -> text.startsWith(w, at + blanks + 1) && !isNameChar(peekAt(blanks + 1 + w.byteLength))
+    )
 
   private emitNewline()
     if tokens.length == 0 then return
@@ -200,8 +417,7 @@ class Lexer(val file: string, val text: string)
         tokens += Newline(Span(file, e, e))
 
   // Opens or closes blocks so the current line, indented `width` spaces, is in its own.
-  private indentTo(width: int, start: Pos)
-    val here = spanFrom(start)
+  private indentTo(width: int, here: Span)
     val top = levels.last
     if width > top
       if width != top + 2
@@ -244,6 +460,13 @@ class Lexer(val file: string, val text: string)
         skipLineEnd()
       else if c == '/' && peekAt(1) == '/'
         skipComment(false)
+      else if c == '/' && peekAt(1) == '*'
+        skipBlockComment(false)
+      else if c == '*' && peekAt(1) == '/' && peekAt(2) != '*'
+        val start = pos()
+        advance()
+        advance()
+        error("E0116", "`*/` closes no block comment", spanFrom(start), "no block comment is open", "remove it")
       else
         lexToken(tokens, open)
     for (b, s) in open
@@ -256,11 +479,17 @@ class Lexer(val file: string, val text: string)
   private lexToken(out: Buffer[Token], brackets: Buffer[(char, Span)])
     val start = pos()
     val c = peek()
-    if c == 's' && peekAt(1) == 'h' && peekAt(2) == '"' && !(peekAt(3) == '"' && peekAt(4) == '"')
+    if c == 's' && peekAt(1) == 'h' && peekAt(2) == '"'
       advance()
       advance()
-      val (parts, _) = lexString(start)
-      out += ShellLit(parts, spanFrom(start))
+      val (parts, multi) = lexString(start)
+      out += ShellLit(parts, multi, spanFrom(start))
+    else if c == 'c' && peekAt(1) == 'm' && peekAt(2) == 'd' && peekAt(3) == '"'
+      advance()
+      advance()
+      advance()
+      val (parts, multi) = lexString(start)
+      out += CmdLit(parts, multi, spanFrom(start))
     else if isNameStart(c)
       val from = at
       while !atEnd && isNameChar(peek())
@@ -303,6 +532,10 @@ class Lexer(val file: string, val text: string)
               false,
               [(opened, "opened here")]
             )
+          val afterComma = !out.isEmpty && (out.last match
+            Symbol(",", _) -> true
+            _ -> false)
+          if afterComma then trailingCommas += (opened.start.offset, here.start.offset)
           brackets.remove(brackets.length - 1)
       out += Symbol(s"$c", here)
     else
@@ -519,7 +752,9 @@ class Lexer(val file: string, val text: string)
     (Hole(inner.toList, here), closed)
 
   // Where the `"""` that closes text going on from byte `from` begins, or -1 where none does. A
-  // backslash escapes the character after it, so `\"""` is a quote and two more, not the close.
+  // backslash escapes the character after it, so `\"""` is a quote and two more, not the close. In a
+  // run of more than three quotes the last three close the text and the ones before belong to it,
+  // so `"""a="DROP""""` is `a="DROP"`.
   private closingQuotes(from: int) -> int
     val quote = byte(int('"'))
     var k = from
@@ -528,6 +763,8 @@ class Lexer(val file: string, val text: string)
       if b == byte(int('\\'))
         k += 2
       else if b == quote && text.byteAt(k + 1) == quote && text.byteAt(k + 2) == quote
+        while k + 3 < text.byteLength && text.byteAt(k + 3) == quote
+          k += 1
         return k
       else
         k += 1

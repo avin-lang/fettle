@@ -98,3 +98,33 @@ cronScheduleError(text: string) -> Option[string]
         None -> ()
     i += 1
   None
+
+// The variables cron sets from the job's user whatever a crontab says, so a value given for one
+// would be written and never seen.
+val cronFixedVariables: List[string] = ["LOGNAME", "USER"]
+
+// Why `name` cannot be a variable of a cron job's `environment`, if it cannot: a shell variable's
+// name, and not one cron sets itself.
+cronVariableNameError(name: string) -> Option[string]
+  val first = name.take(1).forall(c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || c == '_')
+  val rest = name.forall(c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '_')
+  if name.isEmpty || !first || !rest
+    Some(s"`$name` is not a variable's name: a letter or `_`, then letters, digits and `_`")
+  else if cronFixedVariables.contains(name)
+    Some(s"`$name` is set by cron to the job's user, so the job would never see this value")
+  else None
+
+// Why `value` cannot be the value of the variable `name` of a cron job's `environment`, if it
+// cannot: it is one line with no control characters; it does not end in a blank, which Debian's
+// cron drops from a value even between quotes; and it does not hold both `'` and `"`, since cron
+// reads a value between quotes of one kind with no escape for that quote.
+cronVariableValueError(name: string, value: string) -> Option[string]
+  if value.exists(c -> int(c) < 32 && c != '\t' || int(c) == 127)
+    Some(s"the value of `$name` is one line with no control characters")
+  else if value.endsWith(" ") || value.endsWith("\t")
+    Some(s"the value of `$name` ends in a blank, which cron drops from a value even between quotes")
+  else if value.contains("'") && value.contains("\"")
+    Some(
+      s"the value of `$name` holds both `'` and `\"`, and cron reads a value between quotes of one kind with no escape"
+    )
+  else None

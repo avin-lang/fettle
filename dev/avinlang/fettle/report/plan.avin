@@ -29,9 +29,12 @@ hostHeading(host: string, f: Facts) -> string =
   else s"$host (${f.distro.toLower} ${f.version}, ${f.arch.toLower})"
 
 // A resource as a plan names it: its kind and title, the title quoted when it is empty or holds a
-// control character, which would otherwise break the line.
+// control character, which would otherwise break the line, and a `lineInFile`'s line after it,
+// quoted and cut short.
 resourceLabel(id: ResourceId) -> string =
-  if id.title.isEmpty || id.title.exists(c -> int(c) < 32 || int(c) == 127) then s"${id.kind} ${quote(id.title)}"
+  if id.title.isEmpty || id.title.exists(
+    c -> int(c) < 32 || int(c) == 127
+  ) then ResourceId(id.kind, quote(id.title), id.key).shown
   else id.shown
 
 // One line of a plan: the mark, the resource, and its description from column `labelWidth`.
@@ -98,9 +101,28 @@ showHostPlan(p: Plan) -> string
 // `n` and a noun, plural unless `n` is 1.
 private counted(n: int, noun: string) -> string = if n == 1 then s"1 $noun" else s"$n ${noun}s"
 
-// A host of a run that has no plan: it could not be reached (`unreachable`: the connection, its host
-// key or the login) or its plan could not be made or may not be applied, and `why`, in words.
-data Unplanned(host: string, unreachable: bool, why: string)
+// Why a host of a run has no plan, or was not applied.
+data Trouble
+  // The connection, its host key or the login failed.
+  Unreached
+  // Its plan could not be made, or may not be applied.
+  NotPlanned
+  // It ran longer than `--host-timeout` while it was planned or applied.
+  TimedOut
+  // It was to be applied, but the run stopped starting hosts before its turn: more hosts had
+  // failed than a rollout or `--max-failures` allows.
+  NotRun
+
+// A host of a run that has no plan or was not applied: its trouble, and `why`, in words.
+data Unplanned(host: string, trouble: Trouble, why: string)
+
+impl Unplanned
+  // Whether the host could not be reached.
+  unreachable -> bool = trouble == Unreached
+
+// How many of `hosts` have no plan or were not applied for the trouble `t`.
+private troubled[T](hosts: Vector[Result[T, Unplanned]], t: Trouble) -> int =
+  hosts.count(h -> h.err.exists(u -> u.trouble == t))
 
 // A host's part of the plan text: its plan, or its name and under it why it has none.
 showHost(h: Result[Plan, Unplanned]) -> string
@@ -116,8 +138,9 @@ planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   val removes = plans.map(p -> p.count(Remove)).sum
   val actions = plans.map(p -> p.actions.length + p.commandRuns).sum
   val errors = plans.map(p -> p.errors).sum
-  val unreachable = hosts.count(h -> h.err.exists(u -> u.unreachable))
-  val unplanned = hosts.count(h -> h.err.exists(u -> !u.unreachable))
+  val unreachable = troubled(hosts, Unreached)
+  val unplanned = troubled(hosts, NotPlanned)
+  val late = troubled(hosts, TimedOut)
   val out = StringWriter()
   out.write(
     s"\nPlan: ${counted(hosts.length, "host")}; $creates to create, $changes to change, $removes to remove, ${counted(actions, "action")}."
@@ -125,6 +148,7 @@ planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   if errors > 0 then out.write(s" ${counted(errors, "resource")} cannot be planned.")
   if unreachable > 0 then out.write(s" ${counted(unreachable, "host")} unreachable.")
   if unplanned > 0 then out.write(s" ${counted(unplanned, "host")} not planned.")
+  if late > 0 then out.write(s" ${counted(late, "host")} timed out.")
   out.write("\n")
   out.text
 
@@ -149,19 +173,32 @@ runPlanStatus(hosts: Vector[Result[Plan, Unplanned]]) -> int =
 // The exit status of a plan whose hosts all have one.
 planStatus(plans: Vector[Plan]) -> int = runPlanStatus(allPlanned(plans))
 
-// A resource's outcome as a progress line names it: `changed`, `failed`, `skipped`, `ok`.
+// A resource's outcome as a progress line names it: `changed`, `failed`, `timed out` (a failure by
+// running longer than its timeout), `skipped`, `ok`.
 outcomeWord(o: Outcome) -> string = o match
-  Failed(_) -> "failed"
+  Failed(f) -> if f.timedOut then "timed out" else "failed"
   Skipped(_) -> "skipped"
   Unchanged -> "ok"
   _ -> "changed"
+
+// The outcome word of `o` in a column eight wide, a longer word followed by a space.
+private outcomeColumn(o: Outcome) -> string
+  val w = outcomeWord(o)
+  if w.charCount < 8 then w.padEnd(8) else w + " "
 
 // The progress line of a resource, or of the action `action` on it (empty for the resource itself),
 // that ended `o` on `host`; nothing for a resource that was already as declared.
 progressLine(host: string, node: Node, action: string, o: Outcome) -> string = o match
   Unchanged -> ""
-  _ if action.nonEmpty -> s"$host  ${outcomeWord(o).padEnd(8)}${resourceLabel(node.id)}: $action\n"
-  _ -> s"$host  ${outcomeWord(o).padEnd(8)}${resourceLabel(node.id)}\n"
+  _ if action.nonEmpty -> s"$host  ${outcomeColumn(o)}${resourceLabel(node.id)}: $action\n"
+  _ -> s"$host  ${outcomeColumn(o)}${resourceLabel(node.id)}\n"
+
+// What the apply's ending says of a host that was not applied, by its trouble.
+private troubleWord(t: Trouble) -> string = t match
+  Unreached -> "unreachable"
+  NotPlanned -> "not applied"
+  TimedOut -> "timed out"
+  NotRun -> "not run"
 
 // The number of items a host's apply works through: the resources to change or that cannot be
 // planned, and the actions; and how many of them it got to.
@@ -202,16 +239,20 @@ showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> stri
         if a.failed > 0 then counts += s"failed ${a.failed}"
         if a.skipped > 0 then counts += s"skipped ${a.skipped}"
         out.write(s"${a.plan.host.padEnd(width)}  [$done/$total]  ${counts.mkString(", ")}\n")
-      Err(u) -> out.write(s"${u.host.padEnd(width)}  ${if u.unreachable then "unreachable" else "not applied"}\n")
+      Err(u) -> out.write(s"${u.host.padEnd(width)}  ${troubleWord(u.trouble)}\n")
   val results = hosts.flatMap(h -> h.toOption.toVector)
   val changed = results.map(a -> a.changed).sum
   val failed = results.map(a -> a.failed).sum
-  val unreachable = hosts.count(h -> h.err.exists(u -> u.unreachable))
-  val unapplied = hosts.count(h -> h.err.exists(u -> !u.unreachable))
+  val unreachable = troubled(hosts, Unreached)
+  val unapplied = troubled(hosts, NotPlanned)
+  val late = troubled(hosts, TimedOut)
+  val notRun = troubled(hosts, NotRun)
   out.write(
     s"${hosts.map(h -> nameOf(h)).mkString(", ")}: done in $seconds s. $changed changed, $failed failed, $unreachable unreachable."
   )
   if unapplied > 0 then out.write(s" ${counted(unapplied, "host")} not applied.")
+  if late > 0 then out.write(s" ${counted(late, "host")} timed out.")
+  if notRun > 0 then out.write(s" ${counted(notRun, "host")} not run.")
   out.write("\n")
   for a in results
     var i = 0
@@ -219,7 +260,9 @@ showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> stri
       val node = a.plan.graph.nodes(i)
       o match
         Failed(f) ->
-          out.write(s"\nfailed: ${a.plan.host} ${resourceLabel(node.id)} (${declaredAt(node)}): ${f.reason}\n")
+          out.write(
+            s"\n${outcomeWord(o)}: ${a.plan.host} ${resourceLabel(node.id)} (${declaredAt(node)}): ${f.reason}\n"
+          )
           if f.command.nonEmpty then out.write(s"  command: ${f.command}\n")
           if f.ending.nonEmpty then out.write(s"  ${f.ending}\n")
           for l in f.stderr

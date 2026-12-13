@@ -3,9 +3,12 @@ module dev.avinlang.fettle.syntax
 // The syntax tree of a `.fettle` file: what the parser builds, and what the checker, the evaluator
 // and the formatter read. Every node a message can point at carries its span.
 
-// A type as written: `string`, `List[Person]`, `Map[string, int]`, `int?`.
+// A type as written: `string`, `Person`, `Set[string]`, a list `[Person]`, a map `{string: int}`,
+// `int?`.
 data TypeExpr
   NamedT(name: string, args: List[TypeExpr], span: Span)
+  ListOfT(element: TypeExpr, span: Span)
+  MapOfT(key: TypeExpr, value: TypeExpr, span: Span)
   OptionalT(inner: TypeExpr, span: Span)
 
 // A piece of a string literal: text with its escapes decoded, or an interpolated expression.
@@ -27,8 +30,10 @@ data Expr
   BoolE(value: bool, span: Span)
   NoneE(span: Span)
   StrE(parts: List[StrPart], multiline: bool, span: Span)
-  // `sh"…"`.
-  ShE(parts: List[StrPart], span: Span)
+  // `sh"…"`, or `sh"""…"""` where `multiline`.
+  ShE(parts: List[StrPart], multiline: bool, span: Span)
+  // `cmd"…"`: a command written as its words (`commandWords`); `cmd"""…"""` where `multiline`.
+  CmdE(parts: List[StrPart], multiline: bool, span: Span)
   NameE(name: string, span: Span)
   // `target.name`.
   FieldE(target: Expr, name: string, span: Span)
@@ -48,6 +53,8 @@ data Expr
   LambdaE(params: List[string], body: Expr, span: Span)
   // `fail "message"`: evaluation stops for this host at this span.
   FailE(message: Expr, span: Span)
+  // `subject is pattern`: whether the pattern matches; the pattern binds no names.
+  IsE(subject: Expr, pattern: Pattern, span: Span)
 
 data Pattern
   WildP(span: Span)
@@ -80,6 +87,10 @@ data Stmt
   OnS(sources: List[Expr], action: string, span: Span)
   AfterS(refs: List[Expr], span: Span)
   FieldS(name: string, value: Expr, span: Span)
+  // `action name = command` in a `kind`'s block: a command a trigger names, which runs only then.
+  ActionS(name: string, value: Expr, span: Span)
+  // `assert cond [else message]`: the host's plan stops with the message where `cond` is false.
+  AssertS(cond: Expr, message: Option[Expr], span: Span)
 
 data Param(name: string, declared: TypeExpr, default: Option[Expr], span: Span)
 
@@ -93,6 +104,11 @@ data DataDecl(name: string, params: List[Param], variants: List[Variant], span: 
 data FnDecl(name: string, params: List[Param], result: TypeExpr, body: Expr, span: Span)
 
 data RoleDecl(name: string, params: List[Param], body: List[Stmt], isPrivate: bool, span: Span)
+
+// `kind name(title: T, params…)`: a resource kind of the program's own. Its first parameter is its
+// title; its block sets `probe`, `ok`, `apply` and `show`, each a `FieldS`, and declares its
+// actions, each an `ActionS`.
+data KindDecl(name: string, params: List[Param], body: List[Stmt], isPrivate: bool, span: Span)
 
 data ValDecl(pattern: Pattern, value: Expr, span: Span)
 
@@ -109,6 +125,7 @@ data Decl
   DataD(d: DataDecl)
   FnD(d: FnDecl)
   RoleD(d: RoleDecl)
+  KindD(d: KindDecl)
   ValD(d: ValDecl)
   ApplyD(d: ApplyDecl)
   GroupD(d: GroupDecl)
@@ -117,15 +134,17 @@ data Decl
 // `import a.b.{X, y}`.
 data Import(moduleName: string, names: List[(string, Span)], span: Span)
 
-// A source file: its module, its imports and its declarations; its comments and the numbers of its
-// blank lines, which only the formatter reads.
+// A source file: its module, its imports and its declarations; its comments, the numbers of its
+// blank lines and the brackets closed right after a comma (the offsets of each opening and closing
+// bracket), which only the formatter reads.
 data SourceFile(
     path: string,
     moduleName: string,
     imports: List[Import],
     decls: List[Decl],
     comments: List[Comment] = [],
-    blankLines: List[int] = []
+    blankLines: List[int] = [],
+    trailingCommas: List[(int, int)] = []
 )
 
 // A template file (`*.tmpl`): the parameters its `@params(…)` line declares, and its text with the
@@ -136,7 +155,17 @@ impl TypeExpr
   // Where the type is written.
   extent -> Span = self match
     NamedT(_, _, s) -> s
+    ListOfT(_, s) -> s
+    MapOfT(_, _, s) -> s
     OptionalT(_, s) -> s
+
+  // The type as `fettle fmt` writes it and as the messages about it show it.
+  written -> string = self match
+    NamedT(n, [], _) -> n
+    NamedT(n, args, _) -> s"$n[${args.map(a -> a.written).mkString(", ")}]"
+    ListOfT(e, _) -> s"[${e.written}]"
+    MapOfT(k, v, _) -> s"{${k.written}: ${v.written}}"
+    OptionalT(inner, _) -> s"${inner.written}?"
 
 impl Decl
   // Where the declaration stands.
@@ -144,6 +173,7 @@ impl Decl
     DataD(x) -> x.span
     FnD(x) -> x.span
     RoleD(x) -> x.span
+    KindD(x) -> x.span
     ValD(x) -> x.span
     ApplyD(x) -> x.span
     GroupD(x) -> x.span
@@ -162,6 +192,8 @@ impl Stmt
     OnS(_, _, x) -> x
     AfterS(_, x) -> x
     FieldS(_, _, x) -> x
+    ActionS(_, _, x) -> x
+    AssertS(_, _, x) -> x
 
 impl Expr
   // Where the expression stands.
@@ -173,7 +205,8 @@ impl Expr
     BoolE(_, s) -> s
     NoneE(s) -> s
     StrE(_, _, s) -> s
-    ShE(_, s) -> s
+    ShE(_, _, s) -> s
+    CmdE(_, _, s) -> s
     NameE(_, s) -> s
     FieldE(_, _, s) -> s
     CallE(_, _, s) -> s
@@ -188,6 +221,7 @@ impl Expr
     WithE(_, _, s) -> s
     LambdaE(_, _, s) -> s
     FailE(_, s) -> s
+    IsE(_, _, s) -> s
 
 impl Pattern
   extent -> Span = self match

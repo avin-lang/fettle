@@ -43,17 +43,29 @@ private class Printer(n: int, private val sink: @sendable (bool, string) -> unit
 
 // Where the host numbered `host` of a run prints: its text comes out in the run's order, never
 // interleaved with another host's.
-class Out(private val printer: Mutex[Printer], val host: int): Sendable
+class Out private (private val printer: Mutex[Printer], val host: int): Sendable
   // Prints `text` on standard output.
   out(text: string) = printer.with(p -> p.write(host, false, text))
 
   // Prints `text` on standard error.
   err(text: string) = printer.with(p -> p.write(host, true, text))
 
+// What a host is told once every host has planned: it is applied (`Go`); it is not (`Stop`); or it
+// was to be applied, but the run stopped starting hosts before its turn (`Held`).
+data Turn
+  Go
+  Stop
+  Held
+
+// How the second stage starts its hosts (section 5.4): in batches of `batch` hosts of the run, taken
+// in its order (0: every host in one batch), a batch ending before the next starts; and no further
+// host started once more hosts have failed than `maxFailures` (`None`: failures never stop the run).
+data Rollout(batch: int = 0, maxFailures: Option[int] = None)
+
 // A host's work in a run: given where it prints, it plans its host and answers what is shown of the
-// plan and how it goes on. Going on is told whether the host is to be applied, and answers the
-// host's outcome; told not to, it only lets the host go (closes its session).
-type HostWork[P, A] = @sendable (Out) -> (P, (Out, bool) -> A)
+// plan and how it goes on. Going on is told the host's turn, and answers the host's outcome; told
+// anything but `Go`, it only lets the host go (closes its session).
+type HostWork[P, A] = @sendable (Out) -> (P, (Out, Turn) -> A)
 
 // Text written as it is printed: on standard error where the flag says so, else on standard output.
 private printed(err: bool, text: string)
@@ -64,21 +76,28 @@ private printed(err: bool, text: string)
 // `decide` hears every plan, in that order, on the calling thread, and answers whether each host is
 // applied; those that are start again in order as places free up, and the others are told to stop.
 // Answers every plan and every host's outcome, in the run's order. A host's failure is its own
-// outcome and does not stop the others. `sink` writes the hosts' text (standard output and error).
-//
-// Policies over the hosts as a whole (`rollout` batches, `--max-failures`) belong where the second
-// stage starts its hosts, and a host's timeout inside its work.
+// outcome and does not stop the others, unless `rollout` says how many may fail: the hosts that have
+// failed are those whose plan `planFailed` says failed and those applied whose outcome `failed`
+// says did, and once there are more than its `maxFailures`, every host to be applied that has not
+// started is told it is `Held`, while those at work finish. Under `rollout`'s batches, the hosts of a
+// batch to be applied start as places free up, and the next batch's once all of them have ended.
+// `sink` writes the hosts' text (standard output and error).
 fanOut[P: Sendable, A: Sendable](
     limit: int,
     work: Vector[HostWork[P, A]],
     decide: (Vector[P]) -> Vector[bool],
-    sink: @sendable (bool, string) -> unit = printed
+    sink: @sendable (bool, string) -> unit = printed,
+    rollout: Rollout = Rollout(),
+    planFailed: (P) -> bool = (_: P) -> false,
+    failed: (A) -> bool = (_: A) -> false
 ) -> (Vector[P], Vector[A])
   val n = work.length
   val printer = Mutex(Printer(n, sink))
   val places = Semaphore(limit.max(1))
-  val turns: Vector[Channel[bool]] = Vector.tabulate(n, _ -> Channel[bool](1))
+  val turns: Vector[Channel[Turn]] = Vector.tabulate(n, _ -> Channel[Turn](1))
   val plans: Vector[Channel[P]] = Vector.tabulate(n, _ -> Channel[P](1))
+  // The outcomes of the hosts applied, as each ends, before its place is freed.
+  val ended = Channel[A]()
   val threads: Vector[Thread[A]] = Vector.tabulate(
     n,
     i -> spawn(() ->
@@ -88,22 +107,51 @@ fanOut[P: Sendable, A: Sendable](
       printer.with(p -> p.end(i))
       places.release()
       plans(i).send(plan)
-      val go = turns(i).receive().getOrElse(false)
-      val outcome = rest(out, go)
+      val turn = turns(i).receive().getOrElse(Stop)
+      val outcome = rest(out, turn)
       printer.with(p -> p.end(i))
-      if go then places.release()
+      if turn == Go
+        ended.send(outcome)
+        places.release()
       outcome)
   )
   for i in 0 ..< n
     places.acquire()
-    turns(i).send(true)
+    turns(i).send(Go)
   val made = Vector.tabulate(n, i -> plans(i).receive().get)
   val going = decide(made)
   printer.with(p -> p.restart())
   for i in 0 ..< n
-    if !going(i) then turns(i).send(false)
-  for i in 0 ..< n
-    if going(i)
+    if !going(i) then turns(i).send(Stop)
+  var failures = made.count(p -> planFailed(p))
+  // Hosts started and not yet heard to end.
+  var working = 0
+  val hear = (a: A) ->
+    working -= 1
+    if failed(a) then failures += 1
+  // Hears every host that has ended, and answers whether more have failed than the rollout allows.
+  val over = () ->
+    var next = ended.tryReceive()
+    while next.isDefined
+      hear(next.get)
+      next = ended.tryReceive()
+    rollout.maxFailures.exists(m -> failures > m)
+  val size = if rollout.batch > 0 then rollout.batch else n.max(1)
+  var first = 0
+  while first < n
+    for i in first ..< (first + size).min(n)
+      if !going(i) then continue
+      if over()
+        turns(i).send(Held)
+        continue
       places.acquire()
-      turns(i).send(true)
+      if over()
+        places.release()
+        turns(i).send(Held)
+        continue
+      working += 1
+      turns(i).send(Go)
+    while working > 0
+      hear(ended.receive().get)
+    first += size
   (made, threads.map(t -> t.join()))

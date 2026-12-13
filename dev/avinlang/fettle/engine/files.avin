@@ -2,7 +2,24 @@ module dev.avinlang.fettle.engine
 
 import avin.crypto
 import avin.encoding
-import dev.avinlang.fettle.graph.{BoolV, CommandV, IntV, ModeV, Node, PathV, SecretV, StrV, Value, octalDigits}
+
+import dev.avinlang.fettle.graph.{
+  BoolV,
+  CommandV,
+  Graph,
+  IntV,
+  ModeV,
+  Node,
+  PathV,
+  SecretV,
+  StrV,
+  Value,
+  octalDigits,
+  quote as graphQuote
+}
+
+import dev.avinlang.fettle.kinds.{refusedPurge}
+import dev.avinlang.fettle.localfile.{walkTree}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The providers of `file`, `directory` and `symlink`. All three share one probe, which prints what
@@ -355,15 +372,17 @@ class DirectoryProvider(): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = Ok([pathProbe(node.id.title, None)?])
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
-    node.field("purge") match
-      Some(BoolV(true)) -> return Err("`purge` is not supported yet")
-      _ -> ()
     val (f, probed) = found(outputs)?
     if !present(node)
+      if node.field("source").isDefined || node.field("purge") == Some(BoolV(true))
+        return Err("a directory declared absent takes neither `source` nor `purge`")
       return f.kind match
         "absent" -> Ok(Delta(InSync, "", [], None, probed))
         "dir" -> Ok(Delta(Remove, "", [], None, probed))
         k -> Err(s"the path is ${kindWords(k)}, not a directory")
+    node.field("source") match
+      Some(PathV(source)) -> _ = walkTree(source).mapErr(e -> s"the source `$source` cannot be copied: $e")?
+      _ -> ()
     f.kind match
       "absent" -> Ok(Delta(Create, declaredAttributes(node).mkString(", "), [], None, probed))
       "dir" ->
@@ -382,6 +401,110 @@ class DirectoryProvider(): Provider
       _ ->
         val lines = changedAttributeLines(node, p, delta.changes)?
         Ok([Step(script(lines), Array.empty[byte](), lines.trim)])
+
+// --- purge -----------------------------------------------------------------------------------------
+
+// The directories a `purge` empties of what no resource declares: its own directory and each
+// subdirectory the directory's `source` tree made (decision 166).
+private purgedDirs(node: Node, g: Graph) -> Vector[string] =
+  [node.id.title] ++ g.nodes.filter(n -> n.id.kind == "directory" && n.tree == node.id.title).map(n -> n.id.title)
+
+// The paths the resources of `g` declare, each keeping itself and what is below it from a `purge`:
+// the title of every resource that is a path on the host, an archive's `into` and `creates`, and a
+// command's `creates` (decision 166).
+private declaredPaths(g: Graph) -> Vector[string]
+  val out = Buffer[string]()
+  for n in g.nodes
+    n.id.kind match
+      "file" | "directory" | "symlink" | "download" | "archive" | "lineInFile" | "blockInFile" | "gitCheckout" ->
+        out += n.id.title
+      _ -> ()
+    for f in ["into", "creates"]
+      text(n, f) match
+        Some(p) if n.id.kind == "archive" || n.id.kind == "command" -> out += p
+        _ -> ()
+  out.toVector
+
+// Whether `path` is `dir` or below it.
+private within(path: string, dir: string) -> bool =
+  path == dir || path.startsWith(if dir == "/" then "/" else dir + "/")
+
+// One entry a `purge` removes: its path, and whether it is a directory (not a link to one).
+private data Purged(path: string, dir: bool)
+
+// A path as a plan's line shows it: quoted when it holds a control character.
+private pathShown(p: string) -> string = if p.exists(c -> int(c) < 32 || int(c) == 127) then graphQuote(p) else p
+
+// What a `purge` of a directory removes: every entry that `purgedDirs` holds and that no resource of
+// the graph declares, at it or below it (decisions 166 to 168). It refuses the directories
+// `refusedPurge` names, and a directory that an archive unpacks into or into one above it, whose
+// entries it cannot tell from undeclared ones.
+class PurgeProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    refusedPurge(node.id.title) match
+      Some(why) -> return Err(why)
+      None -> ()
+    val g = ctx.graph.getOrElse(Graph([], [], []))
+    val body = StringWriter()
+    for d in purgedDirs(node, g)
+      body.write(s"d=${quote(d)?}\n")
+      body.write("if [ -d \"$d\" ] && [ ! -L \"$d\" ]; then\n")
+      body.write("  for e in \"$d\"/* \"$d\"/.[!.]* \"$d\"/..?*; do\n")
+      body.write("    if [ -L \"$e\" ] || [ -e \"$e\" ]; then\n")
+      body.write("      if [ -d \"$e\" ] && [ ! -L \"$e\" ]; then t=d; else t=f; fi\n")
+      body.write("      printf 'entry=%s%s\\n' \"$t\" \"$(printf '%s' \"$e\" | od -An -tx1 | tr -d ' \\n')\"\n")
+      body.write("    fi\n")
+      body.write("  done\n")
+      body.write("fi\n")
+    Ok([Shell(body.text)])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val probed = readProbed(o.stdout)
+    val gone = undeclared(node, probed, ctx)?
+    if gone.isEmpty then return Ok(Delta(InSync, "", [], None, probed))
+    val n = gone.length
+    val summary = if n == 1 then "remove 1 undeclared entry" else s"remove $n undeclared entries"
+    val lines = gone.map(
+      p -> if p.dir then s"- ${pathShown(p.path)}/ (and all it holds)" else s"- ${pathShown(p.path)}"
+    )
+    Ok(Delta(Remove, summary, [], None, probed, lines))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val words = Buffer[string]()
+    for p in undeclared(node, delta.current, ctx)?
+      words += quote(p.path)?
+    val line = s"rm -rf -- ${words.mkString(" ")}"
+    Ok([Step(script(line + "\n"), Array.empty[byte](), line)])
+
+// The entries the probe of the `purge` `node` found that no resource declares, by path; an
+// error where the purge is refused, or the probe printed an entry outside the directories it empties.
+private undeclared(node: Node, probed: Probed, ctx: Context) -> Result[Vector[Purged], string]
+  refusedPurge(node.id.title) match
+    Some(why) -> return Err(why)
+    None -> ()
+  val g = ctx.graph.getOrElse(Graph([], [], []))
+  val dirs = purgedDirs(node, g)
+  for n in g.nodes
+    if n.id.kind == "archive"
+      text(n, "into") match
+        Some(into) if dirs.exists(d -> within(d, into)) ->
+          return Err(s"`${n.id.shown}` unpacks into `$into`, whose entries `purge` cannot tell from undeclared ones")
+        _ -> ()
+  val kept = declaredPaths(g)
+  val gone = Buffer[Purged]()
+  for (k, v) in probed.entries
+    if k != "entry" || v.isEmpty then continue
+    val path = encoding.fromHex(v.slice(1, v.byteLength)) match
+      Ok(bytes) -> string.fromUtf8Lossy(bytes.toArray())
+      Err(_) -> return Err("the probe printed an entry that is not hexadecimal")
+    val name = path.slice(path.lastIndexOf("/") + 1, path.byteLength)
+    if !dirs.contains(parentOf(path)) || name.isEmpty || name == "." || name == ".."
+      return Err(s"the probe printed `${pathShown(path)}`, which is in no directory this purge empties")
+    if !kept.exists(p -> within(p, path)) then gone += Purged(path, v.startsWith("d"))
+  Ok(gone.toVector.sortBy(p -> p.path))
 
 // --- symlink ---------------------------------------------------------------------------------------
 

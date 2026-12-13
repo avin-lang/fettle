@@ -26,7 +26,7 @@ declarations()
       "",
       "double(n: int) -> int = n * 2",
       "",
-      "private role web(site: Site, names: List[string], ports: Map[string, int], o: int?)",
+      "private role web(site: Site, ns: [string], ports: {string: int}, o: int?)",
       "  package \"nginx\"",
       "",
       "val limit = 10",
@@ -49,7 +49,7 @@ declarations()
 statements()
   val text = src(
     [
-      "role r(xs: List[string], d: Distro)",
+      "role r(xs: [string], d: Distro)",
       "  val conf = file \"/etc/a\"",
       "    content = \"x\"",
       "    mode = 0o640",
@@ -130,11 +130,14 @@ precedenceParsed()
 
 @test("a trailing comma is allowed before a closing bracket, and a one-item tuple keeps it")
 trailingCommas()
-  assertEq(roundTrip("val a = [1, 2,]\n"), "val a = [1, 2]\n")
-  assertEq(roundTrip("val a = f(1, b = 2,)\n"), "val a = f(1, b = 2)\n")
-  assertEq(roundTrip("val a = { \"k\": 1, }\n"), "val a = { \"k\": 1 }\n")
-  assertEq(roundTrip("data D(a: int, b: int,)\n"), "data D(a: int, b: int)\n")
-  assertEq(roundTrip("import a.{B, c,}\n"), "import a.{B, c}\n")
+  // The formatter keeps a list written with that comma broken, one item a line.
+  assertEq(roundTrip("val a = [1, 2,]\n"), "val a = [\n  1,\n  2,\n]\n")
+  assertEq(roundTrip("val a = f(1, b = 2,)\n"), "val a = f(\n  1,\n  b = 2,\n)\n")
+  assertEq(roundTrip("val a = { \"k\": 1, }\n"), "val a = {\n  \"k\": 1,\n}\n")
+  assertEq(roundTrip("data D(a: int, b: int,)\n"), "data D(\n  a: int,\n  b: int,\n)\n")
+  assertEq(roundTrip("import a.{B, c,}\n"), "import a.{\n  B,\n  c,\n}\n")
+  assertEq(roundTrip("val a = (1,)\n"), "val a = (1,)\n")
+  assertEq(roundTrip("val a = (1, 2,)\n"), "val a = (\n  1,\n  2,\n)\n")
   assertEq(roundTrip("val a = []\n"), "val a = []\n")
   assertEq(roundTrip("val a = {}\n"), "val a = {}\n")
   assertEq(roundTrip("val a = f()\n"), "val a = f()\n")
@@ -215,7 +218,7 @@ roleCallBound()
 syntaxErrors()
   assertEq(
     syntaxOf(src(["role r()", "  package = = 1", "  file \"/a\"", "    mode = 0o600 0o700", "  service \"s\""])),
-    "t.fettle:2:13 E0150 expected `if`, `match`, `for`, `fail`, `-`, `!`, a value, a name, `(`, `[` or `{`, found `=`\nt.fettle:4:18 E0150 expected `.`, `(`, `with`, an operator or the end of the line, found `0o700`"
+    "t.fettle:2:13 E0150 expected `if`, `match`, `for`, `fail`, `-`, `!`, a value, a name, `(`, `[` or `{`, found `=`\nt.fettle:4:18 E0150 expected `.`, `(`, `with`, an operator, `is` or the end of the line, found `0o700`"
   )
   val f = parseSource(
     "t.fettle",
@@ -232,11 +235,63 @@ declarationRecovery()
   assertEq(f.file.decls.length, 2)
   assertEq(
     f.diagnostics.map(d -> shown(d)).mkString("\n"),
-    "t.fettle:1:10 E0150 expected the end of the line, found `oops`\nt.fettle:6:11 E0150 expected a name, found `)`"
+    "t.fettle:1:10 E0150 expected the end of the line, found `oops`\nt.fettle:6:11 E0150 expected a type, found `)`"
   )
   // A bracket left open swallows the line ends after it: one error, and nothing after it is read.
   val open = parseSource("t.fettle", src(["role r(", "  package \"x\""]))
   assertEq(open.diagnostics.head.code, "E0104")
+
+@test("a host declared outside a group is E0156 at its `host`, saying hosts go in a group")
+strayHost()
+  val top = parseSource("t.fettle", src(["host web1 at \"10.0.0.5\"", "", "val v = 1"]))
+  assertEq(
+    top.diagnostics.map(d -> shown(d)).mkString("\n"),
+    "t.fettle:1:1 E0156 a host must be declared inside a group"
+  )
+  assertEq(top.diagnostics(0).span.end.column, 5)
+  assertEq(top.diagnostics(0).label, "not in a group")
+  assertEq(
+    top.diagnostics(0).help,
+    "indent the host under a group: `group <name>`, then `host <name> at <address>` on the lines below it"
+  )
+  assertEq(top.file.decls.length, 1)
+  // With a block under it: one error, the block skipped with it, and the next declaration read.
+  val block = parseSource("t.fettle", src(["host web1 at \"10.0.0.5\"", "  user = \"root\"", "", "val v = 1"]))
+  assertEq(
+    block.diagnostics.map(d -> shown(d)).mkString("\n"),
+    "t.fettle:1:1 E0156 a host must be declared inside a group"
+  )
+  assertEq(block.file.decls.length, 1)
+  // At the top level `host <name>` is never anything else, its `at` written or not.
+  assertEq(syntaxOf("host web1\n"), "t.fettle:1:1 E0156 a host must be declared inside a group")
+  assertEq(
+    syntaxOf("host web-1 at \"10.0.0.5\"\n"),
+    "t.fettle:1:6 E0152 a name cannot contain `-`: `web-1`\nt.fettle:1:1 E0156 a host must be declared inside a group"
+  )
+
+@test("a host line in a role, a connection or a host's own block is E0156 too")
+strayHostInBlocks()
+  val shownIn = "E0156 a host must be declared inside a group"
+  assertEq(syntaxOf(src(["role r()", "  host web1 at \"10.0.0.5\"", "  package \"p\""])), s"t.fettle:2:3 $shownIn")
+  assertEq(syntaxOf(src(["connect web", "  host web1 at \"10.0.0.5\""])), s"t.fettle:2:3 $shownIn")
+  assertEq(
+    syntaxOf(src(["group web", "  host a at \"10.0.0.1\"", "    host b at \"10.0.0.2\""])),
+    s"t.fettle:3:5 $shownIn"
+  )
+
+@test("a host in a group, and every other use of the word `host`, reads as before")
+hostWordElsewhere()
+  assertEq(
+    roundTrip(src(["group web", "  host web1 at \"10.0.0.5\"", "    user = \"root\"", "  host web2 at \"10.0.0.6\""])),
+    src(["group web", "  host web1 at \"10.0.0.5\"", "    user = \"root\"", "  host web2 at \"10.0.0.6\""])
+  )
+  // A function named `host`, a field named `host`, and `host <name>` as a statement are not host lines.
+  assertEq(syntaxOf("host(a: int) -> int = a\n"), "")
+  assertEq(syntaxOf(src(["connect web", "  host = \"10.0.0.5\""])), "")
+  assertEq(syntaxOf(src(["role r()", "  host web1"])), "")
+  // A host line in a group that does not parse is still the plain syntax error at its mistake.
+  assertEq(syntaxOf(src(["group web", "  host a \"10.0.0.1\""])), "t.fettle:2:10 E0150 expected `at`, found a string")
+  assertEq(syntaxOf("host 5 at \"10.0.0.5\"\n").contains("E0150"), true)
 
 @test("a mistake in an interpolation is reported inside the string")
 holeError()
@@ -246,7 +301,7 @@ holeError()
   )
   assertEq(
     syntaxOf("val a = \"x ${b c} y\"\n"),
-    "t.fettle:1:16 E0150 expected `.`, `(`, `with`, an operator or `}`, found `c`"
+    "t.fettle:1:16 E0150 expected `.`, `(`, `with`, an operator, `is` or `}`, found `c`"
   )
   assertEq(roundTrip("val a = \"${\"${b}\"}\"\n"), "val a = \"${\"${b}\"}\"\n")
 

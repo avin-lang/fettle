@@ -5,24 +5,54 @@ Agentless configuration management with its own typed, total language, written i
 machines should be in; `fettle` checks it, connects to each machine over SSH, shows what differs as
 a plan, and changes only that.
 
+## Where fettle fits
+
+fettle is an agentless, push-based, declarative configuration management tool with a statically
+typed language and a plan/apply workflow: Ansible's model of reaching machines (nothing installed on
+them, SSH, run from your own machine) with Terraform's workflow (a plan before any change, drift
+shown as a diff), and a checked language in place of YAML and Jinja.
+
+| Term | What it means for fettle | Shared with |
+|---|---|---|
+| Configuration management | Packages, files, users, services and cron on machines that already exist | Ansible, Puppet, Chef, Salt |
+| Infrastructure as code | The whole setup lives in version-controlled files | the above, Terraform, Pulumi |
+| Agentless, push-based | Nothing runs on the target but `sshd`; you run `fettle` from your own machine | Ansible |
+| Declarative, desired state | You write the end state; fettle works out the steps | Puppet, Terraform |
+| Idempotent, convergent | A second run changes nothing once a machine matches | every CM tool |
+| Plan/apply, drift detection | `plan` shows the diff and exits 2 when a machine has drifted | Terraform, Pulumi |
+| Typed language | `fettle check` rejects type errors, unknown fields and bad references before any host is touched | Pulumi, CUE, Nix |
+| Built-in secrets | Vault files sealed at rest; a secret can never be printed, compared or interpolated | Ansible Vault, SOPS |
+
+It is not a provisioning tool (it does not create machines or DNS records — that is Terraform's
+job), a container orchestrator, or an image builder: it sets machines up and keeps them that way.
+
+## State
+
 The design is [`docs/design.md`](docs/design.md). The front end exists: the lexer, the parser, the
 checker, the evaluator into the resource graph, templates and the formatter, the facts of this
-machine through a local transport, the engine that plans and applies every phase 1 kind, and the
+machine through a local transport, the engine that plans and applies every phase 1 kind and the
+kinds a program declares (`kind`, below), and the
 SSH transport with `become`. `plan` and `apply` run against the hosts and groups of the inventory
-named on the command line over SSH, up to 32 hosts at once (`--parallel n`), or against this machine
-with `--local`; rollout batches, `--max-failures` and timeouts are not built yet.
+named on the command line over SSH, up to 32 hosts at once (`--parallel n`), in the inventory's
+`rollout` batches, with `--max-failures`, `--stop-on-failure` and timeouts, or against this machine
+with `--local`.
 
 ```
 fettle check [<vault options>] [dir]
 fettle fmt [--check] [files or directories…]
-fettle graph --facts <fixture.json> --host <name> [<vault options>] [dir]
+fettle graph --facts <fixture.json> --host <name> [--ssh-config f] [<vault options>] [dir]
 fettle facts --local [--json]
 fettle facts <host> [--json] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
 fettle trust <host> [--yes] [--dir d] [--ssh-config f] [--known-hosts f]
-fettle plan <targets> [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
-fettle plan --local [--host <name>] [<vault options>] [dir]
-fettle apply <targets> [--yes] [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
-fettle apply --local [--host <name>] [--yes] [<vault options>] [dir]
+fettle plan <targets> [--parallel n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle plan --local [--host <name>] [--host-timeout d] [<vault options>] [dir]
+fettle apply <targets> [--yes] [--parallel n] [--max-failures n] [--stop-on-failure] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]
+fettle apply --local [--host <name>] [--yes] [--stop-on-failure] [--host-timeout d] [<vault options>] [dir]
+fettle run <targets> [--become] [--parallel n] [--max-failures n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>] -- <command> [args…]
+fettle run --local [--host <name>] [--host-timeout d] [<vault options>] [dir] -- <command> [args…]
+fettle get [<url>[@<version>]] [--dir d]
+fettle update [<package>] [--dir d]
+fettle vendor [--dir d]
 fettle vault create|edit|view|encrypt|decrypt|rekey [<vault options>] <file>
 fettle help [<command>]
 fettle --version
@@ -48,9 +78,35 @@ fettle --version
   renders each diagnostic with its source excerpt. A name stands for one thing: a module's types,
   functions, roles, values, groups and hosts and the names a file imports share one namespace, and
   no binding shadows another. A name is letters, digits and `_`; it holds no `-`. A clean check
-  ends with one line on standard output saying what was checked, `checked site: 4 files, 1
-  template, 3 hosts`, and exits 0; with an error it exits 1.
-- `fmt` writes each file in its canonical form; a directory stands for every `.fettle` file under
+  ends with one line on standard output naming the directory as given and saying what was checked
+  (`fettle check site` prints `checked site: 4 files, 1 template, 3 hosts`; with no directory it
+  prints `checked .: …`), and exits 0; with an error it exits 1.
+- A template (`*.tmpl`, made a `file`'s content by `render("name.tmpl", arg = …)`) begins with
+  `@params(name: Type, …)`; the rest is text in which `${expr}` interpolates and `$${` writes `${`.
+  A line whose first non-blank characters are `@for p in xs`, `@if cond`, `@else if cond`, `@else`
+  or `@end` is a directive line and writes nothing — its indentation and line end included; the
+  lines between are written as they stand, once per element of a `@for` (the binding forms and
+  collections of the language's `for`) and for the first `@if` branch whose condition holds. Blocks
+  nest, and each closes with `@end`. `@@` at the start of a line writes one `@`; any other line
+  beginning with `@` (`@reboot`, a zone file's `@`) is text. The `@params` line and a directive
+  line take comments as a `.fettle` line does, a block comment closing on its line (outside
+  brackets); the text's comment is `@/* … */`, which runs over lines, nests, and writes nothing (a line
+  holding only comments writes no line; one never closed is E0117), `@@/*` writing `@/*`, while `//`
+  and a `/*` without the `@` are written as they stand. `check` checks a
+  template against its parameters and reports each mistake, a misplaced `@else` or an unclosed
+  block too, at the template's line. `fmt` never touches a template.
+- Comments are `//` to the end of the line and `/* … */`, which runs over lines and nests (`/* a /*
+  b */ c */` is one comment), so a region holding a block comment can be commented out. A block
+  comment is white space: a line's indentation is the blanks before it, a line of only comments
+  counts for nothing, and code after a `*/` carries on the line the comment began. One never closed
+  is E0115; a `*/` outside one is E0116.
+- A list type is written `[T]` and a map type `{K: V}`, as their literals are (`["a"]`,
+  `{ "a": 1 }`): `[string]`, `[[string]]`, `{string: [int]}`. A `?` after either makes it optional
+  (`[string]?`), and one inside makes its elements optional (`[string?]`). `List[T]` and
+  `Map[K, V]` are not types: each is E0159, its help writing the type in the form it takes. Sets and
+  hosts keep their brackets (`Set[string]`, `Host[WebVars]`), and messages write types the same way.
+- `fmt` writes each file in its canonical form, comments kept — a block comment as written, the
+  lines inside it untouched; a directory stands for every `.fettle` file under
   it, and with no argument it is the current directory. `--check` writes nothing: it names the files
   that are not in their canonical form and exits 1 when there is any.
 - `graph` evaluates the program for one host against a fact fixture and prints the resource graph.
@@ -70,6 +126,190 @@ fettle --version
   after another in the order the inventory declares them, each once. A name the inventory does not
   have, a group with no host, or a selection that excludes every host is a usage error naming the
   word.
+- `run <targets> -- <command> [args…]` runs one command on every host the targets name, the way
+  `ansible <pattern> -m command -a …` does, reached as `plan` and `apply` reach them (same targets,
+  connection settings, `--parallel`, rollout, `--max-failures` and `--host-timeout`). The command
+  runs as the login user; `--become` runs it as root the way each host's `become` says. The words
+  after `--` are the program and its arguments, each quoted once for the host's shell, so nothing in
+  them is expanded or split: a pipe, a redirect or a variable is written `-- sh -c 'df -h | tail
+  -1'`. The command reads nothing on its standard input. Each host's part is printed whole, in the
+  inventory's order and byte for byte as `--parallel 1` prints it: a line with the host and how its
+  command ended (`exited with status 0`, `killed by signal 9`, or why it did not run: `unreachable:
+  …`, `its scripts cannot run as root: …`, `timed out: …`, `not run: …`), then each line it printed
+  on standard output after `  | `, then each line it printed on standard error after `  ! `, on
+  fettle's standard error. A summary line ends the run:
+
+  ```
+  web1  exited with status 0
+    |  10:02:11 up 3 days,  1:04,  0 users,  load average: 0.00, 0.01, 0.00
+  web2  unreachable: ssh deploy@10.0.0.2:22: connection refused
+
+  Run: 2 hosts; 1 succeeded, 0 failed, 1 unreachable.
+  ```
+
+  Nothing of the program is evaluated, planned or recorded on a host: the command is not a resource.
+  `run --local` runs the command on this machine as fettle's own user (`--become` is refused with
+  it). Exit status 0 when the command exited with status 0 on every host, 1 when it did not on any,
+  a host was not reached, timed out or not run, or on an error; 2 for a usage error. A `--help` after
+  the `--` is the command's, not fettle's.
+
+## Custom kinds
+
+A program declares a resource kind of its own with `kind` where no built-in kind covers the thing
+to manage (design 2.6, decisions 200–206 and 214):
+
+```fettle
+kind sysctl(key: string, value: string)
+  probe = cmd("sysctl", "-n", key)
+  ok = probe.stdout.trim() == value
+  apply = cmd("sysctl", "-w", "${key}=${value}")
+  show = "${key} = ${probe.stdout.trim()} -> ${value}"
+
+role tuned()
+  sysctl "net.ipv4.ip_forward"
+    value = "1"
+```
+
+- The first parameter is the title, a `string` or a `path`; the others are the resource's fields,
+  required unless they have a default. Every resource of the kind also takes `timeout` and `after`,
+  and may be the source of another resource's `on … -> action`. A reference to one (`val s = sysctl "…"`) reads its
+  parameters as fields (`s.value`).
+- The block sets four parts, each once: `probe`, the `Command` that reads the current state;
+  `ok`, a `bool` over `probe`, what it printed (`probe.stdout`, `probe.stderr`, both strings) and
+  its exit status (`probe.exit`, an `int`, the kind's own to read); `apply`, the one `Command` that
+  makes the change; and `show`, the plan's line for the change. `ok`, `apply` and `show` read
+  `probe`; `probe` reads only the parameters (and `host` and the module's values).
+- Planning runs `probe` with every other probe, in one round trip. Where `ok` holds, the resource
+  is in sync. Where it does not, the plan shows `~ kind title show`, and applying runs `apply`,
+  probes again and fails the resource ("did not converge: …") if `ok` is still false. A probe that
+  cannot run at all (status 126 or 127), or a part that stops (`fail`), leaves the resource
+  unplanned with that reason.
+- `as "user"` runs `probe` and `apply` as that user through `su`, as it does a `command`'s, which
+  needs a root login. A parameter may be a `secret`; it reaches `apply` only on its standard input
+  (`.stdin(…)`), never `show` (a string) or the plan, and an `apply` handling one keeps its error
+  output out of reports. `probe` takes a string on standard input but never a secret, as its text
+  becomes part of the host's probe script.
+- A kind is declared in a module and imported like a role (`import kinds.{sysctl}`), `private`
+  keeping it in its module; its name may not be a built-in kind's (E0276) nor any other declaration's
+  in its module (E0230). The checker's own errors for kinds are E0277 (a part missing), E0278 (no
+  such part), E0279 (no title, or one that is not a `string` or a `path`), E0280 (a parameter named
+  `probe` or `timeout`) and E0281 (a secret on `probe`'s standard input).
+- A kind may declare actions that only a trigger runs (decision 214), each `action name = command`
+  over its parameters, a secret only on standard input; `probe` is not in an action's scope, as it
+  runs whatever the probe found. A resource of the kind names one as a built-in's action is named:
+
+  ```fettle
+  kind appUser(name: string, password: secret)
+    probe = cmd("appctl", "has-user", name)
+    ok = probe.exit == 0
+    apply = cmd("appctl", "add-user", name).stdin(password)
+    show = "add ${name}"
+    action rotate = cmd("appctl", "set-password", name).stdin(password)
+
+  role app(password: secret)
+    val vault = file "/etc/app/vault.version"
+      content = "7"
+    appUser "app"
+      password = password
+      on vault -> rotate
+  ```
+
+  The action runs once, after its resource, when a source changed, never on a plain apply; it is
+  kept in the host's pending record until it has run, as a service's `restart` is, and the plan
+  shows it as `> appUser app rotate (file /etc/app/vault.version)`. An `on` naming an action the
+  kind does not declare is E0214, which lists those it does; one declared twice is E0235.
+
+## Built-in functions
+
+The functions Ansible users reach for in Jinja filters are methods of their value, called with
+`()`; `pathJoin` is the one free function among them. Each is total, and `check` refuses a wrong
+argument (E0267) or a function the type does not have, naming fettle's name for a Jinja filter's
+(for `"A".lower()` the hint reads ``fettle calls it `toLower` ``). The full table and the reasons are in
+`docs/design.md` section 3.6 and decisions 177–186.
+
+| Function | What it does |
+|---|---|
+| `cmd(program, args…)` | A command of quoted words; an argument is a string, a path, or a list of them, whose elements are spliced in as separate words (`cmd("certbot", "certonly", if mail then ["--email", addr] else [])`); an empty list adds nothing |
+| `cmd"program args…"` | The same command written as one string, with no shell: the text splits into words at white space, each `${x}` is one word (spaces and all), `--dir=${d}` joins into one word, a `${list}` standing alone splices its elements, and `'a b'` is one word of literal text. A shell character (`\|`, `>`, `;`, `&`, `$`, …) is refused: that is what `sh"…"` is for |
+| `cmd"""program args…"""` | The same over several lines, for a command too long for one: line ends are white space between words, and the layout is that of `"""…"""` text, so a continuation line may sit further in. `sh"""…"""` is shell text over lines, its line ends kept |
+| `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
+| `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
+| `s.startsWith(p)`, `s.endsWith(p)`, `s.contains(t)` | Literal text tests |
+| `s.trim()`, `s.toLower()`, `s.toUpper()`, `s.length()` | Jinja's `trim`, `lower`, `upper`, `length` |
+| `s.toInt()` | Sign and decimal digits in 64 bits; anything else is an error (at `check` for a literal) |
+| `x.toString()` | A scalar as `${x}` writes it |
+| `x.orElse(d)` | An optional value's default where it is `none` (Jinja's `default`) |
+| `m.get(k)`, `m.contains(k)`, `m.keys()`, `m.values()` | A map's lookup (`none` when missing), key test, keys and values |
+| `m.merge(other)` | Jinja's `combine`, one level: `other`'s values win |
+| `xs.sort()`, `xs.sortBy(x -> key)` | Stable order of strings, ints, paths, modes, durations or sizes |
+| `xs.groupBy(x -> key)` | A map from each key to its elements, keys in first-seen order |
+| `xs.unique()`, `xs.flatten()`, `xs.mkString(sep)` | First occurrences; one level of nesting removed; Jinja's `join` |
+| `xs.map(f)`, `xs.filter(f)`, `xs.contains(x)`, `xs.length()` | As in Jinja and Python |
+| `pathJoin(a, b, …)` | A path joined and normalised, as Go's `path.Join` does: `pathJoin("/srv", "/etc")` is `/srv/etc` |
+| `p.basename()`, `p.dirname()` | As the shell's `basename` and `dirname`: `/etc/nginx/` is `nginx` in `/etc` |
+
+They work wherever an expression does: a resource's fields, `render(…)`'s arguments and a
+template's `${…}`, `@for` and `@if` lines.
+
+A command too long for one line is written over several, the closing quotes setting the margin:
+
+```
+run = cmd"""
+  certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
+    --non-interactive --agree-tos ${contact}
+  """
+```
+
+A quote inside `"""…"""` text is text, and one may end it: in a run of four or more quotes the last
+three close the text. So a one-line `"""…"""` is the way to write quotes without `\"`:
+`"""APT::Periodic::Update-Package-Lists "1";"""`, `"""DEFAULT_INPUT_POLICY="DROP""""`. Details in
+`docs/design.md` decision 217.
+
+The encoders write typed data as a config file, Ansible's `to_json`, `to_nice_yaml`, `b64encode`
+and `hash('sha256')`: `file "/etc/app.yaml"` with `content = cfg.toYaml()`. Keys keep their order
+(a record's fields as declared, a map's as written), so a plan never churns; a path, mode,
+duration or size is written as `${…}` writes it; no encoder writes a secret (E0210). Details in
+`docs/design.md` section 3.6 and decisions 188–195.
+
+| Function | What it does |
+|---|---|
+| `x.toJson()`, `x.toPrettyJson()` | Compact JSON; JSON two spaces per level with a final newline |
+| `x.toYaml()` | Block YAML; a string YAML could misread (`"yes"`, `"0123"`, `"1.5"`) is double-quoted |
+| `x.toToml()` | A map or record as TOML: plain keys, then `[tables]` and `[[arrays of tables]]`; `none` left out |
+| `x.toIni()` | A map or record as INI: plain keys, then `[sections]` of plain keys; `none` left out |
+| `s.toBase64()`, `s.fromBase64()` | UTF-8 bytes as padded base64, and back (line breaks ignored; bad input is an error) |
+| `s.sha256()` | The SHA-256 digest in lower-case hex, as `sha256sum` prints it |
+
+Besides `orElse`, an optional value is taken apart with `match`. After a `none` arm, a binding arm
+binds the present value, a `T` rather than the `T?`; `Some(x)` matches a present value in any
+position. A `match` on a `T?` covers `none` and the present values, or `check` says which it misses
+(E0204):
+
+```
+run = match site.email
+  none -> cmd("certbot", "renew")
+  email -> cmd("certbot", "renew", "--email", email)
+```
+
+`Some(x)` on a value that is never `none` is E0290, and no variant may be named `Some` (E0291).
+
+`x is pattern` is true where the pattern matches `x`: `host.distro is Debian(_)`,
+`host.init is Systemd`, `site.email is none`, `port is 80 | 443`. It binds more tightly than `==`,
+`&&` and `||`, so `host.distro is Ubuntu(_) && host.cpu is Amd64` needs no parentheses. Its pattern
+binds no names (E0238); write `_` for a part it does not test, or use `match` to take a value out.
+
+`assert` stops a host whose facts a role was not written for, as Ansible's `assert` does:
+
+```
+assert host.distro is Ubuntu(_) else "these roles are written for Ubuntu, not ${host.distro}"
+assert host.memory >= 1GiB
+```
+
+It stands on a line of its own wherever a resource or a `val` may in a role, inside `if`, `for`,
+`as` and `match` blocks too, but not in a resource's block (E0234) or at the top of a module. When
+the host is planned and its condition is false, that host's plan stops with the message, exactly as
+`fail` stops it: E0315 at the `assert`, the host not planned, the other hosts planned, exit status
+1. Without `else` the message is `assertion failed: ` and the condition as `fmt` writes it.
 
 ## Reaching a host
 
@@ -77,7 +317,9 @@ The SSH transport is [avin-lang/ssh](https://github.com/avin-lang/ssh) (libssh2)
 with its OpenSSL, so running `fettle` needs neither; building needs them (`brew install libssh2`).
 
 - **One session per host**, every script an exec on it of `exec /bin/sh -c '<script>'`, never the
-  login shell; a file reaches the host as bytes on the script's standard input.
+  login shell; a file reaches the host as bytes on the script's standard input. A script whose
+  command would be over 32000 bytes (a plan of many resources probes them all in one script) is
+  sent ahead of its input on standard input instead, read to its last byte before any of it runs.
 - **Host keys are strict** against `~/.ssh/known_hosts` (or the configuration's `UserKnownHostsFile`,
   or `--known-hosts`). An inventory `hostKey = "SHA256:…"` pins the key and reads no file;
   `--accept-new`, or `StrictHostKeyChecking accept-new` in the configuration, records a new host's
@@ -96,6 +338,11 @@ with its OpenSSL, so running `fettle` needs neither; building needs them (`brew 
   (`requiretty`) is an error saying which, never a failed script. A connection's secrets (`password`,
   `SudoPassword`'s) are read as a run reads any secret; one from `secret.vault` is read by `plan`
   and `apply`, which take the vault options, and refused by `facts` and `trust`, which take none.
+- **`host.login` and `host.user`**: in a program, `h.login` is the account fettle logs in as (the
+  inventory's `user`, else the configuration's `User`, else the local user) and `h.user` the account
+  resources are applied as, `root` under `become`. A role managing the login user's own keys takes
+  `h.login`. With `--local`, or with `NoBecome`, the two are the same. `fettle graph --facts` reads
+  `login` from the inventory and `~/.ssh/config` (or `--ssh-config f`) without connecting.
 
 Failures are `TransportError`s of a kind: `Unreachable` (DNS, refused, timed out, not SSH),
 `HostKeyRefused`, `LoginRefused`, `BecomeRefused` and `Broken` (the session failed mid-run).
@@ -112,8 +359,9 @@ The modules under the front end:
 - `hosts`: how a host named on the command line is reached, from the inventory or ad hoc, and which
   hosts a target selection names.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
-  implements, the `file`, `directory`, `symlink`, `lineInFile`, `user`, `group`, `command`, `download`,
-  `archive`, `package`, `service`, `aptRepository` and `cron` providers, and the pending-trigger record.
+  implements, the `file`, `directory`, `symlink`, `lineInFile`, `blockInFile`, `user`, `group`,
+  `command`, `download`, `archive`, `package`, `service`, `aptRepository`, `cron` and `gitCheckout`
+  providers, and the pending-trigger record.
 
 ## Plan and apply
 
@@ -160,18 +408,49 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | Kind | Title | Fields | Providers |
 |---|---|---|---|
 | `file` | path | `content` (string or secret) or `source`, `owner`, `group`, `mode`, `validate`, `present` | POSIX shell |
-| `directory` | path | `owner`, `group`, `mode`, `present` | POSIX shell |
+| `directory` | path | `owner`, `group`, `mode`, `present`, `source` (a local tree to copy) with `fileMode`, `purge` (`false`) | POSIX shell |
 | `symlink` | path | `target`, `present` | POSIX shell |
-| `lineInFile` | path | `line` (required), `validate`, `present` | POSIX shell and `awk` |
+| `lineInFile` | path and line | `line` (required), `replaces`, `validate`, `present` | POSIX shell and `awk` |
+| `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
-| `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates` | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
+| `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
-| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+| `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
+| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
+
+A `directory` with a `source` copies that local directory tree to the host, and with `purge`
+removes what it holds there that nothing declares:
+
+```
+directory "/srv/site"
+  source = "/home/me/site"
+  owner = "www-data"
+  mode = 0o755
+  fileMode = 0o644
+  purge = true
+```
+
+Each subdirectory of the tree becomes a `directory` and each file a `file` (with that local file as
+its `source`) when the program is evaluated, planned and applied like any other; `fettle graph` shows
+them `(from directory "/srv/site")`. `owner` and `group` go to every entry, `mode` to the
+subdirectories and `fileMode` to the files; a mode left out is the local entry's. Hidden names are
+copied, a link to a file is copied as that file, and a link to a directory, a dangling link or a
+FIFO in the tree means the directory cannot be planned. Templates are not rendered in a tree: a
+`file` declared at a path in it (`content = render(...)`), or any other resource declared there,
+replaces the tree's entry. `on site -> reload` runs when any entry changes, and `after site` waits
+for all of them.
+
+`purge` removes, in the directory and in each subdirectory its tree made, every entry that no
+resource of the host declares at or below it (a directory with all it holds), listing each in the
+plan under `- purge /srv/site`. It runs with the removals, after everything is created or changed. A
+`directory` declared itself below it is kept with all it holds. It refuses `/`, every directory
+directly under it, each `/home/<name>` and the shared directories of `/usr` and `/var`, and a
+directory an `archive` unpacks into.
 
 An `archive` is titled by where the archive is kept on the host; its format is that path's suffix
 (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`):
@@ -181,15 +460,57 @@ archive "/srv/dl/app-1.2.tar.gz"
   url = "https://example.com/app-1.2.tar.gz"
   sha256 = "…"
   into = "/opt/app"
-  creates = "/opt/app/app-1.2/bin/app"
+  creates = "/opt/app/bin/app"
+  owner = "app"
+  group = "app"
+  stripComponents = 1
 ```
 
 The archive is fetched (or, with `source`, uploaded from this machine) beside its path, checked
-against `sha256` before anything is unpacked, unpacked into `into` (made if missing), and only then
+against `sha256` (64 hexadecimal digits in either case, as for a `download`; anything else written
+out is `E0275` at `fettle check`) before anything is unpacked, unpacked into `into` (made if missing), and only then
 kept at its path, which is how a second apply knows there is nothing to do. When `into` is empty or
 `creates` is missing it is unpacked again from the kept archive, without fetching; a new `sha256`
 unpacks over the tree, and files the old archive left stay. A host without the tool a format needs
 plans the archive with `(unzip is not installed yet)` and the apply stops naming the package.
+
+`stripComponents` drops that many leading path components from every entry, as tar's
+`--strip-components` does, for zip archives too: above, `app-1.2/bin/app` lands at `/opt/app/bin/app`.
+`owner` and `group` are given to everything the archive unpacks, never to `into` itself (a
+`directory` declares its owner) or to other files in it; the archive comes after the `user` and `group` they name. Either
+field, or a strip, unpacks through a scratch directory beside `into`, so an account the host lacks,
+or a strip deeper than the archive, fails before `into` is touched. Changing `owner`, `group` or
+`stripComponents` unpacks the kept archive again without fetching it; a strip other than 0 is
+recorded in a file beside the kept archive, `<path>.unpacked`.
+
+A `gitCheckout` is a git working tree pinned to one commit:
+
+```
+package "git"
+
+gitCheckout "/srv/app"
+  repo = "https://github.com/example/app.git"
+  revision = "9fceb02d0ae598e95dc970b74767f19372d61af8"
+  owner = "app"
+  depth = 1
+```
+
+`revision` is the commit's full 40-digit SHA-1, never a branch or a tag, so every run checks out
+the same tree; anything else is `E0265` at `fettle check`. The plan shows a move as `revision
+<old> -> <new>`. A new checkout is fetched beside its path and moved there once checked out (an
+empty directory at the path is used where it stands); the commit is checked out detached, recorded
+as `refs/fettle/revision`, and fetched by its SHA-1, `depth` commits deep when declared (1 or more,
+`E0266`); a server that will not give a commit by its SHA-1 is fetched from whole. A changed `repo`
+sets `origin`'s URL. fettle never discards work in a checkout: changed tracked files, or commits on
+HEAD that no remote-tracking ref, tag or fettle's record holds, cannot be planned; untracked files
+stay. `present = false` removes a checkout only when it holds no changed or untracked file, no
+commit of its own on any branch and no stash. A path holding anything else — files, a file, a
+symlink — cannot be planned. With `owner` (and a root login), git runs as the owner, and `group` is
+given to the whole tree after every change. A host without `git` cannot be planned unless a package
+still to apply comes before the checkout; a checkout comes after a `package "git"` by itself, and
+after the directory of its path or above it. git never prompts: a private repository uses the
+owner's own SSH key and `known_hosts` (declare them as `file`s, the key a `secret`), and fettle
+forwards no agent.
 
 A scheduled job is a `cron`, known by its name, so applying it again changes that one job and never
 adds a second:
@@ -199,6 +520,7 @@ cron "backup"
   schedule = "0 3 * * *"
   user = "deploy"
   command = sh"/usr/local/bin/backup --all >/dev/null 2>&1"
+  environment = { "PATH": "/usr/local/bin:/usr/bin:/bin", "BACKUP_TARGET": "/srv/backup" }
 ```
 
 `schedule` is cron's five fields (minute, hour, day of the month, month, weekday) or one of
@@ -210,8 +532,17 @@ is the file `/etc/cron.d/<name>` and no other file there is touched. BusyBox cro
 installed) reads only crontabs, so there the job is a marked pair of lines in its user's crontab,
 changed where it stands, and every other line of the crontab is kept in its order. `present = false`
 removes the job. A job comes after the `user` it runs as; the cron daemon is the program's to install
-and start (`package "cron"`, `service "cron"`), and a host without one fails the job saying so. There
-is no field for a job's environment (`PATH`, `MAILTO`) yet: set what the command needs in the command.
+and start (`package "cron"`, `service "cron"`), and a host without one fails the job saying so.
+
+`environment` gives the job variables, for this job only, each exactly as written: no `$` in a value
+is expanded. A name is a shell variable's (`[A-Za-z_][A-Za-z0-9_]*`), not `LOGNAME` or `USER` (cron
+sets those to the job's user); a value is one line, does not end in a blank (Debian's cron drops
+those), and may not hold both `'` and `"` (cron has no escape for its quotes). In a job file they are `NAME="value"` lines before the job's line, in name
+order, so `MAILTO`, `SHELL`, `HOME` and `PATH` work as cron documents them. In a BusyBox crontab a
+variable line would reach the user's other jobs too, so there the job's own line exports them
+(`export NAME='value'; <command>`), and `MAILTO` and `SHELL`, which are BusyBox crond's own, are a
+plan error on such a host; so is a `#` in the command or a value, since BusyBox crond reads one
+anywhere in a line as a comment's start. A changed, added or removed variable is a change, with a diff in the plan.
 
 A host's packages are probed in one command and those next to each other install in one
 transaction; the package index is refreshed at most once a run. Packages come after every
@@ -234,34 +565,113 @@ The file is as declared when any of its lines is the line, compared whole and by
 carriage return at a line's end set aside, so a CRLF file is matched); otherwise the line is added at
 the end, ending as the file's last line does. `present = false` removes every line that is the line.
 The changed file is staged beside the file with its owner, group and mode, checked by `validate`, and
-moved into place. The file is never created or removed: a line for a file that is not there plans as
-`1 line added (no such file yet)`, for a file a package brings in the same run, and fails at apply if
-it is still not there. A symlink is not edited through. A resource's identity is its kind and title,
-so a path takes one `lineInFile`, and one whose path a `file` with `content` or `source`, a
-`download`, a `symlink` or a `directory` declares is an error (`E0403`); a `file` that declares only
-attributes may share its path, and the line comes after it. Replacing a line that matches a pattern
-(the design's `match`) is not implemented.
+moved into place. The file is never created or removed: a line for a file that is not there cannot
+be planned (``there is no file `…` on the host, and a `lineInFile` does not create one``), unless
+something ordered before the line may still make it in the same run — a `file` of that path, or a
+`package`, `command` or `archive` the plan finds still to apply, ordered before the line directly or
+through other resources (`after` a reference to the package). Then the line plans as `1 line added (no such
+file yet)` and fails at apply, in the same words, if the file is still not there. `present = false`
+with no file is as declared. A symlink is not edited through, and a directory or special file at
+the path cannot be planned.
+
+`replaces` is a pattern for the lines the line takes the place of:
+
+```
+lineInFile "/etc/ssh/sshd_config"
+  line = "PermitRootLogin no"
+  replaces = "#?PermitRootLogin .*"
+```
+
+It is a POSIX extended regular expression, read by the host's `awk` and matched against whole lines
+(fettle writes it as `^(…)$`), with no capture groups put back. With it, a line counts when it
+matches the pattern or is the line: the first such line becomes the line and the others are
+removed; with none, the line is added at the end; the line there once and nothing else matching is
+no change. With `present = false`, every line that is the line or matches the pattern is removed.
+`fettle check` refuses a pattern that is empty or whose parentheses, brackets or backslashes are not
+complete (`E0256`); one the host's `awk` refuses cannot be planned, saying what `awk` said.
+
+A `lineInFile` is its path and its line, so a path takes several with different lines; the same
+line twice with different fields is an error (`E0218` in a role, `E0401` across roles). They apply in
+the order declared, those with `present = false` after the rest and in the reverse of it, as every
+removal runs, and the plan shows each one's changes to the file as the ones before it leave it. One whose `replaces`, as written with no special character, is another's line is an error
+(`E0404`): the two would undo each other on every run. A `lineInFile` whose path a `file` with
+`content` or `source`, a `download`, a `symlink`, a `directory` or an `archive` (its kept file)
+declares is an error (`E0403`); a `file` that declares only attributes may share its path, and the
+line comes after it.
+
+A `blockInFile` is a block of lines between two marker lines, Ansible's `blockinfile`:
+
+```
+val sftp = blockInFile "/etc/ssh/sshd_config"
+  name = "sftp"
+  block = "Match Group sftp\n  ChrootDirectory %h\n  ForceCommand internal-sftp\n"
+  validate = cmd("sshd", "-t", "-f", staged)
+
+service "ssh"
+  on sftp -> reload
+```
+
+Its markers are `# BEGIN fettle sftp` and `# END fettle sftp`: `comment` (`"#"`) begins them and
+`commentEnd`, when given, ends them after a space (`comment = "<!--"`, `commentEnd = "-->"` in an
+XML file). A marker is a whole line, compared as a line is. `block` is a string, so `render(…)` makes
+one from a template; a line break at its end ends its last line, and `""` is the markers alone. The
+first block of the markers takes `block`'s lines and any later one is removed; with none, the markers
+and lines are put after the last line matching `insertAfter`, before the last line matching
+`insertBefore`, at the start with `atStart = true`, or (by default, or when no line matches) at the
+end. A block already there is never moved. The patterns are `replaces`' kind (`E0256`), and one
+placement at most is given (`E0262`). `present = false` removes every block of the markers with its
+markers. A file whose markers do not pair up (a begin marker with no end marker after it, an end
+marker with none before it, two begin markers in a row) cannot be planned. `name` and `comment` are
+not empty, and no marker part holds a line break or carriage return (`E0261`). A block is its path
+and its name, so a path holds several blocks, which apply with its `lineInFile`s in the order
+declared; a `lineInFile` that would undo a present block's line or marker on every run is `E0404`, and
+a block of a path declared whole `E0403`. The rest is a `lineInFile`'s: the host compares the lines
+with `awk`, a missing file cannot be planned unless something before the block may make it, the
+plan shows the hunks of a diff (`block added`, `block changed`, `block removed`), and `validate`
+checks the staged file.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs
 every time, `x` is a resource that cannot be planned. A secret is shown as
 `(secret)`, never its content. `plan` exits 0 when nothing would change, 2 when something would, 1 on
 an error, a host not reached or not planned among them, whatever the other hosts would change.
+`plan` takes `--parallel n` and `--host-timeout d` as `apply` does: up to `n` hosts (32 by default)
+are planned at once, each host's text printed whole in the inventory's order, identical at every
+`n`, and a host not planned within the timeout is reported as timed out. `--max-failures` and
+`--stop-on-failure` are `apply`'s alone: a plan applies nothing, so `plan` refuses them as unknown
+arguments (exit status 2).
 
 A `file`, `directory`, `symlink`, `download` or `archive` creates its own path and nothing above it:
 the directory it is created in (and an `archive`'s `into`, when that is to be made) must already be a
 directory on the host or be declared by a `directory` of the same host, which the path then comes
-after. Otherwise the resource cannot be planned, its `x` line naming the directory and where the
-resource is declared, so `apply` changes nothing on that host:
+after, or be left to a resource that applies before the path and may make it. Otherwise the resource
+cannot be planned, its `x` line naming the directory and where the resource is declared, so `apply`
+changes nothing on that host, and a mistyped `/etc/cady` is caught before anything changes:
 
 ```
-  x file /srv/kanzora/site/index.html     cannot be planned: its directory /srv/kanzora/site does not exist on the host and is not declared (main.fettle:4:3); declare it with `directory "/srv/kanzora/site"`
+  x file /srv/app/site/index.html                   cannot be planned: its directory /srv/app/site does not exist on the host and is not declared (main.fettle:4:3); declare it with `directory "/srv/app/site"`
 ```
 
-Every such resource gets its own line. A directory declared `present = false` above a path that is
-kept, or a directory that is a file on the host or is declared as one, is refused the same way. A
-resource being removed, or already there, needs nothing of its directory. The directories are probed
-in the plan's one round trip.
+A resource that may make a directory fettle cannot see in advance is a `package`, a `command`, an
+`archive`, a resource of a kind the program declares, a `gitCheckout` at, under or above the
+directory, and a `user` whose home it is. When one of them comes before the path in the host's order
+and the plan finds it still to apply, the missing directory is left to it, and the path's line says
+so. On a fresh host, `package "caddy"` followed by `file "/etc/caddy/Caddyfile"` plans as:
+
+```
+  + package caddy                                   install
+  + file /etc/caddy/Caddyfile                       3 lines (its directory /etc/caddy is to be made by `package caddy`)
+```
+
+Just before the path is made, `apply` checks the directory again; if it is still missing, the path
+fails with `its directory /etc/caddy does not exist, though `package caddy`, applied before it, was
+to make it` and the host stops there, every resource after it skipped. A resource that comes after
+the path, or that is already as declared and so will not run, leaves nothing to wait for.
+
+Every resource that cannot be planned gets its own line. A directory declared `present = false` above
+a path that is kept, or a directory that is a file on the host or is declared as one, is refused the
+same way. A resource being removed, or already there, needs nothing of its directory. The
+directories are probed in the plan's one round trip.
 
 `fettle apply <targets>` (or `fettle apply --local`) prints the plan of every host, asks once for the
 whole run at a terminal (`--yes` skips the question; away from a terminal it is required), then
@@ -279,13 +689,46 @@ web1, db1: done in 4 s. 3 changed, 0 failed, 1 unreachable.
 ```
 
 On each host, every resource is applied in order: probed again, changed, and probed once
-more to verify it. A resource that fails skips only what depends on it. A file's content travels on
+more to verify it. The order puts each resource after what it needs (a path after its directory, a
+user after its groups, a job after its user, an owner after its user and group, whatever `after` and
+a trigger name), and otherwise keeps the program's order. What is declared `present = false` is
+removed after everything else, in the reverse of that order: whatever must exist before a resource
+to create it is removed after it, so a user goes before its groups, a file before its directory, a
+service stopped before its package goes; only a removed source of a trigger still goes before what
+it triggers. The plan lists the resources in the order they run. A resource that fails skips only
+what depends on it. A file's content travels on
 standard input to a temporary file beside the target, is checked by `validate` (`%s` names the staged
 file) and moved into place, so a file that does not validate never replaces a working one. Before a
 change that triggers an action, the action is written to the host's pending record
 (`/var/lib/fettle/pending`, or `~/.local/state/fettle/pending` for a non-root login), and it is
 cleared once the action has run, so an action a failed run left behind runs on the next one. `apply`
-exits 0 when everything applied and 1 when anything failed or a host was not reached or not applied.
+exits 0 when everything applied and 1 when anything failed or a host was not reached, not applied,
+timed out or not run.
+
+### Rollouts, failure limits and timeouts
+
+An inventory's `rollout = Batches(size = 2, maxFailures = 0)` (on a group, a host or a `connect`)
+applies the run's hosts a batch at a time: the selected hosts are cut into batches of `size` in the
+inventory's order, and a batch starts only once every host of the one before has ended. Planning is
+not batched. Where the selected hosts ask for different rollouts, the run takes the smallest batch
+and the smallest `maxFailures` among them. Once more hosts have failed than `maxFailures` (or
+`apply --max-failures n`) allows, no further host starts, even within a batch; hosts at work finish,
+and those left are `not run`. A host not reached, not planned or timed out counts as failed. A
+host's line then says `not run`, and the summary counts it only when there are any:
+
+```
+web1  [1/2]  changed 0, failed 1
+web2  [2/2]  changed 2
+db1   not run
+web1, web2, db1: done in 6 s. 2 changed, 1 failed, 0 unreachable. 1 host not run.
+```
+
+`apply --stop-on-failure` stops a host at its first failed resource: everything after it on that
+host is skipped. `--host-timeout 30s` (on `plan` and `apply`; units `ms`, `s`, `m`, `h`, `d`) bounds
+a host's planning and, separately, its applying; a host past it is `timed out`, its session closed.
+Every resource has a `timeout` field (`timeout = 30m`, ten minutes by default) bounding its change
+and each action on it; one that runs longer is `timed out`, and as its session cannot be trusted,
+the rest of that host is skipped.
 
 ## Secrets in a vault
 
@@ -300,6 +743,8 @@ tlsKey = """
   -----END PRIVATE KEY-----
   """
 ```
+
+Comments, `//` and `/* … */`, and blank lines may stand in it, kept as written.
 
 A program reads one with `secret.vault("secrets.vault", "dbPassword")`, the file relative to the
 file that names it. The value is a `secret`: never printed, compared or interpolated.
@@ -324,10 +769,64 @@ is derived with Argon2id and the text sealed with XChaCha20-Poly1305, the header
 from [libsodium](https://libsodium.org), which is linked into `fettle` statically: building needs
 libsodium (`brew install libsodium`; Debian's `libsodium-dev`), running does not.
 
+## Packages
+
+A package is a git repository of fettle source, its versions its tags (`v1.2.0`); there is no
+registry server. A project names the packages it uses in `fettle.hocon` at its root:
+
+```hocon
+dependencies {
+  ufw { git = "github.com/fettleops/ufw", version = "1.2.0" }
+  pg { git = "github.com/fettleops/postgresql", version = "2.0.1", name = "postgresql" }
+}
+```
+
+A package is a top-level module named by its URL's last segment, or its `name`, and its directories
+are modules under it:
+
+```fettle
+import ufw.{allow, firewall}
+import postgresql.kinds.{pgRole}
+```
+
+- `fettle get <url>[@<version>]` adds a dependency, or sets its version (the newest tag when none is
+  given), then records the chosen packages in `fettle.sum`; `fettle get` alone records what
+  `fettle.hocon` names. `fettle update [<package>]` moves the dependencies, or one, to their newest
+  tags. `fettle vendor` copies the recorded packages into `vendor/`.
+- Versions are chosen by minimum version selection, as Go chooses them: a package's own
+  `fettle.hocon` names what it needs, and of each package the latest version anything asks for is
+  used, never a newer one. A project holds one version of each package.
+- `fettle.sum` records each package's version, commit and the SHA-256 of its tree, and every load
+  checks the tree against it: a changed tree is an error, and so is a dependency the sum does not
+  record (run `fettle get`). Commit both files.
+- Packages are fetched with the system's `git` into `~/Library/Caches/fettle/pkg` on macOS
+  (`$XDG_CACHE_HOME/fettle/pkg` elsewhere) and kept read-only. With a `vendor/`, loads read the
+  packages from there and fetch nothing, for offline machines and CI.
+- A package's templates, `local(…)` files and `source` paths (relative to the package) are read
+  inside it, and a path that leaves it is refused; `private` declarations stay in their module. A
+  package declares no hosts and reads no vault: those are the project's, and secrets reach its roles
+  as parameters. A package is checked by the same checker as the project, and nothing in it runs on
+  the operator's machine.
+
+## Editor support
+
+`grammars/` holds TextMate grammars for syntax highlighting: `fettle.tmLanguage.json` (scope
+`source.fettle`) for `.fettle` files and `fettle-template.tmLanguage.json` (scope
+`text.fettle-template`) for templates, whose `${…}` holes and directive lines embed `source.fettle`.
+Any editor or highlighter that reads TextMate grammars takes them as they are; the documentation site
+copies them for its ```` ```fettle ```` and ```` ```fettle-template ```` blocks. `tests/grammar_tests.avin`
+holds their keyword, resource-kind and directive lists equal to the lexer's, parser's and checker's,
+and their comments (`//`, and `/* … */` nesting) equal to the lexer's.
+
 ## Tests and examples
 
 `tests/examples/site` holds the design's examples 2.1, 2.2, 2.3 and 2.5 as one project, and
-`tests/golden` the graphs they evaluate to on Debian and Alpine.
+`tests/golden` the graphs they evaluate to on Debian and Alpine. `examples/ubuntu-vps` is a whole
+Ubuntu VPS — an operator account, hardened SSH, ufw and fail2ban, swap, unattended upgrades,
+PostgreSQL with nightly dumps, a Python app under systemd, nginx with a Let's Encrypt certificate —
+applied to a real machine; the documentation site walks through it file by file. Its database
+password is in `examples/ubuntu-vps/secrets.vault`, whose passphrase is not in the repository:
+make your own with `fettle vault create`.
 
 ```
 avin test .

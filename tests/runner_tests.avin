@@ -1,7 +1,7 @@
 module tests
 
 import avin.threads.{Atomic, Mutex}
-import dev.avinlang.fettle.runner.{HostWork, Out, fanOut}
+import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn, fanOut}
 import dev.avinlang.fettle.transport.{LocalTransport}
 
 // The fan-out of a run over its hosts: hosts at work at once up to the limit, one after another under
@@ -9,8 +9,9 @@ import dev.avinlang.fettle.transport.{LocalTransport}
 // planning and applying, and a host that fails beside the others.
 
 // A host of a stub run: `sleep`'s seconds its planning and its applying take, each run over a local
-// transport of its own, and whether it has no plan (as a host not reached has none).
-data Stub(name: string, planning: string, applying: string, fails: bool = false)
+// transport of its own, whether it has no plan (as a host not reached has none), and whether its
+// applying fails.
+data Stub(name: string, planning: string, applying: string, fails: bool = false, applyFails: bool = false)
 
 // What a stub run records: every event in the order it happened (`plan+ a` as `a` starts planning,
 // `plan- a` as it ends, `apply+`, `apply-`, `closed`), how many hosts are at work now and the most
@@ -46,9 +47,9 @@ private stubWork(s: Stub, r: Record) -> HostWork[Result[string, string], string]
   r.log(s"plan- ${s.name}")
   r.leave()
   val plan: Result[string, string] = if s.fails then Err(s"${s.name} unreachable") else Ok(s.name)
-  val rest = (o: Out, go: bool) ->
-    val outcome =
-      if go
+  val rest = (o: Out, turn: Turn) ->
+    val outcome = turn match
+      Go ->
         r.enter()
         r.log(s"apply+ ${s.name}")
         o.out(s"${s.name}: applying\n")
@@ -56,19 +57,22 @@ private stubWork(s: Stub, r: Record) -> HostWork[Result[string, string], string]
         o.out(s"${s.name}: applied\n")
         r.log(s"apply- ${s.name}")
         r.leave()
-        s"${s.name}: applied"
-      else s"${s.name}: not applied"
+        if s.applyFails then s"${s.name}: failed" else s"${s.name}: applied"
+      Held -> s"${s.name}: not run"
+      Stop -> s"${s.name}: not applied"
     _ = t.close()
     r.log(s"closed ${s.name}")
     outcome
   (plan, rest)
 
-// A stub run of `stubs` under `limit`, every host with a plan applied: the plans `decide` heard, the
-// plans and outcomes answered, and the record.
+// A stub run of `stubs` under `limit` and `rollout`, every host with a plan applied: the plans
+// `decide` heard, the plans and outcomes answered, and the record. A host with no plan and one whose
+// applying failed count as failed hosts.
 private stubRun(
     limit: int,
     stubs: Vector[Stub],
-    apply: bool = true
+    apply: bool = true,
+    rollout: Rollout = Rollout()
 ) -> (Vector[Result[string, string]], Vector[Result[string, string]], Vector[string], Record)
   val r = Record()
   var heard = Vector[Result[string, string]]()
@@ -79,7 +83,10 @@ private stubRun(
     limit,
     stubs.map(s -> stubWork(s, r)),
     decide,
-    (err, text) -> r.printed.with(b -> b += (if err then "E " else "O ") + text)
+    (err, text) -> r.printed.with(b -> b += (if err then "E " else "O ") + text),
+    rollout = rollout,
+    planFailed = (p: Result[string, string]) -> p.isErr,
+    failed = (a: string) -> a.endsWith(": failed")
   )
   (heard, plans, outcomes, r)
 
@@ -167,3 +174,101 @@ fanOutNothingApplied()
   val (heard, none, nothing, empty) = stubRun(2, [])
   assertEq((heard, none, nothing), ([], [], []))
   assertEq(empty.text, "")
+
+@test(
+  "rollout batches: a batch's hosts overlap, the next batch starts once every host of the one before has ended, and planning is not batched"
+)
+fanOutBatches()
+  val four = Vector.tabulate(4, i -> Stub(s"h$i", "0.2", "0.3"))
+  val (_, _, outcomes, r) = stubRun(32, four, rollout = Rollout(2))
+  val e = r.eventList
+  assertEq(outcomes, Vector.tabulate(4, i -> s"h$i: applied"))
+  // Every host plans at once.
+  assertEq(at(e, "plan+ h3") < at(e, "plan- h0"), true)
+  // Within a batch the hosts overlap; across batches they do not.
+  assertEq(at(e, "apply+ h1") < at(e, "apply- h0"), true)
+  assertEq(at(e, "apply+ h3") < at(e, "apply- h2"), true)
+  assertEq(at(e, "apply- h0") < at(e, "apply+ h2") && at(e, "apply- h1") < at(e, "apply+ h2"), true)
+  assertEq(at(e, "apply- h0") < at(e, "apply+ h3") && at(e, "apply- h1") < at(e, "apply+ h3"), true)
+  assertEq(r.most.load(), 4)
+  // The text is what one host after another prints, batches or not.
+  val (_, _, _, plain) = stubRun(1, four)
+  assertEq(r.text, plain.text)
+
+@test(
+  "rollout batches of 1 apply one host after another; a batch larger than the run is one batch; a limit below the batch still bounds it"
+)
+fanOutBatchSizes()
+  val three = Vector.tabulate(3, i -> Stub(s"h$i", "0", "0.2"))
+  val (_, _, _, ones) = stubRun(32, three, rollout = Rollout(1))
+  assertEq(
+    ones.eventList.filter(x -> x.startsWith("apply")),
+    ["apply+ h0", "apply- h0", "apply+ h1", "apply- h1", "apply+ h2", "apply- h2"]
+  )
+  val (_, _, _, big) = stubRun(32, three, rollout = Rollout(10))
+  val e = big.eventList
+  assertEq(at(e, "apply+ h2") < at(e, "apply- h0"), true)
+  val (_, _, outcomes, bounded) = stubRun(2, Vector.tabulate(4, i -> Stub(s"h$i", "0", "0.2")), rollout = Rollout(3))
+  assertEq(outcomes, Vector.tabulate(4, i -> s"h$i: applied"))
+  assertEq(bounded.most.load(), 2)
+  val b = bounded.eventList
+  assertEq(at(b, "apply- h2") < at(b, "apply+ h3"), true)
+
+@test("batches are taken from the run's hosts in order, so a host not applied still holds its place in its batch")
+fanOutBatchPlaces()
+  val stubs = [Stub("a", "0", "0.3"), Stub("b", "0", "0", fails = true), Stub("c", "0", "0.3"), Stub("d", "0", "0.3")]
+  val (_, _, outcomes, r) = stubRun(32, stubs, rollout = Rollout(2))
+  assertEq(outcomes, ["a: applied", "b: not applied", "c: applied", "d: applied"])
+  val e = r.eventList
+  assertEq(at(e, "apply- a") < at(e, "apply+ c"), true)
+  assertEq(at(e, "apply+ d") < at(e, "apply- c"), true)
+
+@test(
+  "once more hosts have failed than a rollout allows, no further batch starts: its hosts are not run and let go, and the failed batch finishes"
+)
+fanOutMaxFailuresBatches()
+  val stubs = [
+    Stub("a", "0", "0.1", applyFails = true),
+    Stub("b", "0", "0.3"),
+    Stub("c", "0", "0"),
+    Stub("d", "0", "0")
+  ]
+  val (_, _, outcomes, r) = stubRun(32, stubs, rollout = Rollout(2, Some(0)))
+  assertEq(outcomes, ["a: failed", "b: applied", "c: not run", "d: not run"])
+  val e = r.eventList
+  assertEq(e.contains("apply+ c") || e.contains("apply+ d"), false)
+  assertEq(e.filter(x -> x.startsWith("closed ")).sorted, ["closed a", "closed b", "closed c", "closed d"])
+  assertEq(r.text.contains("c: applying") || r.text.contains("d: applying"), false)
+  // A failure within the limit stops nothing.
+  val (_, _, within, _) = stubRun(32, stubs, rollout = Rollout(2, Some(1)))
+  assertEq(within, ["a: failed", "b: applied", "c: applied", "d: applied"])
+  // Two failures past a limit of 1.
+  val two = [
+    Stub("a", "0", "0", applyFails = true),
+    Stub("b", "0", "0", applyFails = true),
+    Stub("c", "0", "0")
+  ]
+  val (_, _, past, _) = stubRun(32, two, rollout = Rollout(2, Some(1)))
+  assertEq(past, ["a: failed", "b: failed", "c: not run"])
+
+@test("a limit of failures stops starting hosts within a batch too, as places free up, and hosts at work finish")
+fanOutMaxFailuresUnbatched()
+  val stubs = [Stub("a", "0", "0", applyFails = true), Stub("b", "0", "0"), Stub("c", "0", "0")]
+  val (_, _, one, _) = stubRun(1, stubs, rollout = Rollout(0, Some(0)))
+  assertEq(one, ["a: failed", "b: not run", "c: not run"])
+  // Under a limit that starts them all at once, every host is already at work when `a` fails.
+  val slow = [Stub("a", "0", "0.2", applyFails = true), Stub("b", "0", "0.3"), Stub("c", "0", "0.3")]
+  val (_, _, all, _) = stubRun(32, slow, rollout = Rollout(0, Some(0)))
+  assertEq(all, ["a: failed", "b: applied", "c: applied"])
+
+@test("a host with no plan counts as a failed host, so a limit it passes starts no host at all")
+fanOutPlanFailuresCount()
+  val stubs = [Stub("a", "0", "0"), Stub("b", "0", "0", fails = true), Stub("c", "0", "0")]
+  val (_, _, outcomes, r) = stubRun(32, stubs, rollout = Rollout(1, Some(0)))
+  assertEq(outcomes, ["a: not run", "b: not applied", "c: not run"])
+  assertEq(r.eventList.filter(x -> x.startsWith("apply")), [])
+  val (_, _, within, _) = stubRun(32, stubs, rollout = Rollout(1, Some(1)))
+  assertEq(within, ["a: applied", "b: not applied", "c: applied"])
+  // A run that applies nothing holds back no host.
+  val (_, _, none, _) = stubRun(32, stubs, apply = false, rollout = Rollout(1, Some(0)))
+  assertEq(none, ["a: not applied", "b: not applied", "c: not applied"])

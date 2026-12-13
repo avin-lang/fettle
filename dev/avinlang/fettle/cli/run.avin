@@ -3,19 +3,27 @@ module dev.avinlang.fettle.cli
 import avin.fs
 import avin.io
 import avin.time
-import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, pendingRecord, reveal}
+import avin.time.{Duration}
+import avin.threads.{withTimeout}
+import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, pendingRecord, providersWith, reveal}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{gather}
 import dev.avinlang.fettle.localfile.{sourceBytes}
 import dev.avinlang.fettle.project.{Project, checkProject}
-import dev.avinlang.fettle.report.{Unplanned, progressLine, runApplyStatus, runPlanStatus, showRunApplied, showRunPlan}
+import dev.avinlang.fettle.graph.{durationText}
+
+import dev.avinlang.fettle.report.{
+  NotPlanned, NotRun, TimedOut, Unplanned, Unreached, progressLine, runApplyStatus, runPlanStatus, showRunApplied,
+  showRunPlan
+}
+
 import dev.avinlang.fettle.syntax.{GroupD}
 import dev.avinlang.fettle.hosts.{Reach, reachOf as inventoryReach, selectedHosts, selectionTerms}
-import dev.avinlang.fettle.runner.{HostWork, Out, fanOut}
+import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn, fanOut}
 
 import dev.avinlang.fettle.transport.{
   BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Transport, TransportError,
-  Unreachable, connectSsh
+  Unreachable, connectSsh, loginUser
 }
 
 import dev.avinlang.ssh
@@ -33,7 +41,10 @@ private isTerminal(fd: int) -> bool
 // `selection` names (its words, as written), over SSH; without asking (`yes`); for the project in
 // `dir`. For remote hosts, `sshConfig` is read in place of `~/.ssh/config`, `knownHosts` is the
 // known-hosts file, `acceptNew` records a host key no file lists yet, and at most `parallel` hosts
-// are at work at once.
+// are at work at once. No host is started once more than `maxFailures` hosts have failed, a host
+// stops at its first failed resource with `stopOnFailure`, and a host's planning, and its applying,
+// may each take at most `hostTimeout`. `become` is `run`'s: its command runs as root the way each
+// host's `become` says, where without it the command runs as the login user.
 data RunArgs(
     local: bool,
     host: string,
@@ -43,7 +54,11 @@ data RunArgs(
     knownHosts: Option[string] = None,
     acceptNew: bool = false,
     selection: Vector[string] = [],
-    parallel: int = defaultParallel
+    parallel: int = defaultParallel,
+    maxFailures: Option[int] = None,
+    stopOnFailure: bool = false,
+    hostTimeout: Option[Duration] = None,
+    become: bool = false
 )
 
 // How many hosts of a run are at work at once when `--parallel` does not say (section 5.4).
@@ -54,12 +69,52 @@ private parallelOf(v: string, command: string) -> Result[int, string] = v.toIntO
   Some(n) if n >= 1 -> Ok(n)
   _ -> Err(s"fettle: --parallel needs a whole number of hosts from 1, not `$v`\n${hint(command)}")
 
+// The value of `--max-failures`, a whole number of hosts from 0, or the message refusing it.
+private maxFailuresOf(v: string, command: string) -> Result[int, string] = v.toIntOption() match
+  Some(n) if n >= 0 -> Ok(n)
+  _ -> Err(s"fettle: --max-failures needs a whole number of hosts from 0, not `$v`\n${hint(command)}")
+
+// The units of `--host-timeout`, the language's for a duration, in milliseconds; `ms` before `s`, as
+// a value is matched by its ending.
+private val timeoutUnits: Vector[(string, long)] = [
+  ("ms", 1),
+  ("s", 1000),
+  ("m", 60000),
+  ("h", 3600000),
+  ("d", 86400000)
+]
+
+// The value of `--host-timeout`: a whole number above 0 written in digits, then a unit of the
+// language's durations, `ms`, `s`, `m`, `h` or `d` (`30s`, `10m`); or the message refusing it.
+private hostTimeoutOf(v: string, command: string) -> Result[Duration, string]
+  val refused = Err(s"fettle: --host-timeout needs a duration such as `30s` or `10m`, not `$v`\n${hint(command)}")
+  val (suffix, scale) = timeoutUnits.find((u, _) -> v.endsWith(u)) match
+    Some(x) -> x
+    None -> return refused
+  val digits = v.stripSuffix(suffix)
+  if digits.isEmpty || !digits.forall(c -> '0' <= c <= '9') then return refused
+  val n = digits.toLongOption() match
+    Some(x) if x > 0 && x <= longestTimeout / scale -> x
+    _ -> return refused
+  Ok((n * scale).millis)
+
+// The longest `--host-timeout`, in milliseconds: about 292 years, so its microseconds fit a `long`
+// with room to add it to a clock's reading.
+private val longestTimeout: long = 9223372036854
+
 // The arguments of `plan` (`yes` not allowed) or `apply`, or the message refusing them. Without
 // `--local` the words are the target selection and the project's directory is `--dir`'s; with it,
 // the word is the directory, as is `--dir`'s value, and `--host` says which host this machine is. A
 // selection is checked for its form here (`selectionTerms`) and against the inventory by `targets`.
-runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
-  val command = if apply then "apply" else "plan"
+runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string] = argsOf(args, if apply then "apply" else "plan")
+
+// The arguments of `command`, `plan`, `apply` or `run`, as `runArgs` reads them: `--yes` and
+// `--stop-on-failure` are `apply`'s alone, `--max-failures` is `apply`'s and `run`'s, and `--become`
+// is `run`'s alone, refused with `--local` (this machine has no `become` setting).
+argsOf(args: Vector[string], command: string) -> Result[RunArgs, string]
+  val apply = command == "apply"
+  val adHoc = command == "run"
+  var become = false
   var local = false
   var yes = false
   var acceptNew = false
@@ -68,11 +123,15 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
   var sshConfig: Option[string] = None
   var knownHosts: Option[string] = None
   var parallel: Option[int] = None
+  var maxFailures: Option[int] = None
+  var stopOnFailure = false
+  var hostTimeout: Option[Duration] = None
   val words = Buffer[string]()
   var i = 0
   while i < args.length
     val a = args(i)
-    if a == "--host" || a == "--dir" || a == "--ssh-config" || a == "--known-hosts" || a == "--parallel"
+    val valued = ["--host", "--dir", "--ssh-config", "--known-hosts", "--parallel", "--host-timeout"].contains(a)
+    if valued || ((apply || adHoc) && a == "--max-failures")
       if i + 1 >= args.length then return Err(s"fettle: `$a` needs a value\n${hint(command)}")
       val v = Some(args(i + 1))
       a match
@@ -80,12 +139,16 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
         "--dir" -> dir = v
         "--ssh-config" -> sshConfig = v
         "--parallel" -> parallel = Some(parallelOf(args(i + 1), command)?)
+        "--max-failures" -> maxFailures = Some(maxFailuresOf(args(i + 1), command)?)
+        "--host-timeout" -> hostTimeout = Some(hostTimeoutOf(args(i + 1), command)?)
         _ -> knownHosts = v
       i += 2
       continue
     a match
       "--local" -> local = true
       "--yes" if apply -> yes = true
+      "--stop-on-failure" if apply -> stopOnFailure = true
+      "--become" if adHoc -> become = true
       "--accept-new" -> acceptNew = true
       _ if a.startsWith("-") -> return Err(s"fettle: unknown argument `$a`\n${hint(command)}")
       _ -> words += a
@@ -94,12 +157,26 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
     if sshConfig.isDefined || knownHosts.isDefined || acceptNew then return Err(
       s"fettle: --ssh-config, --known-hosts and --accept-new are for a remote host, and --local reaches none\n${hint(command)}"
     )
-    if parallel.isDefined then return Err(
-      s"fettle: --parallel is for a run over the inventory's hosts, and --local runs on this machine alone\n${hint(command)}"
+    if parallel.isDefined || maxFailures.isDefined
+      val which = if parallel.isDefined then "--parallel" else "--max-failures"
+      return Err(
+        s"fettle: $which is for a run over the inventory's hosts, and --local runs on this machine alone\n${hint(command)}"
+      )
+    if become then return Err(
+      s"fettle: --become runs the command as root the way a host's `become` says, and --local runs it as fettle's own user; run fettle as root instead\n${hint(command)}"
     )
     val extra = if dir.isDefined then 0 else 1
     if words.length > extra then return Err(s"fettle: unexpected argument `${words(extra)}`\n${hint(command)}")
-    return Ok(RunArgs(true, named.getOrElse(""), yes, dir.orElse(words.headOption).getOrElse(".")))
+    return Ok(
+      RunArgs(
+        true,
+        named.getOrElse(""),
+        yes,
+        dir.orElse(words.headOption).getOrElse("."),
+        stopOnFailure = stopOnFailure,
+        hostTimeout = hostTimeout
+      )
+    )
   named match
     Some(n) -> return Err(
       s"fettle: --host says which host this machine is, with --local; a remote host is an argument: `fettle $command $n`\n${hint(command)}"
@@ -119,7 +196,11 @@ runArgs(args: Vector[string], apply: bool) -> Result[RunArgs, string]
       knownHosts,
       acceptNew,
       words.toVector,
-      parallel.getOrElse(defaultParallel)
+      parallel.getOrElse(defaultParallel),
+      maxFailures,
+      stopOnFailure,
+      hostTimeout,
+      become
     )
   )
 
@@ -211,12 +292,14 @@ reachFailure(name: string, e: TransportError) -> string = s"fettle: $name: ${rea
 
 // The host `name`, which could not be used for `e`: unreachable unless the connection was made and
 // only becoming root was refused, which is the host's failure, not the network's.
-unusable(name: string, e: TransportError) -> Unplanned = Unplanned(name, e.failure != BecomeRefused, reachWhy(e))
+unusable(name: string, e: TransportError) -> Unplanned =
+  Unplanned(name, if e.failure == BecomeRefused then NotPlanned else Unreached, reachWhy(e))
 
 // A transport to the host `reach` describes, every script run as root the way its `become` says, on
-// a terminal where sudo wants one.
-private connected(reach: Reach, config: ssh.SshConfig) -> Result[Transport, TransportError]
+// a terminal where sudo wants one; without `become`, every script runs as the login user.
+private connected(reach: Reach, config: ssh.SshConfig, become: bool) -> Result[Transport, TransportError]
   val session = connectSsh(reach.target, config)?
+  if !become then return Ok(session)
   Ok(BecomeTransport(session, reach.become, "root", Some((script, input) -> session.runOnTerminal(script, input))))
 
 // `t`, once an empty script has run over it, so that a host that refuses to run anything (sudo
@@ -231,25 +314,48 @@ private readied(t: Transport) -> Result[Transport, TransportError] = t.run(":", 
     _ = t.close()
     Err(e)
 
+// The account a run logs in to `t` as: the SSH connection's user (`loginUser`) for a remote host;
+// `None` on this machine, which is not logged in to and applies as the account running fettle, the
+// facts' `user`.
+targetLogin(t: Target, config: Option[ssh.SshConfig]) -> Option[string] = (t.remote, config) match
+  (Some(reach), Some(c)) -> loginUser(reach.target, c).ok
+  _ -> None
+
 // The transport a run against `t` uses: this machine, or the host over SSH under the SSH
 // configuration `config` (a run with a remote host has one), connected, logged in and able to run a
-// script; or the host as unusable.
-private transportOf(t: Target, config: Option[ssh.SshConfig]) -> Result[Transport, Unplanned] = (t.remote, config) match
-  (Some(reach), Some(c)) -> connected(reach, c).flatMap(x -> readied(x)).mapErr(e -> unusable(t.name, e))
+// script, as root where `become` says so (`connected`); or the host as unusable.
+private transportOf(t: Target, config: Option[ssh.SshConfig], become: bool = true) -> Result[Transport, Unplanned] = (
+  t.remote,
+  config
+) match
+  (Some(reach), Some(c)) -> connected(reach, c, become).flatMap(x -> readied(x)).mapErr(e -> unusable(t.name, e))
   _ -> Ok(LocalTransport())
 
 // A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made; or
 // why there is none, in words under the host's name. The program's diagnostics for the host, and each
-// resource's outcome when the plan is applied, are printed through `out`.
+// resource's outcome when the plan is applied, are printed through `out`. With `stopOnFailure`, the
+// host's apply stops at its first failed resource. `login` is the account the host is logged in to as
+// (`host.login`), the facts' `user` where it is `None`.
 private planned(
     p: Project,
     vaults: Vaults,
     name: string,
     t: Transport,
-    out: Out
+    login: Option[string],
+    out: Out,
+    stopOnFailure: bool
 ) -> Result[(Engine, Plan), string]
   val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
-  val e = evaluate(p.files, name, facts, x -> p.read(x), p.templates, x -> vaults.names(x))
+  val e = evaluate(
+    p.files,
+    name,
+    facts,
+    x -> p.read(x),
+    p.templates,
+    x -> vaults.known(x),
+    login = login,
+    packages = p.mounts
+  )
   val (text, errors) = rendered(p, e.diagnostics)
   out.err(text)
   if errors > 0 then return Err("the program cannot be evaluated for it; its errors are reported above")
@@ -262,7 +368,9 @@ private planned(
     t,
     ctx,
     pendingRecord(facts.root),
-    listener = (node, action, outcome) -> out.out(progressLine(name, node, action, outcome))
+    providersWith(e.kinds),
+    listener = (node, action, outcome) -> out.out(progressLine(name, node, action, outcome)),
+    stopOnFailure = stopOnFailure
   )
   val plan = engine.plan(name, facts, e.graph)?
   Ok((engine, plan))
@@ -274,53 +382,121 @@ data Refused(message: string, status: int = 1)
 // A host's plan in a run, or why it has none.
 type HostPlan = Result[Plan, Unplanned]
 
+// What applying a host of a run gave: what it did, or that it timed out or was not run; `None` for a
+// host not applied.
+type HostApplied = Option[Result[Applied, Unplanned]]
+
 // What a run's hosts came to: each host's plan, or why it has none, and what applying each host
-// gave, `None` for a host not applied; both in the inventory's order.
-data Ran(plans: Vector[HostPlan], applied: Vector[Option[Applied]])
+// gave; both in the inventory's order.
+data Ran(plans: Vector[HostPlan], applied: Vector[HostApplied])
+
+// Whether a host's plan counts as a failure of the run's: the host was not reached, has no plan, or
+// has a resource that cannot be planned.
+private planFailed(h: HostPlan) -> bool = h.isErr || h.exists(p -> p.errors > 0)
+
+// Whether a host applied counts as a failure of the run's: a resource failed, or the host timed out.
+private applyFailed(h: HostApplied) -> bool = h match
+  Some(Ok(x)) -> x.failed > 0
+  Some(Err(_)) -> true
+  None -> false
+
+// The rollout of a run over the targets `ts` (section 5.4, decision 121): the smallest batches any of
+// their `rollout`s asks for, and the fewest failed hosts any of them, or `maxFailures`
+// (`--max-failures`), allows.
+rolloutOf(ts: Vector[Target], maxFailures: Option[int]) -> Rollout
+  val asked = ts.flatMap(t -> t.remote.map(r -> r.rollout).toVector)
+  val batches = asked.map(r -> r.batch).filter(b -> b > 0)
+  val limits = asked.flatMap(r -> r.maxFailures.toVector) ++ maxFailures.toVector
+  Rollout(batches.minOption.getOrElse(0), limits.minOption)
 
 // The work of the host `t` in a run (`fanOut`): reached as `config` says, planned, and applied
-// once told to go on. Its transport is made, used and closed on the host's own thread, and is closed
-// when the host has no plan, once it is applied, or when it is told not to go on.
+// once its turn says so. Its transport is made, used and closed on the host's own thread, and is
+// closed when the host has no plan, once it is applied, when it is told not to go on, and when it
+// runs out of time. Its reaching and planning, and its applying, may each take at most `a`'s
+// `hostTimeout`; a host that takes longer is `TimedOut`.
 private hostWork(
     p: Project,
     vaults: Vaults,
     t: Target,
-    config: Option[ssh.SshConfig]
-) -> HostWork[HostPlan, Option[Applied]] = out ->
-  val made: Result[(Engine, Plan), Unplanned] = transportOf(t, config) match
+    config: Option[ssh.SshConfig],
+    a: RunArgs
+) -> HostWork[HostPlan, HostApplied] = out ->
+  var opened: Option[Transport] = None
+  val reachAndPlan = () -> transportOf(t, config) match
     Err(u) -> Err(u)
-    Ok(transport) -> planned(p, vaults, t.name, transport, out) match
-      Ok(x) -> Ok(x)
-      Err(why) ->
-        _ = transport.close()
-        Err(Unplanned(t.name, false, why))
-  val rest = (_: Out, go: bool) -> made match
+    Ok(transport) ->
+      opened = Some(transport)
+      planned(p, vaults, t.name, transport, targetLogin(t, config), out, a.stopOnFailure) match
+        Ok(x) -> Ok(x)
+        Err(why) ->
+          _ = transport.close()
+          Err(Unplanned(t.name, NotPlanned, why))
+  val late = (d: Duration, doing: string) -> Unplanned(
+    t.name,
+    TimedOut,
+    s"it did not finish $doing in ${durationText(d.toMillis)}"
+  )
+  val made: Result[(Engine, Plan), Unplanned] = a.hostTimeout match
+    None -> reachAndPlan()
+    Some(d) -> withTimeout(d, _ -> reachAndPlan()) match
+      Some(x) -> x
+      None ->
+        opened.foreach(x -> _ = x.close())
+        Err(late(d, "planning"))
+  val rest = (_: Out, turn: Turn) -> made match
     Ok((engine, plan)) ->
-      val applied = if go then Some(engine.apply(plan)) else None
+      val applied: HostApplied = turn match
+        Go -> a.hostTimeout match
+          None -> Some(Ok(engine.apply(plan)))
+          Some(d) -> withTimeout(d, _ -> engine.apply(plan)) match
+            Some(x) -> Some(Ok(x))
+            None -> Some(Err(late(d, "applying")))
+        Held -> Some(Err(Unplanned(t.name, NotRun, "it was not run: more hosts failed than the run allows")))
+        Stop -> None
       _ = engine.transport.close()
       applied
     Err(_) -> None
   (made.map((_, plan) -> plan), rest)
 
-// The hosts of a run, or why the run could not start, before any host was reached: the targets
-// taken in the inventory's order and planned, at most `a.parallel` at work at once, each host's text
-// printed whole and in that order (`fanOut`). Once every host has planned, `decide` hears the plans
-// and answers which hosts are applied. Vaults are opened with the passphrase from `sources`, asked
-// for at the terminal when needed. A host that was not reached or not planned does not stop the
-// others.
-private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[bool]) -> Result[Ran, Refused]
+// What a run over hosts starts from: the project, checked; its vaults; the hosts to run against; and
+// the SSH configuration they are reached under (`None` with `--local`).
+private data Prepared(p: Project, vaults: Vaults, ts: Vector[Target], config: Option[ssh.SshConfig])
+
+// The project of `a` loaded and checked, its vaults opened with the passphrase from `sources`, and its
+// targets; or why a run cannot start, before any host was reached: the project cannot be loaded or
+// has errors (reported already), the target selection names nothing the inventory has (a usage
+// error), a host's connection cannot be read, or the SSH configuration cannot.
+private prepared(a: RunArgs, sources: Sources) -> Result[Prepared, Refused]
   val p = loaded(a.dir) match
     Some(x) -> x
     None -> return Err(Refused(""))
   val vaults = Vaults(a.dir, sources, true)
-  if report(p, checkProject(p, x -> vaults.names(x))) > 0 then return Err(Refused(""))
+  if report(p, checkProject(p, x -> vaults.known(x))) > 0 then return Err(Refused(""))
   if !a.local
     selected(a, p) match
       Err(e) -> return Err(Refused(e, if inventoryHosts(p).isEmpty then 1 else 2))
       Ok(_) -> ()
   val ts = targets(a, p, (file, secret) -> vaults.secret(file, secret)).mapErr(e -> Refused(e))?
   val config = if a.local then None else Some(configOf(a.sshConfig).mapErr(e -> Refused(e))?)
-  val (made, applied) = fanOut(a.parallel, ts.map(t -> hostWork(p, vaults, t, config)), decide)
+  Ok(Prepared(p, vaults, ts, config))
+
+// The hosts of a run, or why the run could not start, before any host was reached: the targets
+// taken in the inventory's order and planned, at most `a.parallel` at work at once, each host's text
+// printed whole and in that order (`fanOut`). Once every host has planned, `decide` hears the plans
+// and answers which hosts are applied. Vaults are opened with the passphrase from `sources`, asked
+// for at the terminal when needed. A host that was not reached or not planned does not stop the
+// others, unless the run's rollout (`rolloutOf`) allows fewer failed hosts: then the hosts not yet
+// started are not run. The hosts to apply are applied in the rollout's batches.
+private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[bool]) -> Result[Ran, Refused]
+  val r = prepared(a, sources)?
+  val (made, applied) = fanOut(
+    a.parallel,
+    r.ts.map(t -> hostWork(r.p, r.vaults, t, r.config, a)),
+    decide,
+    rollout = rolloutOf(r.ts, a.maxFailures),
+    planFailed = planFailed,
+    failed = applyFailed
+  )
   Ok(Ran(made, applied))
 
 // Each target's plan, or why it has none, in the inventory's order; or why the run could not start,
@@ -358,10 +534,10 @@ private notStarted(r: Refused, command: string) -> int
     return 2
   failed(r.message)
 
-// `fettle plan <targets> [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new]
-// [<vault options>]`: the plan of the program for each inventory host the targets name, reached over
-// SSH, at most `n` hosts at once. `fettle plan --local [--host <name>] [<vault options>] [dir]`: the
-// plan for this machine. Exit status 0 when nothing would change, 2 when something would, 1 on an
+// `fettle plan <targets> [--parallel n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts
+// f] [--accept-new] [<vault options>]`: the plan of the program for each inventory host the targets
+// name, reached over SSH, at most `n` hosts at once, each within `d`. `fettle plan --local [--host
+// <name>] [--host-timeout d] [<vault options>] [dir]`: the plan for this machine. Exit status 0 when nothing would change, 2 when something would, 1 on an
 // error, a host not reached among them; 2 also for a usage error.
 plan(args: Vector[string]) -> int
   val (sources, a) = parsed(args, false) match
@@ -373,12 +549,15 @@ plan(args: Vector[string]) -> int
   print(showRunPlan(ps))
   runPlanStatus(ps)
 
-// `fettle apply <targets> [--yes] [--parallel n] [--dir d] [--ssh-config f] [--known-hosts f]
-// [--accept-new] [<vault options>]`, or `fettle apply --local [--host <name>] [--yes] [<vault
+// `fettle apply <targets> [--yes] [--parallel n] [--max-failures n] [--stop-on-failure]
+// [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]`,
+// or `fettle apply --local [--host <name>] [--yes] [--stop-on-failure] [--host-timeout d] [<vault
 // options>] [dir]`: the plans printed and, once confirmed at a terminal (or with `--yes`), applied, at
-// most `n` hosts at once, each host's changed or failed resources printed as they end, whole and in
-// the inventory's order, then the summary. Exit status 0 when everything applied, 1 when anything
-// failed, a host was not reached or not applied, or on an error; 2 for a usage error.
+// most `n` hosts at once and in the inventory's `rollout` batches, no host started once more have
+// failed than the rollout or `--max-failures` allows, each host's changed or failed resources printed
+// as they end, whole and in the inventory's order, then the summary. Exit status 0 when everything
+// applied, 1 when anything failed, a host was not reached, not applied, timed out or not run, or on
+// an error; 2 for a usage error.
 apply(args: Vector[string]) -> int
   val (sources, a) = parsed(args, true) match
     Ok(x) -> x
@@ -398,8 +577,8 @@ apply(args: Vector[string]) -> int
     Some(code) -> return code
     None -> ()
   val results = r.plans.zip(r.applied).map((h, done) -> (h, done) match
-    (Ok(_), Some(x)) -> Ok(x)
-    (Ok(p), None) -> Err(Unplanned(p.host, false, "a resource cannot be planned"))
+    (Ok(_), Some(x)) -> x
+    (Ok(p), None) -> Err(Unplanned(p.host, NotPlanned, "a resource cannot be planned"))
     (Err(u), _) -> Err(u))
   print(showRunApplied(results, (time.monotonic() - start).toSeconds))
   runApplyStatus(results)

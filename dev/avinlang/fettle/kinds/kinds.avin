@@ -13,6 +13,7 @@ data FieldType
   DurationT
   SizeT
   ListT(element: FieldType)
+  MapT(key: FieldType, value: FieldType)
   // A `Command` (`validate`, `run`, a guard).
   CommandT
   // The text of a file: a `string`, or a `secret` where the field is secret-capable.
@@ -26,8 +27,16 @@ data FieldSpec(name: string, kind: FieldType, secret: bool = false, default: str
 // actions.
 data KindSpec(name: string, title: FieldType, refType: string, fields: List[FieldSpec], actions: List[string] = [])
 
+// The fields every kind has besides its own: `timeout`, how long a change of the resource, or an
+// action on it, may take (section 5.4).
+val commonFields: List[FieldSpec] = [FieldSpec("timeout", DurationT, false, "10m")]
+
 impl KindSpec
-  field(name: string) -> Option[FieldSpec] = fields.find(f -> f.name == name)
+  // The field `name`, the kind's own or a common one.
+  field(name: string) -> Option[FieldSpec] = allFields.find(f -> f.name == name)
+
+  // The kind's own fields, then the common ones.
+  allFields -> List[FieldSpec] = fields ++ commonFields
 
   hasAction(action: string) -> bool = actions.contains(action)
 
@@ -96,18 +105,58 @@ val fileKind: KindSpec = KindSpec(
   ]
 )
 
+// A directory; with `source`, a copy of that local directory tree, one `directory` or `file` a
+// subdirectory or file, given `owner` and `group`, `mode` (subdirectories) and `fileMode` (files)
+// (decisions 163 and 164); with `purge`, what it and the tree's subdirectories hold that no resource
+// declares is removed (decisions 166 to 168).
 val directoryKind: KindSpec = KindSpec(
   "directory",
   PathT,
   "Directory",
   [
+    FieldSpec("source", PathT),
     FieldSpec("owner", StringT),
     FieldSpec("group", StringT),
     FieldSpec("mode", ModeT),
+    FieldSpec("fileMode", ModeT),
     FieldSpec("present", BoolT, false, "true"),
     FieldSpec("purge", BoolT, false, "false")
   ]
 )
+
+// The directories `purge` refuses, a slip in whose path would empty a system (decision 167): `/`,
+// every directory directly under it, each home under `/home`, and the shared hierarchies under `/usr`
+// and `/var`.
+private val refusedUnderUsr: List[string] = [
+  "bin", "include", "lib", "lib32", "lib64", "libexec", "local", "sbin", "share", "src"
+]
+
+private val refusedUnderVar: List[string] = [
+  "cache", "lib", "local", "lock", "log", "mail", "opt", "run", "spool", "tmp"
+]
+
+// The absolute path `p` made normal as evaluation makes a path: `//` and `/./` folded, `..` taken
+// back, no trailing `/`.
+normalAbsolute(p: string) -> string
+  val parts = Buffer[string]()
+  for seg in p.split("/")
+    if seg == ".." && !parts.isEmpty then parts.remove(parts.length - 1)
+    else if !(seg.isEmpty || seg == "." || seg == "..") then parts += seg
+  s"/${parts.mkString("/")}"
+
+// Why `purge` refuses the directory `path` (absolute and normal), or `None` where it may purge it.
+refusedPurge(path: string) -> Option[string]
+  val parts = path.split("/").filter(p -> p.nonEmpty)
+  val refused = parts.length match
+    0 -> true
+    1 -> true
+    2 -> parts(0) match
+      "home" -> true
+      "usr" -> refusedUnderUsr.contains(parts(1))
+      "var" -> refusedUnderVar.contains(parts(1))
+      _ -> false
+    _ -> false
+  if refused then Some(s"`purge` refuses `$path`, which holds what the system or its users need") else None
 
 val symlinkKind: KindSpec = KindSpec(
   "symlink",
@@ -148,8 +197,10 @@ val downloadKind: KindSpec = KindSpec(
 )
 
 // A tar or zip archive kept at its path, fetched from `url` or uploaded from the local `source`,
-// pinned by its SHA-256 and unpacked into the directory `into` (section 4.2, decisions 100 to 107).
-// It needs one of `url` and `source`, which the checker asks for.
+// pinned by its SHA-256 and unpacked into the directory `into` (section 4.2, decisions 100 to 106 and
+// 137 to 139), owned by `owner` and `group` when declared, with `stripComponents` leading path
+// components removed. It needs one of `url` and `source`, and a `stripComponents` that is not
+// negative, which the checker asks for.
 val archiveKind: KindSpec = KindSpec(
   "archive",
   PathT,
@@ -159,7 +210,10 @@ val archiveKind: KindSpec = KindSpec(
     FieldSpec("source", PathT),
     FieldSpec("sha256", StringT, required = true),
     FieldSpec("into", PathT, required = true),
-    FieldSpec("creates", PathT)
+    FieldSpec("creates", PathT),
+    FieldSpec("owner", StringT),
+    FieldSpec("group", StringT),
+    FieldSpec("stripComponents", IntT, false, "0")
   ]
 )
 
@@ -181,21 +235,45 @@ val aptRepositoryKind: KindSpec = KindSpec(
 )
 
 // One line of a file whose other lines are not the program's: present anywhere in it, or in none of
-// its lines (section 10, decision 79).
+// its lines, the lines matching `replaces` replaced by it (section 10, decisions 79 and 130).
 val lineInFileKind: KindSpec = KindSpec(
   "lineInFile",
   PathT,
   "LineInFile",
   [
     FieldSpec("line", StringT, required = true),
+    FieldSpec("replaces", StringT),
+    FieldSpec("validate", CommandT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// A block of lines of a file whose other lines are not the program's, between two marker lines
+// naming it (decisions 157 to 162): `name` tells the blocks of one path apart, `block` is its lines,
+// `comment` and `commentEnd` make the markers comments in the file's own syntax, and `insertAfter`,
+// `insertBefore` or `atStart` place a block the file does not hold yet. A present block needs
+// `block`; one declared `present = false` does not, so the schema requires only `name`.
+val blockInFileKind: KindSpec = KindSpec(
+  "blockInFile",
+  PathT,
+  "BlockInFile",
+  [
+    FieldSpec("name", StringT, required = true),
+    FieldSpec("block", StringT),
+    FieldSpec("comment", StringT, false, "#"),
+    FieldSpec("commentEnd", StringT),
+    FieldSpec("insertAfter", StringT),
+    FieldSpec("insertBefore", StringT),
+    FieldSpec("atStart", BoolT, false, "false"),
     FieldSpec("validate", CommandT),
     FieldSpec("present", BoolT, false, "true")
   ]
 )
 
 // A scheduled job (section 4.2): the file `/etc/cron.d/<name>` holding one line, the `schedule`, the
-// `user` the job runs as and the `command`. A job that is present needs `schedule` and `command`;
-// one declared `present = false` needs neither, so the schema requires none.
+// `user` the job runs as and the `command`, under the `environment` the job is given. A job that is
+// present needs `schedule` and `command`; one declared `present = false` needs neither, so the schema
+// requires none.
 val cronKind: KindSpec = KindSpec(
   "cron",
   StringT,
@@ -204,14 +282,48 @@ val cronKind: KindSpec = KindSpec(
     FieldSpec("schedule", StringT),
     FieldSpec("user", StringT, false, "root"),
     FieldSpec("command", CommandT),
+    FieldSpec("environment", MapT(StringT, StringT)),
     FieldSpec("present", BoolT, false, "true")
   ]
 )
 
+// A git working tree at its path, checked out at the commit `revision` names by its full SHA-1, fetched
+// from `repo` (section 10, decisions 169 to 174), owned by `owner` and `group` when declared, fetched
+// `depth` commits deep when declared.
+val gitCheckoutKind: KindSpec = KindSpec(
+  "gitCheckout",
+  PathT,
+  "GitCheckout",
+  [
+    FieldSpec("repo", StringT, required = true),
+    FieldSpec("revision", StringT, required = true),
+    FieldSpec("owner", StringT),
+    FieldSpec("group", StringT),
+    FieldSpec("depth", IntT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// Why `revision` is not a commit's full SHA-1 (40 hexadecimal digits, in either case), or `None` when
+// it is one (decision 169).
+gitRevisionError(revision: string) -> Option[string] =
+  if revision.byteLength == 40 && revision.forall(c -> '0' <= c <= '9' || 'a' <= c <= 'f' || 'A' <= c <= 'F') then None
+  else Some(
+    s"`revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$revision` is not one: a branch or a tag moves, and a checkout is pinned"
+  )
+
+// Why an `archive`'s or a `download`'s `sha256` is not a SHA-256 digest (64 hexadecimal digits, in
+// either case), or `None` when it is one (decision 196).
+sha256Error(hash: string) -> Option[string] =
+  if hash.byteLength == 64 && hash.forall(c -> '0' <= c <= '9' || 'a' <= c <= 'f' || 'A' <= c <= 'F') then None
+  else Some(
+    s"`sha256` is a SHA-256 digest, 64 hexadecimal digits, and `$hash` is not one: what is fetched is checked against it"
+  )
+
 // Every built-in kind, in the order the design lists them.
 val builtinKinds: List[KindSpec] = [
-  packageKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind, commandKind,
-  downloadKind, archiveKind, aptRepositoryKind, cronKind
+  packageKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind, blockInFileKind,
+  commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind
 ]
 
 // The built-in kind named `name`.

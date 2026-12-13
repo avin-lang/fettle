@@ -107,6 +107,17 @@ checkedLineCounts()
   assertEq(checkAnswer([s"$dir/site"]).out, s"checked $dir/site: 2 files, 1 template, 0 hosts\n")
   _ = fs.removeDirAll(dir)
 
+@test("a template with block lines is one template to check, and fmt leaves it byte for byte")
+templateBlocksCheckedNotFormatted()
+  val dir = siteIn("cli-template-blocks", "group web\n  host a at \"10.0.0.1\"\n")
+  val t = "@params(xs: [string], ok: bool)\n  @for x in xs\n    server   ${x} ;\n\t@end\n@if ok\n  a  =  1\n@else\nb\n@end\n"
+  _ = fs.writeText(s"$dir/site/motd.tmpl", t)
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 1 file, 1 template, 1 host\n", ""))
+  assertEq(fmtAnswer([s"$dir/site"]), Answer(0, "", ""))
+  assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(0, "", ""))
+  assertEq(fs.readText(s"$dir/site/motd.tmpl").getOrElse(""), t)
+  _ = fs.removeDirAll(dir)
+
 @test("graph, plan and apply find the project however its directory is written")
 commandsEveryDirectory()
   val fixture = fs.absolute("tests/fixtures/debian12.json").getOrElse("")
@@ -197,6 +208,20 @@ fmtFilesAndDirectories()
   assertEq(textAt(s"$dir/site/main.fettle"), loose)
   _ = fs.removeDirAll(dir)
 
+@test("fmt writes collection types as `[T]` and `{K: V}`, and refuses a file that writes `List[T]`")
+fmtCollectionTypes()
+  val loose = "data D(a: [ string ]?, b: {string:[int?]})\n"
+  val dir = siteIn("cli-fmt-types", loose)
+  assertEq(fmtAnswer([s"$dir/site"]), Answer(0, "", ""))
+  assertEq(textAt(s"$dir/site/main.fettle"), "data D(a: [string]?, b: {string: [int?]})\n")
+  _ = fs.writeText(s"$dir/site/old.fettle", "data E(a: List[string])\n")
+  val old = fmtAnswer([s"$dir/site"])
+  assertEq(old.code, 1)
+  assert(old.err.contains("E0159"))
+  assert(old.err.contains("write `[string]`"))
+  assertEq(textAt(s"$dir/site/old.fettle"), "data E(a: List[string])\n")
+  _ = fs.removeDirAll(dir)
+
 @test("a directory with no `.fettle` file is an error naming it, for every command")
 noProject()
   val fixture = fs.absolute("tests/fixtures/debian12.json").getOrElse("")
@@ -285,11 +310,27 @@ helpAnswers()
     for form in c.forms
       assert(usage().contains(s" $form\n"))
       assert(helpOf(c).contains(s" $form\n"))
-  assertEq(commands.map(c -> c.name), ["check", "fmt", "graph", "facts", "trust", "plan", "apply", "vault"])
+  assertEq(
+    commands.map(c -> c.name),
+    ["check", "fmt", "graph", "facts", "trust", "plan", "apply", "run", "get", "update", "vendor", "vault"]
+  )
   assert(helpOf(commandOf("vault").get).contains("--new-vault-password-file"))
   assert(!helpOf(commandOf("check").get).contains("--new-vault-password-file"))
   assert(usage().startsWith("usage: fettle check [<vault options>] [dir]\n       fettle fmt "))
   assert(usage().contains("       fettle help [<command>]\n       fettle --version\n"))
+
+@test("plan's help names --parallel and --host-timeout but not apply's rollout options; apply's names them all")
+planHelpOptions()
+  val plan = helpOf(commandOf("plan").get)
+  assert(plan.contains("[--parallel n]"))
+  assert(plan.contains("Up to --parallel hosts (32 by default) are\nat work at once"))
+  assert(plan.contains("--host-timeout"))
+  assert(!plan.contains("--max-failures"))
+  assert(!plan.contains("--stop-on-failure"))
+  val apply = helpOf(commandOf("apply").get)
+  for o in ["--parallel n", "--max-failures n", "--stop-on-failure"]
+    assert(apply.contains(o))
+  assertEq(cliMain(["plan", "web", "--max-failures", "1"]), 2)
 
 @test("the help and the version exit 0, written by the command itself")
 helpExitStatus()

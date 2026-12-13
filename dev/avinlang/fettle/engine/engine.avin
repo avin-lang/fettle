@@ -2,9 +2,11 @@ module dev.avinlang.fettle.engine
 
 import avin.collections.mutable.{Map as Table}
 import avin.random.{Random}
+import avin.threads.{withTimeout}
+import avin.time
 import dev.avinlang.json.{Arr, Str, parse as parseJson, quote as jsonQuote}
 import dev.avinlang.fettle.facts.{Facts}
-import dev.avinlang.fettle.graph.{Graph, Node, ResourceId}
+import dev.avinlang.fettle.graph.{DurationV, Graph, Node, ResourceId, TriggerEdge, durationText}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbe, probeScript, quote}
 import dev.avinlang.fettle.transport.{Transport}
 
@@ -43,8 +45,9 @@ runs(op: Op) -> bool = op match
   Run(_) -> true
   _ -> false
 
-// One resource of a plan: what it needs, or why it cannot be planned.
-data Entry(node: Node, delta: Result[Delta, string])
+// One resource of a plan: what it needs, or why it cannot be planned, and the directories its paths
+// are made in that it leaves to resources applied before it (`parentCheck`).
+data Entry(node: Node, delta: Result[Delta, string], awaits: Vector[Awaited] = [])
 
 impl Entry
   // What the resource needs, when it could be planned.
@@ -88,8 +91,30 @@ impl Plan
   hasWork -> bool = entries.exists(e -> e.changing) || !actions.isEmpty || !dropped.isEmpty
 
 // Why a resource or an action failed: the reason, the command that failed as a report shows it
-// (empty when none ran), how it ended, and the last lines of its error output.
-data Failure(reason: string, command: string, ending: string, stderr: Vector[string])
+// (empty when none ran), how it ended, the last lines of its error output, and whether it failed by
+// running longer than its timeout.
+data Failure(
+    reason: string,
+    command: string,
+    ending: string,
+    stderr: Vector[string],
+    timedOut: bool = false,
+    stops: bool = false
+)
+
+// How long a resource's change, or an action on it, may take when its `timeout` does not say: ten
+// minutes (section 5.4), in milliseconds.
+val defaultResourceTimeout: long = 600000
+
+// How long the change of `node`, or an action on it, may take, in milliseconds.
+resourceTimeout(node: Node) -> long = node.field("timeout") match
+  Some(DurationV(ms)) -> ms
+  _ -> defaultResourceTimeout
+
+// The failure of a change or action that ran longer than its timeout of `ms` milliseconds, the
+// command at work then (empty for none).
+private timedOutFailure(ms: long, command: string) -> Failure =
+  Failure(s"it ran longer than its timeout, ${durationText(ms)}", command, "", [], true)
 
 // How a resource ended.
 data Outcome
@@ -143,24 +168,32 @@ private hostPath(file: string) -> Result[string, string] =
 // `pendingFile` is where the host keeps its pending record (see `pendingRecord`), `providers`
 // answers the provider of a kind, and `listener` hears each resource's outcome as it is decided
 // (with the empty action), then the outcome of each action run on it (with the action's name). A
-// failed action makes its resource's outcome `Failed` too, so what depends on it is skipped.
+// failed action makes its resource's outcome `Failed` too, so what depends on it is skipped. Each
+// resource's change and each action runs for at most the resource's timeout (`resourceTimeout`); one
+// that runs longer fails, and as the session it was cut off in cannot be trusted, every resource
+// after it is skipped. With `stopOnFailure`, the first failure of any kind does the same (5.5).
 class Engine(
     val transport: Transport,
     val ctx: Context,
     val pendingFile: string,
     val providers: (string) -> Option[Provider] = k -> builtinProvider(k),
-    val listener: (Node, string, Outcome) -> unit = (_, _, _) -> ()
+    val listener: (Node, string, Outcome) -> unit = (_, _, _) -> (),
+    val stopOnFailure: bool = false
 )
   // Whether the host has been changed during this apply, so that a plan's probe may be stale.
   private var touched = false
+
+  // The command of the step at work, as a report shows it.
+  private var running = ""
 
   // The outputs of the probes run since the host last changed, by their commands.
   private val probed = Table[string, Vector[Output]]()
 
   // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe, the
   // pending record and the directories paths are to be created in read in one round trip. A
-  // resource whose path would be created in a directory that is neither on the host nor declared
-  // cannot be planned (`parentProblem`). An error is a host that could not be probed.
+  // resource whose path would be created in a directory that is neither on the host nor declared,
+  // nor possibly made by a resource that applies before it, cannot be planned (`parentCheck`). An
+  // error is a host that could not be probed.
   plan(host: string, facts: Facts, graph: Graph) -> Result[Plan, string]
     ctx.facts = Some(facts)
     ctx.graph = Some(graph)
@@ -193,18 +226,26 @@ class Engine(
     val found = if dirs.isEmpty then Table[string, string]() else readParents(dirs, outputs(dirsAt))?
     val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
+    ctx.toApply.clear()
     var i = 0
     for node in graph.nodes
       val delta = slots(i) match
         Ok(at) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
         Err(e) -> Err(e)
       val checked = delta match
-        Ok(d) -> parentProblem(node, d, resources, found).map(why -> Err(why)).getOrElse(Ok(d))
+        Ok(d) -> parentCheck(node, d, resources, found, ctx).map(aw -> (awaiting(d, aw), aw))
         Err(e) -> Err(e)
-      entries += Entry(node, checked)
+      entries += Entry(node, checked.map(x -> x.0), checked.map(x -> x.1).getOrElse([]))
+      checked match
+        Ok((d, _)) if d.inSync -> ()
+        _ -> ctx.toApply += node.id
       i += 1
-    val declared = recorded.filter(r -> graph.nodes.exists(n -> n.id == r.id))
-    val dropped = recorded.filter(r -> !graph.nodes.exists(n -> n.id == r.id))
+    // A pending action is dropped once its resource, or the action itself, is no longer declared.
+    val stillDeclared = (r: Pending) -> graph.nodes.exists(
+      n -> n.id == r.id && !providers(n.id.kind).exists(p -> !p.offers(n, r.action))
+    )
+    val declared = recorded.filter(stillDeclared)
+    val dropped = recorded.filter(r -> !stillDeclared(r))
     Ok(Plan(host, facts, graph, entries.toVector, actionsOf(graph, entries.toVector, declared), recorded, dropped))
 
   // The actions a plan runs: each trigger with a source that changes, and each pending action, once
@@ -273,6 +314,7 @@ class Engine(
   // Runs one step, answering why it failed, if it did.
   private run(step: Step) -> Option[Failure]
     probed.clear()
+    running = step.shown
     transport.run(step.script, step.input) match
       Err(e) -> Some(Failure(e.message, step.shown, "", []))
       Ok(r) if r.succeeded -> None
@@ -300,6 +342,7 @@ class Engine(
     // The providers read the host's facts and graph from the plan, whichever engine made it.
     ctx.facts = Some(plan.facts)
     ctx.graph = Some(plan.graph)
+    ctx.toApply.clear()
     val g = plan.graph
     val outcomes = Buffer[Outcome]()
     for _ in 0 ..< g.nodes.length
@@ -313,23 +356,44 @@ class Engine(
     if !plan.dropped.isEmpty
       record.filterInPlace(p -> !plan.dropped.contains(p))
       _ = writeRecord(record)
+    // The resource whose failure stopped the host, after which nothing more is applied.
+    var stopped: Option[int] = None
     for i in 0 ..< g.nodes.length
       val node = g.nodes(i)
-      val blocker = g.edges.find(e -> e.to == i && outcomes(e.from).blocks)
-      outcomes(i) = (decided.get(i), blocker) match
-        (Some(o), _) -> o
-        (None, Some(e)) -> Skipped(e.from)
-        (None, None) -> resource(plan, i, outcomes, record, fired, decided)
+      val blocker = g.edges.find(e -> g.later(e) == i && outcomes(g.earlier(e)).blocks)
+      outcomes(i) = (decided.get(i), stopped, blocker) match
+        (Some(o), _, _) -> o
+        (None, Some(k), _) -> Skipped(k)
+        (None, None, Some(e)) -> Skipped(g.earlier(e))
+        (None, None, None) -> resource(plan, i, outcomes, record, fired, decided)
       listener(node, "", outcomes(i))
-      if !outcomes(i).blocks
+      if !outcomes(i).blocks && stopped.isEmpty
         for a in actionsFor(plan, i, record, fired)
-          val outcome = action(node, a, record)
+          val outcome = timed(resourceTimeout(node), () -> action(node, a, record))
           runs += ActionRun(i, a, outcome)
           listener(node, a, outcome)
           if outcome.blocks
             outcomes(i) = outcome
             break
+      if stopped.isEmpty && halts(outcomes(i)) then stopped = Some(i)
     Applied(plan, outcomes.toVector, runs.toVector)
+
+  // Whether the outcome `o` stops the host: a timeout always, any failure under `stopOnFailure`.
+  private halts(o: Outcome) -> bool = o match
+    Failed(f) -> f.timedOut || f.stops || stopOnFailure
+    _ -> false
+
+  // What `body` answers, run for at most `ms` milliseconds; a failure past the time, or no answer in
+  // it, is the timeout's failure naming the command at work.
+  private timed(ms: long, body: () -> Outcome) -> Outcome
+    running = ""
+    val began = time.monotonic()
+    val ended = withTimeout(ms.millis, _ -> body())
+    val late = (time.monotonic() - began).toMillis >= ms
+    ended match
+      Some(Failed(f)) if late -> Failed(timedOutFailure(ms, f.command))
+      Some(o) -> o
+      None -> Failed(timedOutFailure(ms, running))
 
   // The actions to run on the resource at `i`: those a source fired this run, then those pending.
   private actionsFor(plan: Plan, i: int, record: Buffer[Pending], fired: Buffer[(int, string)]) -> Vector[string]
@@ -369,12 +433,15 @@ class Engine(
       Ok(d) -> d
       Err(e) -> return Failed(Failure(e, "", "", []))
     if delta.inSync then return Unchanged
+    awaitedFailure(plan.entries(i).awaits) match
+      Some(f) -> return Failed(f)
+      None -> ()
     val group = Buffer[(int, Delta)]()
     group += (i, delta)
     if provider.batches
       var j = i + 1
       while j < g.nodes.length && g.nodes(j).id.kind == node.id.kind && !g.edges.exists(
-        e -> e.to == j && (e.from >= i || outcomes(e.from).blocks)
+        e -> g.later(e) == j && (g.earlier(e) >= i || outcomes(g.earlier(e)).blocks)
       )
         current(plan, provider, j) match
           Ok(d) -> if !d.inSync then group += (j, d)
@@ -385,6 +452,26 @@ class Engine(
       val (at, _) = group(k)
       decided(at) = ended(k)
     ended(0)
+
+  // Why the path a resource makes cannot be made, if it cannot: one of the directories `awaits`,
+  // which the plan left to resources applied before it, is still not a directory on the host. That
+  // failure stops the host, as nothing after it was planned with the directory missing.
+  private awaitedFailure(awaits: Vector[Awaited]) -> Option[Failure]
+    if awaits.isEmpty then return None
+    val script = awaitedProbe(awaits) match
+      Ok(s) -> s
+      Err(e) -> return Some(Failure(e, "", "", [], false, true))
+    transport.run(script, Array.empty[byte]()) match
+      Err(e) -> Some(Failure(e.message, "", "", [], false, true))
+      Ok(r) if !r.succeeded ->
+        Some(
+          Failure("the directories it is made in cannot be probed", "", r.endingText, lastLines(r.err, 20), false, true)
+        )
+      Ok(r) ->
+        val lines = r.out.lines
+        for (a, k) in awaits.zipWithIndex
+          if k >= lines.length || lines(k) != "dir" then return Some(Failure(a.missing, "", "", [], false, true))
+        None
 
   // Applies the resources of `group` (each with what it needs) with one set of steps, answering
   // each one's outcome.
@@ -408,6 +495,34 @@ class Engine(
       writeRecord(record) match
         Some(f) -> return all(Failed(f))
         None -> ()
+    val limit = group.map((k, _) -> resourceTimeout(g.nodes(k))).max
+    running = ""
+    val began = time.monotonic()
+    val ended = withTimeout(limit.millis, _ -> change(g, provider, group, triggers, fired))
+    val late = (time.monotonic() - began).toMillis >= limit
+    ended match
+      Some(out) if !late || !out.exists(o -> o.blocks) -> out
+      Some(out) -> all(Failed(timedOutFailure(limit, failedCommand(out))))
+      None -> all(Failed(timedOutFailure(limit, running)))
+
+  // The command of the first failure among `outcomes`, empty for none.
+  private failedCommand(outcomes: Vector[Outcome]) -> string
+    for o in outcomes
+      o match
+        Failed(f) -> return f.command
+        _ -> ()
+    ""
+
+  // Makes the changes of `group` with one set of steps and verifies each resource, answering each
+  // one's outcome; the actions of `triggers` its resources fire go into `fired`.
+  private change(
+      g: Graph,
+      provider: Provider,
+      group: Vector[(int, Delta)],
+      triggers: Vector[TriggerEdge],
+      fired: Buffer[(int, string)]
+  ) -> Vector[Outcome]
+    val all = (o: Outcome) -> group.map(_ -> o)
     val (first, firstDelta) = group(0)
     val made =
       if provider.batches then provider.together(group.map((k, d) -> (g.nodes(k), d)), ctx)

@@ -1,0 +1,252 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.json.{Json, Null, parse as parseJson}
+
+import dev.avinlang.fettle.kinds.{builtinKinds}
+import dev.avinlang.fettle.syntax.{directiveWords, keywords}
+
+// The TextMate grammars in `grammars/`: each must parse, and the words each names must be the words
+// the lexer, the parser and the kinds registry know, so a word added to fettle without its grammar
+// fails here.
+
+// The grammar file `name` in `grammars/`, parsed; `Null` where it is missing or is not JSON.
+grammarJson(name: string) -> Json = parseJson(fs.readText(s"grammars/$name").getOrElse("")) match
+  Ok(j) -> j
+  Err(_) -> Null
+
+// The rule `key` of `grammar`'s repository, or `Null` where it has none.
+rule(grammar: Json, key: string) -> Json = grammar.get("repository").flatMap(r -> r.get(key)).getOrElse(Null)
+
+// Every `match` and `begin` regex of `r` and of the rules nested in its `patterns`.
+regexesOf(r: Json) -> Vector[string]
+  val out = Buffer[string]()
+  for k in ["match", "begin"]
+    r.get(k).flatMap(v -> v.asString) match
+      Some(s) -> out += s
+      None -> ()
+  for p in r.get("patterns").flatMap(ps -> ps.asVector).getOrElse([])
+    out ++= regexesOf(p)
+  out.toVector
+
+// The alternatives of the group that follows the first `opener` in `regex`, up to its `)`.
+alternatives(regex: string, opener: string) -> Vector[string]
+  val at = regex.indexOf(opener)
+  if at < 0 then return []
+  val from = at + opener.byteLength
+  regex.slice(from, regex.indexOf(")", from)).split('|').toVector
+
+// The words of every alternation, opened by `opener`, in `grammar`'s repository rules `keys`.
+wordsOf(grammar: Json, keys: List[string], opener: string) -> Vector[string] =
+  keys.toVector.flatMap(k -> regexesOf(rule(grammar, k))).flatMap(r -> alternatives(r, opener)).sorted
+
+@test("the fettle grammar parses, names its scope and file type, and has top-level patterns")
+fettleGrammarShape()
+  val g = grammarJson("fettle.tmLanguage.json")
+  assertEq(g.get("scopeName").flatMap(s -> s.asString), Some("source.fettle"))
+  assertEq(
+    g.get("fileTypes").flatMap(f -> f.asVector).map(xs -> xs.map(f -> f.asString.getOrElse(""))),
+    Some(["fettle"])
+  )
+  assert(g.get("patterns").flatMap(p -> p.asVector).map(p -> p.length).getOrElse(0) > 0)
+
+@test("the template grammar parses, names its scope, and embeds the fettle grammar")
+templateGrammarShape()
+  val g = grammarJson("fettle-template.tmLanguage.json")
+  assertEq(g.get("scopeName").flatMap(s -> s.asString), Some("text.fettle-template"))
+  assert(g.get("patterns").flatMap(p -> p.asVector).map(p -> p.length).getOrElse(0) > 0)
+  val holeIncludes = rule(g, "hole").get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+    p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+  )
+  assert(holeIncludes.contains("source.fettle"))
+
+@test("a file that is not JSON reads as Null, so the shape tests can fail")
+grammarJsonMissing()
+  assertEq(grammarJson("no-such.tmLanguage.json"), Null)
+
+@test("the grammar's reserved words are exactly the parser's keywords")
+grammarKeywords()
+  assertEq(wordsOf(grammarJson("fettle.tmLanguage.json"), ["keyword", "constant"], "(?:"), keywords.sorted)
+
+@test("`assert` and `is` are coloured as control keywords and are never a field's name")
+grammarAssertIs()
+  val control = rule(grammarJson("fettle.tmLanguage.json"), "keyword").get("patterns").flatMap(p -> p.asVector).getOrElse(
+    []
+  ).filter(p -> p.get("name").flatMap(n -> n.asString) == Some("keyword.control.fettle"))
+  assertEq(control.length, 1)
+  val words = alternatives(control(0).get("match").flatMap(m -> m.asString).getOrElse(""), "(?:")
+  assert(words.contains("assert"))
+  assert(words.contains("is"))
+  val fieldWords = wordsOf(grammarJson("fettle.tmLanguage.json"), ["field"], "(?!(?:")
+  assert(fieldWords.contains("assert"))
+  assert(fieldWords.contains("is"))
+  assert(keywords.contains("assert") && keywords.contains("is"))
+
+@test("the grammar's field rule keeps every keyword but `group` out of a field's name")
+grammarFieldExclusions()
+  val words = wordsOf(grammarJson("fettle.tmLanguage.json"), ["field"], "(?!(?:")
+  assertEq(words, keywords.filter(k -> k != "group").sorted)
+
+@test("the grammar's resource kinds are exactly the checker's built-in kinds")
+grammarResourceKinds()
+  assertEq(
+    wordsOf(grammarJson("fettle.tmLanguage.json"), ["resource"], "\\s*("),
+    builtinKinds.toVector.map(k -> k.name).sorted
+  )
+
+@test("the template grammar's directive words are exactly the lexer's")
+grammarDirectiveWords()
+  assertEq(wordsOf(grammarJson("fettle-template.tmLanguage.json"), ["directive"], "(@)("), directiveWords.sorted)
+
+@test(
+  "the grammar's contextual words are `host` and `at` in a host line, `action` before a name and `=`, and `params` in a template"
+)
+grammarContextualWords()
+  val declarations = regexesOf(rule(grammarJson("fettle.tmLanguage.json"), "declaration"))
+  val host = declarations.filter(r -> r.contains("(host)"))
+  assertEq(host.length, 1)
+  assert(host(0).contains("(at)"))
+  val action = declarations.filter(r -> r.contains("(action)"))
+  assertEq(action.length, 1)
+  assert(action(0).startsWith("^\\s*(action)\\s+"))
+  assert(action(0).contains("(?==(?!=))"))
+  assert(!keywords.contains("action"))
+  assert(regexesOf(rule(grammarJson("fettle-template.tmLanguage.json"), "params"))(0).contains("(params)"))
+
+@test("every built-in type the grammar colours is one the checker resolves")
+grammarPrimitiveTypes()
+  val g = grammarJson("fettle.tmLanguage.json")
+  val names = alternatives(regexesOf(rule(g, "primitiveName"))(0), "(?:")
+  assertEq(names.length, 8)
+  for n in names
+    assertEq(diags([source([record("T", [param("a", ty(n))])])]), "")
+  // Each colouring of the list names the same types.
+  val group = s"(${names.mkString("|")})"
+  for r in regexesOf(rule(g, "primitiveType"))
+    assert(r.contains(group))
+
+@test("a type the checker does not know is reported, so the primitive-type test can fail")
+grammarPrimitiveTypeControl()
+  assert(diags([source([record("T", [param("a", ty("strng"))])])]).nonEmpty)
+
+@test("the grammar's comments are the lexer's: a nesting block comment, a stray `*/`, and `//`")
+grammarComments()
+  val g = grammarJson("fettle.tmLanguage.json")
+  val includes = rule(g, "comment").get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+    p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+  )
+  assertEq(includes, ["#blockComment", "#strayCommentClose", "#lineComment"])
+  val block = rule(g, "blockComment")
+  assertEq(block.get("name").flatMap(n -> n.asString), Some("comment.block.fettle"))
+  assertEq(block.get("begin").flatMap(b -> b.asString), Some("/\\*"))
+  assertEq(block.get("end").flatMap(e -> e.asString), Some("\\*/"))
+  val nested = block.get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+    p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+  )
+  assertEq(nested, ["#blockComment"])
+  assertEq(rule(g, "lineComment").get("begin").flatMap(b -> b.asString), Some("//"))
+
+@test("the template grammar has a nesting block comment for `@/* … */` and the `@@/*` escape, both reachable")
+grammarTemplateComment()
+  val g = grammarJson("fettle-template.tmLanguage.json")
+  val c = rule(g, "comment")
+  assertEq(c.get("name").flatMap(s -> s.asString), Some("comment.block.fettle-template"))
+  assertEq(c.get("begin").flatMap(s -> s.asString), Some("@/\\*"))
+  assertEq(c.get("end").flatMap(s -> s.asString), Some("\\*/"))
+  assertEq(regexesOf(rule(g, "commentInner")), ["/\\*"])
+  assertEq(regexesOf(rule(g, "commentEscape")), ["@@/\\*"])
+  val included = g
+    .get("patterns")
+    .flatMap(ps -> ps.asVector)
+    .getOrElse([])
+    .map(p -> p.get("include").flatMap(i -> i.asString).getOrElse(""))
+  assert(included.contains("#comment"))
+  assert(included.contains("#commentEscape"))
+
+@test("the grammar's prefixed strings are the lexer's, `sh\"…\"` and `cmd\"…\"`, each with holes and escapes")
+grammarPrefixedStrings()
+  val forms = rule(
+    grammarJson("fettle.tmLanguage.json"),
+    "string"
+  ).get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  for (prefix, kind) in [("sh", "shell"), ("cmd", "command")]
+    val begin = s"(?<![\\p{L}\\p{N}_])($prefix)(\")(?!\"\")"
+    val matching = forms.filter(f -> f.get("begin").flatMap(b -> b.asString) == Some(begin))
+    assertEq(matching.length, 1)
+    val f = matching(0)
+    assertEq(f.get("name").flatMap(n -> n.asString), Some(s"string.quoted.double.$kind.fettle"))
+    assertEq(
+      f.get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+        p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+      ),
+      ["#escape", "#hole"]
+    )
+
+// The includes of `r`'s `patterns`, in order.
+private includesOf(r: Json) -> Vector[string] = r.get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+  p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+)
+
+@test("the grammar colours `[T]` and `{K: V}` where a type is written, after a name's `:` and a function's `) ->`")
+grammarCollectionTypes()
+  val g = grammarJson("fettle.tmLanguage.json")
+  val top = includesOf(g)
+  // Before the capitalised-type and operator rules, which would take its `[`, `{` and names.
+  assert(top.contains("#collectionType"))
+  assert(top.indexOf("#collectionType") < top.indexOf("#typeArguments"))
+  assert(top.indexOf("#collectionType") < top.indexOf("#operator"))
+  val forms = rule(g, "collectionType").get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  assertEq(forms.length, 2)
+  val names = alternatives(regexesOf(rule(g, "primitiveName"))(0), "(?:")
+  val position = "(?:(?<=[\\p{L}\\p{N}_])\\s*(:)|(?<=\\))\\s*(->))\\s*"
+  val typeStart = s"(?=\\s*(?:[\\[{A-Z]|(?:${names.mkString("|")})(?![\\p{L}\\p{N}_])))"
+  for (form, (opening, closing)) in forms.zip([("(\\[)", "\\]"), ("(\\{)", "\\}")])
+    assertEq(form.get("begin").flatMap(b -> b.asString), Some(s"$position$opening$typeStart"))
+    assertEq(form.get("end").flatMap(e -> e.asString), Some(closing))
+    assertEq(includesOf(form), ["#typeInner"])
+  // Inside a type: the nested forms, bracketed types, the built-in and capitalised types, and `?`.
+  assertEq(
+    includesOf(rule(g, "typeInner")),
+    ["#typeBrackets", "#typeArguments", "#primitiveName", "#type", "#operator"]
+  )
+  val nested = rule(g, "typeBrackets").get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  assertEq(nested.map(n -> n.get("begin").flatMap(b -> b.asString).getOrElse("")), ["\\[", "\\{"])
+  assertEq(nested.map(n -> n.get("end").flatMap(e -> e.asString).getOrElse("")), ["\\]", "\\}"])
+  for n in nested
+    assertEq(includesOf(n), ["#typeInner"])
+  assertEq(includesOf(rule(g, "typeArguments")), ["#typeInner"])
+
+@test(
+  "the grammar's triple forms are the lexer's: `\"\"\"…\"\"\"`, `sh\"\"\"…\"\"\"` and `cmd\"\"\"…\"\"\"`, closed by the last three quotes of a run"
+)
+grammarTripleStrings()
+  val forms = rule(
+    grammarJson("fettle.tmLanguage.json"),
+    "string"
+  ).get("patterns").flatMap(p -> p.asVector).getOrElse([])
+  val begins = forms.map(f -> f.get("begin").flatMap(b -> b.asString).getOrElse(""))
+  // A prefixed triple form comes before the bare one, and the bare one before `"…"`.
+  val plain = begins.indexOf("\"\"\"")
+  assert(plain >= 0)
+  assert(plain < begins.indexOf("\""))
+  for (prefix, kind) in [("sh", "shell"), ("cmd", "command"), ("", "")]
+    val begin = if prefix.isEmpty then "\"\"\"" else s"(?<![\\p{L}\\p{N}_])($prefix)(\"\"\")"
+    val matching = forms.filter(f -> f.get("begin").flatMap(b -> b.asString) == Some(begin))
+    assertEq(matching.length, 1)
+    val f = matching(0)
+    val name = if kind.isEmpty then "string.quoted.triple.fettle" else s"string.quoted.triple.$kind.fettle"
+    assertEq(f.get("name").flatMap(n -> n.asString), Some(name))
+    assertEq(f.get("end").flatMap(n -> n.asString), Some("\"\"\"(?!\")"))
+    if !prefix.isEmpty
+      assert(begins.indexOf(begin) < plain)
+      assertEq(
+        f.get("beginCaptures").flatMap(c -> c.get("1")).flatMap(c -> c.get("name")).flatMap(n -> n.asString),
+        Some(s"storage.type.string.$kind.fettle")
+      )
+    assertEq(
+      f.get("patterns").flatMap(p -> p.asVector).getOrElse([]).map(
+        p -> p.get("include").flatMap(i -> i.asString).getOrElse("")
+      ),
+      ["#escape", "#hole"]
+    )

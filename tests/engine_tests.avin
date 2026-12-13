@@ -231,9 +231,10 @@ removes()
   val p = planWith(engineIn(dir), g)
   assertEq(
     planText(p, dir),
-    "web1 (debian 12, amd64)\n - file /T/f\n - symlink /T/l\n - directory /T/d\n\nPlan: 1 host; 0 to create, 0 to change, 3 to remove, 0 actions.\n"
+    "web1 (debian 12, amd64)\n - directory /T/d\n - symlink /T/l\n - file /T/f\n\nPlan: 1 host; 0 to create, 0 to change, 3 to remove, 0 actions.\n"
   )
-  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed changed ok")
+  // Removals run in the reverse of declaration order.
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "ok changed changed changed")
   assertEq(entriesOf(dir), "")
   assertEq(planWith(engineIn(dir), g).hasWork, false)
   _ = fs.removeDirAll(dir)
@@ -250,8 +251,9 @@ removeRefuses()
     ]
   )
   val p = planWith(engineIn(dir), g)
-  assertEq(planText(p, dir).lines(1), " x file /T/d cannot be planned: the path is a directory, not a file")
+  assertEq(planText(p, dir).lines(1), " - directory /T/full")
   assertEq(planText(p, dir).lines(2), " x symlink /T/f cannot be planned: the path is a file, not a symlink")
+  assertEq(planText(p, dir).lines(3), " x file /T/d cannot be planned: the path is a directory, not a file")
   val a = engineIn(dir).apply(p)
   assertEq(outcomesOf(a), "failed failed failed")
   assertEq(textAt(s"$dir/full/y"), "y\n")
@@ -423,7 +425,7 @@ wrongKinds()
       node("symlink", s"$dir/d", 3, [("target", PathV("/"))]),
       node("file", s"$dir/p", 4, [("content", StrV("x"))]),
       node("symlink", s"$dir/nowhere", 5),
-      node("directory", s"$dir/purged", 6, [("purge", BoolV(true))]),
+      node("directory", s"$dir/purged", 6, [("purge", BoolV(true)), ("present", BoolV(false))]),
       node("file", s"$dir/both", 7, [("content", StrV("x")), ("source", PathV("/etc/hosts"))])
     ]
   )
@@ -436,8 +438,8 @@ wrongKinds()
       " x symlink /T/d cannot be planned: the path is a directory, not a symlink",
       " x file /T/p cannot be planned: the path is a special file (a device, a pipe or a socket), not a file",
       " x symlink /T/nowhere cannot be planned: a symlink needs a `target`",
-      " x directory /T/purged cannot be planned: `purge` is not supported yet",
-      " x file /T/both cannot be planned: a file takes `content` or `source`, not both"
+      " x file /T/both cannot be planned: a file takes `content` or `source`, not both",
+      " x directory /T/purged cannot be planned: a directory declared absent takes neither `source` nor `purge`"
     ]
   )
   _ = fs.removeDirAll(dir)

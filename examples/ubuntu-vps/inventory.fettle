@@ -1,0 +1,87 @@
+/* The inventory: which machines there are, what is particular to each, and
+   which roles they get. It plays the part of Ansible's inventory, group_vars
+   and site playbook at once. To use the example on your own VPS, change the
+   `host` line and its `domain`, put your public SSH key in files/admin.pub,
+   and make your own `secrets.vault`; nothing in `roles/` names a machine.
+   */
+import roles.{
+  App,
+  Database,
+  Site,
+  appServer,
+  baseSystem,
+  database,
+  firewall,
+  nginxSite,
+  operator,
+  postgresServer,
+  sshHardening,
+}
+
+/* The variables every VPS has, with their types. Ansible's group_vars are
+   untyped; here a host that leaves out a field with no default, or gives a
+   string where a size belongs, is an error at `fettle check`, before any
+   machine is touched.
+   */
+data VpsVars(
+  hostname: string,
+  // A DNS name that points at the machine: Let's Encrypt issues the
+  // certificate for it.
+  domain: string,
+  timezone: string = "UTC",
+  swap: size = 1GiB,
+  // The account for the person who runs the machine, made beside the image's
+  // own `ubuntu`.
+  admin: string = "deploy",
+  adminKeys: [string],
+  // Where Let's Encrypt may write about the certificate; `none` registers
+  // without an address.
+  acmeEmail: string? = none,
+  appWorkers: int = 2,
+  // How many days of nightly database dumps to keep.
+  backupDays: int = 14,
+)
+
+/* How fettle reaches every host: as the cloud image's default user, which may
+   sudo without a password, with each resource applied as root (Ansible's
+   `become: true`). fettle needs nothing on the machine but sshd and a POSIX
+   shell.
+   */
+connect all
+  user = "ubuntu"
+  become = Sudo
+
+// The group's settings are defaults; a host's own lines win.
+group vps: VpsVars
+  timezone = "America/Montreal"
+  // `local` reads a file of the project when the program is checked.
+  adminKeys = [local("files/admin.pub").trim()]
+  /* The address fettle connects to, and the public name whose DNS A record
+     points at it.
+     */
+  host web1 at "203.0.113.10"
+    hostname = "web1"
+    domain = "app.example.com"
+    swap = 2GiB
+
+// The one secret, read from a vault sealed at rest and committed beside the
+// program. Its value is a `secret`: fettle never prints it, and it cannot be
+// compared or put into a string by mistake.
+val dbPassword = secret.vault("secrets.vault", "helloDbPassword")
+
+val helloDb = Database(name = "hello", owner = "hello")
+val hello = App(name = "hello", port = 8000, database = helloDb)
+
+/* Every host of `vps` gets these roles, applied in this order on each run.
+   `h` is the host, and `h.vars` its `VpsVars`; `h.login` is the account
+   fettle logs in as, which must stay allowed by sshd.
+   */
+apply vps as h ->
+  baseSystem(h.vars.hostname, h.vars.timezone, h.vars.swap)
+  operator(h.vars.admin, h.vars.adminKeys)
+  sshHardening([h.login, h.vars.admin])
+  firewall(["OpenSSH", "80/tcp", "443/tcp"])
+  postgresServer(h.vars.backupDays, [helloDb])
+  database(helloDb, dbPassword)
+  appServer(hello, h.vars.appWorkers, dbPassword)
+  nginxSite(Site(h.vars.domain, hello.port, h.vars.acmeEmail))

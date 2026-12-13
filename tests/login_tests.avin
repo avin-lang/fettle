@@ -1,0 +1,144 @@
+module tests
+
+import avin.fs
+import avin.process
+import dev.avinlang.fettle.cli.{Target, main as cliMain, targetLogin}
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.facts.{Facts}
+import dev.avinlang.fettle.graph.{showGraph}
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.hosts.{Reach, loginOf}
+import dev.avinlang.fettle.transport.{SshTarget, Sudo}
+import dev.avinlang.ssh
+
+// `host.login`, the account fettle logs in as, beside `host.user`, the account it applies as.
+
+// The role `access(loginUser, keys)` managing the login user's authorized keys, applied to `web1` of
+// `inventory` with `h.login`, and a file showing both accounts.
+private loginProgram(inventory: Vector[string]) -> List[(string, string)] = [
+  (
+    "main.fettle",
+    src(
+      [
+        "role access(loginUser: string, keys: [string])",
+        "  user loginUser",
+        "    authorizedKeys = keys",
+        "role who(login: string, user: string)",
+        "  file \"/who\"",
+        "    content = \"${login} ${user}\"",
+        ""
+      ] ++ inventory ++ [
+        "",
+        "apply web as h -> access(h.login, [\"ssh-ed25519 AAAA k\"])",
+        "apply web as h -> who(h.login, h.user)"
+      ]
+    )
+  )
+]
+
+private val plainInventory: Vector[string] = ["group web", "  host web1 at \"10.0.0.1\""]
+
+// The graph of the login program for `web1` with `facts` and `login`, or its diagnostics.
+private loginGraph(facts: Facts, login: Option[string]) -> string
+  val p = projectOf(loginProgram(plainInventory))
+  val checked = checkProject(p).filter(d -> !d.warning)
+  if !checked.isEmpty then return checked.map(d -> shown(d)).mkString("\n")
+  val e = evaluate(p.files, "web1", facts, x -> p.read(x), p.templates, login = login)
+  if !e.diagnostics.isEmpty then return e.diagnostics.map(d -> shown(d)).mkString("\n")
+  showGraph(e.graph)
+
+// The facts of Ubuntu 24.04 as gathered through sudo: the user applied as is root.
+private becomeFacts() -> Facts = facts("ubuntu2404") with {user = "root", root = true}
+
+private graphShowing(account: string, who: string) -> string =
+  s"1. user \"$account\"\n     authorizedKeys = [\"ssh-ed25519 AAAA k\"]\n2. file \"/who\"\n     content = \"$who\"\n"
+
+@test("host.login under become is the login account while host.user is root: a role edits the login user's keys")
+loginUnderBecome()
+  assertEq(loginGraph(becomeFacts(), Some("ubuntu")), graphShowing("ubuntu", "ubuntu root"))
+
+@test("host.login without become, or with no login given, is the facts' user")
+loginWithoutBecome()
+  assertEq(loginGraph(facts("ubuntu2404"), None), graphShowing("ubuntu", "ubuntu ubuntu"))
+  assertEq(loginGraph(facts("ubuntu2404"), Some("ubuntu")), graphShowing("ubuntu", "ubuntu ubuntu"))
+
+@test("host.login is a string to the checker, and not anything else")
+loginChecked()
+  val applying = (role: string, arg: string) -> errorsIn(
+    [role, "  file \"/a\"", "group web", "  host web1 at \"10.0.0.1\"", s"apply web as h -> r($arg)"]
+  )
+  assertEq(applying("role r(s: string)", "h.login"), "")
+  assertEq(
+    applying("role r(n: int)", "h.login"),
+    "main.fettle:5:21 E0203 `r`'s `n` is an `int`, but this is a `string`"
+  )
+  assertEq(applying("role r(s: string)", "h.logins"), "main.fettle:5:21 E0202 a host has no field `logins`")
+
+private config(text: string) -> ssh.SshConfig = ssh.SshConfig.parse(text).ok.get
+
+@test("an inventory host's login: its user setting, the most specific one winning")
+loginFromInventory()
+  val files = projectOf(
+    loginProgram(
+      ["connect all", "  user = \"admin\"", "group web", "  host web1 at \"10.0.0.1\"", "    user = \"ubuntu\""]
+    )
+  ).files
+  assertEq(loginOf(files, "web1", config("Host *\n  User other\n")), Ok("ubuntu"))
+  val shared = projectOf(
+    loginProgram(["connect all", "  user = \"admin\"", "group web", "  host web1 at \"10.0.0.1\""])
+  ).files
+  assertEq(loginOf(shared, "web1", config("")), Ok("admin"))
+
+@test("an inventory host with no user logs in as the SSH configuration's User, else the local user")
+loginFallback()
+  val files = projectOf(loginProgram(plainInventory)).files
+  assertEq(loginOf(files, "web1", config("Host 10.0.0.1\n  User deploy\n")), Ok("deploy"))
+  assertEq(loginOf(files, "web1", config("Host other\n  User deploy\n")), Ok(process.env("USER").getOrElse("")))
+  assertEq(loginOf(files, "web1", config("")), Ok(process.env("USER").getOrElse("")))
+  assertEq(loginOf(files, "nowhere", config("")), Err("no group of the inventory holds a host `nowhere`"))
+
+@test("a run's login: the SSH connection's user for a remote host, none on this machine (the facts' user)")
+loginOfRunTarget()
+  val named = Target("web1", Some(Reach(SshTarget("10.0.0.1", user = Some("ubuntu")), Sudo)))
+  assertEq(targetLogin(named, Some(config("Host *\n  User other\n"))), Some("ubuntu"))
+  val unnamed = Target("web1", Some(Reach(SshTarget("10.0.0.1"), Sudo)))
+  assertEq(targetLogin(unnamed, Some(config("Host *\n  User other\n"))), Some("other"))
+  assertEq(targetLogin(unnamed, Some(config(""))), Some(process.env("USER").getOrElse("")))
+  assertEq(targetLogin(Target("local", None), None), None)
+
+@test("--local: host.login is the account running fettle, the same as host.user")
+loginLocal()
+  val me = facts("debian12") with {user = process.env("USER").getOrElse("")}
+  val who = process.env("USER").getOrElse("")
+  assertEq(loginGraph(me, targetLogin(Target("web1", None), None)), graphShowing(who, s"$who $who"))
+
+@test("fettle graph: --ssh-config needs a value, and an unreadable one is an error")
+graphSshConfig()
+  val dir = fs.createTempDir("fettle-login").getOrElse("")
+  _ = fs.writeText(s"$dir/config", "Host *\n  User deploy\n")
+  assertEq(
+    cliMain(
+      [
+        "graph",
+        "--facts",
+        "tests/fixtures/debian12.json",
+        "--host",
+        "web1",
+        "--ssh-config",
+        s"$dir/config",
+        "tests/examples/site"
+      ]
+    ),
+    0
+  )
+  _ = fs.removeDirAll(dir)
+  assertEq(cliMain(["graph", "--facts", "tests/fixtures/debian12.json", "--host", "web1", "--ssh-config"]), 2)
+  assertEq(
+    cliMain(
+      [
+        "graph", "--facts", "tests/fixtures/debian12.json", "--host", "web1", "--ssh-config", "/no/such/config",
+        "tests/examples/site"
+      ]
+    ),
+    1
+  )

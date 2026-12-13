@@ -1,0 +1,35 @@
+/* ufw, Ubuntu's firewall front end: a rule that lets traffic in, and the
+   firewall switched on.
+   */
+module kinds
+
+/* One `ufw allow` rule, titled by ufw's own words for it: an application
+   profile (`OpenSSH`) or a port and protocol (`443/tcp`). `ufw show added`
+   lists the rules as the commands that added them, whether or not the
+   firewall is on yet, so the rule is in place when one of those lines is
+   exactly `ufw allow <rule>`.
+   */
+kind ufwAllow(rule: string)
+  probe = cmd"ufw show added"
+  ok = probe.stdout.split("\n").contains("ufw allow ${rule}")
+  apply = cmd"ufw allow ${rule}"
+  show = "allow ${rule}"
+
+/* The firewall's state, `active` or `inactive`: the word after `Status:` on
+   the first line of `ufw status`, which the probe keeps and nothing else, so
+   the plan shows it as found and as wanted. `--force` answers ufw's "may
+   disrupt existing ssh connections" question, which fettle has no terminal
+   to answer; the role makes sure the SSH rule is in place first. Any other
+   title stops the plan with the message, before anything runs. `reload` is
+   an action: it runs only when a trigger fires it, as a service's `reload`
+   does.
+   */
+kind ufwStatus(state: string)
+  probe = sh"ufw status | sed -n 's/^Status: //p'"
+  ok = probe.stdout.trim() == state
+  apply = match state
+    "active" -> cmd"ufw --force enable"
+    "inactive" -> cmd"ufw disable"
+    other -> fail "ufw's status is `active` or `inactive`, not `${other}`"
+  action reload = cmd"ufw reload"
+  show = "${probe.stdout.trim()} -> ${state}"

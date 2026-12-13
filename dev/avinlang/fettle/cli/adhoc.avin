@@ -1,0 +1,222 @@
+module dev.avinlang.fettle.cli
+
+import avin.time.{Duration}
+import avin.threads.{withTimeout}
+import dev.avinlang.fettle.graph.{durationText}
+import dev.avinlang.fettle.report.{NotPlanned, NotRun, TimedOut, Trouble, Unplanned, Unreached}
+import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn, fanOut}
+import dev.avinlang.fettle.shell.{quote}
+import dev.avinlang.fettle.transport.{Ending, ExitCode, KilledBy, Transport}
+import dev.avinlang.fettle.vault.{Sources}
+
+// `fettle run`: one command run on every host the target selection names, reached, become root and
+// fanned out exactly as `apply` reaches, becomes and fans out (`prepared`, `transportOf`, `fanOut`),
+// each host's output printed whole and in the inventory's order, then a summary line. Nothing of the
+// program is evaluated and nothing is recorded on the hosts: the command is not a resource.
+
+// What running the command on a host came to: how it ended and what it printed, or why it did not
+// run (not reached, not able to run as root, timed out, not run).
+type HostRan = Result[Ended, Unplanned]
+
+// How a host's command ended, and what it printed on standard output and standard error, as text
+// (bytes that are not UTF-8 each replaced with U+FFFD).
+data Ended(ending: Ending, out: string, err: string)
+
+impl Ended
+  // Whether the command exited with status 0.
+  succeeded -> bool = ending == ExitCode(0)
+
+  // How the command ended, in words: `exited with status 2`, `killed by signal 9`.
+  endingText -> string = ending match
+    ExitCode(c) -> s"exited with status $c"
+    KilledBy(s) -> s"killed by signal $s"
+
+// The words of `args` before the first `--`, and those after it; `None` where there is no `--`.
+splitCommand(args: Vector[string]) -> (Vector[string], Option[Vector[string]])
+  val at = args.indexOf("--")
+  if at < 0 then (args, None) else (args.take(at), Some(args.drop(at + 1)))
+
+// The words of `args` before the first `--`, every word where there is none.
+beforeCommand(args: Vector[string]) -> Vector[string]
+  val (before, _) = splitCommand(args)
+  before
+
+// The command line `argv` as a script for the host's `/bin/sh`: each word quoted for it (`quote`)
+// and the words joined by spaces, so the host runs the program `argv(0)` with exactly the arguments
+// after it, no word expanded, split or read as an operator; or why it cannot be written: no word, or
+// a word holding a NUL, which no argument can.
+commandScript(argv: Vector[string]) -> Result[string, string]
+  if argv.isEmpty then return Err("fettle: run needs a command after `--`")
+  val words = Buffer[string]()
+  for w in argv
+    words += quote(w).mapErr(e -> s"fettle: $e")?
+  Ok(words.mkString(" "))
+
+// A host's part of a run's output, as pieces of text each on standard error where its flag says so:
+// a line naming the host and how its command ended (`exited with status 0`, `killed by signal 9`) or
+// why it did not run; then each line its command printed on standard output, after `  | `, on
+// standard output; then each line it printed on standard error, after `  ! `, on standard error.
+ranText(name: string, h: HostRan) -> Vector[(bool, string)] = h match
+  Err(u) -> [(false, s"$name  ${u.why}\n")]
+  Ok(r) ->
+    val out = Buffer[(bool, string)]()
+    out += (false, s"$name  ${r.endingText}\n")
+    for l in r.out.lines
+      out += (false, s"  | $l\n")
+    for l in r.err.lines
+      out += (true, s"  ! $l\n")
+    out.toVector
+
+// Whether the command ran on the host and exited with status 0.
+ranOk(h: HostRan) -> bool = h.exists(r -> r.succeeded)
+
+// The summary line of a run, after a blank line: every host counted, those whose command exited
+// with status 0, those where it failed (exited otherwise or was killed) or could not run as root,
+// and those not reached; then, only when there are any, the hosts timed out and those not run.
+ranSummary(hosts: Vector[HostRan]) -> string
+  val trouble = (t: Trouble) -> hosts.count(h -> h.err.exists(u -> u.trouble == t))
+  val succeeded = hosts.count(h -> ranOk(h))
+  val failed = hosts.count(h -> h.exists(r -> !r.succeeded)) + trouble(NotPlanned)
+  val out = StringWriter()
+  out.write(
+    s"\nRun: ${counted(hosts.length, "host")}; $succeeded succeeded, $failed failed, ${trouble(Unreached)} unreachable."
+  )
+  if trouble(TimedOut) > 0 then out.write(s" ${counted(trouble(TimedOut), "host")} timed out.")
+  if trouble(NotRun) > 0 then out.write(s" ${counted(trouble(NotRun), "host")} not run.")
+  out.write("\n")
+  out.text
+
+// The exit status of `fettle run`: 0 when the command exited with status 0 on every host, else 1.
+ranStatus(hosts: Vector[HostRan]) -> int = if hosts.forall(h -> ranOk(h)) then 0 else 1
+
+// The command `script` run on `t`, the host `name`'s transport, with nothing on its standard input,
+// within `hostTimeout`; or why it could not run (the session broke, sudo refused) or timed out.
+private commandRun(name: string, t: Transport, script: string, hostTimeout: Option[Duration]) -> HostRan
+  val go = () -> t.run(script, Array.empty[byte]()).map(
+    r -> Ended(r.ending, r.out, r.err)
+  ).mapErr(e -> unusable(name, e))
+  hostTimeout match
+    None -> go()
+    Some(d) -> withTimeout(d, _ -> go()) match
+      Some(x) -> x
+      None -> Err(lateFor(name, d, "running the command"))
+
+// The host `name`, timed out after `d` while `doing` something.
+private lateFor(name: string, d: Duration, doing: string) -> Unplanned =
+  Unplanned(name, TimedOut, s"timed out: it did not finish $doing in ${durationText(d.toMillis)}")
+
+// The work of running `script` on the host `name` in a run (`fanOut`): reached by `reach`, which
+// answers its transport (connected, logged in, able to run a script) or why it is unusable, then the
+// script run once its turn says so (`commandRun`). The transport is made, used and closed on the
+// host's own thread. Reaching the host, and running the command, may each take at most
+// `hostTimeout`. The host's text (`ranText`) is printed through its `Out` once its command ends.
+commandWork(
+    name: string,
+    reach: @sendable () -> Result[Transport, Unplanned],
+    script: string,
+    hostTimeout: Option[Duration]
+) -> HostWork[Result[unit, Unplanned], HostRan] = out ->
+  var opened: Option[Transport] = None
+  val connect = () -> reach() match
+    Ok(t) ->
+      opened = Some(t)
+      Ok(t)
+    Err(u) -> Err(u)
+  val made: Result[Transport, Unplanned] = hostTimeout match
+    None -> connect()
+    Some(d) -> withTimeout(d, _ -> connect()) match
+      Some(x) -> x
+      None ->
+        opened.foreach(x -> _ = x.close())
+        Err(lateFor(name, d, "connecting"))
+  val rest = (o: Out, turn: Turn) ->
+    val result: HostRan = made match
+      Err(u) -> Err(u)
+      Ok(t) ->
+        val r = turn match
+          Go -> commandRun(name, t, script, hostTimeout)
+          Held -> Err(Unplanned(name, NotRun, "not run: more hosts failed than the run allows"))
+          Stop -> Err(Unplanned(name, NotRun, "not run"))
+        _ = t.close()
+        r
+    for (err, text) in ranText(name, result)
+      if err then o.err(text) else o.out(text)
+    result
+  (made.map(_ -> ()), rest)
+
+// The hosts whose work is `works` (`commandWork`), in the run's order, at most `parallel` at work at
+// once and started as `rollout` says, each host's text written whole and in that order through
+// `sink`, the same whatever `parallel` is. A host not reached does not stop the others, unless the
+// rollout allows fewer failed hosts: then the hosts not yet started are not run. A host counts as
+// failed when it was not reached or its command did not exit with status 0. Answers each host's
+// outcome, in the run's order.
+ranOn(
+    works: Vector[HostWork[Result[unit, Unplanned], HostRan]],
+    parallel: int,
+    rollout: Rollout,
+    sink: @sendable (bool, string) -> unit
+) -> Vector[HostRan]
+  val (_, ran) = fanOut(
+    parallel,
+    works,
+    reached -> reached.map(r -> !r.isErr),
+    sink,
+    rollout,
+    planFailed = (r: Result[unit, Unplanned]) -> r.isErr,
+    failed = (h: HostRan) -> !ranOk(h)
+  )
+  ran
+
+// Text written as it is printed: on standard error where the flag says so, else on standard output.
+private printedText(err: bool, text: string)
+  if err then eprint(text) else print(text)
+
+// The command `script` run on every host `a` names (`ranOn`), reached and become root as `apply`
+// reaches them, its text written through `sink`; or why the run could not start, before any host
+// was reached (`prepared`).
+commandRuns(
+    a: RunArgs,
+    script: string,
+    sources: Sources,
+    sink: @sendable (bool, string) -> unit = printedText
+) -> Result[Vector[HostRan], Refused]
+  val r = prepared(a, sources)?
+  val config = r.config
+  val become = a.become
+  val works = r.ts.map(t -> commandWork(t.name, () -> transportOf(t, config, become), script, a.hostTimeout))
+  Ok(ranOn(works, a.parallel, rolloutOf(r.ts, a.maxFailures), sink))
+
+// `fettle run <targets> [--become] [--parallel n] [--max-failures n] [--host-timeout d] [--dir d]
+// [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>] -- <command> [args…]`, or
+// `fettle run --local [--host <name>] [--host-timeout d] [<vault options>] [dir] -- <command>
+// [args…]`: the command run on every host the targets name (`commandRuns`), each host's text printed
+// whole and in the inventory's order, then the summary. Exit status 0 when the command exited with
+// status 0 on every host, 1 when it did not on any, a host was not reached, timed out or not run,
+// or on an error; 2 for a usage error.
+runCommand(args: Vector[string]) -> int
+  val (options, command) = splitCommand(args)
+  val argv = command match
+    Some(c) -> c
+    None ->
+      eprintln(refused("run", "run needs `--` before the command: `fettle run <targets> -- <command> [args…]`"))
+      return 2
+  val (opts, rest) = vaultOptions(options, "run") match
+    Ok(x) -> x
+    Err(e) ->
+      eprintln(e)
+      return 2
+  val a = argsOf(rest, "run") match
+    Ok(x) -> x
+    Err(e) ->
+      eprintln(e)
+      return 2
+  val script = commandScript(argv) match
+    Ok(x) -> x
+    Err(e) ->
+      eprintln(s"$e\n${hint("run")}")
+      return 2
+  val ran = commandRuns(a, script, opts.sources) match
+    Ok(x) -> x
+    Err(r) -> return notStarted(r, "run")
+  print(ranSummary(ran))
+  ranStatus(ran)

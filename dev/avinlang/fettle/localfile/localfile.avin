@@ -7,7 +7,8 @@ import avin.io.{IoError, IsADirectory, Other}
 // The local files fettle reads by a path it was given — a project's `.fettle` files and templates, a
 // file's or an archive's `source`, what `local(...)` reads, a secret file, a vault and its passphrase
 // file, a facts fixture — are regular files. A directory, a FIFO, a socket or a device is refused
-// before it is opened, since opening a FIFO nobody writes to waits for ever.
+// before it is opened, since opening a FIFO nobody writes to waits for ever. The one directory read
+// is a `directory`'s `source`, a tree that `walkTree` lists.
 
 // What an entry of `kind` is, when it is no regular file: `a directory`, `a FIFO`, `a socket`, `a
 // character device`, `a block device`, or `a special file` for any other kind.
@@ -52,3 +53,43 @@ readBytes(file: string) -> Result[Array[byte], IoError] = notRegular(file) match
 // The bytes of the regular file `file`, or the sentence saying why they cannot be read: how a run
 // reads a `file`'s or an `archive`'s `source`.
 sourceBytes(file: string) -> Result[Array[byte], string] = readBytes(file).mapErr(e -> e.message)
+
+// One entry of a local directory tree that a `directory`'s `source` copies: its path relative to the
+// tree's root (`img/logo.png`), whether it is a directory, and its permission bits (a link's are
+// those of the file it names).
+data TreeEntry(rel: string, dir: bool, mode: long)
+
+// Every entry below the local directory `root`, each directory before what it holds and the entries of
+// a directory in name order, hidden names included (decision 165). A link to a file is that file under
+// the link's name; anything that cannot be copied as a file or a directory stops the walk with the
+// sentence saying why, naming it: a link to a directory or one that names nothing, a FIFO, a socket
+// or a device, a directory that cannot be listed. `root` itself may be a link to a directory.
+walkTree(root: string) -> Result[Vector[TreeEntry], string]
+  fs.metadata(root) match
+    Ok(m) if m.kind == fs.Directory -> ()
+    Ok(m) -> return Err(s"`$root` is ${special(m.kind).getOrElse("a file")}, not a directory")
+    Err(_) -> return Err(s"`$root` does not exist")
+  val out = Buffer[TreeEntry]()
+  walkInto(root, "", out)?
+  Ok(out.toVector)
+
+// The entries below `root`'s directory `dir` (relative to `root`, empty for `root` itself) added to
+// `out`, as `walkTree` finds them.
+private walkInto(root: string, dir: string, out: Buffer[TreeEntry]) -> Result[unit, string]
+  val at = if dir.isEmpty then root else s"$root/$dir"
+  val names = fs.listDir(at).mapErr(e -> s"$e")?
+  for n in names.sorted
+    val rel = if dir.isEmpty then n else s"$dir/$n"
+    val entry = s"$root/$rel"
+    val link = fs.isLink(entry)
+    fs.metadata(entry) match
+      Ok(m) if m.kind == fs.Directory && link ->
+        return Err(s"`$entry` is a link to a directory, which a copied tree does not follow")
+      Ok(m) if m.kind == fs.Directory ->
+        out += TreeEntry(rel, true, long(m.permissions) & 4095)
+        walkInto(root, rel, out)?
+      Ok(m) if m.kind == fs.Regular -> out += TreeEntry(rel, false, long(m.permissions) & 4095)
+      Ok(m) -> return Err(s"`$entry` is ${special(m.kind).getOrElse("a special file")}, not a regular file")
+      Err(_) if link -> return Err(s"`$entry` is a link that names nothing")
+      Err(e) -> return Err(s"$e")
+  Ok(())

@@ -41,7 +41,8 @@ each target needs only `sshd` and a POSIX shell.
 - A secrets server. Secrets come from the environment, a file, a local command, or a vault file
   encrypted with a passphrase and kept in the repository beside the program (decision 16 in
   section 10).
-- A package registry. Modules come from directories now and git later.
+- A package registry server. A package is a git repository, versioned by its tags and recorded with
+  its hash in `fettle.sum` (decision 212).
 - Container orchestration and image building (Kamal's territory), though section 2.7 shows a deploy.
 
 ---
@@ -89,7 +90,11 @@ role webServer(site: Site, certificate: string, key: secret)
 // roles/site.conf.tmpl
 @params(site: Site, crt: path, key: path)
 server {
+@if site.port == 443
   listen ${site.port} ssl;
+@else
+  listen ${site.port};
+@end
   server_name ${site.domain};
   root ${site.root};
   ssl_certificate ${crt};
@@ -115,9 +120,9 @@ What the reader should see:
 // roles/people.fettle
 module roles
 
-data Person(name: string, keys: List[string], admin: bool = false)
+data Person(name: string, keys: [string], admin: bool = false)
 
-role people(members: List[Person], departed: List[string])
+role people(members: [Person], departed: [string])
   group "admins"
 
   for p in members
@@ -155,7 +160,7 @@ place; it is a value of type `path` that exists only inside `validate`.
 // roles/time.fettle
 module roles
 
-role timeSync(servers: List[string])
+role timeSync(servers: [string])
   val (unit, config) = match host.distro
     Debian(_) | Ubuntu(_) -> ("chrony", "/etc/chrony/chrony.conf")
     Fedora(_) | Rhel(_) -> ("chronyd", "/etc/chrony.conf")
@@ -177,7 +182,9 @@ role timeSync(servers: List[string])
 the last arm is a checker error naming the variants not covered (`Arch`, `Macos`, `Other(_)`, …). The
 package manager (apt, dnf, apk) and the service manager (systemd, openrc) are picked from facts; the
 program says `package "chrony"` once. `fail` stops evaluation for that host only, with this
-position, and that host is reported as failed before anything is applied to it.
+position, and that host is reported as failed before anything is applied to it. A role written for
+one distribution says so in one line, `assert host.distro is Ubuntu(_) else "…"`, which stops the
+host the same way (decision 218).
 
 ### 2.4 A reusable module
 
@@ -187,7 +194,7 @@ module postgres
 
 data Database(name: string, owner: string)
 
-data Config(version: int = 16, listen: List[string] = ["127.0.0.1"], databases: List[Database] = [])
+data Config(version: int = 16, listen: [string] = ["127.0.0.1"], databases: [Database] = [])
 
 role server(config: Config)
   package "postgresql-${config.version}"
@@ -296,7 +303,7 @@ kind sysctl(key: string, value: string)
   apply = cmd("sysctl", "-w", "${key}=${value}")
   show = "${key} = ${probe.stdout.trim()} -> ${value}"
 
-role tuned(settings: Map[string, string])
+role tuned(settings: {string: string})
   for (k, v) in settings
     sysctl k
       value = v
@@ -309,6 +316,28 @@ probe's result (`stdout`, `stderr`, `exit`), `apply` makes the change, and `show
 prints. The engine runs `apply` only when `ok` is false, then probes again and fails the resource if
 `ok` is still false. A kind has no way to run a command without a probe, so it cannot be
 non-idempotent by accident. A group of existing resources is a `role`, not a `kind`.
+
+A kind may also declare actions, which run only when a trigger fires them (section 4.6), never on a
+plain apply:
+
+```fettle
+kind appUser(name: string, password: secret)
+  probe = cmd("appctl", "has-user", name)
+  ok = probe.exit == 0
+  apply = cmd("appctl", "add-user", name).stdin(password)
+  show = "add ${name}"
+  action rotate = cmd("appctl", "set-password", name).stdin(password)
+
+role app(password: secret)
+  val vault = file "/etc/app/vault.version"
+    content = "7"
+  appUser "app"
+    password = password
+    on vault -> rotate
+```
+
+An action is a command over the kind's parameters, a secret only on its standard input, and the
+trigger is a built-in's in every respect, its pending record included (decision 214).
 
 ### 2.7 What the commands print
 
@@ -355,7 +384,8 @@ help: a mode is written as an octal literal: `mode = 0o600`
 ### 3.1 Syntax sketch
 
 Light and indentation-based, two spaces a level, in the family of Avin's syntax so the user's
-projects read alike. Comments are `//`. A file may begin with `module a.b`; files in one directory
+projects read alike. Comments are `//` to the line end and `/* … */`, which nests and runs over
+lines (decision 199). A file may begin with `module a.b`; files in one directory
 share a module.
 
 ```
@@ -364,7 +394,8 @@ decl      = data | val | role | fn | kind | apply | group | connect | test
 data      = "data" Name ["(" params ")"] [NEWLINE INDENT {variant} DEDENT]
 fn        = Name "(" params ")" "->" type "=" expr
 role      = ["private"] "role" name "(" params ")" block
-kind      = "kind" name "(" params ")" block           // fields probe, ok, apply, show
+kind      = ["private"] "kind" name "(" params ")" NEWLINE INDENT {part} DEDENT
+part      = ("probe" | "ok" | "apply" | "show") "=" expr   // each once
 block     = INDENT {stmt} DEDENT
 stmt      = resource | "val" pattern "=" expr | if | for | match | call [after]
           | "as" expr block | "on" refs "->" action | "after" refs | field
@@ -374,6 +405,7 @@ expr      = literal | name | expr "." name | call | "if" … "then" … "else" �
           | "match" expr arms | "for" pattern "in" expr ["if" expr] "yield" expr
           | "[" … "]" | "{" key ":" expr … "}" | "(" exprs ")" | operator forms
 string    = "…" with ${expr} interpolation; """…""" for multi-line text
+          | sh"…" | sh"""…""" | cmd"…" | cmd"""…"""     // decisions 213, 217
 ```
 
 `val x = <resource>` binds a reference to the resource (its fields are readable: `tls.path`). A role
@@ -389,16 +421,20 @@ call in statement position adds its resources; in `val` position it binds the gr
 - **`data`**: nominal records with defaults (`data Site(domain: string, port: int = 443)`) and
   algebraic types (variants indented under the name, as Avin writes them). Construction by position
   or by name; `with` copies with changes (`site with { port = 8443 }`).
-- **Collections:** `List[T]`, `Map[K, T]` (keys `string` or `int`), `Set[T]`; optional values `T?`
-  with `none`.
+- **Collections:** a list `[T]` and a map `{K: V}` (keys `string` or `int`), each written as its
+  literal is (`["a"]`, `{ "a": 1 }`), and `Set[T]` (decision 216); optional values `T?`
+  with `none`, taken apart by `orElse` or by `match`: after a `none` arm a binding arm binds the `T`,
+  and the pattern `Some(x)` matches a present value anywhere (decision 207).
 - **Facts and hosts:** `Host[V]`, `Distro`, `Arch`, `Os`, `Init` (section 5.1), all enums.
 - **Resource references:** `File`, `Service`, `User`, …, each a subtype of `Resource`. Only a
   reference can appear in `on` and `after`.
 - **`secret`**: opaque. It cannot be compared, interpolated into a `string`, or converted; it can be
   a resource field whose kind declares it secret-capable (`file.content`, `user.password`), or joined
   with text by `secret.concat`, which is again a `secret`.
-- **`Command`**: built by `cmd(program, args…)` or the `sh"…"` form, whose literal text is shell
-  (pipes, redirections) and whose interpolations are each quoted as one word. Never a string.
+- **`Command`**: built by `cmd(program, args…)`; by the `cmd"…"` form, the same command written as
+  one string, its literal text split into words at white space and each interpolation one word, no
+  shell run (decision 213); or by the `sh"…"` form, whose literal text is shell (pipes,
+  redirections) and whose interpolations are each quoted as one word. Never a string.
   `.stdin(text)` gives it input, a `string` or a `secret`; standard input is the only way a secret
   reaches a command.
 - **No user-defined generics, classes, traits or subtyping** beyond resources. Built-in generic
@@ -457,6 +493,64 @@ argument list or in a `string`, a `local(…)` file that does not exist, `staged
 literal titles in one role (error unless identical, section 4.5), a name declared or imported twice,
 and a binding that would shadow another name (decisions 75 and 76).
 
+### 3.6 Built-in functions
+
+A function of a value is called on it, with parentheses even when it takes nothing:
+`"a,b".split(",")`, `xs.length()`. The free functions are those that make a value from parts of
+equal standing or from outside the program: `cmd`, `lines`, `local`, `render`, `secret.…` and
+`pathJoin` (decision 177). Every one is total: it walks its finite arguments once, and the only
+functions it takes are lambdas written in place (section 3.4). A wrong number of arguments, an
+argument of the wrong type or one given by name is E0267; a function the type does not have is
+E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toLower`).
+
+| Function | Of | Gives | What it does |
+|---|---|---|---|
+| `split(sep)` | `string` | `[string]` | The pieces between each `sep`, empty pieces kept; `""` splits into characters (178) |
+| `replace(old, new)` | `string` | `string` | Every occurrence of the literal `old`, left to right; an empty `old` changes nothing (178) |
+| `startsWith(p)`, `endsWith(p)`, `contains(t)` | `string` | `bool` | Whether the literal text is there; the empty text always is |
+| `trim()`, `toLower()`, `toUpper()` | `string` | `string` | Without leading and trailing spaces and control characters; in lower or upper case |
+| `length()` | `string`, list, set, map | `int` | Characters, elements or entries |
+| `toInt()` | `string` | `int` | An optional sign and decimal digits, in 64 bits; anything else is E0268 (179) |
+| `toString()` | scalar | `string` | What `${…}` writes: a mode `0o640`, a duration `30s`, a size `512MiB` (180) |
+| `orElse(d)` | `T?` | `T` | The value, or `d` where it is `none`; `T?` again when `d` is optional (181) |
+| `get(k)` | `{K: V}` | `V?` | The value at `k`, or `none` (181) |
+| `contains(k)`, `keys()`, `values()` | `{K: V}` | `bool`, `[K]`, `[V]` | Whether `k` is a key; the keys and values in the map's order |
+| `merge(m)` | `{K: V}` | `{K: V}` | `m`'s entries over this map's: a shared key keeps its place and takes `m`'s value (182) |
+| `contains(x)` | list, set | `bool` | Whether `x` is an element |
+| `map(f)`, `filter(f)` | `[T]` | list | Each element through `f`; the elements for which `f` holds |
+| `sort()` | `[T]`, `Set[T]` | `[T]` | In order: strings, ints, paths, modes, durations, sizes (E0269 otherwise) (182) |
+| `sortBy(f)` | `[T]` | `[T]` | In the order of `f`'s key, one of those types; stable |
+| `groupBy(f)` | `[T]` | `{K: [T]}` | Each key `f` gives (`string` or `int`) to its elements, keys in first-seen order (182) |
+| `unique()` | `[T]` | `[T]` | Each element at its first place only |
+| `flatten()` | `[[T]]` | `[T]` | The lists joined, one level |
+| `mkString(sep)` | `[string]` | `string` | The strings with `sep` between (Jinja's `join`) |
+| `cmd(program, args…)` | free | `Command` | Each argument a `string`, `path` or `int`, or a list of them whose elements are spliced in as separate words, in order; an empty list adds none (208). `cmd"prog ${a} ${xs}"` is the same command written as one string (213) |
+| `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
+| `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
+
+**Encoders** write typed data as a config file's text, so a `file`'s `content` or a template's
+`${…}` can be a structured file built from records, maps and lists (decisions 188–195). They take no
+arguments and give a `string`:
+
+| Function | Of | What it does |
+|---|---|---|
+| `toJson()` | any data | Compact JSON, no trailing newline, for a line or an interpolation (188) |
+| `toPrettyJson()` | any data | JSON with each element on its own line, two spaces per level, ending with a newline (188) |
+| `toYaml()` | any data | Block YAML, two spaces per level, lists indented under their key, ending with a newline; a string YAML could read as another type is double-quoted (190) |
+| `toToml()` | map, record | A TOML document: plain keys, then `[tables]` and `[[arrays of tables]]`; a `none` left out (191) |
+| `toIni()` | map, record | `key = value` lines, then `[sections]` of them; a `none` left out (192) |
+| `toBase64()`, `fromBase64()` | `string` | The UTF-8 bytes in base64, padded, on one line; and back, line breaks left out (193) |
+| `sha256()` | `string` | The SHA-256 digest of the UTF-8 bytes in lower-case hex, as `sha256sum` writes it (193) |
+
+Every encoder writes the same value as the same text, so a plan never churns: a record's fields in
+declaration order, a map's and a set's entries in their own order (189). A string, an int and a bool
+are the format's own; a path, a mode, a duration and a size are strings as `${…}` writes them
+(`"0o640"`, `"30s"`, `"512MiB"`); a variant with no fields is its name, one with fields a table of one
+entry, its name to its fields (`{"Http": {"path": "/"}}`); a list, a set and a tuple are lists; an
+int key is a string in JSON and TOML and an int in YAML; `none` is `null` in JSON and YAML. Text
+other than the format's escapes is written as it is, UTF-8. No encoder writes a secret or a value
+holding one (E0210, decision 194), nor a command, a resource or a host (E0271).
+
 ---
 
 ## 4. Resources and the engine
@@ -487,17 +581,41 @@ preview, the per-resource probe is the truth.
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
-| `directory` | path | `owner`, `group`, `mode`, `present`, `purge` (remove unmanaged entries, off by default) |
+| `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168) |
 | `symlink` | path | `target`, `present` |
-| `lineInFile` | path | `line`, `match` (anchored regex), `present` |
-| `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates` |
-| `cron` | name | `schedule`, `user`, `command`; one file in `/etc/cron.d` per job |
+| `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
+| `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
+| `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
+| `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
+| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
 | `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
 
 `render(template, args…)` makes a `file`'s `content`. Templates are text files whose first line
 declares typed parameters (`@params(site: Site)`); the body uses `${expr}` and `@for`/`@if` lines.
 The same checker checks them, so a typo in a template is found at `fettle check` with the template's
 line, which is the whole difference from Jinja.
+
+```
+@for site in sites
+server ${site.name};
+@end
+@if tls
+listen 443 ssl;
+@else if redirect
+return 301 https://$host$request_uri;
+@else
+listen 80;
+@end
+```
+
+A directive line is one whose first non-blank characters are `@for p in xs`, `@if cond`,
+`@else if cond`, `@else` or `@end`; the whole line — its indentation, the directive and its line
+end — writes nothing, and the lines between are written exactly as they stand. `@for` takes the
+binding forms and collections of the language's `for`, its names in scope in its block only; `@if`
+and `@else if` take a `bool`. `@else if` chains, `@else` comes at most once and last, and every
+block closes with `@end`; blocks nest. `@@` at the start of a line writes one `@`; any other line
+beginning with `@` is text. `@/* … */` is a template comment (decision 209): it runs over lines, nests,
+and writes nothing, and a line holding only comments writes no line.
 
 A `command` with no guard and no trigger is a checker error; `always = true` makes it legal and the
 plan shows it as `! runs every time`.
@@ -515,24 +633,34 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
 
 1. **References.** A field that names a resource (`tls.path`, `on conf`, `after svc`) orders after it.
 2. **Known relationships** (Puppet's autorequire): a path after its parent `directory`; a file's
-   `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
-   `symlink` after its target if managed.
+   or an archive's `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
+   `symlink` after its target if managed; a `gitCheckout` after the `directory` of its path or the
+   nearest one above it, its `owner`/`group`, and a `package "git"` (decision 173).
 3. **Declaration order** for everything else, as Puppet does since 3.3: the program runs in the order a
    reader sees it. This removes almost every `after` from real programs and makes output stable.
 4. **`after a, b`** where nothing above says it.
+5. **Removals run in reverse.** A resource declared `present = false` is removed after everything that
+   is created or changed, and the removals run in the reverse of the order above: whatever must exist
+   before X to create it is removed after X (a user before its groups, a file before its directory, a
+   cron job before its user, a service stopped before its package goes). The one exception is a
+   trigger: a removed source still goes before the resource it triggers (decision 135).
 
 A cycle is a checker error (or an evaluation error when it depends on host values) printing each edge
 with its source span and why it exists.
 
 ### 4.5 Identity and duplicates
 
-A resource's identity is kind plus title per host (`package nginx`). Two declarations of one identity
+A resource's identity is kind plus title per host (`package nginx`); a `lineInFile`'s is its path
+plus its line, so one path holds several (decision 133), and a `blockInFile`'s its path plus its
+name (decision 157). Two declarations of one identity
 with **identical** fields merge (two roles may both want `package "git"`); with any difference they
 are an error that shows both positions and the differing fields.
 
 ### 4.6 Triggers
 
-`on a, b -> action` adds a trigger edge. The action runs at most once per run, after every source it
+`on a, b -> action` adds a trigger edge, naming an action of the resource whose block holds it: a
+built-in kind's (a service's `reload` or `restart`, a command's `run`) or one a declared kind declares
+with `action name = …` (2.6). The action runs at most once per run, after every source it
 names and before anything that depends on the triggered resource; it runs only if a source changed.
 Ansible's handlers have a known hole: a run that changes the config and then fails before the handler
 leaves the service on the old config, and the next run sees no change. Fettle closes it: before applying
@@ -568,7 +696,8 @@ checks which tools exist with `command -v`. The result is typed:
 
 ```fettle
 data Host[V](name: string, address: string, vars: V, os: Os, distro: Distro, arch: Arch,
-             init: Init, cpus: int, memory: size, hostname: string, user: string, root: bool)
+             init: Init, cpus: int, memory: size, hostname: string, user: string, login: string,
+             root: bool)
 data Distro
   Debian(version: int)
   Ubuntu(version: string)
@@ -579,6 +708,11 @@ data Distro
   Macos(version: string)
   Other(id: string)
 ```
+
+`user` and `root` are the account resources are applied as (root under `become`, decision 68);
+`login` is the account fettle logs in as, which is not a fact the script gathers but the
+connection's: the inventory's `user`, else the SSH configuration's `User`, else the local user. On
+`--local`, and on a host with no `become`, `login` is `user` (decision 187).
 
 `fettle facts <targets>` prints and caches them in `.fettle/facts/` (git-ignored), which `fettle check`
 and the language server use. Custom facts (a typed probe) come later.
@@ -607,7 +741,9 @@ poller, so hundreds cost no worker each), at most `--parallel` (32) connected at
 At a terminal, a live view (avin-lang/tui) shows one row per host: state, current resource, counts;
 elsewhere, plain prefixed lines. A group's `rollout = Batches(size, maxFailures)` applies hosts in
 batches and stops starting batches past `maxFailures`; Ctrl-C stops starting new resources, lets
-running ones finish, records pending triggers and prints the summary.
+running ones finish, records pending triggers and prints the summary. `plan` fans out through the
+same code as `apply`, with the same `--parallel` default and validation and `--host-timeout`
+bounding a host's planning; what it prints is the same at any `--parallel` (decisions 175, 176).
 
 ### 5.5 Failure policy
 
@@ -620,7 +756,7 @@ running ones finish, records pending triggers and prints the summary.
 
 ### 5.6 Become
 
-The login user is `connect.user`. `become = Sudo | SudoPassword(secret) | Doas | None` sets how a
+The login user is `connect.user`. `become = Sudo | SudoPassword(secret) | Doas | NoBecome` sets how a
 resource runs as another user, `root` by default; `as "postgres"` changes the user for a lexical block.
 `Sudo` runs `sudo -n` (no password, failing at once rather than hanging on a prompt);
 `SudoPassword` passes the secret on standard input with `sudo -S -p ''`. A file's content reaches a
@@ -646,8 +782,11 @@ fettle check [path]              parse, check, evaluate every host against cache
 fettle fmt [--check] [path…]     format in place
 fettle lsp                       language server on standard input and output
 fettle facts <targets>           gather, print and cache facts
-fettle plan <targets> [-o file] [--json] [--parallel n]
+fettle plan <targets> [-o file] [--json] [--parallel n] [--host-timeout d]
+                                 plans hosts concurrently as apply does (decisions 113, 175, 176)
 fettle apply <targets> | <plan file> [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
+fettle run <targets> [--become] [--parallel n] [--max-failures n] -- <command> [args…]
+                                 one command on every host, not a resource (decisions 151-156)
 fettle test [filter] [--integration]
 fettle trust <targets>
 fettle graph <host>              the ordered graph as DOT
@@ -666,8 +805,10 @@ it as a quick fix). Evaluation errors name the host and the span. Each code has 
 ### 6.3 Formatter
 
 One style, no options: two spaces, one blank line between top-level declarations, aligned nothing,
-comments kept, lines over 100 characters broken at list items. It parses its own output and compares
-syntax trees before writing, as `avin fmt` does.
+comments kept (a block comment as written, decision 199), lines over 80 characters broken at list
+items or before the operators of a chain, and a list written with a comma after its last item kept
+broken (decision 215). It parses its own output and compares syntax trees before writing, as
+`avin fmt` does.
 
 ### 6.4 Language server (scope)
 
@@ -758,7 +899,7 @@ run end to end against containers.
 `private` (2.4); saved plans and `--json`; the live terminal view; rollout batches; completion and
 rename in the language server; snapshots; `graph`, `explain`; launchd, brew, pacman, `Doas`.
 
-**Phase 3.** Modules from git with a lock file; reading `~/.ssh/config`; jump hosts; facts of other
+**Phase 3.** Packages from git with a lock file (done: decision 212); reading `~/.ssh/config`; jump hosts; facts of other
 hosts in a program (a two-pass run); custom facts; an opt-in managed set for pruning removed
 resources; a dynamic inventory read from a command's typed JSON.
 
@@ -785,7 +926,8 @@ The name serves the tool, the language and the file extension, and is typed hund
 
 **fettle, chosen by the user 2026-11-18**: to fettle is to put a thing in good order, and "in fine
 fettle" is the state the hosts are kept in; `fettle plan`, `fettle apply` read as commands; files end
-in `.fettle`; the repository is avin-lang/fettle. The names weighed before it:
+in `.fettle`; the repository is fettleops/fettle, and the site is fettleops.sh. The names weighed
+before it:
 
 | Name | For it | Against it |
 |---|---|---|
@@ -823,7 +965,7 @@ functions, `if`, `for`, `match`, typed vars); `become` and `def` as hidden globa
 ## 10. Decisions (2026-11-18)
 
 1. **The name** is **fettle**, chosen by the user; files end in `.fettle`, and the repository is
-   avin-lang/fettle.
+   fettleops/fettle.
 2. **The syntax is indentation-based**, two spaces a level, in Avin's family, so one person's
    languages read alike and programs stay terse.
 3. **The language is total**: no recursion, no `while` (section 3.4); this is revisited only for a
@@ -903,7 +1045,7 @@ the user.
       must lie within 1–16 passes and 8 KiB–4 GiB, checked before any key is derived, so a changed
       header cannot make opening take minutes or exhaust memory; new vaults use libsodium's moderate
       limits (3 passes, 256 MiB). Reading accepts CRLF line ends.
-    - **The plaintext** allows `//` comments and blank lines, kept as written since the text is sealed
+    - **The plaintext** allows `//` and `/* … */` comments and blank lines, kept as written since the text is sealed
       as it is; a line is not indented, and a string holds no `${…}` (`\$` writes a dollar). Its errors
       are `E05xx` (`E0501` a line that is no secret, `E0502` a name given twice, `E0503` an
       interpolation); `secret.vault`'s are `E0250`–`E0253` in the checker and `E0322`–`E0323` in
@@ -935,8 +1077,8 @@ Each of these settles something the sections above leave open, in their directio
 user.
 
 1. **A line continues the one above only when it is indented further and begins with `.`** (a call
-   chain, as `pgDatabase`'s `probe` in 2.4). Inside `(`, `[` and `{` line ends are white space.
-   Review with the user.
+   chain, as `pgDatabase`'s `probe` in 2.4), **or with a binary operator spaced from what follows**
+   (decision 215). Inside `(`, `[` and `{` line ends are white space. Review with the user.
 2. **Indentation errors:** a tab, a block indented other than two spaces past its opener, and a
    line that lines up with no open block are each an error at the line, and lexing carries on.
    Review with the user.
@@ -950,7 +1092,7 @@ user.
    their line set a margin, which is taken off every line, and the line end before them is dropped.
    Review with the user.
 6. **`sh"…"`** is one token only when `sh` touches the quote; `sh "…"` is the name `sh` and a
-   string. Review with the user.
+   string. `cmd"…"` (decision 213) is read the same way. Review with the user.
 7. **Ordering ties**: resources with no ordering between them keep declaration order, by a stable
    topological sort; declaration order is the tie-break, not an edge, so an `after` against it never
    makes a cycle. A cycle is reported once, starting at its earliest declared resource. Review with
@@ -970,7 +1112,9 @@ user.
     references only, and a name that is not bound is an unknown name, so a trigger on an undeclared
     resource is refused at `fettle check`. Review with the user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
-    line naming another directory's module, `E0152` a name written with `-`), `E02xx` checker (`W02xx` warnings), `E03xx`
+    line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
+    template's block structure, decision 145, `E0156` a host declared outside a group, decision
+    197, `E0115` a block comment never closed and `E0116` a `*/` outside one, decision 199, `E0117` a template comment never closed, decision 209), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -987,15 +1131,17 @@ user.
     configuration file's backslashes stay as written. A template's module is its directory's.
     `render("name.tmpl", arg = …)` reads the template relative to the file that renders it, checks
     its arguments against the parameters as a call's, and checks the template's interpolations
-    against its parameters, so `site.prot` is an error at the template's line. Review with the user.
+    against its parameters, so `site.prot` is an error at the template's line. Its `@for`/`@if`
+    block lines are decisions 142–146. Review with the user.
 18. **A trailing comma** is allowed before the closing bracket of a list, a map, a call's arguments,
     a parameter list, a `with` and an import's names. Review with the user.
 19. **`;` separates the arms of a one-line `match e { p -> x; q -> y }`**, the form the formatter
     writes for a `match` inside another expression; a `match` standing as a value is written with
     its arms on the lines under it. Review with the user.
-20. **The formatter's layout**: two spaces a level and lines of at most 100 characters. A longer line
-    breaks at its outermost call, list or map, one item a line; list and map items each end with a
-    comma, call arguments are separated by them, and the closing bracket stands on its own line, as
+20. **The formatter's layout** (width, trailing commas and operator chains revised by decision 215):
+    two spaces a level and lines of at most 80 characters. A longer line breaks at its outermost
+    call, list or map, one item a line; every item ends with a comma, and the closing bracket
+    stands on its own line, as
     examples 2.2 and 2.5 write them. One blank line stands between top-level declarations, except
     that a one-line declaration directly under one of its sort (`apply` under `apply`, `val` under
     `val`) stays with it; inside a block, one blank line stands where the source had any. Comments
@@ -1015,8 +1161,8 @@ user.
 24. **Example 2.2's `team.fettle` imports `Person`** (`import roles.{Person}`), since `Person` is
     declared in the module `roles`; the examples as the tests hold them (`tests/examples/site`) add
     that line and are otherwise as written here. Review with the user.
-25. **Phase 1's parser reads no `kind` and no `test` declaration**; the kinds of 2.4 and 2.6 come
-    with custom kinds, and a `kind` line is a syntax error until then. Review with the user.
+25. **The parser reads `kind` declarations (2.4, 2.6; decisions 200–206) and no `test`
+    declaration**; a `test` line is a syntax error. Review with the user.
 26. **Integration targets run in their own colima profile `fettle`** (docker runtime, addressed as
     `docker --context colima-fettle`, never the `default` context), as three images under
     `tests/integration/images`: `debian12` and `ubuntu2404` (systemd as PID 1, run `--privileged` on
@@ -1084,7 +1230,7 @@ user.
 37. **A symlink is set with `ln -sfn`**, which is not atomic but is the portable way to replace a
     link to a directory; it replaces a regular file, refuses a directory. Removal (`present = false`)
     is `rm -f` for a file or symlink and `rmdir` for a directory, so a directory that is not empty
-    fails rather than being emptied; `directory.purge` cannot be planned yet. Review with the user.
+    fails rather than being emptied; `directory.purge` is decisions 166–168. Review with the user.
 38. **The plan's lines**: a resource's text starts at column 48 past its mark (two spaces after a
     longer name); a title that is empty or holds a control character is shown quoted. A new file shows
     `N lines` for text under 256 KiB, its size otherwise, `(secret)` for a secret; a changed one a
@@ -1100,7 +1246,8 @@ user.
 40. **Secrets are read when a run needs them**, not at evaluation: a `SecretV` keeps its source
     (`env NAME`, `file PATH`, `command TEXT`, `vault FILE NAME`), or for `literal` and `concat` the
     values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`.
-    A step that carries a secret never shows its error output, and no secret's hash is put in a
+    A vault is opened, and its passphrase asked for, only when a secret from it is actually read,
+    so a run that reads none of its secrets never opens it. A step that carries a secret never shows its error output, and no secret's hash is put in a
     probe. Review with the user.
 41. **`plan --local` and `apply --local`** apply to this machine the program of the inventory host
     `--host` names, or of the inventory's only host. `apply` away from a terminal without `--yes`
@@ -1340,7 +1487,8 @@ user.
     are left where they are. `match` is not built, for two reasons that are the user's to settle:
     `match` is a reserved word, so `match = "…"` in a resource's body is a syntax error (`E0150`),
     and 4.2 does not say which regular expressions it is written in or what happens to a second
-    matching line. Review with the user.
+    matching line. The user settled both on 2026-12-12: the field is `replaces` (130–132). Review
+    with the user.
 80. **`lineInFile` has `validate`**, which 4.2's row does not list: it is what makes editing
     `sshd_config` or `sudoers` safe, and it is `file`'s (36), `staged` and `%s` naming the staged
     file. Review with the user.
@@ -1361,13 +1509,16 @@ user.
     into place. A file that is not there plans as `1 line added (no such file yet)`, as a service
     whose package comes in the same run does (54), and fails at apply if it is still missing;
     `present = false` with no file is as declared. A symlink at the path is not edited through (as
-    44) and cannot be planned; a directory or special file is an error. Review with the user.
+    44) and cannot be planned; a directory or special file is an error. Superseded in part by 148:
+    a missing file plans as `no such file yet` only when something before the line may make it.
+    Review with the user.
 84. **One `lineInFile` a path, and no line of a path declared whole.** Identity is kind plus title
     (4.5), so two different lines for one path are one resource declared twice (`E0218` in a role,
     `E0401` across roles). A `lineInFile` whose path a `file` with `content`, `source` or
     `present = false`, a `download`, a `symlink` or a `directory` also declares is an error
     (`E0403`), whichever is declared first. A `file` that declares only attributes may share the
-    path, and the line is ordered after it, and after its nearest managed directory. Review with the
+    path, and the line is ordered after it, and after its nearest managed directory. Superseded in
+    part by 133: identity is now path plus line, so one path holds several lines. Review with the
     user.
 85. **`cron`'s fields** are those of 4.2, `schedule`, `user` (`root` when unset) and `command`, and
     `present` (4.6). `command` is a `Command` like every other command of the language: the text of
@@ -1408,11 +1559,8 @@ user.
     have (`(no user … yet)`). fettle neither installs nor starts the daemon: that is a `package` and
     a `service` of the program. A cron job is ordered after the `user` resource its `user` names
     (4.4's known relationships), and after nothing else. Review with the user.
-91. **`cron` has no field for a job's environment** (`PATH`, `MAILTO`): 4.2 lists none, and no kind
-    has a map-typed field yet. In a job file such lines would be the file's own; in a BusyBox crontab
-    they would apply to every line under them, the user's own among them (where BusyBox crond reads
-    such a line at all), so the two hosts could not be made to mean the same. Left for the user to
-    decide. Review with the user.
+91. **A job's environment** (`PATH`, `MAILTO`) is the field `environment`, decided by the user:
+    see 140 and 141.
 92. **A target selection's form**: a word is names separated by commas; a name written `!name` is an
     exclusion, as its own word, in a list (`web,!web2`) or after a `:` (`web:!web2`). Every exclusion
     applies after every inclusion, wherever it is written (`!web1 web` is `web` without `web1`). A
@@ -1449,8 +1597,8 @@ user.
     host had trouble, else `Nothing to apply.` and 0. Review with the user.
 98. **Each reached host keeps its one session from its plan to the end of the run** (5.7), on the
     host's own thread (112): every host is planned, then every host is applied, up to `--parallel` of
-    them at work at once. `rollout` batches, `--max-failures` and timeouts are not built; they plug
-    in where 117 says and use the same per-host outcomes. Review with the user.
+    them at work at once, the applying in `rollout` batches where the inventory asks for them (117,
+    120). Review with the user.
 99. **`plan`'s exit status is 1 when any host was not reached or not planned, or a resource cannot be
     planned**, even when other hosts have changes: 5.2's error outranks its 2, so a script never takes
     a partly unreachable run for a complete one. Review with the user.
@@ -1468,8 +1616,8 @@ user.
     a file at the path with the pinned SHA-256 says this archive was unpacked, and a failure at any
     point leaves the next apply to start over. A `source` whose SHA-256 differs is refused when the
     host is planned, before anything is sent; a fetched file is checked on the host, before anything
-    is unpacked. No marker of fettle's own is written: the design names the kept archive and
-    `creates`, and they suffice. The kept archive is mode 0644 when new (a `download`'s default) and
+    is unpacked. No marker of fettle's own is written but the one a `stripComponents` other than 0
+    needs (138): the design names the kept archive and `creates`, and they suffice. The kept archive is mode 0644 when new (a `download`'s default) and
     keeps the owner and mode of a file it replaces. Review with the user.
 102. **Without fetching, an archive is unpacked again when its tree is gone**: when `into` is
     missing or holds nothing, or when a declared `creates` path is missing. The probe reads only
@@ -1498,10 +1646,9 @@ user.
     needs its directory); anything there that is not a directory is an error. An archive is ordered
     after the managed directory its path is in, and after the managed `directory` it unpacks into or
     the nearest managed one above it (4.4's known relationships). Review with the user.
-107. **`archive` has no `owner`, `group`, `mode` or strip-components field**: 4.2 names none. Owners
-    and modes are the archive's (as root) or the login's; a tree whose top directory should go is
-    unpacked as it is. Whether to add Ansible's `owner`/`group` (applied recursively) and
-    `extra_opts`-style stripping is left for the user to decide. Review with the user.
+107. **`archive` has no `mode` field**; its `owner`, `group` and `stripComponents` are decisions
+    137 and 138 (the user, 2026-12-12). Modes are the archive's (as root) or the login's umask's.
+    Review with the user.
 
 108. **The walk that finds a project's files does not go through a symbolic link to a directory.**
     A link to a directory, inside the project or out of it, is not gone into: the walk never leaves
@@ -1561,11 +1708,13 @@ user.
     an SSH key's passphrase is asked for at the terminal by one host at a time, so prompts never
     share it; a passphrase source and an SSH target's passphrase function are `@sendable`. Review
     with the user.
-117. **Where the rest of 5.4 and 5.5 plugs in** (`dev/avinlang/fettle/runner/runner.avin`,
-    `fanOut`): `rollout` batches and `--max-failures` / stop-on-failure decide, in the second stage's
-    loop that starts hosts, whether the next host is told to go on; a per-host timeout wraps a
-    host's work (`withTimeout`) and a per-resource one the engine's run of the resource. None is
-    built. Review with the user.
+117. **Where the rest of 5.4 and 5.5 lives.** `rollout` batches and `--max-failures` decide, in the
+    loop of `fanOut` (`dev/avinlang/fettle/runner/runner.avin`) that starts the second stage's
+    hosts, whether the next host is told to go (`Go`), or that it is not run (`Held`) (120–122);
+    `--host-timeout` wraps a host's planning and its applying in `withTimeout` (`hostWork`,
+    `cli/run.avin`; 123); a resource's `timeout` wraps the engine's change of the resource and each
+    action on it (124); `--stop-on-failure` is the engine's, within one host (125). Review with the
+    user.
 
 118. **A FIFO, socket or device named like a project file is an error that names it, and is never
     opened.** The walk of decisions 108–109 reports a regular file (or a link that resolves to one)
@@ -1593,30 +1742,1187 @@ user.
     device and is refused too. Files fettle makes itself (its scratch files, the file `vault edit`
     hands the editor) and the ssh configuration the ssh package reads are outside this rule. Review
     with the user.
-128. **A path's directory must exist or be declared; the plan checks it** (user, 2026-12-12: no
-    implicit `mkdir -p`, no `parents` option). A `file`, `directory`, `symlink`, `download` or
-    `archive` to be created (op `Create`), and an `archive`'s `into` when it is missing and no
-    `directory` declares it, needs its immediate directory to be a `directory` of the host's graph
-    not declared removed, or a directory on the host (`[ -d ]`, so a link to a directory counts).
+
+120. **A run's rollout is the strictest its hosts ask for.** `rollout` is a connection setting (a
+    `connect`, a group or a host may set it, a later one over an earlier, as `become`), so the hosts
+    of one run may ask for different ones; 5.4 says only that "a group's" rollout batches its hosts.
+    The run takes the smallest batch size any selected host's `Batches` names and the smallest
+    `maxFailures` any of them, or `--max-failures`, names; `AllAtOnce` (the default) asks for
+    neither. So `apply all` over the design's example (web batched by 1, db not) applies db1 in a
+    batch of one too: a rollout never runs more hosts at once, or tolerates more failures, than one
+    of its hosts asked for. A `Batches` size below 1 or a `maxFailures` below 0 stops the run before
+    any host is reached, naming the host (`host `web1`: a rollout's batches hold at least 1 host, not
+    0`). Planning is not batched: every host is planned, up to `--parallel` at once, as before.
+    Review with the user.
+121. **Batches are cut from the run's hosts in inventory order, after exclusions, before planning.**
+    The selected hosts (decision 114's order) are taken `size` at a time; a host that will not be
+    applied (not reached, not planned, a resource that cannot be planned) keeps its place in its
+    batch, so which hosts share a batch depends on the inventory and the selection alone, never on
+    what a run met, and no batch ever holds more hosts to apply than `size`. Inside a batch,
+    `--parallel` still bounds how many hosts work at once. A batch ends when every host of it that
+    was started has ended. No percentage form exists: `Batches` takes a count of hosts, as 2.1's
+    example and the built-in type say. Review with the user.
+122. **"Past `maxFailures`" means more failed hosts than it, and every kind of trouble counts.** No
+    host is started once the failed hosts outnumber the limit, `maxFailures = 0` stopping at the
+    first; this is checked before each host is started, so a failure stops the rest of its own batch
+    too where `--parallel` held them back, and hosts already at work finish. A failed host is one
+    not reached, not planned, with a resource that cannot be planned (counted from the start of
+    applying, as Ansible counts an unreachable host), one where a resource failed or timed out, and
+    one that timed out (123). A host not started is `not run` in its line of the ending, and the
+    summary adds ` n hosts not run.` when there are any; the session it opened to plan is closed, and
+    the exit status is 1. `--max-failures n` takes a whole number from 0 (anything else is a usage
+    error, exit status 2), only on `apply`, and is refused with `--local` (one host). Review with
+    the user.
+123. **`--host-timeout` bounds a host's planning and, separately, its applying.** The time between
+    the two is the person reading the plan, so one budget across both would time out a host while
+    the question waits. Reaching and planning a host (connection, facts, probe) is one span; applying
+    it is another; each may take at most the value, which is a whole number above 0 and a unit of
+    the language's durations (`ms`, `s`, `m`, `h`, `d`: `--host-timeout 30s`), on `plan` and `apply`,
+    with `--local` too; anything else is a usage error. A host past it is cancelled where it is
+    (`withTimeout`), its session closed, and is its own outcome, `timed out`: under its name in the
+    plan (`it did not finish planning in 30s`), in its line of apply's ending, and counted in either
+    summary (` n hosts timed out.`) only when there are any. What a host timed out while applying had
+    changed is in its progress lines, not in the summary's counts. Review with the user.
+124. **A resource's `timeout` is a field every kind has**, a `duration`, `10m` by default (5.4). It
+    bounds the change of the resource (its steps and the probe that verifies it) and each action on
+    it; resources of a batching kind changed together share the longest of their timeouts. One
+    that runs longer fails, its line and its failure saying `timed out` (`it ran longer than its
+    timeout, 10m`, with the command at work) and counted among the host's failures. As the session
+    it was cut off in cannot be trusted with another command (the ssh package marks it unusable),
+    every resource after it on that host is skipped, naming it, whatever `--stop-on-failure` says. A
+    `timeout` of `0s` times out at once. Planning (the batch probe) is bounded by `--host-timeout`
+    only. Review with the user.
+125. **`--stop-on-failure` is the host's, as 5.5 says, not the run's.** 5.5 places it within a host:
+    the host's first failed resource or action skips every resource after it (each `skipped`, naming
+    the failed one), while other hosts go on; it starts or holds back no host. It is taken by
+    `apply` only, with `--local` too. Review with the user.
+126. **Without the new options a run's output is what it was, byte for byte.** A host's line in
+    apply's ending reads `unreachable`, `not applied`, `timed out` or `not run`; the summary lines
+    gain ` n hosts timed out.` and ` n hosts not run.` after the existing counts, each only when it is
+    not zero. A resource's progress word `timed out` is longer than the column of eight the others
+    fill, so one space follows it. Review with the user.
+127. **The reported host outcomes are one type** (`Trouble` in `report/plan.avin`: `Unreached`,
+    `NotPlanned`, `TimedOut`, `NotRun`) in place of a flag for "unreachable", so a summary counts each
+    kind and the exit status treats each as trouble (exit status 1). Review with the user.
+130. **`lineInFile`'s `replaces`** (the user's decision of 2026-12-12; `match` is a reserved word): an
+    optional `string`, a pattern for the lines `line` takes the place of. With it, a line counts when
+    it matches the pattern or is `line` (compared as 79 and 82 compare). Present: the first line
+    that counts becomes `line` (keeping its carriage return, as 82), every later one is removed, and
+    with none `line` is added at the end; `line` there once and nothing else matching is no change.
+    `present = false`: every line that counts is removed. Lines that are `line` count even when
+    they do not match the pattern, so `line` repeated, or `line` after a matching line, ends as one
+    `line` where the first of them was. Without `replaces` nothing changes from 79. The plan says
+    `1 line replaced, 2 lines removed`, and its hunks show the replaced lines removed and `line` put
+    in their place. Review with the user.
+131. **The pattern's dialect is the host's `awk`'s POSIX extended regular expressions, matched
+    against the whole line**: fettle writes it as `^(…)$` and hands it to `awk` in its environment,
+    as it does `line` (81), so nothing in it is rewritten by the shell or by `awk`'s string escapes.
+    No capture group is put back into `line`. fettle has no engine of that dialect (`avin.regex` is
+    not it, so it is not used), so `check` (`E0256`, for a pattern written out) and the plan (for a
+    computed one) refuse only what can be seen without one: an empty pattern (it would match only
+    empty lines), a line break, more than 64 KiB, a `(` never closed or a `)` closing none (either
+    would move the wrapping's own parentheses: mawk reads `a)b` as `^(a)b)$`, BusyBox reads `a(b`),
+    a bracket expression never closed (`[`, `[[:alpha:]`; `]` first or after `^` is a member, `\`
+    inside one is itself), and a lone `\` at the end. Not checked locally: repetitions with nothing
+    before them, intervals (`a{` is literal to mawk), class names, back-references. The probe
+    compiles the pattern with the host's `awk` before it reads the file, and a pattern that `awk`
+    refuses cannot be planned, the error naming the resource and quoting `awk`'s first line. Review
+    with the user.
+132. **The probe's record for a replaced line is `~<number>:<text>`**, beside 81's `-` and `+`. One
+    `awk` program still both reports and writes, so a plan cannot differ from its apply. Review with
+    the user.
+133. **A `lineInFile` is its path plus its line** (supersedes 84's identity): `ResourceId` carries a
+    key, empty for every other kind, so a path takes several lines; the same path and line twice
+    with different fields is `E0218` in a role (lines compared as written) or `E0401` across roles.
+    A line's name in messages, `plan` and `graph`'s edges is `lineInFile <path> "<line>"`, the line
+    quoted as strings are and cut to 39 characters and `…` past 40 (`graph`'s numbered list shows
+    the whole `line` under it as a field). The lines of one path apply in the order declared: each
+    is ordered after the one declared before it (`both edit that file, in the order declared`), and
+    each one's probe pipes the file through the writing `awk` of those before it, so its plan, its
+    line numbers and its hunks are the file as they leave it. The pending record (4.6) is unchanged:
+    a `lineInFile` has no actions. `E0403` keeps its paths and adds an `archive`'s kept file; the
+    paths an archive unpacks inside its `into` are not known before it is fetched, so a line of one
+    of those is not detected. Review with the user.
+134. **Two lines of a path that would undo each other are detected only as written** (`E0404`):
+    when one's `replaces` holds none of `\.[]()*+?{}|^$` and equals the other's `line`, and that
+    other is present, each run would replace or remove the other's line and the other would put it
+    back. A pattern with any special character would need an engine of the host's dialect to
+    compare, so such a fight (two lines both matching `x = .*`, say) is not detected and converges
+    on neither. Review with the user.
+135. **Removals run in the reverse of the order that creates them, after everything else** (the
+    user's rule, 2026-12-12; 4.4 item 5). A resource is a removal when it declares `present = false`,
+    known when the graph is built, so the graph's order is the run order and the plan lists the
+    resources in it. Every edge out of a removal is reversed — whatever must exist before X to create
+    it is removed after X — whether the edge is a known relationship (a user's groups, a path's
+    directory, a cron job's or an owner's user), a reference or an `after`; resources with no edge
+    between them are removed in the reverse of the order that would create them, so a unit file
+    declared after its package goes first. Creations and changes come first in their own order, then
+    the removals: a service stopped (a change) therefore goes before the package it comes from is
+    removed, with or without an `after` between them. The exception is a trigger: a removed source of
+    `on a -> action` still goes before the resource the action runs on, so the action runs after its
+    source changed, as 4.6 says; a removal that such a source must follow (the file inside a removed
+    directory that triggers a reload) goes early with it. A resource that fails skips the resources
+    that run after it because of an edge, in the run's direction (a user that cannot be removed skips
+    its group's removal). An ordering that only the reversal makes circular is E0402 like any cycle,
+    each reversed edge shown as `removed after`, and the graph keeps the creating order. `fettle
+    graph` marks a reversed edge (`; removed, so <a> goes after <b>`). The lines of one path (133)
+    are no exception, their edge between each line and the next being one like any other: the
+    present ones apply in the order declared, then those declared absent in the reverse of it, and
+    each one's probe reads the file as the lines before it in that run order leave it. A line's
+    `timeout` (124) is one of its fields, never part of its identity. Review with the user.
+136. **A removal never needs to run before a creation for a path to change type, so none does.** A
+    path declared absent as one kind and present as another (`directory /x` absent, `file /x`
+    present) cannot be planned: the plan probes everything before anything runs, finds a directory
+    where the file is wanted, and refuses the host (`the path is a directory, not a file`), as it did
+    before this ordering. Replacing one kind with another at a path is a change of one resource
+    (`~ replace the symlink with a file`, a file replaced by a symlink, an archive replacing a
+    symlink), which runs in the creating order. Review with the user.
+137. **An `archive`'s `owner` and `group` are given to every entry it unpacks, and to nothing else**
+    (the user, 2026-12-12). They are a `file`'s fields: optional strings, either without the other
+    (`chown app`, `chgrp apps`), and an archive is ordered after the `user` and the `group` they name
+    (4.4). An archive that declares either (or a `stripComponents`, 138) is unpacked into a
+    `mktemp -d` directory beside `into`, given them there with `chown -hR` (a symlink is changed,
+    never followed), and only then are its entries moved into `into`, or copied with `cp -a` over an
+    entry already there, which unpacks over a tree as tar does (103). So an account the host lacks
+    fails the apply with `chown`'s own error before `into` is touched (and nothing is kept), what
+    `into` holds that is not the archive's keeps its owner (an `into` of `/usr/local` is not taken
+    over), and `into` itself is not given them even when fettle makes it, since a later change could
+    not tell whether it did (a `directory` declares `into`'s owner). The kept archive is given them last, after
+    the tree, which makes it the record: the probe already prints its owner and group, and one that
+    differs from the declared is planned `unpack into /opt/app again (owner root -> app)` and applied
+    by unpacking the kept archive again, without fetching. The record is chosen over a recursive
+    `find ! -user` probe, which reads the whole tree on every plan and, with an `into` shared with
+    other files, sees files that are not the archive's; its cost, as 102 says of a tree's content,
+    is that an owner changed by hand inside the tree is not seen. An owner no longer declared changes
+    nothing, as with a file. Review with the user.
+138. **`stripComponents` (an `int`, 0 by default) removes that many leading path components from
+    every entry, as `tar --strip-components` does, for every format alike.** GNU tar and BusyBox tar
+    (1.36, alpine3) both have `--strip-components`, but `unzip` has nothing like it, and tar's option
+    unpacks nothing, without a word, when the archive is shallower. So the archive is unpacked into
+    the directory of 137 and the entries at depth `stripComponents + 1` are moved into `into`; the
+    shallower ones are dropped, as tar drops them. One that leaves nothing fails the apply with
+    `fettle: <path> holds nothing below its first 3 path components (stripComponents = 3)` before
+    `into` is made or touched, keeping nothing. A negative literal is `E0257` at `fettle check`, a
+    computed one an error when the host is planned. Since neither the kept archive nor the tree shows
+    the strip, a marker beside the kept archive, `<path>.unpacked`, holds it: written when it is
+    above 0, removed when it goes back to 0, and absent otherwise, so an archive unpacked before the
+    field existed plans in sync and the usual archive has no second file. A recorded strip that
+    differs is planned `unpack into /opt/app again (stripComponents 1 -> 2)` and unpacked again from
+    the kept archive, without fetching, over what is there (103's rule: the old layout's files stay).
+    Review with the user.
+139. **A message chooses `a` or `an` by the first sound of the name it puts after it**, for kinds and
+    types alike: `an` before `a`, `e`, `i` and `o` (`an `archive``, `an `int``, `an `Option``); before
+    `u`, `a` when a consonant and then a vowel follow it, which sound "you" (`a `user``, `a `uri``),
+    and `an` otherwise (`an `update``); `a` before anything else. Custom kinds get the same choice.
+    Review with the user.
+140. **`cron` takes `environment: {string: string}`** (decided by the user 2026-12-12, replacing
+    91), unset meaning none; it is the first map-typed field of a kind (the schema's `MapT`), written
+    with the language's map literal. A name is `[A-Za-z_][A-Za-z0-9_]*` and not `LOGNAME` or `USER`,
+    which Vixie cron and cronie set from the job's user after reading the file, so a value given
+    there would be written and never seen. A value is one line with no control characters; it does
+    not end in a blank, since Debian's cron drops a value's trailing blanks even between quotes (seen
+    on debian12: `A='  x  '` reaches the job as `  x`); and it does not hold both `'` and `"`: cron
+    reads a value between quotes of one kind and has no escape for that quote. Such values cannot be
+    written, so they are refused on every host, as a schedule one cron cannot read is (87). A name given twice is refused. Names and values written out are checked by
+    `fettle check` (`E0258`), computed ones when the host is planned. In `/etc/cron.d/<name>` each
+    variable is a line `NAME="value"` (`NAME='value'` where the value holds a `"`) between the
+    comment and the job's line, in name order so the file is the same whatever order the map was
+    written in; always quoted, since cron keeps a quoted value's leading blanks and expands nothing
+    in it, and a `%`, `#` or `=` in it is the character itself. The file is the job's alone,
+    so `MAILTO`, `SHELL`, `HOME` and `PATH` do what cron documents for this job only. A changed,
+    added or removed variable plans `environment`, and the plan's diff shows the variables
+    (`NAME=value`, one a line) above the command; the same variables written in another order or
+    quoting rewrite the entry. A job file's variables are read back as cron reads them (blanks
+    around `=`, a bare value without its trailing blanks). Values cannot be secrets: the job file is
+    mode 0644. Review with the user.
+141. **On BusyBox crond a job's variables are exported by its own line**: the crontab line is
+    `<schedule> export NAME='value' …; <command>` (each value between single quotes, a `'` written
+    `'\''`), so they reach everything the command runs, as cron's environment would, and no other
+    line of the user's crontab; a job with none is its command alone, as before. The line is read
+    back by undoing exactly that form, and a line fettle did not write that way is all command.
+    `MAILTO` and `SHELL` are BusyBox crond's own (where it mails output, the shell it runs a line
+    with), which a crontab can only set for every line under it, so a job giving either is a plan
+    error on such a host, saying why, rather than exporting a variable that does not do what it
+    says. The other choices were `env NAME=value sh -c '<command>'`, which quotes the command a
+    second time and looks `sh` up in the job's own `PATH`, and dropping the two silently. Review with
+    the user.
+142. **A template's block lines** are `@for p in xs`, `@if c`, `@else if c`, `@else` and `@end`, each
+    alone on its line after any blanks (spaces or tabs). The whole directive line writes nothing —
+    its indentation, the directive and its line end — and every other line is written as it stands,
+    its own indentation kept and nothing trimmed or re-indented. A directive line is lexed as
+    tokens, so a `//` on it is a comment, as on a `.fettle` line. Review with the user.
+143. **A block is the expression it stands for**: the parser reads `@for p in xs` and its body `b`
+    as the interpolation `${(for p in xs yield "b").mkString()}`, and `@if c`/`@else if d`/`@else`
+    as `${if c then "b" else if d then … else "e"}` (an absent `@else` is `""`). The checker and the
+    evaluator see only expressions, so `@for` has exactly the binding forms (a tuple over a map's
+    entries, a range of ints), the collections, the scoping and the totality of the language's
+    `for`, and a condition's or an iterable's type error is the language's own diagnostic at the
+    template's line. Review with the user.
+144. **Only the five directive words are special after `@`.** A line beginning with `@` and any
+    other word, or `@` alone, is text — crontab's `@reboot` and `@daily`, a zone file's `@ IN SOA`,
+    `@endpoint` (a directive word followed by a name character is no directive) — so the formats
+    templates write commonly need no escape. `@@` at the start of a line (after any blanks) writes
+    one `@`, so `@@end` writes `@end`; elsewhere on a line `@@` is two `@`s. The strict alternative,
+    every other `@` line an "unknown template directive" error, would have made every crontab and
+    zone-file template escape its lines. Review with the user.
+145. **The block structure's mistakes** are reported at `fettle check`, at the directive's line:
+    `E0153` an `@end` that closes no block; `E0154` a block never closed (at its opening line);
+    `E0155` an `@else` or `@else if` out of place (outside an `@if`, in a `@for`, or after the
+    `@if`'s `@else`). A directive line that does not parse is a syntax error (`E0150`, "the end of
+    the line" where a `.fettle` error says "the end of the file"); its block is still read up to its
+    `@end`, so the one mistake is reported once. Review with the user.
+146. **A template's line ends**: a CRLF template's directive lines go whole, CR and LF; its text's
+    carriage returns are dropped as they always were, so a CRLF template renders as its LF form.
+    `fettle fmt` reads only `.fettle` files and never touches a template. Review with the user.
+147. **A `#` cannot stand in a BusyBox crontab line.** BusyBox crond reads a `#` anywhere in a line
+    as the start of a comment and runs what comes before it (seen on alpine3: `export A='x # y';
+    cmd` ran as `export A='x`, a shell syntax error), so a job whose command or one of whose
+    variables holds a `#` is a plan error on such a host, saying so, where it was written before and
+    ran cut short. A job file has no such limit (Vixie cron and cronie read a comment only where a
+    line begins with one). The other choice was to spell a `#` in the line some other way
+    (`$(printf '\043')`), which a value could take but a command, being the program's own shell,
+    could not without fettle rewriting it. Review with the user.
+148. **A `lineInFile` whose file is not on the host cannot be planned** (the user's decision of
+    2026-12-12; supersedes 83's `no such file yet` for every missing file): the plan says `there is
+    no file `<path>` on the host, and a `lineInFile` does not create one` under the host's heading,
+    at the resource, so host, resource and path are all named, and nothing is created. The one
+    exception is a file something in the same run may still make: a resource ordered before the
+    line, by any edge (a reference, `after`, the `file` its lines edit) directly or through other
+    resources, that is a `file` of exactly that path, or a `package`, `command` or `archive`, none
+    declared absent, which the plan found still to apply or could not plan. Those are what can make
+    a file fettle cannot see in advance: a `file` makes its path; a package, a command and an
+    archive make files no declaration names. A `directory`, `user`, `group`, `download` (whose path
+    a line cannot share, 84), `symlink`, `service`, `cron` or another `lineInFile` makes no file a
+    line can edit, so it defers nothing, and neither does a resource already as declared, which
+    will not run. Only ordering counts, as for every other resource: a package declared but not
+    ordered before the line may apply after it, so it does not defer the check. A deferred line
+    plans as `1 line added (no such file yet)`; at apply it is probed again once the host has
+    changed, and a file still missing fails it in the same words (its edit step says them too,
+    should the file go between the probe and the step). `present = false` on a missing file stays
+    as declared: the state it declares, the line not being in the file, holds, and a removal that
+    failed on hosts lacking the file would make cleanup roles unusable across a mixed inventory.
+    A directory or special file at the path stays the error it was, in its own words (`the path is
+    a directory, not a file`), present or absent. The error is a plan error, and plan errors carry
+    no diagnostic code (13 gives codes to the checker, evaluation and graph, which see only the
+    program), so none is given. Review with the user.
+149. **Several lines of one missing file each cannot be planned**, one error a line rather than one
+    a path: each line is its own resource with its own outcome in the plan and the apply, the count
+    `N resources cannot be planned` stays a count of resources, and each line is judged by what is
+    ordered before it (a line with `after` a package defers itself and, through the order of a
+    path's lines, 133, the lines declared after it, but not those before it). Absent lines
+    of the path plan as declared, as in 148; at apply they are skipped once a line ordered before
+    them has failed, as any resource is. Review with the user.
+151. **`fettle run <targets> -- <command> [args…]` is the ad-hoc command** (Ansible's `ansible
+    <pattern> -m command -a …`). It shares `apply`'s machinery and copies none of it: the project is
+    loaded and checked, the selection read and the hosts reached by the same `prepared` and
+    `transportOf`, and the hosts fanned out by the same `fanOut` (5.4) with the same `rolloutOf`.
+    Its first stage reaches each host (connect, log in, run an empty script), its second runs the
+    command on the hosts reached. Nothing of the program is evaluated, no facts are gathered, and
+    nothing is recorded on a host (no pending record): the command is not a resource, and a run has
+    no plan to confirm, so it takes no `--yes`. The project must still check, as the inventory is
+    part of it and a host's connection may read a vault. `--local` runs it on this machine as
+    `plan --local` names the host. Review with the user.
+152. **The command runs as the login user; `--become` runs it as root the way each host's `become`
+    says** (Ansible's opt-in `-b`). An inventory `become` is how a host becomes root, which `apply`
+    always needs; for a command, whether to is the run's choice, and running as the login user by
+    default keeps a read-only look (`uptime`, `df`) from asking sudo for anything. A host with no
+    `become` runs the command as its login user either way, as it runs `apply`'s scripts. A sudo that
+    refuses is caught in the first stage, by the empty script, and the host's line says `its scripts
+    cannot run as root: …`; it counts as failed. `--become` with `--local` is a usage error: this
+    machine has no `become` setting (`apply --local` runs as fettle's own user too), so the way is
+    to run fettle as root. Only the long flag exists, like every fettle flag. Review with the user.
+153. **The words after the first `--` are the program and its arguments, each quoted once for the
+    host's `/bin/sh`** (`quote`, so `'` becomes `'\''`), joined by spaces: the host runs exactly that
+    program with exactly those arguments, nothing expanded, split, globbed or read as an operator, a
+    first word with `=` the program and not an assignment. This is Ansible's `command` module; its
+    `shell` module is written `-- sh -c '<text>'`, one argument holding the shell text, so no
+    second syntax is needed. No `--` (the words would be read as targets), nothing after it, or a
+    word holding a NUL (which no argument can carry) is a usage error. A later `--` belongs to the
+    command, and fettle's `--help` and `-h` are read only before the first `--` (for every command),
+    so `-- grep --help` asks grep. The command's standard input is empty. Review with the user.
+154. **A host's part of the output, its outcome, and the run's summary.** Each host's part is printed
+    whole and in the inventory's order, byte for byte as `--parallel 1` prints it (114): a line
+    `<host>  exited with status N` (or `killed by signal N`, or why it did not run: `unreachable: …`,
+    `its scripts cannot run as root: …`, `timed out: …`, `not run: …`); then each line of its standard
+    output after `  | `, on standard output; then each line of its standard error after `  ! `, on
+    fettle's standard error, so `2>/dev/null` leaves only the output. The two streams are captured
+    apart (as every script fettle runs is), so a command's interleaving of them is not kept; a last
+    line without a line end is printed with one, and bytes that are not UTF-8 are each U+FFFD, as a
+    script's output is read everywhere. A host's part comes out once its command has ended, never
+    line by line, so parallel hosts cannot interleave. Then a blank line and `Run: N hosts; S
+    succeeded, F failed, U unreachable.`, with ` N hosts timed out.` and ` N hosts not run.` only when
+    there are any (126's rule). Failed counts a non-zero exit, a kill, and a host whose sudo refused.
+    No elapsed time is printed, unlike `apply`'s ending, so the whole output is the same on every
+    run. Exit status 0 when the command exited with status 0 on every host, 1 otherwise (a non-zero
+    exit, a host not reached, timed out or not run) or on an error, 2 for a usage error. Review with
+    the user.
+155. **`--max-failures` and the inventory's `rollout` apply to `run` as to `apply`; `--stop-on-failure`
+    does not.** A command run across a fleet (a restart, a cleanup) is exactly where batches and a
+    failure limit matter, and they are connection settings of the hosts, not of `apply`. A host
+    counts as failed when it was not reached, its sudo refused, it timed out, or its command did not
+    exit with status 0; past the limit, the hosts not yet started print `not run: more hosts failed
+    than the run allows`. `--stop-on-failure` stops a host at its first failed resource, and a run
+    has one command a host, so it is refused as an unknown argument. Review with the user.
+156. **`--host-timeout` bounds reaching a host and, apart, running its command** (as 123 bounds
+    planning and applying): a host past it is `timed out: it did not finish connecting in 300ms` or
+    `… running the command in …`, its transport closed, and the other hosts go on. With no
+    `--host-timeout` a command may run as long as it likes; it has no resource `timeout` (124), as it
+    is not a resource. Review with the user.
+157. **`blockInFile`, Ansible's `blockinfile`: a block of lines between two marker lines** in a file
+    whose other lines are not the program's. The title is the path; the fields are `name` (a
+    `string`, required), `block` (a `string`, so `render(…)` makes one from a template; never a
+    secret, since the plan shows its lines), `comment` (`"#"`), `commentEnd` (empty), `insertAfter`,
+    `insertBefore`, `atStart` (`false`), `validate` and `present`. A block is its path plus its
+    `name` (as 133 for a line: the `ResourceId`'s key), so a path holds several blocks; the same
+    name twice with different fields is `E0218` in a role or `E0401` across roles, and its name in
+    messages is `blockInFile <path> "<name>"`. A present block needs `block` (`E0245` unless
+    `present` is written; a computed `present = true` without it cannot be planned); an absent one
+    does not. `block`'s lines are its text split at line breaks, one at its very end ending the last
+    line rather than beginning another: `"a\n"` and `"a"` are one line, `"\n"` one empty line, and
+    `""` none, the markers alone (Ansible removes the block for an empty `block`; here only
+    `present = false` removes, so an empty `block` is a block of no lines). Review with the user.
+158. **A block's markers are `<comment> BEGIN fettle <name>` and `<comment> END fettle <name>`**, each
+    followed by a space and `commentEnd` when it is not empty (`<!--` and `-->` for XML, `//` for a
+    C-like file). A marker is a whole line, compared as bytes with a carriage return at its end set
+    aside, as a `lineInFile`'s line is (82): an indented marker or one with a space after it is
+    another line. So `name` and `comment` are not empty, and no part holds a line break or a
+    carriage return; `fettle check` refuses one written out (`E0261`) and the plan a computed one.
+    A file's markers must pair up: a begin marker, later its end marker, no begin marker between
+    them, and no end marker without a begin marker before it; a file where they do not cannot be
+    planned, present or absent (`the markers of this block in the file do not pair up: line 3
+    begins the block, and no line after it ends it`), and the step refuses it too, should it change
+    after the plan, writing nothing. Ansible takes the last begin and the last end marker, which
+    can swallow the lines between two half blocks. Changing `name` or `comment` makes another
+    block: the old markers are no longer this block's and stay in the file, as Ansible leaves a
+    block whose `marker` changed. Review with the user.
+159. **A new block is placed by `insertAfter`, `insertBefore` or `atStart`, at most one of them**: after
+    the last line matching `insertAfter`, before the last line matching `insertBefore` (Ansible's
+    rule, last match for both), at the start of the file with `atStart = true`, and otherwise, or
+    when no line matches, at the end. The patterns are `replaces`' (131): POSIX extended regular
+    expressions read by the host's `awk`, matched against whole lines, so `.*Port.*` finds a line
+    holding `Port`; `fettle check` refuses one written out that it can see is not whole (`E0256`,
+    naming the field), and the probe compiles it with the host's `awk` before it reads the file.
+    Two placements written out are `E0262`; computed ones (`atStart = top`) cannot be planned when
+    more than one is given. `atStart` stands in for Ansible's `insertbefore: BOF`, since no pattern
+    can be a word that is not a pattern. A block already in the file is never moved, whatever its
+    placement says: only its lines change. Review with the user.
+160. **A block is edited as a line is (81), by one `awk` program** that both reports (the probe) and
+    writes (the step), the block and markers in its environment. It reads the whole file before it
+    decides, since a new block's place is the last matching line, so a file is held in the host's
+    memory once. Present: the first block's lines become `block`'s, each written line ending as the
+    file's last line does (82); a later block of the same markers is removed whole; with no block,
+    the markers and lines go where 159 says. Absent: every block of the markers goes with its
+    markers. The probe's records are `=<added> <changed> <removed>`, `-<number>:<text>` and
+    `+<after>:<text>` (the line put after the file's line `<after>`, 0 for its start), or `!<what>`
+    for markers that do not pair up. The plan says `block added`, `block changed`, `1 repeated block
+    removed`, `block removed` or `2 blocks removed`, and its hunks show a changed block's old lines
+    removed and the new ones put in their place, all of them, not a line diff of the two. The
+    `lineInFile`s and `blockInFile`s of one path apply in the order declared, one chain across both
+    kinds (133's edge, `both edit that file, in the order declared`), and each one's probe pipes the
+    file through the writing `awk` of those before it. `E0403` refuses a block of a path a `file`
+    with content, a `download`, a `symlink`, a `directory` or an archive declares (`edits a block of
+    a path that … declares whole`); a `file` declaring only attributes is edited after. `E0404` (134)
+    also refuses a `lineInFile` that, as written, would undo a present block of its path on every
+    run: one declared absent whose line is a line or a marker of the block, or one whose `replaces`,
+    with no special character, is such a line and is not its own line. Not detected: a pattern with a
+    special character matching a block's line, and a block whose lines are another block's markers.
+    Review with the user.
+161. **A block whose file is not on the host cannot be planned**, by 148's and 149's rule word for word
+    (`there is no file `<path>` on the host, and a `blockInFile` does not create one`), unless
+    something ordered before it may make the file, when it plans as `block added (no such file yet)`;
+    absent with no file is as declared. A `blockInFile`, like a `lineInFile`, makes no file, so
+    neither defers the other. A symlink at the path is not edited through, and a directory or
+    special file is an error, as for a line (83). The changed file is staged beside the file with its
+    owner (as root) and mode, checked by `validate` (`staged` or `%s` naming the staged file, as 80),
+    and moved into place. Review with the user.
+162. **A block's limits**: `block` is at most 64 KiB, as a line is (81), since it travels in `awk`'s
+    environment; a line of it ending with a carriage return, or a line that is the block's own begin
+    or end marker (it would end or begin the block inside it), cannot be planned. A CRLF file's
+    lines are matched without their carriage return and the lines written end in one; a last line
+    with no end gets one when the file is rewritten; an unchanged file is never rewritten. Review
+    with the user.
+163. **A directory tree is copied by a `directory`'s `source`, a local directory, and each of its
+    entries becomes a resource of its own when the program is evaluated** (Ansible's `copy` of a
+    directory). `source` is a field and not a kind, as `file` already has one: `directory
+    "/srv/site" { source = "/home/me/site" }` is the directory, and evaluation adds, right after it
+    in declaration order, a `directory` for every subdirectory and a `file` (whose `source` is the
+    local file) for every file of the tree, titled by its path on the host. Each plans, applies, is
+    identified and is ordered as if written out (a path after its parent `directory`, an owner
+    after its `user`), so a tree of a thousand files is a thousand `file`s. What the program writes
+    about the tree's directory holds for everything the tree made: `on site -> reload` runs when
+    any entry changes, and `after site`, or a field referring to `site`, orders after every entry.
+    Templates are not rendered in a tree, whose files go byte for byte: a file to render is declared
+    itself, `file "/srv/site/index.html" { content = render(...) }`, and a resource declared itself
+    at a path in the tree (a `file`, `directory`, `symlink`, `download` or `archive`, whatever the
+    order of the declarations) replaces the tree's entry there; one declared at a directory of the
+    tree as anything but a plain `directory` (a `file`, a `symlink`, a `directory` with a `source`
+    of its own) also takes what the tree holds below it, so the nearest tree wins and two trees
+    never declare one path. A plain `directory` declared at a subdirectory only gives it its own
+    attributes. Two `directory`s of one path with different `source`s disagree as any two
+    declarations do (E0218 within a role, E0401 across roles). `fettle graph` shows an entry as
+    `file "/srv/site/a.css" (from directory "/srv/site")`. A `lineInFile` or `blockInFile` of a
+    tree's file is E0403, the file being declared whole. Review with the user.
+164. **A tree's `owner` and `group` are given to every entry; `mode` to every subdirectory and
+    `fileMode` to every file; a mode left out is the local entry's** (as `cp -p` and `rsync -p`
+    copy it, so a script stays executable). The directory itself takes `owner`, `group` and `mode`
+    as any `directory` (35: a mode left out keeps the existing one, else 0755). `fileMode` without
+    a `source` is E0263 at `fettle check`. The tree's `timeout` is each entry's. A local permission
+    bit set beyond 0777 (setuid, setgid, sticky) is copied with the rest. Review with the user.
+165. **A tree holds directories and files, and anything else stops it.** A link to a file in the
+    tree is the file it names, copied under the link's name with that file's permission bits, as
+    the project's walk reads one (108). A link to a directory, a link that names nothing, a FIFO,
+    a socket, a device, or a subdirectory that cannot be listed, stops the copy: the tree adds no
+    entries, and its `directory` cannot be planned, `the source `/home/me/site` cannot be copied:
+    `/home/me/site/cache` is a link to a directory, which a copied tree does not follow` (and `the
+    source ... cannot be copied: `/x` does not exist` or `is a file, not a directory` for a
+    `source` that is no directory). This differs on purpose from 108, where a link to a directory or
+    a dangling link is passed over without a word: a copied tree is content, and an entry left out
+    silently would be purged from the host (166) or missing from it, so, as 109 and 118 reason for a
+    project's roles, every entry is copied or nothing is. Hidden names (`.htaccess`, `.well-known/`)
+    are copied, unlike 109's, for the same reason. The tree's root may itself be a link to a
+    directory. The tree is listed when the host is evaluated and again when it is planned, so a
+    tree that cannot be listed is named in the plan. Review with the user.
+166. **`purge = true` removes what the directory holds on the host that no resource declares**: in
+    the directory itself and in every subdirectory its `source` tree made, each entry no resource
+    of the host declares is removed, a directory with all it holds (`rm -rf`, which removes a link,
+    never what it points at). An entry is declared when a resource of the host's graph, from any
+    role, has its path or a path below it: the title of a `file`, `directory`, `symlink`,
+    `download`, `archive`, `lineInFile`, `blockInFile` or `gitCheckout` (so a checkout in the purged
+    directory is kept with all it holds, its working tree being git's), an archive's `into` or
+    `creates`, or a command's `creates`. So a `file "/srv/site/a/b/c"` keeps `/srv/site/a` whole, a
+    resource declared absent keeps its entry for itself to remove, and a `directory` declared itself
+    below the purged one (`/srv/site/uploads`, no `source`) is kept with all it holds, its content
+    left to its own `purge`; a purge never goes below a directory it does not empty, and never
+    outside its own.
+    An archive unpacking into the purged directory, into one of the tree's subdirectories, or into
+    a directory above them, cannot be planned with it (`` `archive /opt/a.tgz` unpacks into `/srv`,
+    whose entries `purge` cannot tell from undeclared ones``), since the archive's entries are
+    named nowhere. A plain `directory` with `purge` and no `source` empties itself of what no
+    resource declares. The plan lists every removal under one line, `- purge /srv/site  remove 2
+    undeclared entries` followed by `- /srv/site/old.html` and `- /srv/site/img/ (and all it
+    holds)` indented; the entries come from one probe of the directories listed, hidden names
+    included, each path in hexadecimal so any byte survives, and an entry the probe prints outside
+    those directories is refused rather than removed. Review with the user.
+167. **`purge` refuses `/`, every directory directly under it, each `/home/<name>`, and the shared
+    hierarchies `/usr/{bin,include,lib,lib32,lib64,libexec,local,sbin,share,src}` and
+    `/var/{cache,lib,local,lock,log,mail,opt,run,spool,tmp}`**, where a slip would empty a system
+    or a user's home: E0264 at `fettle check` where the title is written out, and a resource that
+    cannot be planned (`` `purge` refuses `/etc`, which holds what the system or its users need``)
+    where it is computed; deeper paths (`/etc/nginx/conf.d`, `/var/www/site`) are purged. A
+    directory declared `present = false` takes neither `source` nor `purge = true`: E0263 at `fettle
+    check` where `present = false` is written out, and a directory that cannot be planned (`a
+    directory declared absent takes neither `source` nor `purge``) where it is computed. Review
+    with the user.
+168. **A purge is a resource of its own, `purge <path>`, which runs with the removals** (135): it is
+    made with the directory, ordered after it, and stands among what is removed, after everything
+    created or changed and in the reverse order, so a tree's new files are in place before its old
+    ones go. It counts as one resource to remove in the plan's summary however many entries
+    it removes, applies as one `rm -rf -- <entries>` step, and probes again after it to verify that
+    nothing undeclared is left. It is a source of every trigger on its directory, so a purge that
+    removed something runs `on site -> reload`, and, as 135's exception says, it then goes before
+    the resource the action runs on. It is never a kind the program can write. Review with the
+    user.
+169. **`gitCheckout`: a git working tree pinned to one commit**, Ansible's `git` without a moving
+    target. Its title is the checkout's path; `repo` (a URL or path git reads: `https://`, `ssh://`,
+    `git@host:path`, `file://`, an absolute path) and `revision` are required (`E0245`); `owner`,
+    `group`, `depth` and `present` (`true`) are optional. `revision` is a commit's full SHA-1, 40
+    hexadecimal digits in either case (read in lower case), never a branch, a tag or an abbreviated
+    SHA-1 (the user's decision of 2026-12-12): a branch or a tag moves under the program, and a
+    short SHA-1 can become ambiguous, so two runs of one program could check out different trees. A
+    revision written out that is not one is `E0265` at `fettle check`; a computed one cannot be
+    planned, in the same words. `repo` is checked when the host is planned: one line, no blank, and
+    not beginning with `-` (git would read it as an option). Submodules and Git LFS objects are
+    not fetched: the checkout is the commit's own tree. Review with the user.
+170. **How a checkout is made and moved.** A new checkout is `git init` in a directory of its own
+    beside the path (`mktemp -d`, given the login's umask as its mode), the remote `origin` set to
+    `repo`, the commit fetched by its SHA-1, checked out detached, and only then moved to the path,
+    so a failure (an unreachable server, a commit the repository lacks) leaves nothing there; an
+    empty directory at the path (a `directory` may declare it, and a checkout comes after a
+    `directory` of its path or above it) is made the checkout where it stands. A commit already in
+    the checkout is not fetched again. Fetching by SHA-1 is what protocol version 2 servers give
+    (git 2.18 and later, GitHub, GitLab); a server that refuses (protocol 0 without
+    `uploadpack.allowAnySHA1InWant`) is fetched from whole — its branches and tags, unshallowing a
+    shallow checkout — and the commit looked for there, which fails the apply naming `repo` and
+    the commit when it is not. `depth` (1 or more, `E0266` for a literal below 1) fetches that many
+    commits deep; the fallback ignores it, as a commit at no branch's tip cannot be fetched
+    shallowly from such a server. The commit checked out is recorded as `refs/fettle/revision`,
+    which keeps it from git's garbage collection and is what tells fettle's commits from the
+    checkout's own (171). A `repo` that differs from `origin`'s URL sets it (`git remote set-url`,
+    or adds `origin`), shown as `repo <old> -> <new>`. The plan shows a move as `revision <old> ->
+    <new>`, each the commit's first twelve digits (`none` for a checkout with no commit yet), and
+    a new checkout as `from <repo> at <commit>`. Review with the user.
+171. **A checkout's own work is never discarded.** A checkout with changed tracked files (staged
+    or not) cannot be planned, at the declared commit too (it is not the declared tree, and
+    making it one would discard them). One whose HEAD holds commits that no remote-tracking ref,
+    tag or `refs/fettle/revision` holds cannot be planned when it is to move (a detached HEAD
+    moved off them would leave them to the reflog); a checkout already at the declared commit is
+    as declared whatever holds it. A HEAD moved by hand to an older commit fettle fetched (so no
+    longer under the record) counts as the checkout's own until a remote-tracking ref holds it;
+    keeping a record per commit was the other choice, refs piling up for every deploy. Untracked
+    files stay through a move; one the new commit would overwrite fails the apply in git's words
+    and stays too. `present = false` removes the checkout (`rm -rf`) only when it holds nothing
+    git lacks elsewhere: no changed or untracked files, no commit of its own on HEAD or any branch,
+    no stash; ignored files (build output) go with it. Anything at the path that is not a
+    checkout (a file, a symlink, a directory holding files, an empty one when declared absent, a
+    `.git` that is not a checkout's top) cannot be planned: fettle neither clones over files nor
+    removes what it did not check out. The apply checks the tracked files and HEAD's commits
+    again, should they change between the plan and the step. Review with the user.
+172. **A checkout's owner runs git.** With `owner` declared and another account than the login, the
+    steps run git as the owner (`su -s /bin/sh <owner>`, as a `command`'s `as`, so a root login is
+    needed, a plan error otherwise), so every file git writes is the owner's and the owner's own
+    `~/.ssh` and git configuration apply; a new checkout's directory is given to the owner first,
+    and an existing one owned by another is given to it (`chown -hR`) before git runs. `group` is
+    given to the whole tree (`chgrp -hR`) after every change, since files git makes carry the
+    owner's own group. The top directory's owner and group are the record compared, as a
+    directory's are. The probe runs as the login and changes nothing: git reads the checkout with
+    `safe.directory` open to it (else git refuses another account's checkout), `core.fsmonitor`
+    off and optional locks off, so a plan never rewrites the index of a checkout another account
+    owns nor runs a program a checkout's configuration names. Review with the user.
+173. **Without `git` on the host, a checkout cannot be planned**, saying to declare `package "git"`,
+    unless a `package` still to apply is ordered before it, by decision 148's rule (directly or
+    through other resources, not declared absent, found by the plan still to apply): then it plans
+    with `(git is not installed yet)` and a checkout's revision as `?`, and the apply, which
+    probes again, fails in the same words if git is still missing (its step checks too). Any
+    package counts, as distributions name it differently (`git`, `git-core`); a `command` does not,
+    being too wide a guess for a tool. A checkout comes after a `package "git"` declared in the
+    same program without `after`, as a package comes after an `aptRepository`, and after the
+    `user` and `group` its `owner` and `group` name. A `lineInFile` of a path inside a checkout
+    still to apply defers its missing-file check as 148 lets a package do. Review with the user.
+174. **Credentials are the account's own; fettle ships no key and forwards no agent.** git runs with
+    `GIT_TERMINAL_PROMPT=0` and `GIT_SSH_COMMAND='ssh -o BatchMode=yes'`, so a missing credential
+    or an unknown host key fails the apply at once instead of waiting for an answer that cannot
+    come. A private repository over SSH uses the key and `known_hosts` of the account git runs as
+    (the owner's, 172), which the program declares with `file` resources — a deploy key's
+    `content` a `secret`, so the vault machinery carries it — ordered before the checkout; over
+    HTTPS, the account's git credential configuration. fettle's SSH connection forwards no agent,
+    so the operator's keys never reach the host. A field for a key was the other choice: it would
+    duplicate what a `file` with a secret does and fix one place for a key that several checkouts
+    may share. `GIT_SSH_COMMAND` takes the place of a `core.sshCommand` the account configures.
+    Review with the user.
+175. **`plan` fans out through `apply`'s own path; 6.1 lists its options.** `plan` was already taking
+    `--parallel` (113) and `--host-timeout` (planning is the stage they bound): both go through the
+    one `run`/`fanOut` path that `apply` uses, with the same default (32), the same validation (a
+    whole number from 1, else a usage error) and the same refusal with `--local`. 6.1 and the
+    command's help list them. Review with the user.
+176. **`--max-failures` and `--stop-on-failure` are refused by `plan`, as unknown arguments (exit
+    status 2).** A plan applies nothing, so no host can fail to apply and no resource can fail to
+    run; accepting and ignoring them would let a mistyped `plan` look like a run that honoured a
+    limit. A host not reached or not planned never stops the others at plan time (as in apply's
+    planning stage). The text `plan` prints is byte for byte the same at every `--parallel`, in the
+    inventory's order (114). Review with the user.
+177. **The everyday functions are methods of their value, as the language's first ones were**
+    (`trim`, `length`, `map`): `s.split(",")`, `m.get("k").orElse("x")`, called with `()` even
+    with no argument. A free function makes a value from parts of equal standing (`cmd`, `lines`,
+    and now `pathJoin`) or from outside the program (`local`, `render`). Each function has one name;
+    where the language already had one it stays (`mkString` for Jinja's `join`, `toLower` and
+    `toUpper` for `lower` and `upper`), and the checker's E0202 answers a Jinja filter's name with
+    fettle's (`fettle calls it `toLower``) on a type that has that function, a near misspelling
+    with "did you mean". Built-in arguments are positional; their number, their types and a name
+    given to one are E0267, which names the function and what the argument is (`split`'s
+    separator). Review with the user.
+178. **`split` keeps empty pieces and splits by `""` into characters; `replace` is literal and an
+    empty `old` changes nothing.** `"a,,b,".split(",")` is `["a", "", "b", ""]` and `"".split(",")`
+    is `[""]`, as in Python and Go. The empty separator splits into characters (Go's rule;
+    Python refuses it), so a computed separator never stops an evaluation. `replace` replaces every
+    occurrence, left to right and not overlapping (`"aaa".replace("aa", "b")` is `ba`); an empty
+    `old` occurs nowhere, which is Avin's rule — Python and Go would put `new` between every two
+    characters, which no configuration wants. `startsWith`, `endsWith` and `contains` test literal
+    text; `length` counts characters. No regular expressions (section 3.2). Review with the user.
+179. **`toInt` reads an optional `+` or `-` and decimal digits, in 64 bits, and nothing else**: no
+    spaces, no `_`, no `0x`. A string literal it cannot read is E0268 at `fettle check`; a computed
+    one is an evaluation error for that host at the call, with the same code and words, as a
+    computed relative path is (section 3.2): `` `toInt` reads `12x`, which is not an int: an
+    optional sign, then decimal digits `` or `` …, which does not fit a 64-bit int ``. Jinja's `int`
+    gives 0 for what it cannot read; fettle never guesses a number. Review with the user.
+180. **`toString` writes a scalar exactly as `${…}` does** — a string, an int, a bool, a path, a
+    mode in octal (`0o640`), a duration and a size in their units (`30s`, `512MiB`). A list, map,
+    set, record or command has no text form (E0270, pointing a list at `mkString`), and a secret is
+    E0210, never text. Review with the user.
+181. **An absent value is `none` of a `T?`, and `orElse` gives it its default.** fettle has three
+    places a value may be absent: an inventory var or a `data` field declared `T?` (with `= none`
+    so a host need not set it), an optional parameter, and the new `m.get(k)`, a map's lookup,
+    `none` for a missing key. Nothing else can be missing — a required var a host does not set and
+    an unknown field are check errors — so, unlike Jinja's `default`, there is no undefined
+    variable to cover. `x.orElse(d)` is `x`'s value, or `d` where it is `none`, typed `T`; when `d`
+    is itself optional the result stays `T?`, so defaults chain (`m.get("a").orElse(m.get("b"))
+    .orElse("x")`). `orElse` on a value that is never `none` is E0202, since writing it is always a
+    mistake about the type. A map's `contains(k)` tests its keys. Review with the user.
+182. **The collection functions.** `groupBy(x -> key)` makes a `{K: [T]}`, each key in the
+    order it first appears and its elements in theirs; the key is a `string` or an `int` (a map's
+    key types), anything else E0269. Ansible's form naming a field is the lambda `p -> p.team`, so
+    there is one style. `sort()` and `sortBy(x -> key)` order strings (by code point), ints,
+    paths, modes, durations and sizes, stably; a record list is E0269 pointing at `sortBy`; a set's
+    `sort()` is a list. `unique()` keeps each element's first place. `flatten()` joins one level,
+    the only typed choice. `merge(m)` is Ansible's `combine` without recursion and Python's dict
+    update: a shared key keeps its place and takes `m`'s value, new keys follow in `m`'s order.
+    Building these found two faults now fixed: evaluation gave `none` for the checked `sortBy`,
+    and comparing ints subtracted, so `9223372036854775807 > -9223372036854775807` was false.
+    Review with the user.
+183. **`pathJoin(a, b, …)` joins as Go's `path.Join`, not Python's `os.path.join`**: a later part's
+    leading `/` is only a separator, so `pathJoin("/srv", "/etc/passwd")` is `/srv/etc/passwd`, not
+    `/etc/passwd` — a name joined to a root cannot replace it by beginning with `/`. Empty parts are
+    left out and the result is normalised as every path is (`..` taken back, so a `..` part can
+    still climb). The result is a `path`, so the first part is absolute: a relative literal is
+    E0220, a computed one the evaluation error E0313. Ansible's `path_join` is Python's; this is
+    the one place fettle departs from it on purpose. Review with the user.
+184. **`basename()` and `dirname()` are the shell's** (and Go's `Base` and `Dir`): trailing slashes
+    do not count, so `/etc/nginx/`'s name is `nginx` (Python's `basename` gives `""`); `/` is its own
+    name and its own directory; a name alone is in `.`, and the empty string's name and directory
+    are `.`. A `path`'s `dirname` is a `path`, a string's a string; `basename` is always a string.
+    Review with the user.
+185. **The built-in functions' error codes**: E0267 a built-in function's arguments (number, type,
+    given by name, `pathJoin` with none); E0268 what `toInt` cannot read, at check and evaluation;
+    E0269 a type `sort`, `sortBy` or `groupBy` cannot order or key by; E0270 a type with no text
+    form given to `toString`. Review with the user.
+186. **Encoders are left to their own set**: `toJson`, `toYaml`, `base64` and `sha256` take a
+    value's whole structure or bytes, which raises questions (key order, secrets, number forms) the
+    everyday functions do not; section 3.6 leaves them a line, to be written the same way, as
+    methods. Review with the user.
+187. **`host.login` is the account fettle logs in as; `host.user` the account it applies as.** Under
+    `become` the two differ (`ubuntu` and `root`), and a role about the person logging in, such as
+    one managing `user h.login { authorizedKeys = … }`, needs the first. `login` is the SSH
+    connection's own user, decided by the one rule the transport uses (`loginUser`: the inventory's
+    `user` by the precedence of `reachOf`, else the SSH configuration's `User`, else the local user),
+    never by the facts script; on `--local`, which logs in to nothing, it is the account running
+    fettle, the facts' `user`, as it is on any host with no `become`. `fettle graph --facts` finds it
+    the same way without connecting, from the inventory and `~/.ssh/config` (`--ssh-config f` in its
+    place); a facts fixture holds no `login`, since a fact describes the host, not how it is reached.
+    Review with the user.
+188. **The encoders are methods with no arguments, one name per form**: `toJson()`, `toPrettyJson()`,
+    `toYaml()`, `toToml()`, `toIni()`, `toBase64()`, `fromBase64()`, `sha256()`. Built-in arguments
+    are positional (decision 177), and `toJson(2)` would not say what the 2 is, so the pretty form
+    is its own name, as Ansible's `to_nice_json` is, with a fixed indent of two spaces (the JSON
+    package's and most editors' default; Ansible's is four). `toJson` is compact and ends with no
+    newline, as it is mostly interpolated into a line (`window.config = ${cfg.toJson()};`); the
+    forms that write a whole file — `toPrettyJson`, `toYaml`, `toToml`, `toIni` — end every line,
+    the last too, with a newline (an empty TOML or INI table is the empty text). There is one
+    `toYaml`, block style, which is Ansible's `to_nice_yaml`; Ansible's flow-style `to_yaml` is
+    rarely what a config file wants. E0202 answers a Jinja filter's name with fettle's (`to_json`,
+    `to_nice_json`, `to_yaml`, `to_nice_yaml`, `b64encode`, `b64decode`, `hash`). JSON is written by
+    the avin-lang `json` package; avin-lang has no YAML, TOML or INI writer, so those three are
+    fettle's own, small and written for fettle's values only. Review with the user.
+189. **Key order is the value's own, never sorted**: a record's fields in declaration order, a map's
+    entries in the order they were written (and `merge` keeps, decision 182), a set's in its order.
+    fettle's maps are ordered, so this is already deterministic — the same program writes the same
+    bytes on every run and a plan never shows a churned file — and it leaves the layout to the
+    author (`name` first, as people write it). Ansible's `to_nice_json` and `to_nice_yaml` sort keys
+    because Python dicts once had no order; a program that wants sorted keys builds its map so.
+    The scalar types JSON, YAML and TOML lack are written as `${…}` writes them, as strings: a path,
+    a mode (`"0o640"`), a duration (`"30s"`), a size (`"512MiB"`); a reader that wants a number takes
+    an int field instead. A variant with no fields is its name; one with fields is a table of one
+    entry, its name to its fields, which cannot collide with a field named like a tag. A tuple and a
+    set are lists. Review with the user.
+190. **YAML never writes a string another type could be read from.** A string is plain only when it
+    begins with an ASCII letter, `_` or `/`, holds only ASCII letters, digits, `_`, `.`, `/`, `-` and
+    inner spaces, and is not one of YAML 1.1's or 1.2's bool and null words in any case (`y`, `yes`,
+    `n`, `no`, `on`, `off`, `true`, `false`, `null`). Everything else is double-quoted — the
+    numbers, `0123`, `.inf`, `12:30`, dates, the empty string, indicators and comment signs, edge
+    spaces and every non-ASCII string — with `\"`, `\\`, `\n`, `\t`, `\r` and `\uXXXX` for the other
+    control characters, U+0085, U+2028, U+2029 and U+FEFF. Quoting is never wrong, only less
+    pretty, so the rule is a short allow-list rather than YAML's full plain-scalar grammar. An int
+    key is written as an int (`80: a`), a string key by the same rule (`"80": a`). Block style:
+    two spaces per level, a list indented under its key (yamllint's and Kubernetes' style), a
+    record in a list beginning on the `- ` line, and an empty list or table written `[]` or `{}` in
+    place. No `---` marker. Review with the user.
+191. **TOML: a table at the top, plain keys before tables, `none` left out.** `toToml` takes a map or
+    a record (E0272 otherwise, at check). Within each table the keys with plain values come first,
+    in their order, as TOML wants them before any header, then each table as `[a.b]` and each
+    non-empty list of tables as `[[a]]`, in theirs, a blank line before each header; a table holding
+    only tables has no header of its own, which TOML allows. A list of plain values is an inline
+    array, and a table inside a list an inline table `{ k = v }`. TOML has no null, so a `none`
+    field or map value is left out; a list whose elements may be `none` (`[int?]`) is E0272 at
+    check, and a `none` that reaches a list at evaluation is E0272 there. A key is bare when it is
+    ASCII letters, digits, `_` and `-`, quoted otherwise; strings are basic strings with TOML's
+    escapes. No dates (fettle has no date type). Review with the user.
+192. **INI: plain keys, then sections of plain keys.** `toIni` takes a map or a record. Each entry
+    with a plain value — a string, int, bool, path, mode, duration, size, or an enum (an algebraic
+    type none of whose variants has fields) — is a `key = value` line before any section, as many
+    real files have (`.editorconfig`'s `root = true`); each entry that is a map or record of plain
+    values is a `[section]`, a blank line before it. A list, a table in a section and a variant with
+    fields are E0272 at check (a list pointed at `mkString`); a `none` is left out. INI has no
+    escapes, so at evaluation a value with a line break, a key that is empty, holds `=` or a line
+    break, has a space at either end or begins with `[`, `;` or `#`, and a section name that is
+    empty or holds `]` or a line break are E0274: written, they would read back as something else.
+    Values are written as they are, bools `true`/`false`. Review with the user.
+193. **`toBase64`, `fromBase64` and `sha256` take strings, as UTF-8 bytes.** `toBase64` is RFC 4648's
+    alphabet, padded, on one line (Ansible's `b64encode`). `fromBase64` is in, though decoding can
+    fail, because a total language can refuse at the call as `toInt` does (decision 179): a literal
+    it cannot read is E0273 at `fettle check`, a computed one an evaluation error with the same
+    words; it leaves out line breaks, which base64 wrapped at 64 or 76 characters carries (a
+    certificate pasted into an inventory var), and refuses anything else outside the alphabet,
+    misplaced padding and bytes that are not UTF-8 text, since fettle's strings are text. Its use is
+    a var given base64 (a key or certificate) that a file wants decoded. `sha256` is the lower-case
+    hex digest `sha256sum` prints (Ansible's `hash('sha256')`); there is one digest, the one
+    configuration uses — content checksums, cache keys, a restart trigger that changes with a
+    file. avin's `encoding` and `crypto` modules do the work. Review with the user.
+194. **No encoder takes a secret, and no secret has a digest.** A secret's text is never plain
+    (section 3.2), so `toJson` and the others refuse a secret or any value holding one, records'
+    and variants' fields looked into, with E0210, as `toString` does. `secret.sha256()` is refused
+    too: a digest of a low-entropy password is guessable offline and would sit in plans and files,
+    and a secret's bytes are read only when a run needs them (`env`, `command`, a vault), while a
+    function's value is computed at evaluation, before them. Writing a config file whose content
+    holds a secret and so stays secret is a real need (a database password in an app's YAML); today
+    it is `secret.concat(…)` of text and the secret, which does not escape the secret's bytes for
+    the format. Encoding into a `secret` would need the escaping to run when the bytes are read; it
+    is a question for the user, not built here. Review with the user.
+195. **The encoders' error codes**: E0271 a value no encoder writes (a command, a resource, a host);
+    E0272 a value that is not the shape `toToml` or `toIni` writes (not a table; TOML's optional list
+    elements; INI's lists and nested tables), at check and, for a `none` in a TOML list, at
+    evaluation; E0273 what `fromBase64` cannot read, at check and evaluation; E0274 text an INI file
+    cannot hold, at evaluation. A secret is E0210, as everywhere. Review with the user.
+196. **An `archive`'s or a `download`'s `sha256` is checked as a digest at `fettle check`**: one
+    written out (without interpolation) that is not exactly 64 hexadecimal digits is E0275, "`sha256`
+    is a SHA-256 digest, 64 hexadecimal digits, and `abc` is not one: what is fetched is checked
+    against it", as a `gitCheckout`'s `revision` is E0265 (169). Either case is accepted, as decision
+    48 already reads it: the plan writes the digest in lower case before it is compared with the
+    host's `sha256sum` (or `shasum`, `openssl`), so check and apply accept the same strings. A
+    computed one cannot be planned, in the same words (the plan's check and the checker's share
+    one function), with no code, as for E0265. Review with the user.
+197. **A host declared outside a group is E0156**, at its `host`, "a host must be declared inside a
+    group", with help showing `group <name>` and `host <name> at <address>` under it. A syntax code
+    (E01xx), since the line is a syntax error found by the parser: the error on a line beginning
+    `host <name>` at that name (the top level, where `host` declares nothing) or at its `at` (a
+    role's, a connection's or a host's block, where `host <name>` is a statement) is reported as
+    E0156 in place of E0150. A block under such a line is skipped with it, as any declaration's. The
+    grammar is unchanged: a function or field named `host` and the statement `host <name>` read as
+    before, and a host line inside a group that does not parse stays E0150 at its mistake. Only
+    `host` belongs to a group alone; a group's settings are statements any block holds. Review with
+    the user.
+198. **fettle's syntax highlighting is two TextMate grammars in `grammars/`, the canonical copies**:
+    `fettle.tmLanguage.json` (`source.fettle`, file type `fettle`) and
+    `fettle-template.tmLanguage.json` (`text.fettle-template`, file type `tmpl`); the documentation
+    site and an editor extension copy them. What they colour, and how: (a) every reserved word of
+    the parser's `keywords`, everywhere — control words as `keyword.control`, declaring words as
+    `keyword.declaration`, `private` as `storage.modifier`, `true`/`false`/`none` as
+    `constant.language`, `_` as `variable.language`; (b) the contextual `host <name> at` only in that
+    shape, and `group <name>` as a declaration only at column 0; (c) a resource kind (the checker's
+    `builtinKinds`) as `support.type.resource`, only at a statement's start or after `val name =` and
+    only when a title follows, so a field of the same name (`user = …`, `group = …`) and a member
+    (`secret.file(…)`) are not kinds; (d) `name =` at a line's start as a field
+    (`variable.other.member`) and after `(`, `{` or `,` as a named argument (`variable.parameter`);
+    (e) a capitalised name as `entity.name.type`, types and variant constructors alike, since the
+    naming convention writes them the same; the lower-case built-in types (`string`, `int`, `bool`,
+    `path`, `mode`, `duration`, `size`, `secret`) only where a type is written — after a parameter's
+    `:`, in a capitalised type's `[…]`, and after `) ->` — because `mode`, `path` and `size` are
+    fields too; (f) any lower-case name before `(` as a call (`entity.name.function.call`): built-in
+    functions and methods are matched by shape, not listed, so a new built-in needs no grammar
+    change; (g) numbers by the lexer's shapes — `0o…`, digits then letters (a duration or a size;
+    the unit is not listed, an unknown one being the lexer's error), digits — not by a unit list;
+    (h) the three string forms with their escapes, an unknown escape as `invalid.illegal`, and a
+    `${…}` hole as `meta.embedded.expression` whose names and punctuation carry scopes of their own
+    so they do not take the string's colour; braces nest inside it; (i) operators as
+    `keyword.operator.*` except a lone `=`, which stands on nearly every line and is left to the body
+    colour. The template grammar colours `@params`, the directive lines (the lexer's
+    `directiveWords`), `@@`, `$${` and `${…}`, and embeds `source.fettle` for the expressions;
+    juicer's highlighter resolves no include of another grammar, so on the documentation site those
+    expressions render uncoloured. `tests/grammar_tests.avin` holds the keyword, kind and directive
+    lists equal to the source's tables and checks that each built-in type the grammar names is one
+    the checker resolves (the checker keeps those in a `match`, not a table), which is why the lexer's `directiveWords` is public.
+    Review with the user.
+199. **Block comments `/* … */`** (user, 2026-12-13), beside `//`. (a) `/*` opens one wherever `//`
+    could begin a comment — not inside a string, `sh"…"` or `${…}` — and it runs to the `*/` that
+    closes it, over lines. (b) They nest, as in Rust, Swift and Scala: `/* a /* b */ c */` is one
+    comment, so a region holding a block comment can be commented out. `//` inside one is text, and
+    so is `/*` inside a `//` comment. (c) One never closed is `E0115` at its `/*`, "this block
+    comment is never closed", the rest of the file being the comment. (d) A `*/` outside a comment
+    is `E0116`, "`*/` closes no block comment", rather than the operators `*` and `/`: no expression
+    holds the two together, and an error at the place names the mistake (a stray close after a
+    comment was shortened) where the parser would report a confusing operand. `*/*` is `*` followed
+    by a comment, so `a */* c */ b` multiplies. (e) Line structure: a block comment is white space,
+    the line ends inside it too. A line's indentation is the blanks that begin it, before any
+    comment, so `  /* x */ a` is indented 2; a line holding only comments (block, `//`, or both)
+    counts for nothing, as a `//` line does, so a comment-only stretch at any indentation opens and
+    closes no block and its inner blank lines are not blank lines; code after a `*/` carries on the
+    line the comment began — after `  /* x⏎*/ a`, `a` is a statement indented 2, and after
+    `val x = 1 + /* x⏎*/ 2` the statement is one line. Positions after a comment count its lines and
+    columns. (f) The formatter keeps each block comment as written, its line ends and the layout of
+    its lines against its `/*` untouched: one alone on its lines is written on them at the level of
+    what follows, its first line re-indented and every later line moved by as many columns (spaces
+    added, or leading spaces taken off and never more than a line has), so text and a `*/` laid out
+    under the comment's text stay there (user, 2026-12-13: a comment before a declaration is
+    `/* text⏎   more⏎   */`, its later lines three past the `/*`) and formatting stays idempotent;
+    one after code moves the same way with its `/*`; one that begins
+    a line before code stays before the code; one after code, or between tokens, goes to the end of
+    the line it began on, before any `//`. One that begins a line and closes on a later line before
+    code is written on its own lines, the code under it. A comment after code on the `module` line
+    now stays on it (it was moved above it). (g) Templates: the `@params` line and directive lines
+    take block comments as `.fettle` lines do, but such a line ends with its line, so outside
+    brackets a block comment there must close on its line (`E0115`, "this block comment is not
+    closed on its line") — else it would comment out template text. A template's text has no comment
+    form, `//` and `/*` in it being text, as before. (h) A vault's plaintext, read by the same lexer,
+    takes block comments as it takes `//` ones. (i) The grammar colours `comment.block` from `/\*` to
+    `\*/`, nesting, and a stray `*/` as `invalid.illegal`. Review with the user.
+200. **A `kind` declaration** (2.4, 2.6) is `[private] kind name(params)` and an indented block of
+    `part = value` lines, each of `probe`, `ok`, `apply` and `show` once (`E0277` names a missing
+    one, `E0278` a line that is no part, `E0235` one set twice). `apply` names a part there though it
+    is a keyword. The kind's name is in the module's one namespace (`E0230`), is imported as a role
+    is and kept in its module by `private` (`E0232`), and may not be a built-in kind's (`E0276`): a
+    program cannot replace `file`. `kind` is a reserved word. The formatter writes the block as
+    `part = value` lines, a continued `.stdin(…)` joined to its line where it fits. Review with the
+    user.
+201. **A kind's title and parameters.** The first parameter is the title and is a `string` or a
+    `path`, as every built-in kind's title is (`E0279`, also for a kind with no parameter); a `path`
+    title is made absolute and normal as a built-in's is. No parameter may be named `probe`, which
+    the parts read, nor `timeout`, a field every resource has (`E0280`). Review with the user.
+202. **The parts' types and scopes.** `probe` is a `Command` and sees the parameters (and `host`,
+    the module's functions and values); `ok` is a `bool`, `apply` a `Command` and `show` a
+    `string`, each seeing the parameters and `probe`, the probe's result. That result is the
+    built-in record `Probe(stdout: string, stderr: string, exit: int)`, which a program may name
+    (a function over a `Probe`). `ok` is "pure" as every fettle expression is: nothing in the
+    language runs a command or reads the host while it evaluates, so what makes `ok` a judgement of
+    the probe is its scope, and the checker adds no rule of its own. `apply` is one command, not a
+    list: a change of several steps is one `sh"…"`, or several kinds each with its own `ok`, which
+    keeps every step verified. The exit status is the kind's to read (`ok = probe.exit == 0`), so a
+    probe exiting non-zero is no error. A `Command` no longer has `stdout` and `stderr` fields: the
+    checker typed them as strings although no command has output while a program evaluates, and the
+    evaluator answered `none` for them; output is read through a kind's `probe` only (`E0202`).
+    Review with the user.
+203. **What every resource of a kind has besides its parameters**: the title, `timeout` (every
+    kind's, decision 124), `after`, and being the source of another's trigger (`on s -> restart` on
+    a service). A kind offers no action, so `on … -> a` in its block is `E0214`: the one way a kind
+    changes a host is its `apply` when its `ok` is false, which keeps 2.6's promise that it cannot
+    act without a probe saying so; a change wanted on a trigger is a `command`'s `on … -> run`.
+    (Revised by decision 214: a kind may declare actions, `action rotate = …`, which only a trigger
+    runs, and `on … -> rotate` names one; `E0214` remains for an action it does not declare.) It
+    has no `present`: removing what a kind made is a kind of its own (a `pgRoleAbsent`), or a
+    parameter the kind's own parts read. Its other parameters are its fields, required unless they
+    have a default (`E0245`, `E0202`, `E0207`), the graph's node holding every parameter, the title's
+    and the defaults included, so a reference reads any of them (`s.value`) and orders after it.
+    Its identity is kind and title, as for most built-in kinds. Review with the user.
+204. **Planning and applying a kind's resource.** Its `probe` is one command of the host's batch
+    probe. A status of 126 or 127 means the command could not be run at all and leaves the resource
+    unplanned ("its probe could not be run"); any other status goes to `ok`. A part that stops
+    (`fail`, the step budget) leaves it unplanned with the part's message ("its `ok` stopped: …").
+    `apply` and `show` are evaluated only where `ok` is false. The plan shows such a resource as a
+    change, `~ kind title show`, since a kind cannot tell making from changing; applying evaluates
+    the parts again over the same probe output, runs `apply` as one step, probes again, and fails the
+    resource with "it did not converge: <show>" where `ok` is still false; a failed `apply` fails
+    it with the command's error output. Review with the user.
+205. **Secrets and users in a kind.** A parameter may be a `secret`. `show` is a `string`, so a
+    secret cannot reach the plan (`E0210`, as for any text); `apply` takes one only on its standard
+    input, and that step's error output is withheld from reports, as a `command`'s is. `probe` takes a
+    string on its standard input (piped by `printf` inside the probe script) but never a secret
+    (`E0281` where the checker sees it, and an error of the resource where a function hides it),
+    because the probe script travels as the SSH command line, where a secret has no place. Inside
+    `as "user"` both commands run through `su` as a `command`'s do, which needs a root login. Review
+    with the user.
+206. **Editors.** The grammar reserves `kind` and colours a declared kind's name, after `kind`, as
+    a resource kind; a use of a declared kind (`sysctl "…"`) is not coloured as one, as the grammar
+    cannot know the program's kinds. fettleops.sh's copy of `fettle.tmLanguage.json` is synced with
+    each change of it. Review with the user.
+207. **A `match` on a `T?` narrows after `none`, and `Some(p)` matches a present value** (user,
+    2026-12-13). (a) Once an arm matching `none` precedes it, an arm's pattern matches a `T`: a
+    binding arm `x -> …` binds `x: T`, and an optional enum's variants are matched as the enum's. An
+    arm before any `none` arm still matches the `T?`, so a binding arm first binds the optional and
+    covers `none` as well. (b) `Some(p)` matches any value but `none`, in any position, `p` matching
+    the `T` (`Some(x)`, `Some(_)`, `Some("a")`, `Some(Small)`, and inside a tuple pattern); a present
+    value is the value itself, so there is no `Some` expression and evaluation needs no wrapper. (c)
+    Spelling: `none` is a lowercase value like `true`, and a pattern with fields is a constructor,
+    capitalised like every variant, so the pattern is `Some(…)` — the spelling Avin, Scala and Rust
+    give it. To keep it unambiguous, a variant may not be named `Some` (E0291), as decision 10 kept
+    `None` from standing beside `none`. (d) `Some(…)` matching a type that is never `none` is E0290;
+    a `Some` of other than one field is E0237, as for a variant. (e) Exhaustiveness: a `match` on a
+    `T?` must cover `none` and the present values — by `Some(x)` with an irrefutable `x`, a catch-all,
+    or arms after `none` covering every variant of an enum (or both `bool`s); E0204 names what is
+    missing (`` `none` ``, `` `Some(_)` ``, or both), and an arm after everything is covered, or a
+    second `none` or `Some(x)`, is E0205. `if` takes only a `bool`, so it narrows nothing. Review with
+    the user.
+208. **`cmd(…)` splices lists** (user, 2026-12-13): an argument may be a `[string]`, `[path]` or
+    `[int]`, and its elements are separate words in order, each quoted as a single argument is;
+    an empty list adds none, and a list may be the first argument (then its head is the program).
+    This builds a word list conditionally (`cmd("certbot", "certonly", if m then ["--email", a] else
+    ["--register-unsafely-without-email"])`) instead of writing the command twice. It is done at
+    evaluation by flattening, so every place a command is accepted (`run`, `unless`, `validate`,
+    triggers, cron) takes it, and a plan shows the flattened words. The checker's E0203 now reads "a
+    command's arguments are strings or paths, or lists of them". A nested list or a list of another
+    type is E0203; a list of secrets is E0209 as a single secret is; `sh"…"` still refuses a list in
+    `${…}`. An empty list literal as the only argument of a program-less call, `cmd([])`, evaluates to
+    `none` as `cmd()` does. Review with the user.
+209. **Template comments `@/* … */`** (user, 2026-12-13): the template's text, which decision 199
+    left with no comment form, takes one. (a) `@/*` in text opens a comment that runs to the `*/` that
+    closes it, over lines; everything inside, `${…}` and `@for` included, is dropped from the output.
+    (b) They nest as decision 199's do: `/*` inside opens an inner one, so `@/* a /* b */ c */` is
+    one comment. (c) Whitespace follows the directive-line rule: a line holding only comments (and
+    blanks) writes nothing, its indentation and line end included, so no blank line is left; a comment
+    amid other text removes just itself, the text around it and its blanks kept, and a line whose
+    comment is followed by text begins that text, which is not a directive. (d) One never closed is
+    `E0117` at its `@/*`, "this template comment is never closed", the rest of the template being the
+    comment. (e) `@@/*` writes `@/*`, anywhere in a line, so the escape wins over the comment; `/*`
+    and `*/` without the `@` stay text. (f) Positions after a comment count its lines, so later
+    errors keep their template lines. (g) `fmt` never touches a template, so comments stay verbatim.
+    (h) The template grammar colours `comment.block.fettle-template` from `@/\*` to `\*/`, nesting,
+    and `@@/*` as the escape; the documentation site's copy of the grammar is synced in the same
+    landing. Review with the user.
+210. **A declaration header or an import over 80 characters breaks as a call does** (decisions 20
+    and 215): `data Name(`, `role name(`, `kind name(`, a function's `name(` or a variant `Name(` with
+    one parameter a line, each followed by a comma, and the closing `)` on a line of its own (a
+    function's `) -> T = body` after it); an import as `import m.{` with one name a line and `}` alone.
+    One that fits and holds no comment is written on one line whatever the source did; one with a
+    comment between its parameters or names is broken, and the comment stays above the one it
+    stood over. Review with the user.
+211. **A script too long for an exec request travels on standard input.** libssh2 refuses to send
+    a packet over 35000 bytes (error -34, "Unable to send channel request"), and a host's batch
+    probe is one script holding every resource's probe, so a program of some fifty resources could
+    not be planned over SSH. Where `exec /bin/sh -c '<script>'` would be over 32000 bytes, the exec
+    is instead `/bin/sh -c 's=$(dd bs=1 count=N 2>/dev/null) && eval "$s"'` and the script, as a
+    brace group with `{` and `}` on lines of their own, is written ahead of the script's own input.
+    (a) `dd bs=1` reads one byte a read, so none of the input after the script is taken, and the
+    script reads its input as before. (b) A script cut short (a broken session) is an unclosed group,
+    a syntax error, so none of it runs. (c) Exit status, signals, here-documents and non-ASCII text
+    are as on the command line; the shell is the same process, `eval` running in it. (d) On a
+    pseudo-terminal, whose line discipline would not pass the script whole, such a script is an error
+    naming its size. The secrets rule of 205 is untouched: the script still holds no secret, which
+    reaches a command only on its input. Review with the user.
+212. **Packages are git repositories, chosen by minimum version selection and locked by hash**
+    (decided by the user; fettle's answer to Ansible Galaxy, with no registry server). (a) A project
+    declares them in `fettle.hocon` at its root: `dependencies { ufw { git =
+    "github.com/fettleops/ufw", version = "1.2.0" } }`, with an optional `name`; a version is three
+    numbers and its git tag is `v1.2.0`. The manifest is read as a HOCON subset (objects, quoted or
+    bare strings, `//` and `#` comments); any other setting is an error naming its line. (b) Versions
+    are chosen as Go chooses them: every version the project's manifest names, and every version the
+    packages' own `fettle.hocon` files name, is reached, and of each package the latest reached is
+    chosen, never a newer tag; one version of a package is in a project. A package has one name in a
+    project: a URL named two ways, or a name given two URLs, is an error. (c) `fettle.sum` records
+    each chosen package as `<url> v<version> <commit> sha256:<hex>`, the hash as avin computes its
+    own: SHA-256 of a listing of the tree's files (each file's SHA-256, two spaces, its path), `.git`
+    left out, except that a link is listed too, as `link:` and its target's hash. Every load reads the packages the sum records, from nothing
+    else, and checks each tree against its hash: a mismatch is a hard error naming both hashes and
+    what to do; a dependency the sum lacks, or records older than a manifest needs, is an error saying
+    to run `fettle get`. Loading never chooses versions. (d) `fettle get [<url>[@<version>]]` adds or
+    sets a dependency (the newest tag where none is given, a downgrade allowed), editing the manifest
+    in place so its comments stay, then chooses and records again; bare, it records what the manifest
+    names. `fettle update [<package>]` sets each dependency, or the one named, to its newest tag; a
+    package only another package needs is added to the manifest, which raises its minimum. `fettle
+    vendor` copies the recorded packages into `vendor/<name>`; while `vendor/` exists, loads read
+    there, never fetch, and still check the sum, and `get` and `update` copy it again. The root's
+    `vendor/` is therefore never a module of the project. (e) Packages are fetched with the system's
+    `git` (`clone --depth 1 --branch v…`, hooks off) into the platform's cache,
+    `~/Library/Caches/fettle/pkg/<url>@<commit>` on macOS, `$XDG_CACHE_HOME/fettle/pkg/…` elsewhere,
+    and made read-only; a load whose cache lacks a recorded package fetches it by its tag and refuses
+    a tag that now names another commit. A fetch failure names the URL and git's standard error. (f)
+    A package's name (its URL's last segment, or `name`) is a top-level module: its root module is
+    `ufw`, its `kinds/` `ufw.kinds`, so `import ufw.{allow}` and `import ufw.kinds.{Rule}`. Inside a
+    package, imports name its own modules as from its root (`import kinds.{Rule}`), and an import whose
+    first name is a package it depends on names that package. Its files stand among the project's as
+    `ufw@v1.2.0/…`, which diagnostics show. `private` keeps a declaration in its module, so out of the
+    package (`E0232`). A project module whose first name is a package's is `E0157`, once a module.
+    (g) A package's templates, `local(…)` files and `source` paths (relative to the package there,
+    not absolute) are read inside it: a literal path that is absolute or holds `..` is `E0282`, a
+    computed one `E0324` at evaluation, and a link that leads out of the package is no file; a
+    `.fettle` or `.tmpl` link in a package is refused at load. A package reads no vault (`E0283`):
+    secrets are the project's, passed to its roles. A package declares no `group`, `apply` or
+    `connect` (`E0158`): hosts are the project's. (h) Trust: a package is fettle source checked by
+    the same checker as the project's; nothing of it runs on the operator's machine at load time. The
+    manifest is read by fettle's own reader, as avin has no HOCON library. Review with the user.
+213. **`cmd"…"` writes a `cmd(…)` as one string** (user, 2026-12-13: "it sounds like a key feature
+    since it occurs often"; anything typed often should be as pleasant as possible).
+    `cmd"certbot --nginx -d ${domain} ${emailFlags}"` is the `Command` that `cmd("certbot",
+    "--nginx", "-d", domain, emailFlags)` is, equal to it, shown the same in a plan, taking
+    `.stdin(…)` and fitting every field a command does; no shell runs. (a) Literal text splits into
+    words at white space (spaces, tabs, line ends); the first word is the program. (b) Each `${x}`
+    is one word, white space in its value and all; one touching literal text or another
+    interpolation with no white space between (`--dir=${d}`, `${a}${b}`) joins that word, as text.
+    The interpolations take what `cmd(…)` takes: a `string`, `path` or `int`, else E0203. A word that
+    is one interpolation and nothing else keeps its value, so `cmd"seq ${1}"` equals `cmd("seq", 1)`.
+    (c) A `[string|path|int]` that is a whole word splices its elements in as words, an empty
+    list none (decision 208); one joined to other text or in quotes is E0287, "a list in a command
+    string splices its elements in as words, so it must be a whole word". (d) A `secret`, or a list
+    of them, is E0209 as in `cmd(…)`; a secret reaches the command only by `.stdin(…)`. (e) Quoting:
+    single quotes make one word of literal text, white space and shell characters included, with no
+    escape inside (`cmd"grep 'a b' f"`, `''` an empty word), the shell's own rule for `'…'`, so a
+    reader's habit holds; an interpolation inside them joins the word (`-m 'deploy ${v}'`). So a
+    `"` or a `$` reaches the program as it is from inside single quotes (`cmd"echo 'say \"hi\"'"`,
+    `cmd"echo '$HOME'"`), and an interpolated value carries either untouched. Nothing
+    else quotes: an interpolation is already one word, so a value with spaces needs no quoting, and
+    a backslash is an ordinary character. A double quote (`\"` in the source) is E0286, since it
+    would read as the shell's quoting yet escaping it inside fettle's own quotes is clumsy; an
+    unclosed `'` is E0286 too. (f) A shell character outside single quotes, `|`, `<`, `>`, `;`, `&`,
+    `` ` `` or `$`, is E0285, "`|` is shell syntax, but a command string runs no shell", whose help
+    points at `sh"…"`: the user asked for "one string and string interpolation", not a second shell,
+    and a pipe or `$HOME` written there would otherwise reach the program as text, silently. `$` is
+    refused alone (not just `$(`), since `$VAR` would never expand either; `*`, `?`, `~`, `(` and `#`
+    are ordinary characters, as `find -name *.conf` wants without a shell. (g) An empty or blank
+    `cmd""` is E0284, "a command string needs a program". (h) `cmd"` is one token only where `cmd`
+    touches the quote (decision 6); `cmd "…"` and `cmd(…)` are unchanged. (i) The formatter writes it
+    back as written; the TextMate grammar colours it as `sh"…"` (`string.quoted.double.command`).
+    Review with the user.
+214. **A kind declares actions that only a trigger runs** (user, 2026-12-13: "Should a custom kind
+    be able to declare actions that only a trigger runs (e.g. rotating a database password when the
+    vault changes)?" Yes. This revises decision 203.) (a) A kind's block may hold lines
+    `action name = command` among its parts, in any order:
+    `action rotate = cmd("rotatepw", name).stdin(password)`. `action` starts such a line only where
+    a name follows it, so it is no reserved word and stays a name everywhere else (`action = …` is a
+    part named `action`, `E0278`). The formatter writes each as `action name = value`, a continued
+    `.stdin(…)` joined to its line where it fits, as for a part. (b) Each action is a `Command`
+    (`E0203`) over the kind's parameters, the host and the module's functions and values, as
+    `probe` is; `probe`, the probe's result, is not in its scope (`E0201`), because an action runs
+    whatever the probe found. A secret reaches it only on its standard input, as everywhere
+    (`E0209`, `E0210`); that step's error output is withheld from reports, as `apply`'s is. A kind
+    declares an action once (`E0235`). (c) A resource of the kind names one in its block exactly as
+    a built-in kind's action is named, `on vault -> rotate` (section 4.6), and the trigger is a
+    built-in's in every respect: it runs at most once a run, after its resource and every source it
+    names, only when a source changed; the pending record on the host holds it before the change
+    that fires it, a failed run leaves it there and the next run fires it, which the plan shows as
+    `> appUser app rotate (pending from an earlier run)`. The plan shows a fired action as a
+    built-in's, `> appUser app rotate (file /etc/app/vault)`, counted among the actions. A plain
+    apply never runs one: a kind's `apply` still runs only when its `ok` is false, and its actions
+    only when a trigger fires them. (d) An `on` naming an action the kind does not declare is
+    `E0214`, its help the nearest name and its note the actions the kind offers, or, for a kind
+    with none, that it declares none and how to give it one. (e) An action left pending that the
+    kind no longer declares is dropped with the plan's "pending, but no longer declared: dropped",
+    as one whose resource is gone is, rather than failing every run. (f) Inside `as "user"` an
+    action runs through `su`, which needs a root login, as `apply` does. Review with the user.
+215. **`fmt` writes lines of at most 80 characters, keeps a broken list that ends with a comma
+    broken, and breaks a long operator chain before its operators** (user, 2026-12-13; revises
+    decision 20's width of 100). (a) Every line `fmt` writes fits in 80 columns wherever a break
+    allows one. A string is never split, so a line holding one too long to fit stays long. (b) A
+    bracketed list written with a comma after its last item stays one item a line though it would
+    fit (the "magic trailing comma" of Black and rustfmt): a call's arguments, a list, a map, a
+    tuple of two or more, a `with`'s fields, the parameters of a `data`, variant, `role`, `kind` or
+    function header, and an import's names. Written on one line with that comma, the list breaks;
+    without it, `fmt` joins it where it fits, as before. One kept broken inside another breaks the
+    one around it; where no line may break (a lambda's body, a `match` arm, a condition) the list
+    is joined and the comma dropped. A one-item tuple's comma is its syntax, not a trailing comma:
+    `(1,)` is written so and stays whole. (c) A list `fmt` breaks because it does not fit gets that
+    comma after its last item, calls, headers and imports too, so its output is stable: a list once
+    broken stays so when an edit later makes it fit, and the author joins it by deleting the comma.
+    This is Black's choice; the other, adding no comma, would join a list again whenever it came to
+    fit, moving lines in diffs for edits elsewhere on them. (d) A chain of binary operators of one
+    precedence that does not fit is written one operand a line, the operator leading each line
+    after the first, a level in: `val key = "ssh-ed25519 "` then `  + "AAAA…"`. An operand binding
+    more loosely stays whole in its parentheses; one that is itself too long breaks the same way,
+    or at its own brackets. A range is not broken. A method call whose line up to its `(` does not
+    fit, or whose receiver is kept broken by (b), goes on a continued line from its `.`, a level in
+    (`run = cmd(…)` then `  .stdin(…)`), as decision 1 always allowed. (e) For the operators, a
+    line indented further than the one above and beginning with a binary operator other than a
+    range, followed by a blank or the line's end, continues the line above (decision 1, which
+    allowed only `.`). The blank tells a continued `- x` from a negation such as a `-1` pattern on a
+    line of its own. (f) The lexer keeps, as it keeps blank lines, the offsets of each bracket
+    closed right after a comma; only `fmt` reads them. The TextMate grammar is unchanged. (g) What
+    no break allows stays long: a string, and an `if … then … else` or a lambda, which have no
+    continued form. The user approved (e), the continuation on a leading operator, on 2026-12-13.
+216. **A list type is written `[T]` and a map type `{K: V}`** (user, 2026-12-13: "can't
+    `List[string]` be `string[]` or `[string]` or something less verbose"; approved `[T]` and
+    `{K: V}`). (a) Each type is written as its literal is, as in Swift: `[string]`, `[Database]`,
+    `[[string]]`, `{string: int}`, `{string: [string]}`. The suffix `?` composes: `[string]?` is an
+    optional list, `[string?]` a list of optionals, `{string: int?}?` both. A map's key is still a
+    `string` or an `int` (E0203 at the key). (b) There is one form. `List[T]` and `Map[K, V]` are no
+    longer types: each is E0159 at the parser, "`List[string]` is not a type: a list type is written
+    `[T]`", with help writing the whole type in the new form (`Map[string, List[int]]` →
+    "write `{string: [int]}`"); written with the wrong number of types, the help names the form
+    (`[T]`, `{K: V}`). Only the outermost old form in a type is reported, its help converting the
+    rest. A bare `List` or `Map` is an ordinary name, so a `data Map(…)` of a program's own is
+    still a type. (c) The parser tells a type from a literal by where it stands: a type is read only
+    after a parameter's `:` (in a `data`, variant, `role`, `kind`, function or template
+    `@params(…)` header) and after a function's `) ->`. There a `[` or a `{` begins a type and
+    nothing else; a list or map literal stands only where an expression does, and a block is
+    marked by indentation, never by braces, so neither form is ambiguous. fettle has no `val`
+    annotation, so these are all the places. (d) The checker's messages, the built-in function
+    table (3.6) and the docs write the new forms: an error shows `[string]` and `{string: int}`,
+    never `List[string]`. `fmt` writes `[T]` and `{K: V}` with no blank inside the brackets and one
+    after the `:`; since the old form does not parse, `fmt` refuses a file holding one, as for any
+    syntax error. (e) `Set[T]` and `Host[V]` keep their brackets: neither has a literal of its own
+    to mirror, and neither is a spelling of `T?`. fettle has no `Option[T]`; `T?` is the only
+    optional type. (f) The TextMate grammar colours `[T]` and `{K: V}` after a name's `:` and a
+    function's `) ->` when the opening bracket is followed by what begins a type (`[`, `{`, a
+    capitalised name or a built-in type), so a map literal's `"a": [1]` and a match arm's
+    `Some(x) -> [x]` stay literals; inside, every name is a type.
+217. **`cmd"""…"""` and `sh"""…"""` run over lines, and `"""…"""` may end in a quote** (user,
+    2026-12-13: two forms clumsy to type until now). (a) `cmd"""…"""` is `cmd"…"` (decision 213)
+    written over lines, for a command too long for 80 columns; its line ends are white space between
+    words, as 213(a) already reads them. Everything else in 213 holds: interpolation, single quotes,
+    a list as a whole word, E0284 to E0287. Its layout is the `"""…"""` margin form (decision 5):
+    a line end right after the opening quotes is dropped, and the closing quotes alone on their line
+    set the margin, so a continuation line may sit further in:
+    ```
+    run = cmd"""
+      certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
+        --non-interactive --agree-tos ${contact}
+      """
+    ```
+    (b) `sh"""…"""` is `sh"…"` the same way, its line ends kept as real line ends of the script.
+    (c) `sh"""` and `cmd"""` are one token only where the prefix touches the quotes, as decision 6
+    reads `sh"` and `cmd"`. (d) In a run of four or more quotes that closes a `"""` form, the last
+    three close it and the ones before are text, Scala's rule: `"""a="DROP""""` is `a="DROP"`,
+    `""""""` is empty and `"""""""` is `"`. A quote anywhere else in the text was already text, so a
+    one-line `"""…"""` writes quotes without `\"`: `"""APT::Periodic::Update-Package-Lists "1";"""`.
+    (e) The formatter keeps each form as written, on one line or over lines under a margin, as it
+    keeps `"""…"""` text, and adds a `\"` only where a quote could close the text: in a run of three
+    or more not ending a one-line form, where every third is escaped (`""\"`). A line end in a
+    one-line form is written `\n`. (f) The TextMate grammar colours `sh"""…"""` and `cmd"""…"""` as
+    `string.quoted.triple.shell` and `string.quoted.triple.command`, and ends every `"""` form at
+    three quotes not followed by a fourth.
+218. **`assert cond else "message"` stops a host, and `x is pattern` tests a pattern** (user,
+    2026-12-13: a plain "stop unless this holds", as Ansible's `assert`, so a role need not write
+    `val _ = match host.distro …` with a `fail` arm). (a) `assert <bool> [else <string>]` is a
+    statement; `assert` and `is` are reserved words. It stands wherever a resource or a `val` may in
+    a role: its body, and the blocks of `if`, `for`, `as` and a `match` arm. In a resource's block it
+    is `E0234`, since that block declares the resource's fields. It does not stand at the top of a
+    module: a module's declarations are definitions, evaluated lazily when used, with no point at
+    which a host is being planned, so the role that needs a condition states it. (b) It is evaluated
+    when the host is planned, in order with the statements around it. A false condition stops that
+    host's evaluation exactly as `fail` does, through the same path: `E0315` at the `assert`, its
+    message the `else` string, the host listed as not planned, the other hosts planned, exit status
+    1. Without `else` the message is `assertion failed: ` and the condition as `fmt` writes it. The
+    condition is a `bool` and the message a `string` (`E0203`). A condition or message that stops
+    on its own (`fail`, an overflow) reports that and not the assert. (c) `<expr> is <pattern>` is
+    true where the pattern matches, with every pattern a `match` arm takes: a variant and its
+    fields (`Debian(_)`, `Debian(12)`), a variant without fields (`Systemd`), a literal, a tuple,
+    `none`, `Some(…)` and alternatives with `|`. It binds more tightly than a comparison and more
+    loosely than a range: `host.distro is Ubuntu(_) && host.cpu is Amd64` and `1 .. 2 is _` need no
+    parentheses, and `x is none == true` is `(x is none) == true`. Its pattern is checked against
+    the value's type as an arm's is (`E0203`, `E0237`, `E0290`). (d) The pattern binds no names:
+    a binding is `E0238`, the rule `|` patterns already follow; a lone name of another type's variant
+    is that type's wrong variant (`E0203`). The simpler of the two rules offered was taken; names
+    visible in a following `&&` would make `is` a binding form whose scope runs past its own
+    expression. (e) A variant interpolates as its literal form: `${host.distro}` is `Debian(12)`,
+    `Ubuntu("24.04")`, `Arch`. (f) `fmt` writes `assert cond else message` on one line, a condition
+    too long broken before its operators with `else …` after the last operand, and drops parentheses
+    around `is` that precedence does not need. The TextMate grammar colours `assert` and `is` as
+    control keywords.
+220. **A path's directory must exist, be declared, or be left to an earlier resource; the plan
+    checks it** (user, 2026-12-12: no implicit `mkdir -p`, no `parents` option; 2026-12-13: a fresh
+    host where a package makes the directory is not refused). A `file`, `directory`, `symlink`,
+    `download` or `archive` to be created (op `Create`), and an `archive`'s `into` when it is
+    missing and no `directory` declares it, needs its immediate directory to be (a) a `directory`
+    of the host's graph not declared removed, or (b) a directory on the host (`[ -d ]`, so a link to
+    a directory counts), or (c) left to the resources before it in the host's order that may make
+    it and that the plan found still to apply or could not plan. Those that may make a directory
+    fettle cannot see in advance are a `package`, a `command`, an `archive`, a resource of a kind
+    the program declares (each runs commands), a `gitCheckout` at, under or above the directory
+    (`git clone` makes the directories its path needs), and a `user` whose home it is, `/home/<name>`
+    unless `home` says otherwise, when `useradd` makes one; none declared absent. The host's order
+    is the order apply follows (4.4, declaration order included), so `package "caddy"` declared
+    before `file "/etc/caddy/Caddyfile"` needs no `directory "/etc/caddy"`; one declared after it
+    leaves nothing to wait for, and neither does one already as declared, which will not run. A
+    path left to them plans as usual with `(its directory <dir> is to be made by `package caddy`)`
+    after its description, every such resource named, `or` between them, in the order they apply.
+    Just before the path is made, apply checks each directory it awaits (`[ -d ]`); one still
+    missing fails the path with `its directory <dir> does not exist, though <resources>, applied
+    before it, was to make it`, and the host stops there as on a timeout, every resource after it
+    skipped and `apply` exiting 1, since nothing after it was planned with the directory missing.
     Otherwise the resource is an `x` line, "cannot be planned", naming the directory and the
     resource's `file:line:column`, with `declare it with directory "<dir>"`; `plan` exits 1 and
-    `apply` does not apply that host (the existing rule for any resource that cannot be planned). A
-    directory declared `present = false` anywhere above a path that is kept is an error even when the
-    path exists, since applying would remove it; a directory declared as a `file`, `download` or
+    `apply` does not apply that host, so a mistyped `/etc/cady` is caught before anything changes.
+    A directory declared `present = false` anywhere above a path that is kept is an error even when
+    the path exists, since applying would remove it; a directory declared as a `file`, `download` or
     `archive` is an error naming that declaration; a resource being removed, or whose path exists
-    already, is not checked. Ordering needed no change: 4.4's known relationship already puts a path
-    after the nearest declared directory above it, which is its immediate directory whenever the
-    check passes through a declaration. A missing grandparent is reported on the declared parent
-    (whose own check fails), not repeated on the child. `lineInFile` is outside the rule because it
-    never creates its file; `cron`'s file goes in `/etc/cron.d`, which the cron provider already
-    requires; a `user`'s home is made by `useradd`. A declared `symlink` does not stand for a
-    directory: a path under a link fettle creates in the same run is refused unless the link is
-    already on the host and points at a directory. Review with the user.
-129. **One line per resource, one probe for every directory.** Two paths in one missing directory
+    already, is not checked. A declared directory higher up does not stand for a missing one between
+    it and the path. Ordering needed no change: 4.4's known relationship already puts a path after
+    the nearest declared directory above it, which is its immediate directory whenever the check
+    passes through a declaration. A missing grandparent is reported on the declared parent (whose
+    own check fails or awaits it), not repeated on the child. `lineInFile` is outside the rule: it
+    never creates its file, and a missing file is 148's error with its own deferral. `cron`'s file
+    goes in `/etc/cron.d`, which the cron provider already requires. A declared `symlink` does not
+    stand for a directory: a path under a link fettle creates in the same run is refused unless the
+    link is already on the host and points at a directory. The errors are plan errors and carry no
+    diagnostic code, as 148's.
+221. **One line per resource, one probe for every directory.** Two paths in one missing directory
     give two `x` lines, each complete on its own, because a plan's errors are per resource and each
     is fixed by reading its own line; the summary counts both. The directories (the immediate
     directory of every path a resource may make, less `/`, `~`, and those a `directory` declares)
     are probed by one `for d in …` command added to the plan's existing batched round trip, and only
     when there is one to probe, so a graph whose every directory is declared probes as before. A
     probe of them that fails, or prints the wrong number of lines, makes the host's plan an error.
-    The check runs at plan time only; apply re-probes each resource as before. Review with the user.
+    The directories a path awaits are probed again at apply in one command just before the path,
+    and only for a path that awaits one and still needs a change.

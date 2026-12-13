@@ -1,0 +1,934 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{Applied, Engine, Failed, OwnKindProvider, Plan, providersWith}
+import dev.avinlang.fettle.eval.{Evaluated, evaluate}
+import dev.avinlang.fettle.graph.{PathV, StrV, showGraph}
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.report.{outcomeWord}
+import dev.avinlang.fettle.shell.{Shell}
+import dev.avinlang.fettle.syntax.{ActionS, FieldS, KindD, parseSource}
+
+// The resource kinds a program declares (`kind`, section 2.6): parsed, formatted, checked, evaluated
+// into the graph, and planned and applied on a stub host whose `sysctl` keeps each key in a file.
+
+// The `sysctl` of section 2.6.
+val sysctlKind: Vector[string] = [
+  "kind sysctl(key: string, value: string)",
+  "  probe = cmd(\"sysctl\", \"-n\", key)",
+  "  ok = probe.stdout.trim() == value",
+  "  apply = cmd(\"sysctl\", \"-w\", \"${key}=${value}\")",
+  "  show = \"${key} = ${probe.stdout.trim()} -> ${value}\""
+]
+
+// A stub `sysctl`: `-n key` prints `$STUB/sysctl/key` (status 255 when it is missing), `-w key=value`
+// logs itself and writes the file unless `$STUB/stuck` exists.
+val sysctlStub: string = "#!/bin/sh\n"
+  + "case \"$1\" in\n"
+  + "  -n) f=\"$STUB/sysctl/$2\"; if [ -f \"$f\" ]; then cat \"$f\"; else echo \"sysctl: cannot stat $2\" >&2; exit 255; fi ;;\n"
+  + "  -w) echo \"sysctl -w $2\" >>\"$STUB/log\"; [ -f \"$STUB/stuck\" ] || printf '%s\\n' \"${2#*=}\" >\"$STUB/sysctl/${2%%=*}\" ;;\n"
+  + "esac\n"
+
+// A stub `setpw <name>`: writes its standard input to `$STUB/pw/<name>`, failing with the input on
+// standard error while `$STUB/fail` exists.
+val setpwStub: string = "#!/bin/sh\n"
+  + "in=$(cat)\n"
+  + "if [ -f \"$STUB/fail\" ]; then echo \"bad password $in\" >&2; exit 1; fi\n"
+  + "echo \"setpw $1\" >>\"$STUB/log\"\n"
+  + "printf '%s' \"$in\" >\"$STUB/pw/$1\"\n"
+
+// A stub host with `sysctl` and `setpw` as well.
+kindHost(name: string) -> string
+  val dir = stubHost(name)
+  for d in ["sysctl", "pw"]
+    _ = fs.createDirAll(s"$dir/$d")
+  _ = fs.writeText(s"$dir/bin/sysctl", sysctlStub)
+  _ = fs.writeText(s"$dir/bin/setpw", setpwStub)
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/sysctl ${sq(dir)}/bin/setpw")
+  dir
+
+// `lines` with an inventory applying the role `r` to `web1`, checked clean and evaluated on Debian.
+kindProgram(lines: Vector[string]) -> Evaluated
+  val inventory = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+  val p = projectOf([("main.fettle", src(lines ++ inventory))])
+  assertEq(checkProject(p).filter(d -> !d.warning).map(d -> shown(d)).mkString("\n"), "")
+  val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  assertEq(e.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  e
+
+// An engine on the stub host `dir` with the providers of the kinds `e` declares.
+kindEngine(dir: string, t: StubTransport, e: Evaluated) -> Engine = Engine(
+  t,
+  testContext(),
+  pendingIn(dir),
+  providersWith(e.kinds)
+)
+
+kindPlan(dir: string, e: Evaluated) -> Plan = stubPlan(kindEngine(dir, StubTransport(dir), e), e.graph, "debian12")
+
+kindApply(dir: string, e: Evaluated) -> Applied
+  val en = kindEngine(dir, StubTransport(dir), e)
+  en.apply(stubPlan(en, e.graph, "debian12"))
+
+kindOutcomes(a: Applied) -> string = a.outcomes.map(o -> outcomeWord(o)).mkString(" ")
+
+// The reason of each failed outcome of `a`, one a line.
+failures(a: Applied) -> string = a.outcomes.flatMap(o -> o match
+  Failed(f) -> [f.reason]
+  _ -> []).mkString("\n")
+
+// --- Parsing and formatting ---------------------------------------------------------------------
+
+@test("a `kind` declaration parses to its name, parameters and parts, `apply` among them")
+parsesKind()
+  val f = parseSource("t.fettle", src(["private " + sysctlKind(0)] ++ sysctlKind.slice(1, 5)))
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [KindD(k)] ->
+      assertEq(k.name, "sysctl")
+      assertEq(k.isPrivate, true)
+      assertEq(k.params.map(p -> p.name).mkString(" "), "key value")
+      assertEq(k.body.map(s -> s match
+        FieldS(n, _, _) -> n
+        _ -> "?").mkString(" "), "probe ok apply show")
+      assertEq(k.span.start.line, 1)
+      assertEq(k.span.end.line, 5)
+    other -> fail(s"parsed to ${other.length} declarations")
+
+@test("`kind` is a keyword: it names no value, and a kind's block holds only `part = value` lines")
+kindKeyword()
+  assertEq(syntaxOf("val kind = 1\n").contains("E01"), true)
+  val bad = syntaxOf(src(["kind k(name: string)", "  package \"x\"", "  ok = true"]))
+  assertEq(bad.contains("t.fettle:2:"), true)
+
+@test("the formatter writes a `kind` declaration as written, its continued `probe` on one line")
+formatsKind()
+  val text = src(sysctlKind)
+  assertEq(reformat(text), text)
+  assertEq(
+    reformat(
+      src(
+        [
+          "private kind  r(name:string)", "  probe = cmd(\"x\")", "    .stdin(\"y\")", "  ok = true",
+          "  apply = cmd(\"y\")", "  show = name"
+        ]
+      )
+    ),
+    src(
+      [
+        "private kind r(name: string)",
+        "  probe = cmd(\"x\").stdin(\"y\")",
+        "  ok = true",
+        "  apply = cmd(\"y\")",
+        "  show = name"
+      ]
+    )
+  )
+
+// --- Checking -----------------------------------------------------------------------------------
+
+// The errors of `kind` lines `k` followed by the role lines `r` and an inventory applying `r()`.
+kindErrors(k: Vector[string], r: Vector[string] = ["role r()", "  package \"x\""]) -> string =
+  errorsIn(k ++ r ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"])
+
+// The errors of the same program as `kindErrors` checks, each as its code, its help and its notes.
+kindAdvice(k: Vector[string], r: Vector[string]) -> string = checkProject(
+  projectOf([("main.fettle", src(k ++ r ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]))])
+).filter(d -> !d.warning).map(d -> s"${d.code} | ${d.help} | ${d.notes.mkString("; ")}").mkString("\n")
+
+@test("section 2.6's kind and the role that uses it check clean")
+section26Checks()
+  val role = [
+    "role r()",
+    "  val settings = {\"net.ipv4.ip_forward\": \"1\", \"vm.swappiness\": \"10\"}",
+    "  for (k, v) in settings",
+    "    sysctl k",
+    "      value = v",
+    "  file \"/etc/sysctl.d/90-fettle.conf\"",
+    "    content = lines(for (k, v) in settings yield \"${k} = ${v}\")"
+  ]
+  assertEq(kindErrors(sysctlKind, role), "")
+
+@test("a kind may not take a built-in kind's name, nor a name another declaration has")
+ownKindNames()
+  assertEq(
+    kindErrors(
+      ["kind file(path: path)"] ++ sysctlKind.slice(1, 5).map(l -> l.replace("key", "path").replace("value", "\"x\""))
+    ),
+    "main.fettle:1:1 E0276 `file` is a built-in resource kind, so a `kind` cannot be named so"
+  )
+  assertEq(
+    kindErrors(sysctlKind ++ ["role sysctl()", "  package \"y\""]),
+    "main.fettle:6:1 E0230 `sysctl` is already a resource kind (line 1)"
+  )
+
+@test("a kind needs each of its four parts, once, and has no other")
+kindParts()
+  assertEq(
+    kindErrors(sysctlKind.slice(0, 3)),
+    "main.fettle:1:1 E0277 the kind `sysctl` needs `apply`\nmain.fettle:1:1 E0277 the kind `sysctl` needs `show`"
+  )
+  assertEq(kindErrors(sysctlKind ++ ["  oops = 1"]), "main.fettle:6:3 E0278 a kind has no part `oops`")
+  assertEq(kindErrors(sysctlKind ++ ["  ok = true"]), "main.fettle:6:3 E0235 `ok` is set twice")
+
+@test("a kind's title is its first parameter, a `string` or a `path`")
+kindTitle()
+  assertEq(
+    kindErrors(["kind k()", "  probe = cmd(\"x\")", "  ok = true", "  apply = cmd(\"y\")", "  show = \"\""]),
+    "main.fettle:1:1 E0279 the kind `k` has no title: its first parameter is its title"
+  )
+  assertEq(
+    kindErrors(["kind k(n: int)", "  probe = cmd(\"x\")", "  ok = true", "  apply = cmd(\"y\")", "  show = \"\""]),
+    "main.fettle:1:11 E0279 a kind's title is a `string` or a `path`, and `n` is an `int`"
+  )
+  assertEq(
+    kindErrors(
+      [
+        "kind k(p: path)",
+        "  probe = cmd(\"test\", \"-e\", p)",
+        "  ok = probe.exit == 0",
+        "  apply = cmd(\"touch\", p)",
+        "  show = \"touch\""
+      ]
+    ),
+    ""
+  )
+
+@test("a kind's parameter is never `probe` nor a field every resource has")
+kindParamNames()
+  assertEq(
+    kindErrors(
+      [
+        "kind k(n: string, probe: string, timeout: int)",
+        "  probe = cmd(\"x\")",
+        "  ok = true",
+        "  apply = cmd(\"y\")",
+        "  show = n"
+      ]
+    ),
+    "main.fettle:1:19 E0280 a kind's parameter cannot be named `probe`, which names the probe's result\n" + "main.fettle:1:34 E0280 a kind's parameter cannot be named `timeout`, which names a field every resource has"
+  )
+
+@test("each part has its type: `probe` and `apply` a `Command`, `ok` a `bool`, `show` a `string`")
+kindPartTypes()
+  assertEq(
+    kindErrors(["kind k(n: string)", "  probe = \"x\"", "  ok = probe.stdout", "  apply = 1", "  show = probe.exit"]),
+    "main.fettle:2:11 E0203 a kind's `probe` is a `Command`, but this is a `string`\n" + "main.fettle:3:8 E0203 a kind's `ok` is a `bool`, but this is a `string`\n"
+      + "main.fettle:4:11 E0203 a kind's `apply` is a `Command`, but this is an `int`\n"
+      + "main.fettle:5:10 E0203 a kind's `show` is a `string`, but this is an `int`"
+  )
+
+@test("`probe` is the probe's result in `ok`, `apply` and `show` only, with `stdout`, `stderr` and `exit`")
+probeScope()
+  assertEq(
+    kindErrors(
+      [
+        "kind k(n: string)",
+        "  probe = cmd(\"x\", probe.stdout)",
+        "  ok = probe.exit == 0 && probe.stderr == \"\"",
+        "  apply = cmd(\"y\", probe.stdout)",
+        "  show = probe.code"
+      ]
+    ),
+    "main.fettle:2:20 E0201 there is no value `probe`\nmain.fettle:5:10 E0202 `Probe` has no field `code`"
+  )
+
+@test("a command has no output of its own to read: `cmd(…).stdout` is refused")
+commandHasNoStdout()
+  assertEq(
+    kindErrors([], ["role r()", "  package \"x\"", "    version = cmd(\"x\").stdout"]),
+    "main.fettle:3:15 E0202 a `Command` has no field `stdout`"
+  )
+
+@test("a kind's `probe` takes no secret on its standard input, its `apply` does, and `show` shows none")
+kindSecrets()
+  val head = ["kind k(n: string, pw: secret)"]
+  assertEq(
+    kindErrors(
+      head ++ ["  probe = cmd(\"x\").stdin(pw)", "  ok = true", "  apply = cmd(\"y\").stdin(pw)", "  show = n"]
+    ),
+    "main.fettle:2:26 E0281 a kind's `probe` cannot take a secret on its standard input"
+  )
+  assertEq(
+    kindErrors(head ++ ["  probe = cmd(\"x\")", "  ok = true", "  apply = cmd(\"y\").stdin(pw)", "  show = \"${pw}\""]),
+    "main.fettle:5:13 E0210 a secret cannot be interpolated into a string"
+  )
+
+@test(
+  "a resource of a kind: its title typed, its fields the parameters and `timeout`, each set once, the required ones set"
+)
+kindResources()
+  val role = [
+    "role r()", "  sysctl 1", "    value = \"1\"", "  sysctl \"b\"", "    valu = \"1\"", "  sysctl \"c\"",
+    "    value = 2", "    timeout = 1m", "  sysctl \"d\"", "    value = \"1\"", "    value = \"2\""
+  ]
+  assertEq(
+    kindErrors(sysctlKind, role),
+    "main.fettle:7:10 E0203 a `sysctl`'s title is a `string`, but this is an `int`\n" + "main.fettle:10:5 E0202 `sysctl` has no field `valu`\n"
+      + "main.fettle:9:3 E0245 a `sysctl` needs the field `value`\n"
+      + "main.fettle:12:13 E0207 the field `value` of `sysctl` is a `string`, but this is an `int`\n"
+      + "main.fettle:16:5 E0235 `value` is set twice"
+  )
+
+@test("a parameter with a default need not be set; a kind's resource's fields read as its parameters")
+kindDefaultsAndFields()
+  val k = [
+    "kind k(n: string, v: string = \"1\")",
+    "  probe = cmd(\"x\")",
+    "  ok = true",
+    "  apply = cmd(\"y\")",
+    "  show = v"
+  ]
+  assertEq(kindErrors(k, ["role r()", "  val a = k \"a\"", "  file \"/x\"", "    content = a.n + a.v"]), "")
+  assertEq(
+    kindErrors(k, ["role r()", "  val a = k \"a\"", "  file \"/x\"", "    content = a.w"]),
+    "main.fettle:9:15 E0202 `k` has no field `w`"
+  )
+
+@test("a kind that declares no action refuses `on` in its block, saying so, but may trigger another's")
+kindTriggers()
+  assertEq(
+    kindErrors(
+      sysctlKind,
+      ["role r()", "  val c = file \"/c\"", "  sysctl \"a\"", "    value = \"1\"", "    on c -> restart"]
+    ),
+    "main.fettle:10:5 E0214 `sysctl` has no action `restart`"
+  )
+  assertEq(
+    kindAdvice(
+      sysctlKind,
+      ["role r()", "  val c = file \"/c\"", "  sysctl \"a\"", "    value = \"1\"", "    on c -> restart"]
+    ),
+    "E0214 |  | `sysctl` declares no actions: give it one as `action name = command`"
+  )
+  assertEq(
+    kindErrors(
+      sysctlKind,
+      [
+        "role r()", "  val s = sysctl \"a\"", "    value = \"1\"", "  service \"procps\"", "    on s -> restart",
+        "    after s"
+      ]
+    ),
+    ""
+  )
+
+@test("an unknown kind suggests a kind the program declares")
+unknownKindSuggests()
+  assertEq(
+    errorsIn(sysctlKind ++ ["role r()", "  sysctll \"a\"", "", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]).contains(
+      "E0201 there is no resource kind `sysctll`"
+    ),
+    true
+  )
+  val d = checkProject(
+    projectOf(
+      [
+        (
+          "main.fettle",
+          src(
+            sysctlKind ++ [
+              "role r()",
+              "  sysctll \"a\"",
+              "",
+              "group web",
+              "  host web1 at \"10.0.0.1\"",
+              "",
+              "apply web -> r()"
+            ]
+          )
+        )
+      ]
+    )
+  )
+  assertEq(d.map(x -> x.help).mkString(""), "did you mean `sysctl`?")
+
+@test("a kind is imported from its module as a role is, and a private one is not")
+kindModules()
+  val kinds = src(
+    ["module kinds", ""] ++ sysctlKind ++ [
+      "",
+      "private kind hidden(n: string)",
+      "  probe = cmd(\"x\")",
+      "  ok = true",
+      "  apply = cmd(\"y\")",
+      "  show = n"
+    ]
+  )
+  val inventory = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+  val main = src(["import kinds.{sysctl}", "", "role r()", "  sysctl \"a\"", "    value = \"1\""] ++ inventory)
+  assertEq(projectDiags([("kinds/kinds.fettle", kinds), ("main.fettle", main)]), "")
+  val hidden = src(["import kinds.{hidden}", "", "role r()", "  hidden \"a\""] ++ inventory)
+  assertEq(
+    projectDiags([("kinds/kinds.fettle", kinds), ("main.fettle", hidden)]),
+    "main.fettle:1:15 E0232 `hidden` is private to module `kinds`\nmain.fettle:4:3 E0201 there is no resource kind `hidden`"
+  )
+
+// --- Evaluation ---------------------------------------------------------------------------------
+
+@test("a kind's resource holds every parameter as a field, defaults filled in, a path title made normal")
+kindGraph()
+  val e = kindProgram(
+    [
+      "kind k(p: path, v: string = \"d\", w: string = \"e\")",
+      "  probe = cmd(\"test\", \"-e\", p)",
+      "  ok = probe.exit == 0",
+      "  apply = cmd(\"touch\", p)",
+      "  show = \"touch ${p}\"",
+      "",
+      "role r()",
+      "  k \"/a//b/\"",
+      "    timeout = 5s"
+    ]
+  )
+  assertEq(e.graph.nodes.map(n -> n.id.shown).mkString(", "), "k /a/b")
+  val n = e.graph.nodes(0)
+  assertEq(n.field("p"), Some(PathV("/a/b")))
+  assertEq(n.field("v"), Some(StrV("d")))
+  assertEq(n.field("w"), Some(StrV("e")))
+  assertEq(n.fields.map((k, _) -> k).mkString(" "), "p v w timeout")
+  assertEq(showGraph(e.graph), "1. k \"/a/b\"\n     p = /a/b\n     v = \"d\"\n     w = \"e\"\n     timeout = 5s\n")
+
+// --- Planning and applying ----------------------------------------------------------------------
+
+// `sysctl` for `key` set to `value`, in the role `r`.
+sysctlRole(settings: List[(string, string)]) -> Vector[string]
+  val out = Buffer[string]()
+  out ++= sysctlKind
+  out ++= ["", "role r()"]
+  for (k, v) in settings
+    out ++= [s"  sysctl \"$k\"", s"    value = \"$v\""]
+  out.toVector
+
+@test("a resource whose `ok` holds is in sync: nothing is applied")
+kindAlreadyOk()
+  val dir = kindHost("kind-ok")
+  put(dir, "sysctl/vm.swappiness", "10")
+  val e = kindProgram(sysctlRole([("vm.swappiness", "10")]))
+  val p = kindPlan(dir, e)
+  assertEq(p.hasWork, false)
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "ok")
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("a resource whose `ok` is false plans its `show`, applies, is verified, and is in sync afterwards")
+kindApplies()
+  val dir = kindHost("kind-apply")
+  put(dir, "sysctl/vm.swappiness", "60")
+  val e = kindProgram(sysctlRole([("vm.swappiness", "10"), ("net.ipv4.ip_forward", "1")]))
+  assertEq(
+    planText(kindPlan(dir, e), dir),
+    "web1 (debian 12, amd64)\n ~ sysctl vm.swappiness vm.swappiness = 60 -> 10\n ~ sysctl net.ipv4.ip_forward net.ipv4.ip_forward = -> 1\n\nPlan: 1 host; 0 to create, 2 to change, 0 to remove, 0 actions.\n"
+  )
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "changed changed")
+  assertEq(logOf(dir), "sysctl -w vm.swappiness=10\nsysctl -w net.ipv4.ip_forward=1\n")
+  assertEq(textAt(s"$dir/sysctl/vm.swappiness"), "10\n")
+  assertEq(kindPlan(dir, e).hasWork, false)
+  assertEq(kindOutcomes(kindApply(dir, e)), "ok ok")
+  _ = fs.removeDirAll(dir)
+
+@test("a resource whose `ok` is still false after `apply` fails as not converged, naming its `show`")
+kindDoesNotConverge()
+  val dir = kindHost("kind-stuck")
+  put(dir, "sysctl/vm.swappiness", "60")
+  put(dir, "stuck", "")
+  val a = kindApply(dir, kindProgram(sysctlRole([("vm.swappiness", "10")])))
+  assertEq(kindOutcomes(a), "failed")
+  assertEq(failures(a), "it did not converge: vm.swappiness = 60 -> 10")
+  _ = fs.removeDirAll(dir)
+
+@test("a probe that cannot run, and a part that stops, leave the resource unplanned with the reason")
+kindProbeFails()
+  val dir = kindHost("kind-probe")
+  val missing = kindProgram(
+    [
+      "kind k(n: string)",
+      "  probe = cmd(\"no-such-program-fettle\")",
+      "  ok = true",
+      "  apply = cmd(\"true\")",
+      "  show = n",
+      "",
+      "role r()",
+      "  k \"a\""
+    ]
+  )
+  val p = kindPlan(dir, missing)
+  assertEq(planText(p, dir).contains("its probe could not be run (status 127)"), true)
+  val a = kindApply(dir, missing)
+  assertEq(kindOutcomes(a), "failed")
+  val stops = kindProgram(
+    [
+      "kind k(n: string)",
+      "  probe = cmd(\"true\")",
+      "  ok = if probe.exit == 0 then fail \"no ${n}\" else true",
+      "  apply = cmd(\"true\")",
+      "  show = n",
+      "",
+      "role r()",
+      "  k \"a\""
+    ]
+  )
+  assertEq(failures(kindApply(dir, stops)), "its `ok` stopped: no a")
+  // A non-zero exit is the kind's to read, not a failure.
+  val exits = kindProgram(
+    [
+      "kind k(n: string)", "  probe = cmd(\"false\")", "  ok = probe.exit == 1", "  apply = cmd(\"true\")",
+      "  show = n", "", "role r()", "  k \"a\""
+    ]
+  )
+  assertEq(kindPlan(dir, exits).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a probe reads a string on its standard input")
+kindProbeStdin()
+  val dir = kindHost("kind-stdin")
+  val e = kindProgram(
+    [
+      "kind k(n: string)",
+      "  probe = cmd(\"cat\").stdin(\"it's ${n}\")",
+      "  ok = probe.stdout == \"it's a\"",
+      "  apply = cmd(\"false\")",
+      "  show = n",
+      "",
+      "role r()",
+      "  k \"a\""
+    ]
+  )
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a secret parameter reaches `apply` on standard input only: never the plan, a script or a report")
+kindSecretHidden()
+  val dir = kindHost("kind-secret")
+  val e = kindProgram(
+    [
+      "kind password(name: string, pw: secret)",
+      "  probe = cmd(\"sh\", \"-c\", \"test -f \\\"$STUB/pw/$1\\\"\", \"sh\", name)",
+      "  ok = probe.exit == 0",
+      "  apply = cmd(\"setpw\", name).stdin(pw)",
+      "  show = \"set the password of ${name}\"",
+      "",
+      "role r()",
+      "  password \"app\"",
+      "    pw = secret.literal(\"hunter2\")"
+    ]
+  )
+  _ = fs.writeText(s"$dir/fail", "")
+  val t = StubTransport(dir)
+  val en = kindEngine(dir, t, e)
+  val plan = stubPlan(en, e.graph, "debian12")
+  val text = planText(plan, dir)
+  assertEq(text.contains("set the password of app"), true)
+  assertEq(text.contains("hunter2"), false)
+  val failed = en.apply(plan)
+  assertEq(kindOutcomes(failed), "failed")
+  failed.outcomes(0) match
+    Failed(f) ->
+      assertEq(f.stderr.mkString(" "), "(not shown: the step handles a secret)")
+      assertEq(f.command.contains("hunter2"), false)
+    _ -> fail("the apply did not fail")
+  _ = fs.remove(s"$dir/fail")
+  val a = en.apply(stubPlan(en, e.graph, "debian12"))
+  assertEq(kindOutcomes(a), "changed")
+  assertEq(textAt(s"$dir/pw/app"), "hunter2")
+  assertEq(t.scripts.exists(s -> s.contains("hunter2")), false)
+  _ = fs.removeDirAll(dir)
+
+@test("a changed kind's resource triggers another's action; one in sync does not")
+kindTriggersOut()
+  val dir = kindHost("kind-trigger")
+  put(dir, "units/procps.service.load", "loaded")
+  put(dir, "units/procps.service.enabled", "enabled")
+  put(dir, "units/procps.service.active", "active")
+  put(dir, "sysctl/vm.swappiness", "60")
+  val e = kindProgram(
+    sysctlKind ++ [
+      "",
+      "role r()",
+      "  val s = sysctl \"vm.swappiness\"",
+      "    value = \"10\"",
+      "  service \"procps\"",
+      "    on s -> restart"
+    ]
+  )
+  assertEq(planText(kindPlan(dir, e), dir).contains("> service procps restart (sysctl vm.swappiness)"), true)
+  val a = kindApply(dir, e)
+  assertEq(a.actions.length, 1)
+  assertEq(logOf(dir), "sysctl -w vm.swappiness=10\nsystemctl restart procps\n")
+  val again = kindApply(dir, e)
+  assertEq(again.actions.length, 0)
+  _ = fs.removeDirAll(dir)
+
+@test("`after` on a kind's resource orders it after another, and a failure there skips it")
+kindAfter()
+  val dir = kindHost("kind-after")
+  put(dir, "stuck", "")
+  val e = kindProgram(
+    sysctlKind ++ [
+      "",
+      "role r()",
+      "  val a = sysctl \"a\"",
+      "    value = \"1\"",
+      "  sysctl \"b\"",
+      "    value = \"2\"",
+      "    after a"
+    ]
+  )
+  assertEq(e.graph.edges.length, 1)
+  assertEq(kindOutcomes(kindApply(dir, e)), "failed skipped")
+  assertEq(logOf(dir), "sysctl -w a=1\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a kind's commands run as the user `as` names, through `su`, which needs a root login")
+kindAsUser()
+  val dir = kindHost("kind-as")
+  val e = kindProgram(sysctlKind ++ ["", "role r()", "  as \"postgres\"", "    sysctl \"a\"", "      value = \"1\""])
+  assertEq(planText(kindPlan(dir, e), dir).contains("running as `postgres` needs a root login"), true)
+  val probes = OwnKindProvider(e.kinds).probes(e.graph.nodes(0), rootContext())
+  assertEq(probes, Ok([Shell("su -s /bin/sh postgres -c 'sysctl -n a'")]))
+  _ = fs.removeDirAll(dir)
+
+// --- The Ubuntu VPS's guarded commands, as kinds --------------------------------------------------
+
+// Stubs of `ufw` (rules in `$STUB/ufw/added`, active while `$STUB/ufw/active` exists), `psql` (roles
+// and databases as files under `$STUB/pg`, its SQL read on standard input) and `createdb`.
+val vpsStubs: List[(string, string)] = [
+  (
+    "ufw",
+    "#!/bin/sh\nd=\"$STUB/ufw\"\ncase \"$1\" in\n" + "  show) cat \"$d/added\" 2>/dev/null ;;\n"
+      + "  allow) echo \"ufw allow $2\" >>\"$d/added\"; echo \"ufw allow $2\" >>\"$STUB/log\" ;;\n"
+      + "  status) if [ -f \"$d/active\" ]; then echo 'Status: active'; else echo 'Status: inactive'; fi ;;\n"
+      + "  --force) : >\"$d/active\"; echo 'ufw enable' >>\"$STUB/log\" ;;\n"
+      + "esac\n"
+  ),
+  (
+    "psql",
+    "#!/bin/sh\nv=\n" + "while [ $# -gt 0 ]; do case \"$1\" in -v) shift; case \"$1\" in r=*|d=*) v=\"${1#*=}\" ;; esac ;; esac; shift; done\n"
+      + "sql=$(cat)\ncase \"$sql\" in\n"
+      + "  *'FROM pg_roles'*) if [ -f \"$STUB/pg/roles/$v\" ]; then echo 1; fi ;;\n"
+      + "  *'FROM pg_database'*) if [ -f \"$STUB/pg/db/$v\" ]; then cat \"$STUB/pg/db/$v\"; fi ;;\n"
+      + "  *'CREATE ROLE'*) echo \"psql create role $v\" >>\"$STUB/log\"; printf '%s' \"$sql\" >\"$STUB/pg/roles/$v\" ;;\n"
+      + "esac\n"
+  ),
+  ("createdb", "#!/bin/sh\necho \"createdb $*\" >>\"$STUB/log\"\necho \"$2\" >\"$STUB/pg/db/$3\"\n")
+]
+
+// The firewall's rules and switch, the database's role and database, and a kernel setting, each a
+// kind where the example writes a guarded `command`.
+val vpsKinds: Vector[string] = sysctlKind ++ [
+  "",
+  "kind ufwRule(rule: string)",
+  "  probe = sh\"ufw show added\"",
+  "  ok = probe.stdout.split(\"\\n\").contains(\"ufw allow ${rule}\")",
+  "  apply = cmd(\"ufw\", \"allow\", rule)",
+  "  show = \"allow ${rule}\"",
+  "",
+  "kind ufwEnabled(name: string)",
+  "  probe = cmd(\"ufw\", \"status\")",
+  "  ok = probe.stdout.split(\"\\n\").contains(\"Status: active\")",
+  "  apply = cmd(\"ufw\", \"--force\", \"enable\")",
+  "  show = \"enable ${name}\"",
+  "",
+  "kind pgRole(name: string, password: secret)",
+  "  probe = cmd(\"psql\", \"-tA\", \"-v\", \"r=${name}\").stdin(\"SELECT 1 FROM pg_roles WHERE rolname = :'r'\")",
+  "  ok = probe.stdout.trim() == \"1\"",
+  "  apply = cmd(\"psql\", \"-v\", \"ON_ERROR_STOP=1\", \"-v\", \"r=${name}\")",
+  "    .stdin(secret.concat(\"CREATE ROLE :\\\"r\\\" LOGIN PASSWORD '\", password, \"';\\n\"))",
+  "  show = \"role ${name}\"",
+  "",
+  "kind pgDatabase(name: string, owner: string)",
+  "  probe = cmd(\"psql\", \"-tA\", \"-v\", \"d=${name}\")",
+  "    .stdin(\"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'d'\")",
+  "  ok = probe.stdout.trim() == owner",
+  "  apply = cmd(\"createdb\", \"-O\", owner, name)",
+  "  show = \"database ${name} owned by ${owner}\"",
+  "",
+  "role r()",
+  "  for rule in [\"OpenSSH\", \"443/tcp\"]",
+  "    ufwRule rule",
+  "  ufwEnabled \"ufw\"",
+  "  sysctl \"net.ipv4.ip_forward\"",
+  "    value = \"1\"",
+  "  pgRole \"app\"",
+  "    password = secret.literal(\"s3cret\")",
+  "  pgDatabase \"app\"",
+  "    owner = \"app\""
+]
+
+@test(
+  "the Ubuntu VPS's ufw rules, ufw's switch, Postgres role and database and sysctl, as kinds, plan and apply idempotently"
+)
+vpsKindsConverge()
+  val dir = kindHost("kind-vps")
+  for d in ["ufw", "pg/roles", "pg/db"]
+    _ = fs.createDirAll(s"$dir/$d")
+  for (n, text) in vpsStubs
+    _ = fs.writeText(s"$dir/bin/$n", text)
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/*")
+  put(dir, "sysctl/net.ipv4.ip_forward", "0")
+  val e = kindProgram(vpsKinds)
+  assertEq(
+    planText(kindPlan(dir, e), dir),
+    "web1 (debian 12, amd64)\n" + " ~ ufwRule OpenSSH allow OpenSSH\n"
+      + " ~ ufwRule 443/tcp allow 443/tcp\n"
+      + " ~ ufwEnabled ufw enable ufw\n"
+      + " ~ sysctl net.ipv4.ip_forward net.ipv4.ip_forward = 0 -> 1\n"
+      + " ~ pgRole app role app\n"
+      + " ~ pgDatabase app database app owned by app\n"
+      + "\nPlan: 1 host; 0 to create, 6 to change, 0 to remove, 0 actions.\n"
+  )
+  val a = kindApply(dir, e)
+  assertEq(failures(a), "")
+  assertEq(kindOutcomes(a), "changed changed changed changed changed changed")
+  assertEq(
+    logOf(dir),
+    "ufw allow OpenSSH\nufw allow 443/tcp\nufw enable\nsysctl -w net.ipv4.ip_forward=1\npsql create role app\ncreatedb -O app app\n"
+  )
+  // The stub keeps the SQL as `$(cat)` read it, its last line end dropped.
+  assertEq(textAt(s"$dir/pg/roles/app"), "CREATE ROLE :\"r\" LOGIN PASSWORD 's3cret';")
+  assertEq(kindPlan(dir, e).hasWork, false)
+  assertEq(kindOutcomes(kindApply(dir, e)), "ok ok ok ok ok ok")
+  _ = fs.removeDirAll(dir)
+
+// --- Actions ------------------------------------------------------------------------------------
+
+// A login whose password is set once, by `apply`, and set again by its action `rotate` (to the file
+// `<name>-rotated`, so the log tells the two apart); `notify` logs a line naming `who`, a parameter
+// with a default.
+val appUserKind: Vector[string] = [
+  "kind appUser(name: string, pw: secret, who: string = \"ops\")",
+  "  probe = cmd(\"sh\", \"-c\", \"test -f \\\"$STUB/pw/$1\\\"\", \"sh\", name)",
+  "  ok = probe.exit == 0",
+  "  apply = cmd(\"setpw\", name).stdin(pw)",
+  "  show = \"create ${name}\"",
+  "  action rotate = cmd(\"setpw\", \"${name}-rotated\").stdin(pw)",
+  "  action notify = cmd(",
+  "    \"sh\",",
+  "    \"-c\",",
+  "    \"echo \\\"notify $1\\\" >>\\\"$STUB/log\\\"\",",
+  "    \"sh\",",
+  "    who,",
+  "  )"
+]
+
+// `appUser "app"` rotated, and `who` told, when the file `<dir>/vault` changes to `vault`.
+appUserProgram(dir: string, vault: string, actions: string = "rotate") -> Evaluated = kindProgram(
+  appUserKind ++ [
+    "",
+    "role r()",
+    s"  val v = file \"$dir/vault\"",
+    s"    content = \"$vault\"",
+    "  appUser \"app\"",
+    "    pw = secret.literal(\"hunter2\")",
+    s"    on v -> $actions"
+  ]
+)
+
+@test("a kind's `action name = command` lines parse in order with its parts; `action` is a name elsewhere")
+parsesKindActions()
+  val f = parseSource("t.fettle", src(appUserKind))
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [KindD(k)] ->
+      assertEq(k.body.map(s -> s match
+        FieldS(n, _, _) -> n
+        ActionS(n, _, _) -> s"action:$n"
+        _ -> "?").mkString(" "), "probe ok apply show action:rotate action:notify")
+      assertEq(k.span.end.line, 13)
+    other -> fail(s"parsed to ${other.length} declarations")
+  assertEq(syntaxOf("val action = 1\n"), "")
+  assertEq(syntaxOf(src(["role r()", "  val action = 1", "  file \"/a\"", "    content = \"${action}\""])), "")
+  // `action` followed by `=` is a part named `action`, which the checker refuses.
+  assertEq(syntaxOf(src(["kind k(n: string)", "  action = cmd(\"x\")"])), "")
+
+@test("the formatter writes a kind's actions as written, a continued `.stdin(…)` joined to its line")
+formatsKindActions()
+  val text = src(appUserKind)
+  assertEq(reformat(text), text)
+  assertEq(
+    reformat(src(["kind k(n: string, pw: secret)", "  action   rotate=cmd(\"x\", n)", "    .stdin(pw)"])),
+    src(["kind k(n: string, pw: secret)", "  action rotate = cmd(\"x\", n).stdin(pw)"])
+  )
+
+@test("a kind's actions check clean when an `on` names one, each over the parameters, a secret on standard input")
+kindActionsCheck()
+  assertEq(
+    kindErrors(
+      appUserKind,
+      [
+        "role r()", "  val v = file \"/v\"", "  appUser \"app\"", "    pw = secret.literal(\"x\")",
+        "    on v -> rotate", "    on v -> notify"
+      ]
+    ),
+    ""
+  )
+
+@test("the README's and section 2.6's kind with an action checks clean, and formats as written")
+documentedKindAction()
+  val example = [
+    "kind appUser(name: string, password: secret)",
+    "  probe = cmd(\"appctl\", \"has-user\", name)",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"appctl\", \"add-user\", name).stdin(password)",
+    "  show = \"add ${name}\"",
+    "  action rotate = cmd(\"appctl\", \"set-password\", name).stdin(password)",
+    "",
+    "role app(password: secret)",
+    "  val vault = file \"/etc/app/vault.version\"",
+    "    content = \"7\"",
+    "  appUser \"app\"",
+    "    password = password",
+    "    on vault -> rotate"
+  ]
+  val text = src(example)
+  assertEq(textAt("README.md").contains(example.map(l -> if l.isEmpty then "\n" else s"  $l\n").mkString("")), true)
+  assertEq(textAt("docs/design.md").contains(text), true)
+  assertEq(reformat(text), text)
+  assertEq(
+    errorsIn(
+      example ++ [
+        "",
+        "group web",
+        "  host web1 at \"10.0.0.1\"",
+        "",
+        "apply web -> app(secret.literal(\"x\"))"
+      ]
+    ),
+    ""
+  )
+
+@test("an `on` naming an action its kind does not declare is refused, naming the actions it does")
+kindUnknownAction()
+  val role = [
+    "role r()", "  val v = file \"/v\"", "  appUser \"app\"", "    pw = secret.literal(\"x\")", "    on v -> rotat"
+  ]
+  assertEq(kindErrors(appUserKind, role), "main.fettle:18:5 E0214 `appUser` has no action `rotat`")
+  assertEq(kindAdvice(appUserKind, role), "E0214 | did you mean `rotate`? | `appUser` offers `rotate`, `notify`")
+
+@test("a kind declares an action once, a `Command` over its parameters only, a secret only on standard input")
+kindActionRules()
+  val head = [
+    "kind k(n: string, pw: secret)", "  probe = cmd(\"x\")", "  ok = true", "  apply = cmd(\"y\")", "  show = n"
+  ]
+  assertEq(
+    kindErrors(head ++ ["  action go = cmd(\"a\")", "  action go = cmd(\"b\")"]),
+    "main.fettle:7:3 E0235 the kind `k` declares the action `go` twice"
+  )
+  assertEq(
+    kindErrors(head ++ ["  action go = \"a\""]),
+    "main.fettle:6:15 E0203 the action `go` is a `Command`, but this is a `string`"
+  )
+  // An action runs whatever the probe found, so the probe's result is not in its scope.
+  assertEq(kindErrors(head ++ ["  action go = cmd(\"a\", probe.stdout)"]).contains("E0201"), true)
+  assertEq(kindErrors(head ++ ["  action go = cmd(\"a\", pw)"]).contains("secret"), true)
+  assertEq(kindErrors(head ++ ["  action go = cmd(\"a\", n).stdin(pw)"]), "")
+  assertEq(
+    kindErrors(head ++ ["  action = cmd(\"a\")"]),
+    "main.fettle:6:3 E0278 a kind has no part `action`"
+  )
+
+@test("a changed source fires a kind's action, after the resource, once; the plan shows it as a built-in's")
+kindActionFires()
+  val dir = kindHost("kind-action")
+  put(dir, "pw/app", "hunter2")
+  val e = appUserProgram(dir, "v1")
+  assertEq(
+    planText(kindPlan(dir, e), dir),
+    "web1 (debian 12, amd64)\n + file /T/vault 1 line\n > appUser app rotate (file /T/vault)\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 1 action.\n"
+  )
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "changed ok")
+  assertEq(a.actions.map(r -> r.action), ["rotate"])
+  assertEq(logOf(dir), "setpw app-rotated\n")
+  assertEq(textAt(s"$dir/pw/app-rotated"), "hunter2")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  // Nothing changed: no action.
+  assertEq(kindPlan(dir, e).hasWork, false)
+  assertEq(kindApply(dir, e).actions.length, 0)
+  assertEq(logOf(dir), "setpw app-rotated\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a plain apply of a kind's resource never runs its actions, even where `apply` runs")
+kindActionNotOnApply()
+  val dir = kindHost("kind-action-apply")
+  _ = fs.writeText(s"$dir/vault", "v1")
+  val e = appUserProgram(dir, "v1")
+  val p = kindPlan(dir, e)
+  assertEq(p.actions.length, 0)
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "ok changed")
+  assertEq(a.actions.length, 0)
+  assertEq(logOf(dir), "setpw app\n")
+  _ = fs.removeDirAll(dir)
+
+@test("an action reads the kind's parameters, a default among them, and two actions fire in one run")
+kindActionParams()
+  val dir = kindHost("kind-action-params")
+  put(dir, "pw/app", "hunter2")
+  val a = kindApply(dir, appUserProgram(dir, "v1", "notify"))
+  assertEq(a.actions.map(r -> r.action), ["notify"])
+  assertEq(logOf(dir), "notify ops\n")
+  _ = fs.writeText(s"$dir/log", "")
+  val both = kindProgram(
+    appUserKind ++ [
+      "",
+      "role r()",
+      s"  val v = file \"$dir/vault\"",
+      "    content = \"v2\"",
+      "  appUser \"app\"",
+      "    pw = secret.literal(\"hunter2\")",
+      "    who = \"dba\"",
+      "    on v -> rotate",
+      "    on v -> notify"
+    ]
+  )
+  val b = kindApply(dir, both)
+  assertEq(b.actions.map(r -> r.action), ["rotate", "notify"])
+  assertEq(logOf(dir), "setpw app-rotated\nnotify dba\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a failed action stays pending, its secret withheld; the next run fires it with no change, and clears it")
+kindActionPending()
+  val dir = kindHost("kind-action-pending")
+  put(dir, "pw/app", "hunter2")
+  put(dir, "fail", "")
+  val e = appUserProgram(dir, "v1")
+  val t = StubTransport(dir)
+  val en = kindEngine(dir, t, e)
+  val failed = en.apply(stubPlan(en, e.graph, "debian12"))
+  assertEq(failed.actions.length, 1)
+  failed.actions(0).outcome match
+    Failed(f) ->
+      assertEq(f.reason, "the action `rotate` failed")
+      assertEq(f.stderr.mkString(" "), "(not shown: the step handles a secret)")
+    other -> fail(s"the action was ${outcomeWord(other)}")
+  assertEq(textAt(pendingIn(dir)), "[\"appUser\",\"app\",\"rotate\"]\n")
+  assertEq(t.scripts.exists(s -> s.contains("hunter2")), false)
+  _ = fs.remove(s"$dir/fail")
+  val p = kindPlan(dir, e)
+  assertEq(planText(p, dir).contains(" > appUser app rotate (pending from an earlier run)"), true)
+  val a = kindApply(dir, e)
+  assertEq(a.actions.map(r -> outcomeWord(r.outcome)), ["changed"])
+  assertEq(textAt(s"$dir/pw/app-rotated"), "hunter2")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  _ = fs.removeDirAll(dir)
+
+@test("an action left pending that its kind no longer declares is dropped, not run")
+kindActionDropped()
+  val dir = kindHost("kind-action-dropped")
+  put(dir, "pw/app", "hunter2")
+  _ = fs.writeText(s"$dir/vault", "v1")
+  _ = fs.createDirAll(s"$dir/state")
+  _ = fs.writeText(pendingIn(dir), "[\"appUser\",\"app\",\"retire\"]\n")
+  val e = appUserProgram(dir, "v1")
+  assertEq(
+    planText(kindPlan(dir, e), dir).contains(" > appUser app retire (pending, but no longer declared: dropped)"),
+    true
+  )
+  val a = kindApply(dir, e)
+  assertEq(a.actions.length, 0)
+  assertEq(logOf(dir), "")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  _ = fs.removeDirAll(dir)

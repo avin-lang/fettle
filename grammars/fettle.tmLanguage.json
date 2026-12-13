@@ -1,0 +1,382 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "fettle",
+  "scopeName": "source.fettle",
+  "fileTypes": ["fettle"],
+  "comment": "The fettle language, read the way its lexer (dev/avinlang/fettle/syntax/lexer.avin) and parser (parser.avin) read it. tests/grammar_tests.avin holds the keyword, resource-kind and template-directive lists here equal to the tables in the source, so a word added there without one here fails the suite. A name is a letter or `_` then letters, digits and `_`, as the lexer's isNameStart and isNameChar say.",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#number" },
+    { "include": "#declaration" },
+    { "include": "#resource" },
+    { "include": "#field" },
+    { "include": "#namedArgument" },
+    { "include": "#keyword" },
+    { "include": "#constant" },
+    { "include": "#collectionType" },
+    { "include": "#typeArguments" },
+    { "include": "#primitiveType" },
+    { "include": "#type" },
+    { "include": "#call" },
+    { "include": "#operator" }
+  ],
+  "repository": {
+    "comment": {
+      "comment": "The lexer's two comments: `/* … */`, which nests and runs over lines, and `//` to the end of the line. A string is matched before them, so `//` or `/*` inside a string (a URL, a glob) is text. A `*/` outside a block comment, not followed by `*`, is the lexer's E0116.",
+      "patterns": [{ "include": "#blockComment" }, { "include": "#strayCommentClose" }, { "include": "#lineComment" }]
+    },
+
+    "blockComment": {
+      "name": "comment.block.fettle",
+      "begin": "/\\*",
+      "beginCaptures": { "0": { "name": "punctuation.definition.comment.begin.fettle" } },
+      "end": "\\*/",
+      "endCaptures": { "0": { "name": "punctuation.definition.comment.end.fettle" } },
+      "patterns": [{ "include": "#blockComment" }]
+    },
+
+    "strayCommentClose": {
+      "name": "invalid.illegal.stray-comment-close.fettle",
+      "match": "\\*/(?!\\*)"
+    },
+
+    "lineComment": {
+      "name": "comment.line.double-slash.fettle",
+      "begin": "//",
+      "beginCaptures": { "0": { "name": "punctuation.definition.comment.fettle" } },
+      "end": "$"
+    },
+
+    "string": {
+      "comment": "Six forms. `sh\"…\"` is shell text and `cmd\"…\"` a command's words: the lexer reads `sh` or `cmd` straight before a quote as its prefix, and each has a `\"\"\"…\"\"\"` form over lines. `\"\"\"…\"\"\"` is tried before `\"…\"`, so its first two quotes are not read as an empty string; in a run of more than three quotes the last three close it, the ones before are text. `\"…\"` ends with its line, as the lexer's E0111 says. All six decode the same escapes and read `${…}` holes; a `$` not followed by `{` is text.",
+      "patterns": [
+        {
+          "name": "string.quoted.triple.shell.fettle",
+          "begin": "(?<![\\p{L}\\p{N}_])(sh)(\"\"\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.shell.fettle" },
+            "2": { "name": "punctuation.definition.string.begin.fettle" }
+          },
+          "end": "\"\"\"(?!\")",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.fettle" } },
+          "patterns": [{ "include": "#escape" }, { "include": "#hole" }]
+        },
+        {
+          "name": "string.quoted.triple.command.fettle",
+          "begin": "(?<![\\p{L}\\p{N}_])(cmd)(\"\"\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.command.fettle" },
+            "2": { "name": "punctuation.definition.string.begin.fettle" }
+          },
+          "end": "\"\"\"(?!\")",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.fettle" } },
+          "patterns": [{ "include": "#escape" }, { "include": "#hole" }]
+        },
+        {
+          "name": "string.quoted.triple.fettle",
+          "begin": "\"\"\"",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.fettle" } },
+          "end": "\"\"\"(?!\")",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.fettle" } },
+          "patterns": [{ "include": "#escape" }, { "include": "#hole" }]
+        },
+        {
+          "name": "string.quoted.double.shell.fettle",
+          "begin": "(?<![\\p{L}\\p{N}_])(sh)(\")(?!\"\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.shell.fettle" },
+            "2": { "name": "punctuation.definition.string.begin.fettle" }
+          },
+          "end": "(\")|$",
+          "endCaptures": { "1": { "name": "punctuation.definition.string.end.fettle" } },
+          "patterns": [{ "include": "#escape" }, { "include": "#hole" }]
+        },
+        {
+          "name": "string.quoted.double.command.fettle",
+          "begin": "(?<![\\p{L}\\p{N}_])(cmd)(\")(?!\"\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.command.fettle" },
+            "2": { "name": "punctuation.definition.string.begin.fettle" }
+          },
+          "end": "(\")|$",
+          "endCaptures": { "1": { "name": "punctuation.definition.string.end.fettle" } },
+          "patterns": [{ "include": "#escape" }, { "include": "#hole" }]
+        },
+        {
+          "name": "string.quoted.double.fettle",
+          "begin": "\"",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.fettle" } },
+          "end": "(\")|$",
+          "endCaptures": { "1": { "name": "punctuation.definition.string.end.fettle" } },
+          "patterns": [{ "include": "#escape" }, { "include": "#hole" }]
+        }
+      ]
+    },
+
+    "escape": {
+      "comment": "The escapes the lexer decodes: \\n \\t \\r \\0 \\\\ \\\" \\$ and \\u{hex}. `\\$` comes before a hole is tried, so `\\${` is a dollar and a brace. Any other backslash is the lexer's E0112.",
+      "patterns": [
+        { "name": "constant.character.escape.fettle", "match": "\\\\(?:[ntr0\\\\\"$]|u\\{[0-9A-Fa-f]{1,6}\\})" },
+        { "name": "invalid.illegal.escape.fettle", "match": "\\\\." }
+      ]
+    },
+
+    "hole": {
+      "comment": "`${expr}`: an expression inside a string. Its names and punctuation get scopes of their own so they are not coloured as the text around them; braces inside it (a map literal) nest, so the `}` that closes the hole is the one matching its `${`.",
+      "name": "meta.embedded.expression.fettle",
+      "begin": "\\$\\{",
+      "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.fettle" } },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.section.embedded.end.fettle" } },
+      "patterns": [{ "include": "#holeBraces" }, { "include": "#holeExpression" }]
+    },
+
+    "holeBraces": {
+      "begin": "\\{",
+      "beginCaptures": { "0": { "name": "punctuation.section.braces.begin.fettle" } },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.section.braces.end.fettle" } },
+      "patterns": [{ "include": "#holeBraces" }, { "include": "#holeExpression" }]
+    },
+
+    "holeExpression": {
+      "patterns": [
+        { "include": "#string" },
+        { "include": "#number" },
+        { "include": "#namedArgument" },
+        { "include": "#keyword" },
+        { "include": "#constant" },
+        { "include": "#type" },
+        { "include": "#call" },
+        { "include": "#operator" },
+        { "name": "variable.other.fettle", "match": "[\\p{L}_][\\p{L}\\p{N}_]*" },
+        { "name": "punctuation.separator.fettle", "match": "[.,:;()\\[\\]]" }
+      ]
+    },
+
+    "number": {
+      "comment": "Matched by the lexer's shapes rather than a list: `0o` and what follows is a mode in octal; digits (with `_`) then letters is a duration or a size, the letters its unit (`30s`, `512MiB`; an unknown unit is the lexer's E0110); digits alone are an int. There is no fractional number.",
+      "patterns": [
+        { "name": "constant.numeric.integer.octal.fettle", "match": "(?<![\\p{L}\\p{N}_])0o[\\p{L}\\p{N}_]*" },
+        { "name": "constant.numeric.integer.unit.fettle", "match": "(?<![\\p{L}\\p{N}_])[0-9][0-9_]*\\p{L}+(?![\\p{N}_])" },
+        { "name": "constant.numeric.integer.decimal.fettle", "match": "(?<![\\p{L}\\p{N}_])[0-9][0-9_]*(?![\\p{L}\\p{N}_])" }
+      ]
+    },
+
+    "declaration": {
+      "comment": "The words that introduce a name, with the name. `host` and `at` are contextual: a keyword only in `host <name> at`, an ordinary name elsewhere. `action` is too: a keyword only in a kind's `action <name> =`. `group` declares a group at the top level (column 0); indented, it is the resource kind or a field.",
+      "patterns": [
+        {
+          "match": "(?<![\\p{L}\\p{N}_])(data)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.fettle" },
+            "2": { "name": "entity.name.type.fettle" }
+          }
+        },
+        {
+          "match": "(?<![\\p{L}\\p{N}_])(role)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.fettle" },
+            "2": { "name": "entity.name.function.fettle" }
+          }
+        },
+        {
+          "match": "(?<![\\p{L}\\p{N}_])(kind)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.fettle" },
+            "2": { "name": "support.type.resource.fettle" }
+          }
+        },
+        {
+          "match": "^(group)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.fettle" },
+            "2": { "name": "entity.name.namespace.group.fettle" }
+          }
+        },
+        {
+          "match": "^\\s*(host)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s+(at)(?![\\p{L}\\p{N}_])",
+          "captures": {
+            "1": { "name": "keyword.declaration.fettle" },
+            "2": { "name": "entity.name.namespace.host.fettle" },
+            "3": { "name": "keyword.other.fettle" }
+          }
+        },
+        {
+          "match": "^\\s*(action)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?==(?!=))",
+          "captures": {
+            "1": { "name": "keyword.declaration.fettle" },
+            "2": { "name": "entity.name.function.action.fettle" }
+          }
+        }
+      ]
+    },
+
+    "resource": {
+      "comment": "A resource: its kind at the start of a statement (or after `val name =`), then a title (a string, a name or a number). The kinds are the checker's builtinKinds (dev/avinlang/fettle/kinds/kinds.avin). The title lookahead keeps a field of the same name (`user = \"deploy\"`, `group = \"app\"`, `command = sh\"…\"`) and a member (`secret.file(…)`) out.",
+      "match": "(?:^|(?<=[^=!<>]=))\\s*(package|service|user|group|file|directory|symlink|lineInFile|blockInFile|command|download|archive|aptRepository|cron|gitCheckout)(?![\\p{L}\\p{N}_])(?=[ \\t]+[\"\\p{L}\\p{N}_])",
+      "captures": { "1": { "name": "support.type.resource.fettle" } }
+    },
+
+    "field": {
+      "comment": "`name = value` at the start of a line: a field of a resource, a connection, a group or a host. A keyword is never a field's name, except `group` (a user's primary group, a file's group), as the parser's fieldName allows.",
+      "match": "^\\s*(?!(?:module|import|data|role|kind|private|val|apply|connect|if|then|else|match|for|in|yield|with|as|on|after|fail|assert|is|true|false|none|_)(?![\\p{L}\\p{N}_]))([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(=)(?!=)",
+      "captures": {
+        "1": { "name": "variable.other.member.fettle" }
+      }
+    },
+
+    "namedArgument": {
+      "comment": "`name = value` after `(`, `{` or `,`: a named argument, or a field of `with { … }`.",
+      "match": "([(,{])\\s*([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(=)(?!=)",
+      "captures": {
+        "2": { "name": "variable.parameter.fettle" }
+      }
+    },
+
+    "keyword": {
+      "comment": "The parser's reserved words (its `keywords` table) other than the constants, which #constant holds.",
+      "patterns": [
+        {
+          "name": "keyword.control.fettle",
+          "match": "\\b(?:if|then|else|match|for|in|yield|with|as|on|after|fail|assert|is)\\b"
+        },
+        {
+          "name": "keyword.declaration.fettle",
+          "match": "\\b(?:module|import|data|role|kind|val|apply|group|connect)\\b"
+        },
+        {
+          "name": "storage.modifier.fettle",
+          "match": "\\b(?:private)\\b"
+        }
+      ]
+    },
+
+    "constant": {
+      "comment": "The reserved words that are values, and `_`, the pattern that matches anything.",
+      "patterns": [
+        { "name": "constant.language.fettle", "match": "\\b(?:true|false|none)\\b" },
+        { "name": "variable.language.wildcard.fettle", "match": "\\b(?:_)\\b" }
+      ]
+    },
+
+    "collectionType": {
+      "comment": "A list type `[T]` or a map type `{K: V}` where a type is written, as the parser reads one: after a name's `:` (a parameter, in a declaration or a template's `@params`) and as a function's result after `) ->`. The opening must be followed by what begins a type (a `[`, a `{`, a capitalised name or a built-in type), so a map literal's `\"a\": [1]` and a match arm's `Some(x) -> [x]` stay literals. Inside, every name is a type.",
+      "patterns": [
+        {
+          "begin": "(?:(?<=[\\p{L}\\p{N}_])\\s*(:)|(?<=\\))\\s*(->))\\s*(\\[)(?=\\s*(?:[\\[{A-Z]|(?:string|int|bool|path|mode|duration|size|secret)(?![\\p{L}\\p{N}_])))",
+          "beginCaptures": {
+            "2": { "name": "keyword.operator.arrow.fettle" },
+            "3": { "name": "punctuation.section.brackets.begin.fettle" }
+          },
+          "end": "\\]",
+          "endCaptures": { "0": { "name": "punctuation.section.brackets.end.fettle" } },
+          "patterns": [{ "include": "#typeInner" }]
+        },
+        {
+          "begin": "(?:(?<=[\\p{L}\\p{N}_])\\s*(:)|(?<=\\))\\s*(->))\\s*(\\{)(?=\\s*(?:[\\[{A-Z]|(?:string|int|bool|path|mode|duration|size|secret)(?![\\p{L}\\p{N}_])))",
+          "beginCaptures": {
+            "2": { "name": "keyword.operator.arrow.fettle" },
+            "3": { "name": "punctuation.section.braces.begin.fettle" }
+          },
+          "end": "\\}",
+          "endCaptures": { "0": { "name": "punctuation.section.braces.end.fettle" } },
+          "patterns": [{ "include": "#typeInner" }]
+        }
+      ]
+    },
+
+    "typeInner": {
+      "comment": "What a type holds inside its brackets or braces: list and map types, bracketed types, the built-in types, capitalised types, and the `:`, `,` and `?` between them.",
+      "patterns": [
+        { "include": "#typeBrackets" },
+        { "include": "#typeArguments" },
+        { "include": "#primitiveName" },
+        { "include": "#type" },
+        { "include": "#operator" }
+      ]
+    },
+
+    "typeBrackets": {
+      "comment": "A list type `[T]` or a map type `{K: V}` inside another type.",
+      "patterns": [
+        {
+          "begin": "\\[",
+          "beginCaptures": { "0": { "name": "punctuation.section.brackets.begin.fettle" } },
+          "end": "\\]",
+          "endCaptures": { "0": { "name": "punctuation.section.brackets.end.fettle" } },
+          "patterns": [{ "include": "#typeInner" }]
+        },
+        {
+          "begin": "\\{",
+          "beginCaptures": { "0": { "name": "punctuation.section.braces.begin.fettle" } },
+          "end": "\\}",
+          "endCaptures": { "0": { "name": "punctuation.section.braces.end.fettle" } },
+          "patterns": [{ "include": "#typeInner" }]
+        }
+      ]
+    },
+
+    "typeArguments": {
+      "comment": "`Set[string]`, `Host[WebVars]`: inside a capitalised type's brackets every name is a type, so the lower-case built-in types are coloured there.",
+      "begin": "(?<![\\p{L}\\p{N}_])([A-Z][\\p{L}\\p{N}_]*)(\\[)",
+      "beginCaptures": {
+        "1": { "name": "entity.name.type.fettle" },
+        "2": { "name": "punctuation.section.brackets.begin.fettle" }
+      },
+      "end": "\\]",
+      "endCaptures": { "0": { "name": "punctuation.section.brackets.end.fettle" } },
+      "patterns": [{ "include": "#typeInner" }]
+    },
+
+    "primitiveType": {
+      "comment": "The checker's lower-case built-in types (check.avin's resolveType), coloured where a type is written: after a parameter's `:`, and as a function's result after `) ->`. Elsewhere they are ordinary names — `mode` and `path` are fields too.",
+      "patterns": [
+        {
+          "match": "(:)\\s*(string|int|bool|path|mode|duration|size|secret)(?![\\p{L}\\p{N}_])",
+          "captures": {
+            "2": { "name": "support.type.primitive.fettle" }
+          }
+        },
+        {
+          "match": "(?<=\\))\\s*(->)\\s*(string|int|bool|path|mode|duration|size|secret)(?![\\p{L}\\p{N}_])",
+          "captures": {
+            "1": { "name": "keyword.operator.arrow.fettle" },
+            "2": { "name": "support.type.primitive.fettle" }
+          }
+        }
+      ]
+    },
+
+    "primitiveName": {
+      "name": "support.type.primitive.fettle",
+      "match": "(?<![\\p{L}\\p{N}_])(?:string|int|bool|path|mode|duration|size|secret)(?![\\p{L}\\p{N}_])"
+    },
+
+    "type": {
+      "comment": "A capitalised name: a type (`Site`, `Command`, `Set`) or a variant constructor (`Sudo`, `Batches`, `Debian`), which fettle's naming convention writes the same way.",
+      "name": "entity.name.type.fettle",
+      "match": "(?<![\\p{L}\\p{N}_])[A-Z][\\p{L}\\p{N}_]*(?![\\p{L}\\p{N}_])"
+    },
+
+    "call": {
+      "comment": "A lower-case name applied to arguments: a built-in function (`cmd`, `render`), a method (`.mkString`), a role or a function of the program's own, and a function's own declaration. Matched by shape, so no list of built-ins is kept here.",
+      "match": "(?<![\\p{L}\\p{N}_])(?![A-Z])([\\p{L}_][\\p{L}\\p{N}_]*)(?=\\s*\\()",
+      "captures": { "1": { "name": "entity.name.function.call.fettle" } }
+    },
+
+    "operator": {
+      "comment": "The lexer's operators, longest first: `..<` before `..`, `->` before `-`. A lone `=` is left to the body colour: it stands on nearly every line of a program (every field), and colouring it buries the operators that are worth seeing. `==` is matched here, so it is never read as two `=`.",
+      "patterns": [
+        { "name": "keyword.operator.range.fettle", "match": "\\.\\.<|\\.\\." },
+        { "name": "keyword.operator.arrow.fettle", "match": "->" },
+        { "name": "keyword.operator.comparison.fettle", "match": "==|!=|<=|>=|<|>" },
+        { "name": "keyword.operator.logical.fettle", "match": "&&|\\|\\||!" },
+        { "name": "keyword.operator.arithmetic.fettle", "match": "[-+*/%]" },
+        { "name": "keyword.operator.alternative.fettle", "match": "\\|" },
+        { "name": "keyword.operator.optional.fettle", "match": "\\?" }
+      ]
+    }
+  }
+}
