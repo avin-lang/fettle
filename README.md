@@ -598,6 +598,14 @@ own message. apt waits through `-o DPkg::Lock::Timeout` (apt 1.9.11 and later: D
 20.04), apk through `--wait`, and dnf waits for its own lock. A restart asked for in the same
 run as a reload or a start does both.
 
+On dnf a name another package provides is that package. `package "dnf-automatic"` on Fedora 41 or
+later is installed once `dnf5-plugin-automatic`, which provides it, is, and is in sync from then on;
+the plan shows the providing package's version. `present = false` on such a name removes the package
+that provides it, and the plan says which: ``remove 5.2.1-1.fc41 (`dnf-automatic` is provided by
+`dnf5-plugin-automatic`, which is removed)``. An exact `version` of a provided name is compared with
+the providing package's version once it is installed; dnf installs `name-version` only for a real
+package name.
+
 A package the host's repositories do not hold cannot be planned, and the plan says so before
 anything is applied: `package "epel-release"` on a Fedora host is `x`, with ``there is no package
 `epel-release` in the host's repositories``. The same goes for `version = "latest"` of such a

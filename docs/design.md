@@ -3255,3 +3255,21 @@ user.
     sources is `E0402`, the trigger no part of it. A removed source is removed with the other
     removals (135) and its action follows it. Sections 4.4 and 4.6 and decisions 12, 39, 135 and 168
     say the same.
+234. **On dnf a name another package provides is that package** (found 2026-12-14: on Fedora 41,
+    `dnf install dnf-automatic` installs `dnf5-plugin-automatic`, which provides the name, and
+    `rpm -q dnf-automatic` kept saying "not installed", so the apply ended "did not converge").
+    (a) The dnf probe asks `rpm -q --whatprovides <name>` of each name, one at a time: a package
+    provides its own name, so the one query answers plain and provided names alike. It prints
+    `installed:<name>=installed <version>` under the name asked, and `provider:<name>=<package>`
+    for the package found (the first, where several provide it). The candidate and the held
+    versions (232) are likewise `dnf repoquery --whatprovides <name>`, printed under the name asked,
+    so a provided name is never planned as missing. (b) `version = "latest"` compares the providing
+    package's installed version with its candidate, and `dnf upgrade <name>` is handed the name as
+    declared. An exact `version` is compared with the providing package's installed version; an
+    install of a provided name at an exact version is passed to dnf as `name-version`, which dnf
+    resolves only for a real package name, so dnf's own error is the outcome there. (c) `present =
+    false` on a provided name hands the name to `dnf remove`, which removes the package that
+    provides it; the plan's summary names that package (``remove 5.2.1-1.fc41 (`dnf-automatic` is
+    provided by `dnf5-plugin-automatic`, which is removed)``), so the removal of a package under
+    another name is never a surprise. A plain name's summary is unchanged. apt and apk are as
+    before: apt's virtual packages keep 232's message.
