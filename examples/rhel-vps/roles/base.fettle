@@ -1,0 +1,162 @@
+/* The machine itself: its name, clock, swap, base packages and unattended
+   security upgrades. Every file in `roles/` is in the module `roles`, which
+   the inventory imports from.
+   */
+module roles
+
+import kinds.{hostname, sysctl}
+
+/* curl is not in the list: the images have curl-minimal, which provides
+   the same command and which the full package conflicts with.
+   */
+val basePackages = [
+  "ca-certificates",
+  "cronie",
+  "git",
+  "htop",
+  "rsync",
+  "unzip",
+  "vim-enhanced",
+]
+
+// The kernel settings, applied now and at every boot: swap only under real
+// memory pressure, and keep the file system's caches a little longer.
+val kernelSettings = { "vm.swappiness": "10", "vm.vfs_cache_pressure": "50" }
+
+role baseSystem(name: string, timezone: string, swap: size)
+  /* The paths and package names below are those of RHEL 9 and 10, their
+     rebuilds (Rocky Linux, AlmaLinux) and Fedora. `host.distro` is a fact
+     gathered when fettle connects, `Rhel(_)` for RHEL and its rebuilds; on
+     any other system the run stops here with this message, before anything
+     changes.
+     */
+  val supported = host.distro is Rhel(_) || host.distro is Fedora(_)
+  assert supported else "written for RHEL and Fedora, not ${host.distro}"
+
+  /* The host name. On a cloud image cloud-init sets it back from the
+     provider's metadata at every boot unless told to keep it.
+     */
+  file "/etc/cloud/cloud.cfg.d/99-fettle-hostname.cfg"
+    content = "preserve_hostname: true\n"
+
+  /* The name resolves locally first, so `sudo` never waits on DNS for it.
+     `replaces` keeps it one line when the name changes.
+     */
+  lineInFile "/etc/hosts"
+    line = "127.0.1.1 $name"
+    replaces = "127\\.0\\.1\\.1[[:space:]].*"
+
+  hostname name
+
+  // The time zone is what `timedatectl set-timezone` writes: one link.
+  symlink "/etc/localtime"
+    target = "/usr/share/zoneinfo/$timezone"
+
+  /* EPEL, the Fedora project's extra packages for Enterprise Linux, where
+     RHEL and its rebuilds find htop, certbot, fail2ban and gunicorn. Fedora
+     ships all of them itself and has no `epel-release`. Rocky Linux and
+     AlmaLinux carry `epel-release` in their own repositories; Red Hat's RHEL
+     does not, and there it is installed once by hand, as EPEL's instructions
+     say, after which this line finds it installed.
+     */
+  if host.distro is Rhel(_)
+    package "epel-release"
+
+  /* dnf installs packages that stand next to each other in one transaction,
+     which cannot install from a repository it adds. A package the
+     repositories do not hold yet, such as htop before EPEL is there, waits:
+     the plan says `(not in the repositories yet)`, and it installs in a
+     later transaction, once `epel-release` has.
+     */
+  for p in basePackages
+    package p
+
+  // cron runs the nightly database backup; cronie is its daemon.
+  service "crond"
+    running = true
+    enabled = true
+
+  /* A swap file, so a burst of memory use slows the machine down rather than
+     killing a process. `creates` makes the command idempotent: it runs only
+     while /swapfile does not exist. XFS, the RHEL family's file system, takes
+     a plain allocated file. On btrfs, Fedora's, swap needs a file that is
+     not copy-on-write, which `mkswap --file` makes.
+     */
+  val size = swap.toString()
+  val makeSwap = match host.distro
+    Fedora(_) -> cmd"mkswap --file /swapfile --size $size"
+    _ -> sh"""
+      fallocate -l $size /swapfile && chmod 600 /swapfile && mkswap /swapfile
+      """
+
+  val swapfile = command "swapfile"
+    run = makeSwap
+    creates = "/swapfile"
+
+  /* `on swapfile -> run` is this command's guard: it runs only in a run that
+     made the file, to switch it on.
+     */
+  command "swapon"
+    run = cmd"swapon /swapfile"
+    on swapfile -> run
+
+  lineInFile "/etc/fstab"
+    line = "/swapfile none swap defaults 0 0"
+
+  /* Each setting twice: `sysctl` (kinds/system.fettle) for the running
+     kernel, the file for the next boot. Ansible's sysctl module does both in
+     one task.
+     */
+  for (key, value) in kernelSettings
+    sysctl key
+      value = value
+
+  file "/etc/sysctl.d/90-fettle.conf"
+    content = lines(
+      for (key, value) in kernelSettings yield "$key = $value",
+    )
+
+  /* Security updates installed every day, unattended, by dnf-automatic.
+     Fedora 41 and later run dnf5, whose `dnf5-plugin-automatic` provides the
+     name `dnf-automatic`; fettle asks dnf for the package that provides a
+     name, so the one line serves both. The timer is `dnf-automatic.timer`
+     on both.
+     */
+  package "dnf-automatic"
+
+  /* A reboot when an update needs one (a new kernel or glibc) is the
+     `reboot` option, which RHEL 9's dnf-automatic is older than: there the
+     line is left out, and a kernel update waits for the operator's reboot.
+     */
+  val rhel9 = match host.distro
+    Rhel(release) -> release < 10
+    _ -> false
+  val reboot = if rhel9 then [] else ["reboot = when-needed"]
+
+  file "/etc/dnf/automatic.conf"
+    content = lines(
+      ["[commands]", "upgrade_type = security", "apply_updates = yes"]
+        + reboot
+        + ["", "[emitters]", "emit_via = stdio"],
+    )
+
+  /* The timer runs at 04:00, give or take half an hour, rather than the
+     stock 06:00, so a reboot comes at a quiet hour. `OnCalendar=` with
+     nothing clears the stock time before the line that sets the new one.
+     The package ships the timer but no drop-in directory for it.
+     */
+  directory "/etc/systemd/system/dnf-automatic.timer.d"
+  val schedule = file "/etc/systemd/system/dnf-automatic.timer.d/fettle.conf"
+    content = lines(
+      [
+        "[Timer]",
+        "OnCalendar=",
+        "OnCalendar=*-*-* 04:00",
+        "RandomizedDelaySec=30m",
+      ],
+    )
+
+  service "dnf-automatic.timer"
+    running = true
+    enabled = true
+    on schedule -> restart

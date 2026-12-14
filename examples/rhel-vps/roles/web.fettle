@@ -1,0 +1,101 @@
+/* The front door: nginx serving the app over HTTPS, with a Let's Encrypt
+   certificate from certbot that renews itself, and plain HTTP redirected to
+   HTTPS.
+   */
+module roles
+
+import kinds.{seBoolean}
+
+/* A public name proxied to the app on `upstreamPort`. `webroot` is the
+   directory nginx serves Let's Encrypt's challenge files from: the root of
+   the stock server in nginx.conf, which answers on port 80 for every name
+   until the site's own server is there.
+   */
+data Site(
+  domain: string,
+  upstreamPort: int,
+  acmeEmail: string? = none,
+  webroot: path = "/usr/share/nginx/html",
+)
+
+role nginxSite(site: Site)
+  package "nginx"
+  package "certbot"
+
+  /* A package of the RHEL family starts nothing it installs, and the first
+     certificate needs nginx answering on port 80, so nginx starts here,
+     before certbot runs. `conf` is the site, declared further down: a
+     trigger orders only its action, so nginx still starts here and the
+     reload comes once, after the site is written.
+     */
+  service "nginx"
+    running = true
+    enabled = true
+    on conf -> reload
+
+  /* SELinux confines nginx to what a web server needs, which does not
+     include connecting to a port of its own choosing, such as the app's.
+     This boolean (kinds/selinux.fettle) allows it, as `setsebool -P` does.
+     */
+  seBoolean "httpd_can_network_connect"
+    value = true
+
+  // Where certbot keeps the certificate of `site.domain`, and its chain.
+  val certificate = "/etc/letsencrypt/live/${site.domain}/fullchain.pem"
+
+  /* Let's Encrypt wants a contact address or an explicit "no address".
+     `acmeEmail` is a `string?`; `Some(email)` matches it when it holds one,
+     binding the string itself.
+     */
+  val contact = match site.acmeEmail
+    none -> ["--register-unsafely-without-email"]
+    Some(email) -> ["--email", email]
+
+  /* The first certificate. Its site cannot be written before it exists
+     (nginx refuses a certificate file that is not there), so certbot runs
+     while nginx still serves only its stock server, whose root is `webroot`
+     for every name on port 80. `creates` makes it run once; renewals are
+     certbot's own (below). `contact`, a list, is spliced into the command as
+     separate words.
+     */
+  val cert = command "certbot-${site.domain}"
+    run = cmd"""
+      certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
+        --non-interactive --agree-tos $contact
+      """
+    creates = certificate
+
+  /* certbot-renew.timer runs `certbot renew` twice a day; each certificate
+     it renews runs this hook, and nginx picks the new one up.
+     */
+  file "/etc/letsencrypt/renewal-hooks/deploy/reload-nginx"
+    content = "#!/bin/sh\nsystemctl reload nginx\n"
+    mode = 0o755
+    after cert
+
+  service "certbot-renew.timer"
+    running = true
+    enabled = true
+
+  /* nginx 1.25.1 moved HTTP/2 from a word of `listen` to a line of its own,
+     `http2 on`, and warns about the old form. Which nginx a release ships is
+     known from the release, a fact fettle gathered on connecting: RHEL 9 and
+     its rebuilds ship nginx 1.20, RHEL 10 and every current Fedora 1.26 or
+     later.
+     */
+  val oldNginx = match host.distro
+    Rhel(release) -> release < 10
+    _ -> false
+
+  /* The site, written once the certificate is there (`after cert`). nginx
+     reads every `.conf` file in conf.d; there is no sites-enabled. The site
+     keeps serving `webroot` for the challenges of each renewal.
+     */
+  val conf = file "/etc/nginx/conf.d/${site.domain}.conf"
+    content = render(
+      "nginx-site.conf.tmpl",
+      site = site,
+      certificate = certificate,
+      http2Line = !oldNginx,
+    )
+    after cert
