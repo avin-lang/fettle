@@ -4,7 +4,8 @@ import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
-  cronVariableValueError, gitRevisionError, kindNamed, linePatternError, normalAbsolute, refusedPurge, sha256Error
+  cronVariableValueError, failTextEmpty, gitRevisionError, kindNamed, linePatternError, normalAbsolute, okStatusError,
+  refusedPurge, sha256Error
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -982,16 +983,17 @@ class Checker(
           for a in refs
             refExpr(a, env, "after")
         other -> stmt(other, env, Where(where.role, r.kind))
-    if r.kind == "command" && !triggered && !set.contains(
-      "creates"
-    ) && !set.contains("unless") && !set.contains("onlyIf") && !set.contains("always")
+    if r.kind == "command" && !triggered && !["creates", "removes", "unless", "onlyIf", "always"].exists(
+      f -> set.contains(f)
+    )
       error(
         "E0222",
         "a `command` with no guard runs on every apply",
         r.span,
         "no guard",
-        "give it `creates`, `unless`, `onlyIf` or `on … -> run`, or say `always = true`"
+        "give it `creates`, `removes`, `unless`, `onlyIf` or `on … -> run`, or say `always = true`"
       )
+    if r.kind == "command" then commandOutcome(r)
     for f in spec.fields
       if f.required && !set.contains(f.name)
         error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `${f.name}`", r.span, s"no `${f.name}`")
@@ -1174,6 +1176,28 @@ class Checker(
           error("E0257", s"`stripComponents` is 0 or more, and this is -$n", sp, "negative")
         FieldS("stripComponents", IntE(n, sp), _) if n < 0 ->
           error("E0257", s"`stripComponents` is 0 or more, and this is $n", sp, "negative")
+        _ -> ()
+
+  // A command's `okStatus` and `failIfOutputHas` written out: statuses 0 to 255, at least one
+  // (`E0293`), and a text that is not empty (`E0294`). Computed ones are checked when the host is
+  // planned.
+  private commandOutcome(r: ResourceDecl)
+    for s in r.body
+      s match
+        FieldS("okStatus", ListE(items, sp), _) ->
+          if items.isEmpty then error("E0293", okStatusError("it is empty"), sp, "no status")
+          for item in items
+            item match
+              IntE(n, isp) if n > 255 -> error("E0293", okStatusError(s"$n is outside 0 to 255"), isp, "not a status")
+              UnaryE("-", IntE(n, _), isp) -> error(
+                "E0293",
+                okStatusError(s"-$n is outside 0 to 255"),
+                isp,
+                "not a status"
+              )
+              _ -> ()
+        FieldS("failIfOutputHas", StrE([], _, sp), _) -> error("E0294", failTextEmpty, sp, "empty")
+        FieldS("failIfOutputHas", StrE([TextP("")], _, sp), _) -> error("E0294", failTextEmpty, sp, "empty")
         _ -> ()
 
   // What a `cron` owes beyond its fields' types: a name cron reads, a schedule cron reads (both

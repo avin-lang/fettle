@@ -602,7 +602,7 @@ preview, the per-resource probe is the truth.
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
-| `command` | name | `run`, and one of `creates`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so |
+| `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
 
 `render(template, args…)` makes a `file`'s `content`. Templates are text files whose first line
 declares typed parameters (`@params(site: Site)`); the body uses `${expr}` and `@for`/`@if` lines.
@@ -632,7 +632,9 @@ beginning with `@` is text. `@/* … */` is a template comment (decision 209): i
 and writes nothing, and a line holding only comments writes no line.
 
 A `command` with no guard and no trigger is a checker error; `always = true` makes it legal and the
-plan shows it as `! runs every time`.
+plan shows it as `! runs every time`. A command succeeds when it exits with a status `okStatus`
+lists (`[0]` when not given) and, with `failIfOutputHas`, neither its standard output nor its
+standard error holds that text (decision 226).
 
 ### 4.3 Files
 
@@ -1290,13 +1292,15 @@ user.
     never the hash, and the comparison is against the SHA-256 of the declared one; it is set by
     `chpasswd -e` with `name:hash` on standard input, never in an argument. An unreadable
     `/etc/shadow` makes a declared password unplannable. Review with the user.
-46. **A command runs when every guard it has says so** (`creates` absent, `unless` failing, `onlyIf`
-    succeeding); with no guard it runs every time when `always`, otherwise only as its `run` action.
+46. **A command runs when every guard it has says so** (`creates` absent, `removes` present (225),
+    `unless` failing, `onlyIf` succeeding); with no guard it runs every time when `always`,
+    otherwise only as its `run` action.
     `always` beside a guard changes nothing. A guard is run in the batch probe with no standard
     input and its output ignored; status 126 or 127 (it could not be run) makes the command
     unplannable rather than read as an answer. A command to run is the operation `Run`, marked `!`
     (always) or `>` (guards), counted among the plan's actions, and not probed again after it
-    runs: its exit status is its outcome. The `run` action checks the guards first and exits 0
+    runs: its exit status (and, with `failIfOutputHas`, its output) is its outcome (226). The `run`
+    action checks the guards first and exits with the first status `okStatus` lists (0 by default)
     when they say no, so a command its own guards just ran is not run again by a trigger. `run` is
     required (`E0245`, the code for any required field). Review with the user.
 47. **`as` runs a command, and its guards, through `su -s /bin/sh <user> -c <line>`**, which needs a
@@ -3015,3 +3019,29 @@ user.
     RSA signed with SHA-2. A host the file does not list, and so the key `fettle trust` and
     `--accept-new` record, is Ed25519 where the host has one, as `ssh` would record. A pinned
     `hostKey` reads no file and asks in the default order.
+225. **`removes = "/path"` runs a command only while the path exists** (user, 2026-12-14; Ansible's
+    `removes:`). It is `creates` turned over: the same absolute path (a relative literal is
+    `E0220`), the same test (anything at the path, a dangling link included), probed in the batch
+    probe as `removes=yes` or `removes=no`, so the plan shows `> command c /var/old exists` or no
+    line at all. It is a guard under 46: it combines with `creates`, `unless` and `onlyIf`, every
+    one of which must say run; it satisfies `E0222`; `always` beside it changes nothing; and the
+    `run` action checks it before running. A command that empties a directory or migrates a file
+    away names what it consumes, and the next apply finds nothing to do.
+226. **`okStatus` and `failIfOutputHas` decide whether a command that ran succeeded** (user,
+    2026-12-14; Ansible's `failed_when:`). `okStatus = [0, 1]` lists every exit status that is a
+    success (`[0]` when not given; 0 is not implied, so `okStatus = [1]` makes 0 a failure);
+    `failIfOutputHas = "ERROR"` fails the command when that text, matched as written, is in its
+    standard output or its standard error, whatever its status. These are Ansible's two everyday
+    uses (`result.rc not in [0, 1]`, `'ERROR' in result.stdout`); two plain fields, not a
+    condition over a result, because the program is evaluated before anything runs and the runner
+    applies the rule afterwards, and a declared rule reads in the plan's source as what it is. A
+    status outside 0 to 255, an empty list (`E0293`) or an empty text (`E0294`) is refused at
+    `fettle check` when written out, and makes the command unplannable when computed. The failure
+    report says which rule failed: "exited with status 2, which `okStatus = [0, 1]` does not
+    accept" with the last lines of standard error, or "its output holds `ERROR`
+    (`failIfOutputHas`)" with the lines that hold it; a step handling a secret shows neither
+    (`(not shown: the step handles a secret)`), as any failing step. A signal is always a failure.
+    They apply to the command and to its `run` action alike (the action's guards, saying no, end
+    the script with the first status `okStatus` lists, so a skipped action is a success), and not
+    to `unless` and `onlyIf`, whose status is their answer and whose output is ignored: a guard
+    that needs another reading is written as its own test (`unless = sh"… | grep -q ready"`).

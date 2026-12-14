@@ -429,7 +429,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
-| `command` | name | `run` (required), `creates`, `unless`, `onlyIf`, `always`; action `run` | POSIX shell |
+| `command` | name | `run` (required), `creates`, `removes`, `unless`, `onlyIf`, `always`, `okStatus` (`[0]`), `failIfOutputHas`; action `run` | POSIX shell |
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
 | `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
@@ -466,6 +466,20 @@ plan under `- purge /srv/site`. It runs with the removals, after everything is c
 `directory` declared itself below it is kept with all it holds. It refuses `/`, every directory
 directly under it, each `/home/<name>` and the shared directories of `/usr` and `/var`, and a
 directory an `archive` unpacks into.
+
+A `command` runs only when every guard it has says so: `creates` while its path is missing,
+`removes` while its path exists, `unless` while that command fails, `onlyIf` while it succeeds.
+Without a guard it needs `always = true` or a trigger (`on … -> run`). It succeeds when it exits
+with a status `okStatus` lists (`[0]` when not given) and, with `failIfOutputHas`, that text is in
+neither its standard output nor its standard error:
+
+```
+command "import queue"
+  run = cmd("/usr/local/bin/importer", "/var/spool/app/queue")
+  removes = "/var/spool/app/queue"
+  okStatus = [0, 1]
+  failIfOutputHas = "ERROR"
+```
 
 An `archive` is titled by where the archive is kept on the host; its format is that path's suffix
 (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar`, `.zip`):

@@ -8,7 +8,7 @@ import dev.avinlang.json.{Arr, Str, parse as parseJson, quote as jsonQuote}
 import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.graph.{DurationV, Graph, Node, ResourceId, TriggerEdge, durationText}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbe, probeScript, quote}
-import dev.avinlang.fettle.transport.{Transport}
+import dev.avinlang.fettle.transport.{ExitCode, KilledBy, Transport}
 
 // The engine: a host's graph probed in one round trip and compared with what it declares (the
 // plan), then applied in the graph's order, each resource probed again just before it is changed and
@@ -317,10 +317,22 @@ class Engine(
     running = step.shown
     transport.run(step.script, step.input) match
       Err(e) -> Some(Failure(e.message, step.shown, "", []))
-      Ok(r) if r.succeeded -> None
       Ok(r) ->
-        val err = if step.withheld then ["(not shown: the step handles a secret)"] else lastLines(r.err, 20)
-        Some(Failure("a command failed", step.shown, r.endingText, err))
+        val hidden: Vector[string] = ["(not shown: the step handles a secret)"]
+        val accepted = r.ending match
+          ExitCode(c) -> step.okStatus.contains(c)
+          KilledBy(_) -> false
+        if !accepted
+          val ending = r.ending match
+            ExitCode(_) if step.okStatus != [0] ->
+              s"${r.endingText}, which `okStatus = [${step.okStatus.mkString(", ")}]` does not accept"
+            _ -> r.endingText
+          Some(Failure("a command failed", step.shown, ending, if step.withheld then hidden else lastLines(r.err, 20)))
+        else if step.failText.nonEmpty && (r.out.contains(step.failText) || r.err.contains(step.failText))
+          val lines = (r.out.lines ++ r.err.lines).filter(l -> l.contains(step.failText))
+          val shown = if step.withheld then hidden else lastLines(lines.mkString("\n"), 20)
+          Some(Failure(s"its output holds `${step.failText}` (`failIfOutputHas`)", step.shown, r.endingText, shown))
+        else None
 
   // Writes the pending record as `record` holds it, removing it when it is empty.
   private writeRecord(record: Buffer[Pending]) -> Option[Failure]

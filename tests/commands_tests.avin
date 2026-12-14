@@ -5,7 +5,11 @@ import avin.encoding
 import avin.fs
 
 import dev.avinlang.fettle.engine.{CommandProvider, DownloadProvider, InSync, Run, commandLine}
-import dev.avinlang.fettle.graph.{BoolV, CommandV, Graph, GraphBuilder, ModeV, Node, PathV, SecretV, StrV, Value}
+
+import dev.avinlang.fettle.graph.{
+  BoolV, CommandV, Graph, GraphBuilder, IntV, ListV, ModeV, Node, PathV, SecretV, StrV, Value
+}
+
 import dev.avinlang.fettle.report.{showApplied}
 import dev.avinlang.fettle.shell.{Output}
 
@@ -184,8 +188,10 @@ commandScripts()
     [
       ("run", CommandV("/usr/local/bin/migrate", [StrV("--all"), StrV("it's")], None, false)),
       ("creates", PathV("/var/lib/app/migrated")),
+      ("removes", PathV("/var/lib/app/pending")),
       ("unless", shc("app status | grep -q current")),
-      ("onlyIf", CommandV("test", [StrV("-x"), StrV("/usr/local/bin/migrate")], None, false))
+      ("onlyIf", CommandV("test", [StrV("-x"), StrV("/usr/local/bin/migrate")], None, false)),
+      ("okStatus", ListV([IntV(1), IntV(0)]))
     ]
   )
   assertGolden("command-probe.txt", probeText(CommandProvider(), node))
@@ -242,6 +248,203 @@ requiredFields()
   assertEq(
     errorsIn(["role r()", "  download \"/usr/local/bin/x\"", "    mode = 0o755"]),
     "main.fettle:2:3 E0245 a `download` needs the field `url`\nmain.fettle:2:3 E0245 a `download` needs the field `sha256`"
+  )
+
+@test("`removes` runs a command while its path exists, a dangling link included, shown with `>`")
+removesGuard()
+  val dir = scratchDir("removes")
+  val old = s"$dir/old"
+  val g = graphOf([command("c", [("run", shc(s"rm -f ${sq(old)}")), ("removes", PathV(old))])])
+  assertEq(planWith(engineIn(dir), g).hasWork, false)
+  assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)), " no changes")
+  _ = shOut(s"touch ${sq(old)}")
+  val p = planWith(engineIn(dir), g)
+  assertEq(p.entries(0).op, Some(Run(false)))
+  assertEq(bodyOf(planText(p, dir)), " > command c /T/old exists")
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed")
+  assertEq(planWith(engineIn(dir), g).hasWork, false)
+  _ = shOut(s"ln -s /nonexistent ${sq(old)}")
+  assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)), " > command c /T/old exists")
+  _ = fs.removeDirAll(dir)
+
+@test("`removes` with `creates` and `onlyIf`: the command runs only when all three say so")
+removesCombinations()
+  val dir = scratchDir("removes-combined")
+  for c in [false, true]
+    for r in [false, true]
+      for o in [false, true]
+        _ = shOut(s"rm -f ${sq(dir)}/c ${sq(dir)}/r ${sq(dir)}/o")
+        if c then _ = shOut(s"touch ${sq(dir)}/c")
+        if r then _ = shOut(s"touch ${sq(dir)}/r")
+        if o then _ = shOut(s"touch ${sq(dir)}/o")
+        val g = graphOf(
+          [
+            command(
+              "c",
+              [
+                ("run", shc("true")),
+                ("creates", PathV(s"$dir/c")),
+                ("removes", PathV(s"$dir/r")),
+                ("onlyIf", shc(s"test -e ${sq(dir)}/o"))
+              ]
+            )
+          ]
+        )
+        val p = planWith(engineIn(dir), g)
+        val wanted = !c && r && o
+        assertEq(p.entries(0).op, Some(if wanted then Run(false) else InSync))
+        if wanted
+          assertEq(bodyOf(planText(p, dir)), " > command c /T/c does not exist, /T/r exists, `onlyIf` succeeded")
+  _ = fs.removeDirAll(dir)
+
+@test("`always` beside `removes` changes nothing: a missing path still skips the command")
+removesWithAlways()
+  val dir = scratchDir("removes-always")
+  val g = graphOf(
+    [command("c", [("run", shc(s"touch ${sq(dir)}/ran")), ("removes", PathV(s"$dir/r")), ("always", BoolV(true))])]
+  )
+  assertEq(planWith(engineIn(dir), g).hasWork, false)
+  _ = applyWith(engineIn(dir), g)
+  assertEq(fs.exists(s"$dir/ran"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("`removes` is a guard at `fettle check`, an absolute path, and a path")
+removesChecked()
+  assertEq(errorsIn(["role r()", "  command \"c\"", "    run = cmd(\"rm\", \"/x\")", "    removes = \"/x\""]), "")
+  assertEq(
+    errorsIn(["role r()", "  command \"c\"", "    run = cmd(\"rm\", \"x\")", "    removes = \"x\""]),
+    "main.fettle:4:15 E0220 `x` is not an absolute path"
+  )
+  assertEq(
+    errorsIn(["role r()", "  command \"c\"", "    run = cmd(\"rm\", \"x\")", "    removes = 1"]),
+    "main.fettle:4:15 E0207 the field `removes` of `command` is a `path`, but this is an `int`"
+  )
+  assertEq(
+    errorsIn(["role r()", "  command \"c\"", "    run = cmd(\"m\")"]),
+    "main.fettle:2:3 E0222 a `command` with no guard runs on every apply"
+  )
+
+// A command that runs `text` as shell text every time, with the fields `more`.
+everyTime(text: string, more: List[(string, Value)]) -> Node =
+  command("c", ("run", shc(text)) :: ("always", BoolV(true)) :: more)
+
+// The statuses `codes` as an `okStatus` value.
+statuses(codes: List[long]) -> Value = ListV(codes.map(c -> IntV(c)))
+
+@test("`okStatus` makes the statuses it lists a success, and every other status a failure")
+okStatusAccepts()
+  val dir = scratchDir("okstatus")
+  val ok = statuses([0, 1])
+  assertEq(outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("exit 1", [("okStatus", ok)])]))), "changed")
+  assertEq(outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("true", [("okStatus", ok)])]))), "changed")
+  val a = applyWith(engineIn(dir), graphOf([everyTime("echo boom >&2; exit 2", [("okStatus", ok)])]))
+  assertEq(outcomesOf(a), "failed")
+  val report = showApplied([a], 1)
+  assert(report.contains(": a command failed\n"))
+  assert(report.contains("  exited with status 2, which `okStatus = [0, 1]` does not accept\n"))
+  assert(report.contains("  | boom\n"))
+  _ = fs.removeDirAll(dir)
+
+@test("`okStatus` without 0 makes status 0 a failure; without `okStatus` the report is as before")
+okStatusWithoutZero()
+  val dir = scratchDir("okstatus-zero")
+  val a = applyWith(engineIn(dir), graphOf([everyTime("true", [("okStatus", statuses([3]))])]))
+  assertEq(outcomesOf(a), "failed")
+  assert(showApplied([a], 1).contains("  exited with status 0, which `okStatus = [3]` does not accept\n"))
+  assertEq(
+    outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("exit 3", [("okStatus", statuses([3]))])]))),
+    "changed"
+  )
+  val b = applyWith(engineIn(dir), graphOf([everyTime("exit 1", [])]))
+  assert(showApplied([b], 1).contains("  exited with status 1\n"))
+  _ = fs.removeDirAll(dir)
+
+@test("a triggered command its guards skip ends with a status its `okStatus` accepts")
+okStatusSkippedAction()
+  val dir = scratchDir("okstatus-action")
+  val fields: List[(string, Value)] = [
+    ("run", shc(s"touch ${sq(dir)}/ran; exit 3")),
+    ("removes", PathV(s"$dir/r")),
+    ("okStatus", statuses([3]))
+  ]
+  assertEq(outcomesOf(applyWith(engineIn(dir), confAndCommand(dir, fields, "v1\n"))), "changed ok")
+  assertEq(fs.exists(s"$dir/ran"), false)
+  _ = shOut(s"touch ${sq(dir)}/r")
+  assertEq(outcomesOf(applyWith(engineIn(dir), confAndCommand(dir, fields, "v2\n"))), "changed changed")
+  assertEq(fs.exists(s"$dir/ran"), true)
+  _ = fs.removeDirAll(dir)
+
+@test("`failIfOutputHas` fails a command whose output holds the text, on either stream, even at status 0")
+failIfOutputHas()
+  val dir = scratchDir("failtext")
+  val err: List[(string, Value)] = [("failIfOutputHas", StrV("ERROR"))]
+  val a = applyWith(engineIn(dir), graphOf([everyTime("echo fine; echo 'ERROR: disk full'", err)]))
+  assertEq(outcomesOf(a), "failed")
+  val report = showApplied([a], 1)
+  assert(report.contains(": its output holds `ERROR` (`failIfOutputHas`)\n"))
+  assert(report.contains("  exited with status 0\n  | ERROR: disk full\n"))
+  assert(!report.contains("| fine"))
+  assertEq(outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("echo ERROR >&2", err)]))), "failed")
+  assertEq(outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("echo error; echo ok", err)]))), "changed")
+  val both = ("okStatus", statuses([0, 1])) :: err
+  assertEq(outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("echo ok; exit 1", both)]))), "changed")
+  assertEq(outcomesOf(applyWith(engineIn(dir), graphOf([everyTime("echo ERROR; exit 1", both)]))), "failed")
+  val bad = applyWith(engineIn(dir), graphOf([everyTime("echo ERROR; exit 2", both)]))
+  assert(showApplied([bad], 1).contains("which `okStatus = [0, 1]` does not accept"))
+  _ = fs.removeDirAll(dir)
+
+@test("a command handling a secret never shows its output, whatever `failIfOutputHas` matched")
+failIfOutputHasSecret()
+  val dir = scratchDir("failtext-secret")
+  val c = CommandV("sh", [StrV("-c"), StrV("echo \"ERROR $(cat)\"")], Some(SecretV("literal", [StrV("s3cret")])), false)
+  val a = applyWith(
+    engineIn(dir),
+    graphOf([command("c", [("run", c), ("always", BoolV(true)), ("failIfOutputHas", StrV("ERROR"))])])
+  )
+  assertEq(outcomesOf(a), "failed")
+  val report = showApplied([a], 1)
+  assert(report.contains("  | (not shown: the step handles a secret)\n"))
+  assert(!report.contains("s3cret"))
+  _ = fs.removeDirAll(dir)
+
+@test("`okStatus` and `failIfOutputHas` written out are checked at `fettle check`")
+outcomeChecked()
+  val head = ["role r()", "  command \"c\"", "    run = cmd(\"m\")", "    always = true"]
+  assertEq(errorsIn(head ++ ["    okStatus = [0, 1, 255]", "    failIfOutputHas = \"ERROR\""]), "")
+  assertEq(
+    errorsIn(head ++ ["    okStatus = []"]),
+    "main.fettle:5:16 E0293 `okStatus` lists the exit statuses, 0 to 255, a command succeeds with, and it is empty"
+  )
+  assertEq(
+    errorsIn(head ++ ["    okStatus = [0, 256]"]),
+    "main.fettle:5:20 E0293 `okStatus` lists the exit statuses, 0 to 255, a command succeeds with, and 256 is outside 0 to 255"
+  )
+  assertEq(
+    errorsIn(head ++ ["    okStatus = [-1]"]),
+    "main.fettle:5:17 E0293 `okStatus` lists the exit statuses, 0 to 255, a command succeeds with, and -1 is outside 0 to 255"
+  )
+  assertEq(
+    errorsIn(head ++ ["    okStatus = 1"]),
+    "main.fettle:5:16 E0207 the field `okStatus` of `command` is a `[int]`, but this is an `int`"
+  )
+  assertEq(
+    errorsIn(head ++ ["    failIfOutputHas = \"\""]),
+    "main.fettle:5:23 E0294 `failIfOutputHas` is empty, and every output holds the empty text"
+  )
+
+@test("a computed `okStatus` or `failIfOutputHas` that cannot be right makes the command unplannable")
+outcomeAtPlan()
+  assertEq(
+    probeText(CommandProvider(), everyTime("true", [("okStatus", statuses([300]))])),
+    "error: `okStatus` lists the exit statuses, 0 to 255, a command succeeds with, and 300 is outside 0 to 255"
+  )
+  assertEq(
+    probeText(CommandProvider(), everyTime("true", [("okStatus", ListV([]))])),
+    "error: `okStatus` lists the exit statuses, 0 to 255, a command succeeds with, and it is empty"
+  )
+  assertEq(
+    probeText(CommandProvider(), everyTime("true", [("failIfOutputHas", StrV(""))])),
+    "error: `failIfOutputHas` is empty, and every output holds the empty text"
   )
 
 // --- download --------------------------------------------------------------------------------------

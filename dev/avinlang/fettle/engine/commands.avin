@@ -1,16 +1,19 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{BoolV, CommandV, Node, SecretV, StrV, Value}
-import dev.avinlang.fettle.kinds.{sha256Error}
+import dev.avinlang.fettle.graph.{BoolV, CommandV, IntV, ListV, Node, SecretV, StrV, Value}
+import dev.avinlang.fettle.kinds.{failTextEmpty, okStatusError, sha256Error}
 import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
 
 // The providers of `command` and `download`.
 //
 // A command's probe is its guards: `creates` (a path that, existing, says the command has done its
-// work), `unless` (a command whose success says the same) and `onlyIf` (a command whose failure
-// says it is not wanted). It runs when every guard it has says so; with none it runs every time
-// when `always = true`, and otherwise only as the action `run` a trigger names. A command runs as
-// the login, or as the user `as` names through `su`, which needs a root login.
+// work), `removes` (a path that, missing, says the same), `unless` (a command whose success says
+// the same) and `onlyIf` (a command whose failure says it is not wanted). It runs when every guard
+// it has says so; with none it runs every time when `always = true`, and otherwise only as the
+// action `run` a trigger names. A command runs as the login, or as the user `as` names through
+// `su`, which needs a root login. It succeeds when it exits with a status `okStatus` lists (`[0]`
+// when not given) and, when `failIfOutputHas` is set, that text is in neither its standard output
+// nor its standard error.
 //
 // A download's probe is the file's (the same as `file`'s) and which of `curl` and `wget` the host
 // has. It is fetched into a temporary file beside its place, its SHA-256 checked, its owner, group
@@ -35,37 +38,74 @@ stdinOf(c: Value, ctx: Context) -> Result[(Array[byte], bool), string] = c match
   CommandV(_, _, Some(other), _) -> Err(s"a command's standard input is a string or a secret, not `${other.shown}`")
   other -> Err(s"`${other.shown}` is not a command")
 
-// A command's guards, each as a line of shell: the `creates` path as a shell word, and the `unless`
-// and `onlyIf` commands.
-private data Guards(creates: Option[string], unless: Option[string], onlyIf: Option[string])
+// A command's guards, each as a line of shell: the `creates` and `removes` paths as shell words,
+// and the `unless` and `onlyIf` commands.
+private data Guards(creates: Option[string], removes: Option[string], unless: Option[string], onlyIf: Option[string])
+
+// The shell test that a path, a shell word, exists: anything at it, a dangling link included.
+private exists(p: string) -> string = s"[ -e $p ] || [ -L $p ]"
 
 impl Guards
   // Whether the command has no guard.
-  none -> bool = creates.isEmpty && unless.isEmpty && onlyIf.isEmpty
+  none -> bool = creates.isEmpty && removes.isEmpty && unless.isEmpty && onlyIf.isEmpty
 
-  // The probe commands of the guards, in the order `creates`, `unless`, `onlyIf`.
+  // The probe commands of the guards, in the order `creates`, `removes`, `unless`, `onlyIf`.
   probes -> Vector[Command]
     val out = Buffer[Command]()
-    creates.foreach(p -> out += Shell(s"if [ -e $p ] || [ -L $p ]; then echo creates=yes; else echo creates=no; fi"))
+    for (name, path) in [("creates", creates), ("removes", removes)]
+      path.foreach(p -> out += Shell(s"if ${exists(p)}; then echo $name=yes; else echo $name=no; fi"))
     unless.foreach(l -> out += Shell(l))
     onlyIf.foreach(l -> out += Shell(l))
     out.toVector
 
-  // The lines that end a script with status 0 when a guard says the command is not to run.
-  skipLines -> string
+  // The lines that end a script with status `skip` (one the command accepts) when a guard says the
+  // command is not to run.
+  skipLines(skip: int) -> string
     val out = StringWriter()
-    creates.foreach(p -> out.write(s"if [ -e $p ] || [ -L $p ]; then exit 0; fi\n"))
-    unless.foreach(l -> out.write(s"if $l </dev/null >/dev/null 2>&1; then exit 0; fi\n"))
-    onlyIf.foreach(l -> out.write(s"if ! $l </dev/null >/dev/null 2>&1; then exit 0; fi\n"))
+    creates.foreach(p -> out.write(s"if ${exists(p)}; then exit $skip; fi\n"))
+    removes.foreach(p -> out.write(s"if ! { ${exists(p)}; }; then exit $skip; fi\n"))
+    unless.foreach(l -> out.write(s"if $l </dev/null >/dev/null 2>&1; then exit $skip; fi\n"))
+    onlyIf.foreach(l -> out.write(s"if ! $l </dev/null >/dev/null 2>&1; then exit $skip; fi\n"))
     out.text
 
 // The guards of the command `node`, checked.
 private guardsOf(node: Node, ctx: Context) -> Result[Guards, string]
   if node.user.nonEmpty && !ctx.root then return Err(s"running as `${node.user}` needs a root login")
-  val creates = text(node, "creates") match
-    Some(p) -> Some(quote(p)?)
-    None -> None
-  Ok(Guards(creates, guardLine(node, "unless")?, guardLine(node, "onlyIf")?))
+  Ok(
+    Guards(
+      guardPath(node, "creates")?,
+      guardPath(node, "removes")?,
+      guardLine(node, "unless")?,
+      guardLine(node, "onlyIf")?
+    )
+  )
+
+// The path guard `name` of `node` as a shell word, if set.
+private guardPath(node: Node, name: string) -> Result[Option[string], string] = text(node, name) match
+  Some(p) -> Ok(Some(quote(p)?))
+  None -> Ok(None)
+
+// The exit statuses a command succeeds with: its `okStatus`, each 0 to 255 and at least one, or
+// `[0]` when not given.
+okStatusOf(node: Node) -> Result[Vector[int], string] = node.field("okStatus") match
+  None -> Ok([0])
+  Some(ListV(items)) ->
+    val out = Buffer[int]()
+    for item in items
+      item match
+        IntV(n) if 0 <= n <= 255 -> out += int(n)
+        IntV(n) -> return Err(okStatusError(s"$n is outside 0 to 255"))
+        other -> return Err(s"`okStatus` holds exit statuses, not `${other.shown}`")
+    if out.isEmpty then Err(okStatusError("it is empty")) else Ok(out.toVector)
+  Some(other) -> Err(s"`okStatus` is a list of exit statuses, not `${other.shown}`")
+
+// The text whose presence in a command's output fails it, from `failIfOutputHas`: empty when not
+// given; a given one may not be empty.
+failTextOf(node: Node) -> Result[string, string] = node.field("failIfOutputHas") match
+  None -> Ok("")
+  Some(StrV(t)) if t.nonEmpty -> Ok(t)
+  Some(StrV(_)) -> Err(failTextEmpty)
+  Some(other) -> Err(s"`failIfOutputHas` is a string, not `${other.shown}`")
 
 // The guard `name` of `node` as a line of shell, if set; a guard takes no standard input.
 private guardLine(node: Node, name: string) -> Result[Option[string], string] = node.field(name) match
@@ -78,16 +118,21 @@ private runOf(node: Node) -> Result[Value, string] = node.field("run") match
   Some(c) -> Ok(c)
   None -> Err("a command needs `run`")
 
-// The step running the command of `node`, after `before` (lines that may end the script first).
-private runStep(node: Node, before: string, ctx: Context) -> Result[Step, string]
+// The step running the command of `node`; with `guarded`, its guards are checked first and end the
+// script with a status it accepts when they say it is not to run.
+private runStep(node: Node, guarded: bool, ctx: Context) -> Result[Step, string]
   val c = runOf(node)?
   val line = commandLine(c, node.user)?
   val (input, secret) = stdinOf(c, ctx)?
-  Ok(Step(before + line + "\n", input, line, secret))
+  val ok = okStatusOf(node)?
+  val before = if guarded then guardsOf(node, ctx)?.skipLines(ok(0)) else ""
+  Ok(Step(before + line + "\n", input, line, secret, ok, failTextOf(node)?))
 
 class CommandProvider(): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     _ = commandLine(runOf(node)?, node.user)?
+    _ = okStatusOf(node)?
+    _ = failTextOf(node)?
     Ok(guardsOf(node, ctx)?.probes)
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
@@ -100,12 +145,17 @@ class CommandProvider(): Provider
     var at = 0
     var runs = true
     val why = Buffer[string]()
-    if g.creates.isDefined
-      val o = outputs(at)
-      at += 1
-      if !o.succeeded then return Err(s"the `creates` probe failed with status ${o.code}: ${o.stderr.trim}")
-      if readProbed(o.stdout).value("creates") == "yes" then runs = false
-      else why += s"${text(node, "creates").getOrElse("")} does not exist"
+    for (name, path) in [("creates", g.creates), ("removes", g.removes)]
+      if path.isDefined
+        val o = outputs(at)
+        at += 1
+        if !o.succeeded then return Err(s"the `$name` probe failed with status ${o.code}: ${o.stderr.trim}")
+        val there = readProbed(o.stdout).value(name) == "yes"
+        val shown = text(node, name).getOrElse("")
+        if name == "creates"
+          if there then runs = false else why += s"$shown does not exist"
+        else if there then why += s"$shown exists"
+        else runs = false
     for (name, line) in [("unless", g.unless), ("onlyIf", g.onlyIf)]
       if line.isDefined
         val o = outputs(at)
@@ -118,11 +168,15 @@ class CommandProvider(): Provider
         else runs = false
     if runs then Ok(Delta(Run(false), why.mkString(", "), [], None, none)) else Ok(Delta(InSync, "", [], None, none))
 
-  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = Ok([runStep(node, "", ctx)?])
+  override steps(
+      node: Node,
+      delta: Delta,
+      ctx: Context
+  ) -> Result[Vector[Step], string] = Ok([runStep(node, false, ctx)?])
 
   override action(node: Node, action: string, ctx: Context) -> Result[Vector[Step], string]
     if action != "run" then return Err(s"`command` has no action `$action`")
-    Ok([runStep(node, guardsOf(node, ctx)?.skipLines, ctx)?])
+    Ok([runStep(node, true, ctx)?])
 
 // --- download --------------------------------------------------------------------------------------
 
