@@ -200,6 +200,133 @@ vpsKindsMakeNoDirectory()
   assertEq(likely("/etc/nginx/sites-available"), ["package nginx"])
   assertEq(likely("/etc/nginx/sites-enabled"), ["package nginx"])
 
+// `examples/rhel-vps`, the site's second walkthrough: the same VPS on RHEL 9 and 10, their rebuilds
+// and Fedora. It checks clean, is in canonical form, and evaluates for its host on each.
+
+val rhelVps: string = "examples/rhel-vps"
+
+loadRhelVps() -> Project = load(rhelVps).getOrElse(Project("", [], [], [], []))
+
+// The graph of the RHEL VPS example's host on `distro` `release`, or its diagnostics.
+rhelVpsGraph(distro: string, release: string) -> string
+  val p = loadRhelVps()
+  val f = facts("rocky93") with {distro = distro, version = release}
+  val e = evaluate(p.files, "web1", f, x -> p.read(x), p.templates)
+  if !e.diagnostics.isEmpty then return e.diagnostics.map(d -> shown(d)).mkString("\n")
+  showGraph(e.graph)
+
+@test("the RHEL VPS example checks with no error and no warning, and is in canonical form")
+rhelVpsChecksClean()
+  val p = loadRhelVps()
+  assertEq(
+    p.files.map(f -> f.path).mkString(" "),
+    "inventory.fettle kinds/firewalld.fettle kinds/postgres.fettle kinds/selinux.fettle kinds/system.fettle roles/admin.fettle roles/app.fettle roles/base.fettle roles/firewall.fettle roles/postgres.fettle roles/web.fettle"
+  )
+  assertEq(p.templates.length, 7)
+  assertEq(checkProject(p).map(d -> shown(d)).mkString("\n"), "")
+  assertEq(cliMain(["check", rhelVps]), 0)
+  assertEq(cliMain(["fmt", "--check", rhelVps]), 0)
+  for rel in filesUnder(rhelVps, "", ".fettle")
+    val text = fs.readText(under(rhelVps, rel)).getOrElse("")
+    assertEq(format(parseSource(rel, text).file), text)
+
+@test("every line of every RHEL VPS example file is at most 80 characters")
+rhelVpsLinesFit()
+  val files = filesUnder(rhelVps, "", "")
+  assert(files.length >= 20)
+  assert(files.contains("files/hello.py"))
+  assert(files.contains("kinds/firewalld.fettle"))
+  val tooLong = Buffer[string]()
+  for rel in files
+    // The vault is sealed text and the key one line of base64, neither read by people.
+    if rel == "secrets.vault" || rel == "files/admin.pub" then continue
+    val text = fs.readText(under(rhelVps, rel)).getOrElse("")
+    for (l, i) in text.split("\n").zipWithIndex
+      if l.charCount > 80 then tooLong += s"$rel:${i + 1}: ${l.charCount} characters"
+  assertEq(tooLong.mkString("\n"), "")
+
+@test("the RHEL VPS example evaluates on Rocky Linux 9 with its secrets kept secret")
+rhelVpsEvaluates()
+  val g = rhelVpsGraph("Rhel", "9")
+  assert(g.startsWith("1. file \"/etc/cloud/cloud.cfg.d/99-fettle-hostname.cfg\""))
+  assert(g.contains("AllowUsers rocky deploy\\n"))
+  assert(g.contains("server_name app.example.com;"))
+  assert(g.contains("root /usr/share/nginx/html;"))
+  assert(g.contains("file \"/etc/hello/env\"\n     content = (secret)"))
+  assert(!g.contains("fe339e95"))
+  assert(g.contains("pgRole \"hello\" as \"postgres\"\n     name = \"hello\"\n     password = (secret)"))
+  assert(g.contains("\n  file /etc/hello/env -> pgRole hello setPassword; runs after `file /etc/hello/env`\n"))
+  // EPEL's package comes before the packages it holds, with no `after` between them: they wait for
+  // it at plan time (decision 232).
+  assert(0 < g.indexOf("package \"epel-release\"") < g.indexOf("package \"htop\""))
+  assert(!g.contains("-> package htop"))
+  // Each firewalld service is let in after firewalld runs, as firewall-cmd needs the daemon.
+  val firewalld = g.indexOf("service \"firewalld\"")
+  for s in ["ssh", "http", "https"]
+    assert(firewalld < g.indexOf(s"firewalldService \"$s\""))
+  assert(g.contains("seBoolean \"httpd_can_network_connect\"\n     name = \"httpd_can_network_connect\"\n     value = true"))
+  // nginx is declared once and starts before certbot's challenge; the site's reload is its trigger,
+  // which orders only the reload, after the site (decision 233).
+  val nginx = g.indexOf("service \"nginx\"")
+  assertEq(nginx, g.lastIndexOf("service \"nginx\""))
+  val cert = g.indexOf("command \"certbot-app.example.com\"")
+  val site = g.indexOf("file \"/etc/nginx/conf.d/app.example.com.conf\"")
+  assert(0 < nginx < cert < site)
+  assert(g.contains("-> service nginx reload; runs after `file /etc/nginx/conf.d/app.example.com.conf`\n"))
+  assert(!g.contains("-> service nginx:"))
+  // The cluster is made before its files are written and PostgreSQL first starts.
+  assert(g.indexOf("command \"initdb\"") < g.indexOf("file \"/var/lib/pgsql/data/pg_hba.conf\"") < g.indexOf("service \"postgresql\""))
+  // dnf-automatic is named as on RHEL 9, also where dnf5 provides it under another name (234).
+  assert(g.contains("package \"dnf-automatic\""))
+  assert(g.contains("\n  file /etc/systemd/system/dnf-automatic.timer.d/fettle.conf -> service dnf-automatic.timer restart\n"))
+
+@test("the RHEL VPS example follows each release: EPEL, HTTP/2, dnf-automatic's reboot and the swap file")
+rhelVpsByRelease()
+  // (distro, release, an RHEL, nginx 1.25.1 or later and dnf-automatic with `reboot`, btrfs)
+  val cases = [
+    ("Rhel", "9", true, false, false),
+    ("Rhel", "10", true, true, false),
+    ("Fedora", "41", false, true, true),
+    ("Fedora", "44", false, true, true)
+  ]
+  for (distro, release, rhel, newer, btrfs) in cases
+    val g = rhelVpsGraph(distro, release)
+    val at = s"$distro $release"
+    assert(g.startsWith("1. file "))
+    assertEq((at, g.contains("package \"epel-release\"")), (at, rhel))
+    assertEq((at, g.contains("http2 on;")), (at, newer))
+    assertEq((at, g.contains("listen 443 ssl http2;")), (at, !newer))
+    assertEq((at, g.contains("reboot = when-needed")), (at, newer))
+    assertEq((at, g.contains("apply_updates = yes\\n\\n[emitters]")), (at, !newer))
+    assertEq((at, g.contains("cmd(\"mkswap\", \"--file\", \"/swapfile\", \"--size\", \"2GiB\")")), (at, btrfs))
+    assertEq((at, g.contains("fallocate -l 2GiB /swapfile")), (at, !btrfs))
+
+@test("the RHEL VPS example's templates, app and kinds of its own are the Ubuntu example's, byte for byte, as its site page says")
+rhelVpsSharesUbuntuFiles()
+  val shared = [
+    "files/hello.py",
+    "kinds/postgres.fettle",
+    "kinds/system.fettle",
+    "roles/app.logrotate.tmpl",
+    "roles/app.service.tmpl",
+    "roles/gunicorn.conf.py.tmpl",
+    "roles/nginx-site.conf.tmpl",
+    "roles/pg-backup.sh.tmpl",
+    "roles/sshd-hardening.conf.tmpl",
+    "roles/sshd.jail.tmpl"
+  ]
+  for rel in shared
+    val rhel = fs.readText(under(rhelVps, rel)).getOrElse("")
+    assert(!rhel.isEmpty)
+    assertEq((rel, rhel), (rel, fs.readText(under(vps, rel)).getOrElse("")))
+
+@test("the RHEL VPS example stops before any change on a system it is not written for")
+rhelVpsRefusesOthers()
+  for (distro, release) in [("Ubuntu", "24.04"), ("Debian", "12"), ("Alpine", "3.20")]
+    val g = rhelVpsGraph(distro, release)
+    assert(g.contains("E0315"))
+    assert(g.contains(s"written for RHEL and Fedora, not $distro("))
+
 @test("the template renders each host's site, and the key file's content stays a secret")
 templateRendered()
   val g = golden("web2", "debian12")

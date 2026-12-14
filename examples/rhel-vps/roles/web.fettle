@@ -18,20 +18,20 @@ data Site(
   webroot: path = "/usr/share/nginx/html",
 )
 
-/* nginx itself, installed and running. A package of the RHEL family starts
-   nothing it installs, and the first certificate needs nginx answering on
-   port 80.
-   */
-role nginxServer()
+role nginxSite(site: Site)
   package "nginx"
+  package "certbot"
 
+  /* A package of the RHEL family starts nothing it installs, and the first
+     certificate needs nginx answering on port 80, so nginx starts here,
+     before certbot runs. `conf` is the site, declared further down: a
+     trigger orders only its action, so nginx still starts here and the
+     reload comes once, after the site is written.
+     */
   service "nginx"
     running = true
     enabled = true
-
-role nginxSite(site: Site)
-  nginxServer()
-  package "certbot"
+    on conf -> reload
 
   /* SELinux confines nginx to what a web server needs, which does not
      include connecting to a port of its own choosing, such as the app's.
@@ -99,12 +99,3 @@ role nginxSite(site: Site)
       http2Line = !oldNginx,
     )
     after cert
-
-  /* `nginxServer`'s service, declared again to give it the trigger: the two
-     declarations are the same, so they are one resource, and a changed site
-     reloads it once, after the last change of the run.
-     */
-  service "nginx"
-    running = true
-    enabled = true
-    on conf -> reload
