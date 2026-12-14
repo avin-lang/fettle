@@ -2505,6 +2505,82 @@ blocksDebian() = blocksOn("fettle-debian12")
 @test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on alpine3 (BusyBox awk)")
 blocksAlpine() = blocksOn("fettle-alpine3")
 
+// `waitFor` on a target (decision 235): a listener that starts six seconds after it is launched,
+// written in Python's `socket` alone (`python3-minimal` on Debian), takes connections on a loopback
+// port, answers each with a small HTTP response, and writes a file once it listens.
+private val waitDir: string = named("/tmp/fettle-wait")
+private val waitPid: string = named("/tmp/fettle-wait-pid")
+
+// The listener, run by `sh -c` with the port, the file to write and the file to keep its pid in.
+private val listener: string = "echo $$ >\"$3\"\nexec python3 -c 'import socket, sys, time\n"
+  + "time.sleep(6)\n"
+  + "s = socket.socket()\n"
+  + "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+  + "s.bind((\"127.0.0.1\", int(sys.argv[1])))\n"
+  + "s.listen(8)\n"
+  + "open(sys.argv[2], \"w\").close()\n"
+  + "s.settimeout(1)\n"
+  + "end = time.time() + 90\n"
+  + "while time.time() < end:\n"
+  + "  try:\n"
+  + "    c, _ = s.accept()\n"
+  + "  except OSError:\n"
+  + "    continue\n"
+  + "  try:\n"
+  + "    c.recv(4096)\n"
+  + "    c.sendall(b\"HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nstatus: ok\\n\")\n"
+  + "  except OSError:\n"
+  + "    pass\n"
+  + "  c.close()' \"$1\" \"$2\""
+
+// The waits on a target whose `bash` connects to the port (Debian) or whose BusyBox `awk` finds it
+// listening in `/proc/net/tcp` (Alpine), the URL fetched where the host has a fetcher (BusyBox `wget`
+// on Alpine): the plan shows each wait, the apply waits until the listener is up and then runs the
+// command after them, nothing is left to do the second time, and a port nothing opens fails the
+// apply once its timeout passes.
+private waitsOn(alias: string, url: bool)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val port = runId(10000)
+  val body = Buffer[string]()
+  body ++= [s"waitFor \"port $port\"", "  timeout = 1m", s"waitFor \"$waitDir/ready\"", "  timeout = 1m"]
+  if url
+    body ++= [s"waitFor \"http://127.0.0.1:$port/health\"", "  contains = \"status: ok\"", "  timeout = 1m"]
+  body ++= ["command \"after\"", s"  run = cmd\"touch $waitDir/after\"", s"  creates = \"$waitDir/after\""]
+  assertEq(root.run(s"rm -rf $waitDir; mkdir -p $waitDir", Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+  writeProject(dir, target, "Sudo", body.toVector)
+  val start = s"setsid sh -c ${sq(listener)} listener $port $waitDir/ready $waitPid >/dev/null 2>&1 </dev/null &"
+  assertEq(root.run(start, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+  val began = now().epochMillis
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  // The command after the waits could only run once the listener was up, six seconds after it began.
+  assertEq(now().epochMillis - began >= 5000, true)
+  assertEq(outOf(root, s"ls $waitDir | tr '\\n' ' '"), "after ready ")
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  // A port nothing opens: the apply fails once the wait's timeout has passed.
+  writeProject(dir, target, "Sudo", [s"waitFor \"port ${port + 1}\"", "  timeout = 3s", "  delay = 500ms"])
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 1)
+  _ = root.run(s"kill $$(cat $waitPid) 2>/dev/null; rm -rf $waitDir $waitPid", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: waitFor a port and a path on debian12, bash's /dev/tcp connecting", timeout: 240)
+waitsDebian() = waitsOn("fettle-debian12", false)
+
+@test(
+    "ssh target: waitFor a port, a path and a URL on alpine3, BusyBox awk reading /proc/net/tcp and wget",
+    timeout: 240
+)
+waitsAlpine() = waitsOn("fettle-alpine3", true)
+
 // A directory's `source` tree and its `purge` on a target (decisions 163 to 168).
 private val treeDir: string = named("/opt/fettle-tree")
 

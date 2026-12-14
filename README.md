@@ -389,8 +389,8 @@ The modules under the front end:
   hosts a target selection names.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
   implements, the `file`, `directory`, `symlink`, `lineInFile`, `blockInFile`, `user`, `group`,
-  `command`, `download`, `archive`, `package`, `service`, `aptRepository`, `cron` and `gitCheckout`
-  providers, and the pending-trigger record.
+  `command`, `download`, `archive`, `package`, `service`, `aptRepository`, `cron`, `gitCheckout` and
+  `waitFor` providers, and the pending-trigger record.
 
 ## Plan and apply
 
@@ -452,6 +452,10 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
+| `waitFor` | `port <n>`, an `http://` or `https://` URL, or an absolute path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` is `5m`, `delay` `1s` | `bash`, `/proc/net/tcp` or `nc` for a port; `curl` or `wget` for a URL |
+
+Every kind also takes `timeout` (`10m`), `retries` (`0`) and `delay` (`5s`); see "Waiting and
+retrying" below.
 
 A `directory` with a `source` copies that local directory tree to the host, and with `purge`
 removes what it holds there that nothing declares:
@@ -875,6 +879,66 @@ change that triggers an action, the action is written to the host's pending reco
 cleared once the action has run, so an action a failed run left behind runs on the next one. `apply`
 exits 0 when everything applied and 1 when anything failed or a host was not reached, not applied,
 timed out or not run.
+
+### Waiting and retrying
+
+`waitFor` waits for a condition on the host, a port, a URL or a path, before what follows it runs.
+It changes nothing. Its title says what to wait for:
+
+```fettle
+service "postgresql"
+  running = true
+
+waitFor "port 5432"
+
+waitFor "http://localhost:8000/health"
+  contains = "ok"
+  timeout = 2m
+
+waitFor "/run/app/app.sock"
+```
+
+A port must take a TCP connection at `address` (`127.0.0.1` when not given). A URL must answer
+with a 2xx status (or the `status` given). A path must exist. With `contains`, the URL's body or the
+path's file must hold that text. A condition that already holds is in sync. One that does not
+plans a wait, counted apart from the changes:
+
+```
+web1 (debian 12, amd64)
+  ~ service postgresql                              start
+  ~ waitFor port 5432                               (wait up to 5m)
+
+Plan: 1 host; 0 to create, 1 to change, 0 to remove, 0 actions. 1 condition to wait for.
+```
+
+At apply the condition is probed every `delay` (`1s`) until it holds, `waited` in the progress
+lines, or until `timeout` (`5m`) has passed. A wait that times out fails with what the last probe
+saw, for example `it did not hold within 5m: status 503`, and stops that host, since what follows
+it expects the condition met. A port is tested with `bash`'s `/dev/tcp`, else, on a BusyBox host,
+by finding it listening in `/proc/net/tcp`, else with `nc -z`. A URL is fetched with `curl` or
+`wget`, following redirects. The title is checked at `fettle check` (`E0296`), and so are the
+fields each form takes (`E0297`, `E0298`).
+
+Any resource can be tried again when its change fails, with `retries` and `delay`:
+
+```fettle
+command "migrate"
+  run = cmd"/srv/app/bin/migrate"
+  unless = cmd"/srv/app/bin/migrate --check"
+  retries = 3
+  delay = 10s
+```
+
+A failed try is followed, after `delay` (`5s` when not given), by a fresh probe. A resource the
+probe finds as declared counts as changed. One that still differs is tried again, up to `retries`
+more times (`0` by default). The actions a trigger runs are retried the same way. `timeout` bounds
+each try, and a try that runs past it is not tried again. The plan does not mention retries. The
+apply prints each failed try, and a resource that fails every time reports the last error:
+
+```
+web1  retry   command migrate: try 1 of 4 failed (a command failed, exited with status 1); again in 10s
+web1  changed command migrate
+```
 
 ### Rollouts, failure limits and timeouts
 

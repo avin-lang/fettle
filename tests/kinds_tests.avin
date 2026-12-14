@@ -1,13 +1,19 @@
 module tests
 
-import dev.avinlang.fettle.kinds.{ContentT, ModeT, PathT, builtinKinds, kindNamed}
+import dev.avinlang.fettle.kinds.{
+  ContentT, DurationT, IntT, ModeT, PathT, PathWait, PortWait, UrlWait, builtinKinds, commonFields, kindNamed,
+  waitTargetOf
+}
 
 @test("phase 1's kinds are known by name, and nothing else is")
 kindNames()
   assertEq(
     builtinKinds.map(k -> k.name).mkString(" "),
-    "package upgrade service user group file directory symlink lineInFile blockInFile command download archive aptRepository cron gitCheckout"
+    "package upgrade service user group file directory symlink lineInFile blockInFile command download archive aptRepository cron gitCheckout waitFor"
   )
+  assertEq(kindNamed("waitFor").map(k -> k.refType), Some("WaitFor"))
+  assertEq(kindNamed("waitFor").get.fields.map(f -> f.name).mkString(" "), "address status contains")
+  assertEq(kindNamed("waitFor").get.actions.isEmpty, true)
   assertEq(kindNamed("upgrade").map(k -> k.refType), Some("Upgrade"))
   assertEq(kindNamed("upgrade").get.fields.map(f -> f.name).mkString(" "), "refresh")
   assertEq(kindNamed("upgrade").get.actions.isEmpty, true)
@@ -75,6 +81,41 @@ actions()
   assertEq(kindNamed("file").get.hasAction("reload"), false)
   assertEq(kindNamed("command").get.actions.mkString(" "), "run")
   assertEq(builtinKinds.filter(k -> !k.actions.isEmpty).map(k -> k.name).mkString(" "), "service command")
+
+@test("every kind has `timeout`, `retries` (0) and `delay` (5s) besides its own fields")
+commonSchema()
+  assertEq(commonFields.map(f -> s"${f.name}=${f.default}").mkString(" "), "timeout=10m retries=0 delay=5s")
+  assertEq(builtinKinds.forall(k -> k.field("retries").exists(f -> f.kind == IntT)), true)
+  assertEq(builtinKinds.forall(k -> k.field("delay").exists(f -> f.kind == DurationT)), true)
+
+@test("a waitFor's title names a port, an http or https URL, or an absolute path")
+waitTargets()
+  assertEq(waitTargetOf("port 5432"), Ok(PortWait(5432)))
+  assertEq(waitTargetOf("port 1"), Ok(PortWait(1)))
+  assertEq(waitTargetOf("port 65535"), Ok(PortWait(65535)))
+  assertEq(waitTargetOf("port 0"), Err("a port is 1 to 65535, and `port 0` names 0"))
+  assertEq(waitTargetOf("port 65536"), Err("a port is 1 to 65535, and `port 65536` names 65536"))
+  assertEq(waitTargetOf("http://localhost:8000/health"), Ok(UrlWait("http://localhost:8000/health")))
+  assertEq(waitTargetOf("https://app.example.com/"), Ok(UrlWait("https://app.example.com/")))
+  assertEq(waitTargetOf("/run/app.sock"), Ok(PathWait("/run/app.sock")))
+  val refused = (t: string) -> Err(
+    s"a `waitFor` is titled by what it waits for, `port <number>`, an `http://` or `https://` URL, or an absolute path, and `$t` is none of them"
+  )
+  for t in [
+    "port",
+    "port ",
+    "port x",
+    "port 54 32",
+    "port -1",
+    "5432",
+    "ftp://h/x",
+    "http://",
+    "http://a b",
+    "run/x",
+    ""
+  ]
+    assertEq(waitTargetOf(t), refused(t))
+  assertEq(waitTargetOf("/a\nb"), refused("/a\nb"))
 
 @test("only a file's content and a user's password may hold a secret")
 secretFields()
