@@ -185,6 +185,11 @@ role tuned()
   its exit status (`probe.exit`, an `int`, the kind's own to read); `apply`, the one `Command` that
   makes the change; and `show`, the plan's line for the change. `ok`, `apply` and `show` read
   `probe`; `probe` reads only the parameters (and `host` and the module's values).
+- A kind whose `apply` makes directories may say which with a fifth part, `makes`, a `[path]` over
+  the parameters (`makes = [dir]`, `makes = ["/etc/${name}"]`; decision 222). A path the program
+  creates in a missing directory may then be left to a resource of the kind that comes before it,
+  when an entry of its `makes` is that directory or one below it (`mkdir -p` makes every directory
+  on the way). A kind without `makes` is never taken to make a directory.
 - Planning runs `probe` with every other probe, in one round trip. Where `ok` holds, the resource
   is in sync. Where it does not, the plan shows `~ kind title show`, and applying runs `apply`,
   probes again and fails the resource ("did not converge: …") if `ok` is still false. A probe that
@@ -660,8 +665,8 @@ changes nothing on that host, and a mistyped `/etc/cady` is caught before anythi
 ```
 
 A resource that may make a directory fettle cannot see in advance is a `package`, a `command`, an
-`archive`, a resource of a kind the program declares, a `gitCheckout` at, under or above the
-directory, and a `user` whose home it is. When one of them comes before the path in the host's order
+`archive`, a `gitCheckout` at, under or above the directory, a `user` whose home it is, and a
+resource of a kind the program declares whose `makes` names the directory or one below it. When one of them comes before the path in the host's order
 and the plan finds it still to apply, the missing directory is left to it, and the path's line says
 so. On a fresh host, `package "caddy"` followed by `file "/etc/caddy/Caddyfile"` plans as:
 

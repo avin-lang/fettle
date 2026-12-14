@@ -2,7 +2,7 @@ module tests
 
 import avin.fs
 import dev.avinlang.fettle.cli.{main as cliMain}
-import dev.avinlang.fettle.engine.{makesDirectory}
+import dev.avinlang.fettle.engine.{Engine, Plan, makesDirectory, providersWith}
 import dev.avinlang.fettle.graph.{BoolV, ListV, Node, PathV, StrV}
 import dev.avinlang.fettle.report.{applyStatus, showApplied}
 
@@ -398,25 +398,198 @@ parentDeclaredAncestor()
   )
   _ = fs.removeDirAll(dir)
 
-@test("a resource of a kind the program declares, before the path, may make its directory")
-parentLeftToOwnKind()
-  val dir = scratchDir("parent-own")
-  val g = graphOf([node("appSetup", "x", 1), node("file", s"$dir/gone/f", 2, [("content", StrV("x"))])])
+// --- a declared kind's `makes` ---------------------------------------------------------------------
+
+// A kind `mkd` whose resource makes the directory `d` with `mkdir -p`, `makes` set to `makes` (none
+// when empty), then `role r()` holding `body`.
+private mkdKind(makes: string, body: Vector[string]) -> Vector[string]
+  val kind = [
+    "kind mkd(d: path)",
+    "  probe = cmd(\"test\", \"-d\", d)",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"mkdir\", \"-p\", d)",
+    "  show = \"mkdir ${d}\""
+  ]
+  val made = if makes.isEmpty then [] else [s"  makes = $makes"]
+  kind ++ made ++ ["", "role r()"] ++ body
+
+// The plan of the program `lines` on this machine, with the providers of the kinds it declares.
+private ownPlan(dir: string, lines: Vector[string]) -> (Engine, Plan)
+  val e = kindProgram(lines)
+  val en = engineIn(dir, providers = providersWith(e.kinds))
+  (en, planWith(en, e.graph))
+
+// A `file` resource in the role, `f` its path, holding `x`.
+private fileIn(f: string) -> Vector[string] = [s"  file \"$f\"", "    content = \"x\""]
+
+// The line `missingLine` gives a path declared in a kind's program on `line`, column 3.
+private ownMissing(label: string, dir: string, line: int) -> string =
+  s" x $label cannot be planned: its directory $dir does not exist on the host and is not declared (main.fettle:$line:3); declare it with `directory \"$dir\"`"
+
+@test("a declared kind's resource whose `makes` names the directory is awaited, made, and the next plan is clean")
+parentKindMakesExact()
+  val dir = scratchDir("parent-makes-exact")
+  val lines = mkdKind("[d]", [s"  mkd \"$dir/gone\""] ++ fileIn(s"$dir/gone/f"))
+  val (en, p) = ownPlan(dir, lines)
   assertEq(
-    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines(1),
-    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `appSetup x`)"
+    bodyOf(planText(p, dir)).lines,
+    [" ~ mkd /T/gone mkdir /T/gone", " + file /T/gone/f 1 line (its directory /T/gone is to be made by `mkd /T/gone`)"]
+  )
+  assertEq(p.errors, 0)
+  assertEq(outcomesOf(en.apply(p)), "changed changed")
+  assertEq(textAt(s"$dir/gone/f"), "x")
+  assertEq(ownPlan(dir, lines).1.hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("`makes` naming a directory below the missing one makes it too, as `mkdir -p` makes every directory on the way")
+parentKindMakesBelow()
+  val dir = scratchDir("parent-makes-below")
+  val (en, p) = ownPlan(dir, mkdKind("[d]", [s"  mkd \"$dir/gone/deeper\""] ++ fileIn(s"$dir/gone/f")))
+  assertEq(
+    bodyOf(planText(p, dir)).lines(1),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `mkd /T/gone/deeper`)"
+  )
+  assertEq(outcomesOf(en.apply(p)), "changed changed")
+  assertEq(textAt(s"$dir/gone/f"), "x")
+  _ = fs.removeDirAll(dir)
+
+@test("`makes` naming a directory above the missing one, or another one, does not make it")
+parentKindMakesAboveOrElsewhere()
+  val dir = scratchDir("parent-makes-above")
+  val above = ownPlan(dir, mkdKind("[d]", [s"  mkd \"$dir/gone\""] ++ fileIn(s"$dir/gone/sub/f"))).1
+  assertEq(bodyOf(planText(above, dir)).lines(1), ownMissing("file /T/gone/sub/f", "/T/gone/sub", 10))
+  assertEq(above.errors, 1)
+  val elsewhere = ownPlan(dir, mkdKind("[d]", [s"  mkd \"$dir/other\""] ++ fileIn(s"$dir/gone/f"))).1
+  assertEq(bodyOf(planText(elsewhere, dir)).lines(1), ownMissing("file /T/gone/f", "/T/gone", 10))
+  _ = fs.removeDirAll(dir)
+
+@test("a declared kind without `makes` makes no directory, whatever its commands do")
+parentKindWithoutMakes()
+  val dir = scratchDir("parent-makes-none")
+  val p = ownPlan(dir, mkdKind("", [s"  mkd \"$dir/gone\""] ++ fileIn(s"$dir/gone/f"))).1
+  assertEq(bodyOf(planText(p, dir)).lines(1), ownMissing("file /T/gone/f", "/T/gone", 9))
+  assertEq(p.errors, 1)
+  _ = fs.removeDirAll(dir)
+
+@test("`makes` reads the kind's parameters: an interpolated path names the directory for each resource")
+parentKindMakesInterpolated()
+  val dir = scratchDir("parent-makes-interp")
+  val lines = [
+    "kind app(name: string, root: path)",
+    "  probe = cmd(\"test\", \"-d\", \"${root}/${name}\")",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"mkdir\", \"-p\", \"${root}/${name}\")",
+    "  show = \"set up ${name}\"",
+    "  makes = [\"${root}/${name}/\"]",
+    "",
+    "role r()",
+    "  app \"one\"",
+    s"    root = \"$dir\"",
+    "  app \"two\"",
+    s"    root = \"$dir\""
+  ] ++ fileIn(s"$dir/two/f")
+  val (en, p) = ownPlan(dir, lines)
+  assertEq(
+    bodyOf(planText(p, dir)).lines(2),
+    " + file /T/two/f 1 line (its directory /T/two is to be made by `app two`)"
+  )
+  assertEq(outcomesOf(en.apply(p)), "changed changed changed")
+  assertEq(textAt(s"$dir/two/f"), "x")
+  _ = fs.removeDirAll(dir)
+
+@test("the plan names only the resources that may make the directory: no declared kind whose `makes` does not name it")
+parentKindNamesOnlyMakers()
+  val dir = scratchDir("parent-makes-only")
+  val lines = [
+    "kind note(n: string)", "  probe = cmd(\"false\")", "  ok = probe.exit == 0", "  apply = cmd(\"true\")",
+    "  show = n", ""
+  ] ++ mkdKind(
+    "[d]",
+    ["  note \"a\"", s"  mkd \"$dir/gone\"", "  note \"b\"", s"  mkd \"$dir/other\""] ++ fileIn(s"$dir/gone/f")
+  )
+  val p = ownPlan(dir, lines).1
+  assertEq(
+    bodyOf(planText(p, dir)).lines(4),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `mkd /T/gone`)"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a declared kind's resource whose `makes` promised the directory but did not make it fails the path at apply")
+parentKindMakesBrokenPromise()
+  val dir = scratchDir("parent-makes-liar")
+  val lines = [
+    "kind liar(d: path)",
+    "  probe = cmd(\"test\", \"-e\", \"${d}.done\")",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"touch\", \"${d}.done\")",
+    "  show = \"touch ${d}.done\"",
+    "  makes = [d]",
+    "",
+    "role r()",
+    s"  liar \"$dir/gone\""
+  ] ++ fileIn(s"$dir/gone/f")
+  val (en, p) = ownPlan(dir, lines)
+  assertEq(p.errors, 0)
+  val a = en.apply(p)
+  assertEq(outcomesOf(a), "changed failed")
+  assertEq(
+    squeeze(showApplied([a], 0).replace(dir, "/T")).contains(
+      "its directory /T/gone does not exist, though `liar /T/gone`, applied before it, was to make it"
+    ),
+    true
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a declared kind's resource makes the directories its `makes` names and those above them, nothing else")
+kindMakesDirectory()
+  val e = kindProgram(mkdKind("[d]", ["  mkd \"/srv/app/data\""]))
+  val providers = providersWith(e.kinds)
+  val n = e.graph.nodes(0)
+  assertEq(makesDirectory(n, "/srv/app/data", providers), true)
+  assertEq(makesDirectory(n, "/srv/app", providers), true)
+  assertEq(makesDirectory(n, "/srv", providers), true)
+  assertEq(makesDirectory(n, "/srv/app/data/sub", providers), false)
+  assertEq(makesDirectory(n, "/srv/application", providers), false)
+  assertEq(makesDirectory(n, "/srv/ap", providers), false)
+  assertEq(makesDirectory(n, "/srv/app/data", k -> None), false)
+  val none = kindProgram(mkdKind("", ["  mkd \"/srv/app\""]))
+  assertEq(makesDirectory(none.graph.nodes(0), "/srv/app", providersWith(none.kinds)), false)
+
+// A kind `k` titled by `n` whose `makes` is `makes`, and a resource of it titled `title`.
+private makesKind(makes: string, title: string) -> Vector[string] = [
+  "kind k(n: string)",
+  "  probe = cmd(\"false\")",
+  "  ok = probe.exit == 0",
+  "  apply = cmd(\"true\")",
+  "  show = n",
+  s"  makes = $makes",
+  "",
+  "role r()",
+  s"  k \"$title\""
+]
+
+@test("a `makes` that stops, or names a relative path, leaves its resource unplanned with the reason")
+parentKindMakesStops()
+  val dir = scratchDir("parent-makes-stops")
+  val stops = ownPlan(dir, makesKind("[if n == \"a\" then fail \"no ${n}\" else \"/x\"]", "a")).1
+  assertEq(bodyOf(planText(stops, dir)).lines, [" x k a cannot be planned: its `makes` stopped: no a"])
+  val relative = ownPlan(dir, makesKind("[n]", "rel/dir")).1
+  assertEq(
+    bodyOf(planText(relative, dir)).lines,
+    [" x k rel/dir cannot be planned: its `makes` names `rel/dir`, which is not an absolute path"]
   )
   _ = fs.removeDirAll(dir)
 
 @test(
-  "what may make a directory: packages, commands, archives, a program's kinds, a checkout at, under or above it, and a user's home"
+  "what may make a directory: packages, commands, archives, a checkout at, under or above it, and a user's home"
 )
 directoryMakers()
   assertEq(makesDirectory(node("package", "caddy", 1), "/etc/caddy"), true)
   assertEq(makesDirectory(node("package", "caddy", 1, [("present", BoolV(false))]), "/etc/caddy"), false)
   assertEq(makesDirectory(node("command", "c", 1), "/x"), true)
   assertEq(makesDirectory(node("archive", "/srv/a.zip", 1), "/x"), true)
-  assertEq(makesDirectory(node("appSetup", "a", 1), "/x"), true)
+  // A kind no provider answers for makes nothing; a declared kind's provider answers by its `makes`.
+  assertEq(makesDirectory(node("appSetup", "a", 1), "/x"), false)
   assertEq(makesDirectory(node("gitCheckout", "/srv/app", 1), "/srv/app"), true)
   assertEq(makesDirectory(node("gitCheckout", "/srv/app", 1), "/srv/app/docs"), true)
   assertEq(makesDirectory(node("gitCheckout", "/srv/app/code", 1), "/srv/app"), true)

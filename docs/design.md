@@ -317,6 +317,18 @@ prints. The engine runs `apply` only when `ok` is false, then probes again and f
 `ok` is still false. A kind has no way to run a command without a probe, so it cannot be
 non-idempotent by accident. A group of existing resources is a `role`, not a `kind`.
 
+A kind whose `apply` makes directories says which with `makes`, a `[path]` over its parameters, so
+a path the program puts in one may leave it to the kind's resource (decisions 220 and 222):
+
+```fettle
+kind appSetup(name: string)
+  probe = cmd("test", "-d", "/etc/${name}")
+  ok = probe.exit == 0
+  apply = cmd("app-setup", name)
+  show = "set up ${name}"
+  makes = ["/etc/${name}"]
+```
+
 A kind may also declare actions, which run only when a trigger fires them (section 4.6), never on a
 plain apply:
 
@@ -2555,7 +2567,8 @@ user.
     takes block comments as it takes `//` ones. (i) The grammar colours `comment.block` from `/\*` to
     `\*/`, nesting, and a stray `*/` as `invalid.illegal`. Review with the user.
 200. **A `kind` declaration** (2.4, 2.6) is `[private] kind name(params)` and an indented block of
-    `part = value` lines, each of `probe`, `ok`, `apply` and `show` once (`E0277` names a missing
+    `part = value` lines, each of `probe`, `ok`, `apply` and `show` once, `makes` at most once
+    (decision 222) (`E0277` names a missing
     one, `E0278` a line that is no part, `E0235` one set twice). `apply` names a part there though it
     is a keyword. The kind's name is in the module's one namespace (`E0230`), is imported as a role
     is and kept in its module by `private` (`E0232`), and may not be a built-in kind's (`E0276`): a
@@ -2913,10 +2926,11 @@ user.
     of the host's graph not declared removed, or (b) a directory on the host (`[ -d ]`, so a link to
     a directory counts), or (c) left to the resources before it in the host's order that may make
     it and that the plan found still to apply or could not plan. Those that may make a directory
-    fettle cannot see in advance are a `package`, a `command`, an `archive`, a resource of a kind
-    the program declares (each runs commands), a `gitCheckout` at, under or above the directory
-    (`git clone` makes the directories its path needs), and a `user` whose home it is, `/home/<name>`
-    unless `home` says otherwise, when `useradd` makes one; none declared absent. The host's order
+    fettle cannot see in advance are a `package`, a `command`, an `archive` (each runs commands), a
+    `gitCheckout` at, under or above the directory (`git clone` makes the directories its path
+    needs), a `user` whose home it is, `/home/<name>` unless `home` says otherwise, when `useradd`
+    makes one, and a resource of a kind the program declares whose `makes` names the directory or
+    one below it (decision 222); none declared absent. The host's order
     is the order apply follows (4.4, declaration order included), so `package "caddy"` declared
     before `file "/etc/caddy/Caddyfile"` needs no `directory "/etc/caddy"`; one declared after it
     leaves nothing to wait for, and neither does one already as declared, which will not run. A
@@ -2951,3 +2965,22 @@ user.
     probe of them that fails, or prints the wrong number of lines, makes the host's plan an error.
     The directories a path awaits are probed again at apply in one command just before the path,
     and only for a path that awaits one and still needs a change.
+222. **A declared kind names the directories it makes with `makes`** (user, 2026-12-13: counting
+    every resource of a declared kind as a possible maker put a `hostname` and a `sysctl` in a
+    path's plan line). (a) A kind may set the part `makes`, at most once, a `[path]` over its
+    parameters alone (not `probe`, as the plan reads it before any probe): `makes = [d]`,
+    `makes = ["/etc/${name}"]`, `makes = [pathJoin(root, name)]`. Another type is `E0203`, a
+    relative literal `E0220`, a second `makes` `E0235`. (b) A resource of the kind may make the
+    directory D a path is created in when an entry of its `makes` is D or a directory below D,
+    since the kind's author promises `mkdir -p` (which makes every directory on the way to the one
+    it names); an entry above D does not count, since making `/srv/app` does not make
+    `/srv/app/static`. A kind without `makes` makes no directory, so its resources are never named
+    in a path's `(its directory … is to be made by …)`. (c) Each resource's `makes` is evaluated
+    when the plan reaches it, every entry made absolute and normal; one that stops, or yields a
+    relative path, leaves that resource unplanned with the reason (`its `makes` names `x`, which
+    is not an absolute path`), and it then makes nothing. (d) A path awaiting a kind's resource is
+    checked again at apply exactly as 220 says for any maker. (e) A kind's block holds only
+    `part = value` lines and actions (a resource line there is the parse error `E0150`), never a
+    resource of a built-in kind, so there is nothing inside a kind for the other makers' rules to
+    count. The `package`, `command`, `archive`, `gitCheckout`
+    and `user` rules of 220 are unchanged. No new diagnostic code was needed.

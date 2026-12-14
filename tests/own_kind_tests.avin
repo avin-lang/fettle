@@ -219,6 +219,30 @@ kindPartTypes()
       + "main.fettle:5:10 E0203 a kind's `show` is a `string`, but this is an `int`"
   )
 
+// Section 2.6's `sysctl` with `makes = makes` after its parts.
+private sysctlMakes(makes: string) -> Vector[string] = sysctlKind ++ [s"  makes = $makes"]
+
+@test("a kind may set `makes`, once, a `[path]` over its parameters alone, absolute where it is written out")
+kindMakesChecks()
+  assertEq(kindErrors(sysctlMakes("[\"/etc/sysctl.d\"]")), "")
+  assertEq(kindErrors(sysctlMakes("[\"/etc/${key}\", pathJoin(\"/srv\", value)]")), "")
+  assertEq(kindErrors(sysctlMakes("[]")), "")
+  assertEq(
+    kindErrors(sysctlMakes("\"/etc/x\"")),
+    "main.fettle:6:11 E0203 a kind's `makes` is a `[path]`, but this is a `string`"
+  )
+  assertEq(
+    kindErrors(sysctlMakes("[1]")),
+    "main.fettle:6:11 E0203 a kind's `makes` is a `[path]`, but this is a `[int]`"
+  )
+  assertEq(kindErrors(sysctlMakes("[\"etc/x\"]")), "main.fettle:6:12 E0220 `etc/x` is not an absolute path")
+  assertEq(kindErrors(sysctlMakes("[probe.stdout]")).contains("`probe`"), true)
+  assertEq(kindErrors(sysctlMakes("[\"/a\"]") ++ ["  makes = [\"/b\"]"]), "main.fettle:7:3 E0235 `makes` is set twice")
+  assertEq(kindErrors(sysctlKind ++ ["  make = [\"/a\"]"]), "main.fettle:6:3 E0278 a kind has no part `make`")
+  assertEq(kindAdvice(sysctlKind ++ ["  make = [\"/a\"]"], ["role r()", "  package \"x\""]).contains("`makes`"), true)
+  // A kind's block holds no resource of its own: only `part = value` lines and actions.
+  assertEq(kindErrors(sysctlKind ++ ["  file \"/etc/x\""]), "main.fettle:6:8 E0150 expected `=`, found a string")
+
 @test("`probe` is the probe's result in `ok`, `apply` and `show` only, with `stdout`, `stderr` and `exit`")
 probeScope()
   assertEq(
@@ -764,6 +788,22 @@ kindActionsCheck()
     ),
     ""
   )
+
+@test("section 2.6's kind with `makes` checks clean, formats as written, and makes its directory for a path after it")
+documentedKindMakes()
+  val example = [
+    "kind appSetup(name: string)",
+    "  probe = cmd(\"test\", \"-d\", \"/etc/${name}\")",
+    "  ok = probe.exit == 0",
+    "  apply = cmd(\"app-setup\", name)",
+    "  show = \"set up ${name}\"",
+    "  makes = [\"/etc/${name}\"]"
+  ]
+  val text = src(example)
+  assertEq(textAt("docs/design.md").contains(text), true)
+  assertEq(reformat(text), text)
+  val e = kindProgram(example ++ ["", "role r()", "  appSetup \"hello\""])
+  assertEq(e.kinds.makes(e.graph.nodes(0)), Ok(Some(["/etc/hello"])))
 
 @test("the README's and section 2.6's kind with an action checks clean, and formats as written")
 documentedKindAction()

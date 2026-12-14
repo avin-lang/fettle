@@ -7,10 +7,11 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell}
 // A resource that makes a path makes only that path, never the directories above it: the directory
 // a path is created in must exist on the host or be declared by a `directory` of the same graph,
 // which the path then comes after (a known relationship of the graph), or be left to a resource
-// applied before the path that may make it (a package, a command, …). The plan checks it, so a
-// mistyped directory is an error before anything is changed rather than a failed `mkdir` halfway
-// through an apply; a directory left to an earlier resource is checked again just before the path
-// is made, and the host stops there when it is still missing.
+// applied before the path that may make it (a package, a command, a declared kind's resource whose
+// `makes` names it, …). The plan checks it, so a mistyped directory is an error before anything is
+// changed rather than a failed `mkdir` halfway through an apply; a directory left to an earlier
+// resource is checked again just before the path is made, and the host stops there when it is still
+// missing.
 
 // A path a resource may make, how a plan names the path (`it`, or an archive's `its into …`), and
 // the words before and after the directory it is in when a plan names that directory.
@@ -110,10 +111,11 @@ impl Awaited
   missing -> string = s"$named does not exist, though $makers, applied before it, was to make it"
 
 // Whether applying `n` may make the directory `dir` as a side effect: a package, a command, an
-// archive, a resource of a kind the program declares (each runs commands fettle cannot see into), a
-// git checkout of `dir`, below it or above it (`git clone` makes the directories its path needs),
-// and a user whose home is `dir` (`useradd` makes it). Nothing declared removed makes anything.
-makesDirectory(n: Node, dir: string) -> bool
+// archive (each runs commands fettle cannot see into), a git checkout of `dir`, below it or above it
+// (`git clone` makes the directories its path needs), a user whose home is `dir` (`useradd` makes
+// it), and a resource of a kind the program declares whose `makes` names `dir` or a directory below
+// it, as its provider (from `providers`) answers. Nothing declared removed makes anything.
+makesDirectory(n: Node, dir: string, providers: (string) -> Option[Provider] = k -> builtinProvider(k)) -> bool
   if removed(n) then return false
   n.id.kind match
     "package" | "command" | "archive" -> true
@@ -121,15 +123,22 @@ makesDirectory(n: Node, dir: string) -> bool
     "user" ->
       val home = text(n, "home").getOrElse(s"/home/${n.id.title}")
       home == dir && (!isTrue(n, "system") || n.field("home").isDefined || n.field("keys").isDefined)
-    k -> builtinProvider(k).isEmpty
+    k -> providers(k).exists(p -> p.mayMakeDirectory(n, dir))
 
 // The resources before `node` in the graph being planned that may make the directory `dir` and
 // that the plan found still to apply (or could not plan), in the order they apply.
-private earlierMakers(node: Node, dir: string, ctx: Context) -> Vector[ResourceId] = ctx.graph match
+private earlierMakers(
+    node: Node,
+    dir: string,
+    ctx: Context,
+    providers: (string) -> Option[Provider]
+) -> Vector[ResourceId] = ctx.graph match
   Some(g) ->
     val at = g.nodes.indexWhere(n -> n.id == node.id)
     if at <= 0 then []
-    else g.nodes.slice(0, at).filter(n -> makesDirectory(n, dir) && ctx.toApply.contains(n.id)).map(n -> n.id)
+    else g.nodes.slice(0, at).filter(
+      n -> makesDirectory(n, dir, providers) && ctx.toApply.contains(n.id)
+    ).map(n -> n.id)
   None -> []
 
 // What `node`, whose plan is `d`, needs of the directories its paths are in: an error when it cannot
@@ -137,14 +146,15 @@ private earlierMakers(node: Node, dir: string, ctx: Context) -> Vector[ResourceI
 // graph (its resources `declared`) declares removed is an error. The directory of a path it makes
 // this run must be declared by a `directory` of the graph or be a directory on the host, as `found`
 // (from `readParents`) says; one missing from the host is awaited when resources before `node` that
-// still apply may make it (`earlierMakers`), and an error otherwise. `ctx` holds the graph and what
-// the plan found still to apply before `node`.
+// still apply may make it (`earlierMakers`, asking `providers` of the kinds the program declares),
+// and an error otherwise. `ctx` holds the graph and what the plan found still to apply before `node`.
 parentCheck(
     node: Node,
     d: Delta,
     declared: Table[ResourceId, Node],
     found: Table[string, string],
-    ctx: Context
+    ctx: Context,
+    providers: (string) -> Option[Provider] = k -> builtinProvider(k)
 ) -> Result[Vector[Awaited], string]
   if removed(node) || d.op == Remove then return Ok([])
   val place = node.span.place
@@ -171,7 +181,7 @@ parentCheck(
     found.get(dir) match
       Some("other") -> return Err(s"${m.named(dir)} exists on the host and is not a directory ($place)")
       Some("absent") ->
-        val by = earlierMakers(node, dir, ctx)
+        val by = earlierMakers(node, dir, ctx, providers)
         if by.isEmpty
           return Err(
             s"${m.named(dir)} does not exist on the host and is not declared ($place); declare it with `directory \"$dir\"`"

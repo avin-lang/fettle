@@ -34,6 +34,8 @@ class OwnKindProvider(val kinds: OwnKinds): Provider
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     if outputs.length != 1 then return Err("the probe gave no output")
+    // A `makes` that stops leaves the resource unplanned, as a part that stops does.
+    _ = kinds.makes(node)?
     val o = outputs(0)
     if couldNotRun(o.code) then return Err(s"its probe could not be run (status ${o.code}): ${o.stderr.trim}")
     val j = kinds.judge(node, o.stdout, o.stderr, o.code)?
@@ -49,6 +51,13 @@ class OwnKindProvider(val kinds: OwnKinds): Provider
     commandStep(j.apply, node, ctx)
 
   override offers(node: Node, action: string) -> bool = kinds.offers(node.id.kind, action)
+
+  // A resource may make `dir` when its kind's `makes` names `dir` or a directory below it, as
+  // `mkdir -p` makes every directory on the way to the one it names; a kind without `makes`, or whose
+  // `makes` stops (its plan says why), makes none.
+  override mayMakeDirectory(node: Node, dir: string) -> bool = kinds.makes(node) match
+    Ok(Some(dirs)) -> dirs.exists(m -> m == dir || m.startsWith(dir + "/"))
+    _ -> false
 
   // An action the kind declares runs its command as one step, whatever the probe found.
   override action(node: Node, action: string, ctx: Context) -> Result[Vector[Step], string]
