@@ -3384,3 +3384,40 @@ user.
     `locale` is not among them: it is a mechanism of each family (Debian's `/etc/locale.gen` and
     `locale-gen`, Ubuntu's `locale-gen <name>`, RHEL's `localectl` and a langpack package), and
     Alpine's musl has no locales to generate, so it is decided on its own.
+237. **A kind's block holds `val`s, and a value may start on the line after `=`** (user,
+    2026-12-14). (a) `val pattern = value` in a `kind`'s block names a value for the parts and
+    actions written after it, worked out for each resource as the parts are, the parameters in
+    its scope: `val change = if allowed then "--add-service=$name" else "--remove-service=$name"`,
+    then `apply = sh"firewall-cmd $change"`. It is seen only by the lines after it, so the block
+    reads top to bottom; one used above it is `E0305`, which says to move it. (b) A `val` may read
+    `probe`, the probe's result, as `ok` does: a value computed once from the output serves `ok`,
+    `apply` and `show`. Such a `val`, and one reading another such, is a reader of the result;
+    `probe`, `makes` and the actions run without a result (before the probe, at plan before any
+    probe, and whatever the probe found), so a reader named in one of them is `E0304`, which says
+    why, rather than an unknown name. The evaluator works out a line's `val`s in order, leaving
+    out the readers where there is no result. A reader may stand above `probe`: where it is
+    written does not change when it can run. (c) As every binding, a `val` shadows nothing: a
+    parameter, `probe`, another `val` or a name the module sees is `E0246`. It takes no part's
+    name either (`ok`, `show`, `makes`: `E0303`), as `ok = ok` would read as a part reading
+    itself; `apply` is a keyword. One never used is the warning `W0216`. (d) A `fn` in a kind's
+    block is left out: a module's function serves every kind in it, and nothing needs one scoped
+    to a kind. (e) **A value on the line after `=`**: wherever a value follows `=` (a resource's
+    field, a group's, host's or `connect`'s setting, a kind's part or action, a `val` in a role,
+    a kind or at the top of a module, a function's body), a line ending at the `=` takes the
+    value alone in the block indented under it, where it may itself run over lines as any value
+    may. A `val` bound to a role call keeps its `after` there. Nothing indented under the `=` is
+    `E0150` (`expected an indented block`). A parameter's default needs nothing new: inside the
+    brackets a line end is white space. (f) **An `if` over lines**: `if c then a` with `else b` on
+    the line under it, lined up with the `if`; or `if c` with its branch in the block under it,
+    then `else` with its own; `else if` chains in either form, and the forms mix. An `else` that is
+    not lined up with its `if` is an error. (g) **`fettle fmt`** writes a value after its `=`
+    wherever it fits. An `if` after `=` that does not fit, or whose branch holds `"""…"""` text
+    over lines, goes under the `=`: `if c then a` and `else b` lines where each fits and holds no
+    line end, else every branch in a block. A function's body that does not fit after its header
+    goes alone on the line under it where it fits there whole. A chain of two or more method calls
+    that does not fit breaks before every call after the first, one call a continued line, the
+    fields read after a call staying with it (`.map(f).length`), rather than breaking the first
+    call's arguments and hanging the rest. A method call on a bracketed value that breaks (a list,
+    a map, a call) follows its closing bracket, `].flatten()`, not a line of its own. A comparison
+    whose left operand is a comparison keeps its parentheses (`(probe.exit == 0) == allowed`), as
+    it reads as a chain otherwise.

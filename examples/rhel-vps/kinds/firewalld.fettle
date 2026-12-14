@@ -12,26 +12,31 @@
    `import kinds.{firewalldService}`.
 
    This file holds firewalld's, the firewall of the RHEL family: a service it
-   lets in, by the name firewalld gives it (`ssh`, `http`, `https`).
+   lets in or keeps out, by the name firewalld gives it (`ssh`, `http`,
+   `https`).
    */
 module kinds
 
-/* One service let in through the default zone, now and after a reload or a
-   reboot. firewalld keeps two configurations, the running one and the
-   permanent one it loads at start; `apply` adds the service to both, as
-   Ansible's firewalld module does with `permanent` and `immediate`, so
-   nothing waits for a reload. The probe asks the permanent one, and
-   `firewall-cmd` answers with its exit status: 0 when the service is in.
-   firewall-cmd talks to the running daemon, so the role starts firewalld
-   before any of these; on a host without firewalld yet the probe fails as a
-   missing program, and the plan waits for the `package "firewalld"` before
-   it.
+/* One service let in through the default zone, or with `allowed = false`
+   kept out, now and after a reload or a reboot. firewalld keeps two
+   configurations, the running one and the permanent one it loads at start;
+   `apply` changes both, as Ansible's firewalld module does with `permanent`
+   and `immediate`, so nothing waits for a reload. The probe asks the
+   permanent one, and `firewall-cmd` answers with its exit status: 0 when the
+   service is in. `change` is the option both commands take, worked out once
+   for the parts after it. firewall-cmd talks to the running daemon, so the
+   role starts firewalld before any of these; on a host without firewalld yet
+   the probe fails as a missing program, and the plan waits for the
+   `package "firewalld"` before it.
    */
-kind firewalldService(name: string)
+kind firewalldService(name: string, allowed: bool = true)
   probe = cmd"firewall-cmd --permanent --query-service=$name"
-  ok = probe.exit == 0
+  ok = (probe.exit == 0) == allowed
+  val change =
+    if allowed then "--add-service=$name"
+    else "--remove-service=$name"
   apply = sh"""
-    firewall-cmd --add-service=$name &&
-      firewall-cmd --permanent --add-service=$name
+    firewall-cmd $change &&
+      firewall-cmd --permanent $change
     """
-  show = "allow $name"
+  show = if allowed then "allow $name" else "close $name"

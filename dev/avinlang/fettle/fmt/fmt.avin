@@ -15,10 +15,16 @@ import dev.avinlang.fettle.syntax.{
 // at its outermost bracketed list (a call's arguments, a list, a map, a tuple, a `with`'s fields, a
 // header's parameters, an import's names), one item a line and each followed by a comma, or at its
 // outermost chain of binary operators, one operand a line with the operator leading each line after
-// the first, a level in. A method call whose line up to its `(` does not fit goes on a line of its
-// own from its `.`, a level in, as a continued line. A bracketed list written with a comma after its
-// last item stays broken though it would fit, and one the formatter breaks gets that comma, so a
-// list once broken stays so. A string is never split: a line holding one too long to fit stays long.
+// the first, a level in. A chain of two or more method calls that does not fit breaks before each
+// call after the first, one call a continued line from its `.`, a level in; a single method call
+// whose line up to its `(` does not fit goes on such a line of its own, and one on a bracketed value
+// that breaks follows its closing bracket (`].flatten()`). A value after `=` that is an `if` and does
+// not fit goes on the lines under the `=`: `if c then a` and `else b`, or each branch in a block of
+// its own where a branch does not fit on one line. A function's body that does not fit after its
+// header goes alone on the line under it where it fits there. A bracketed list written with a comma
+// after its last item stays broken though it would fit, and one the formatter breaks gets that
+// comma, so a list once broken stays so. A string is never split: a line holding one too long to fit
+// stays long.
 format(f: SourceFile) -> string
   val p = Printer(f.comments, f.blankLines, f.trailingCommas)
   p.file(f)
@@ -229,10 +235,10 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       FnD(x) ->
         val result = s") -> ${showType(x.result)} ="
         if paramsWhole(0, s"${x.name}(${showParams(x.params)}$result", x.params, at)
-          value(s"${x.name}(${showParams(x.params)}$result ", x.body, 0, at, "")
+          fnBody(s"${x.name}(${showParams(x.params)}$result", x.body, at)
         else
           openParams(0, x.name, x.params, at)
-          value(s"$result ", x.body, 0, x.params.last.span.end.line, "")
+          fnBody(result, x.body, x.params.last.span.end.line)
       RoleD(x) ->
         val p = if x.isPrivate then "private " else ""
         paramLines(0, s"${p}role ${x.name}", x.params, "", at)
@@ -269,6 +275,18 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       ConnectD(x) ->
         line(0, s"connect ${x.target}", at)
         block(x.fields, 1)
+
+  // A function's body after its header's last line `head`, which ends at its `=`: on that line where
+  // it fits there or is a `match`; else alone on the line under it, a level in, where it fits there
+  // whole; else after the `=`, broken as any value is.
+  private fnBody(head: string, body: Expr, at: int)
+    val shown = showExpr(body)
+    val free = !forced(body) && !commentWithin(at, body.extent.end.line)
+    if !(fits(0, s"$head $shown") && free) && oneLine(1, shown) && free && !(body is MatchE(_, _, _))
+      line(0, head, at)
+      line(1, shown, body.extent.start.line)
+    else
+      value(s"$head ", body, 0, at, "")
 
   private writeHost(h: HostDecl)
     gap(h.span.start.line, 1, false)
@@ -340,10 +358,23 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
           line(level + 1, s"${showPattern(a.pattern)} -> ${showExpr(a.body)}", a.span.start.line)
       _ ->
         val whole = s"$head${showExpr(v)}$tail"
-        if fits(level, whole) && !forced(v) && !commentWithin(at, v.extent.end.line)
+        // An `if` that may go under its `=` does so where a branch holds a text over lines.
+        val ifUnder = (v is IfE(_, _, _, _)) && tail.isEmpty && (head.isEmpty || head.endsWith("= "))
+        if fits(level, whole) && !forced(v) && !commentWithin(at, v.extent.end.line) && !(
+          ifUnder && whole.contains("\n")
+        )
           line(level, whole, at)
           return
         v match
+          IfE(_, _, _, _) if ifUnder ->
+            if head.isEmpty
+              ifLines(v, level, at)
+            else
+              line(level, head.trim, at)
+              ifLines(v, level + 1, v.extent.start.line)
+          _ if methodCalls(v) >= 2 && !fits(level, whole) -> chainLines(head, v, level, at, tail)
+          CallE(FieldE(target, n, _), args, _) if breaksAtBracket(head, target, level, at) ->
+            value(head, target, level, at, s".$n(${args.map(a -> showArg(a)).mkString(", ")})$tail")
           CallE(FieldE(target, n, s), args, close) if chained(head, target, n, level) ->
             value(head, target, level, at, "")
             gap(s.end.line, level + 1, false)
@@ -377,7 +408,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
           BinaryE(op, _, _, _) if continuing(op) ->
             val p = precedence(op)
             val operands = chain(v, p)
-            operandLine(head, operands.head.1, p, level, at, "")
+            operandLine(head, operands.head.1, leftLeast(operands.head.1, p), level, at, "")
             for ((o, x), i) in operands.tail.zipWithIndex
               gap(x.extent.start.line, level + 1, false)
               val last = i == operands.length - 2
@@ -389,6 +420,78 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
   // either the line up to the `(` does not fit or `target` itself may not stay on one line.
   private chained(head: string, target: Expr, n: string, level: int) -> bool =
     tightness(target) >= 7 && (!fits(level, s"$head${showExpr(target)}.$n(") || forced(target))
+
+  // Whether a method call on `target`, written after `head` at `level`, follows the bracket that
+  // closes `target` on its line: where `target` is a bracketed list, a call or a `with` that itself
+  // breaks.
+  private breaksAtBracket(head: string, target: Expr, level: int, at: int) -> bool
+    val bracketed = target match
+      ListE(items, _) -> !items.isEmpty
+      MapE(entries, _) -> !entries.isEmpty
+      TupleE(items, _) -> items.length > 1
+      CallE(_, args, _) -> !args.isEmpty
+      WithE(_, fields, _) -> !fields.isEmpty
+      _ -> false
+    bracketed
+      && (forced(target) || !fits(level, s"$head${showExpr(target)}") || commentWithin(at, target.extent.end.line))
+
+  // `head`, the chain of method calls `v` and `tail` at `level`, broken before each method call after
+  // the first: the first stays on the line with what it is called on, and each other goes on a
+  // continued line of its own from its `.`, a level in, with the fields read after it.
+  private chainLines(head: string, v: Expr, level: int, at: int, tail: string)
+    // Each method call of the chain, outermost first: its name, its arguments, the span up to its
+    // name, its closing parenthesis and the fields read after it; and the innermost call itself.
+    val calls = Buffer[(string, List[Arg], Span, Span, string)]()
+    var first = v
+    var cur = v
+    var fields = ""
+    var done = false
+    while !done
+      cur match
+        CallE(FieldE(t, n, s), args, close) if tightness(t) >= 7 ->
+          calls += (n, args, s, close, fields)
+          first = cur
+          fields = ""
+          cur = t
+        FieldE(t, n, _) if tightness(t) >= 7 ->
+          fields = s".$n$fields"
+          cur = t
+        _ -> done = true
+    val (_, _, _, _, firstFields) = calls.last
+    value(head, first, level, at, firstFields)
+    var i = calls.length - 2
+    while i >= 0
+      val (n, args, s, close, after) = calls(i)
+      gap(s.end.line, level + 1, false)
+      callLines(s".$n", args, close, level + 1, s.end.line, if i == 0 then after + tail else after)
+      i -= 1
+
+  // The `if` expression `v` at `level` over lines. Where every branch is one line, holding no line
+  // end of a `"""…"""` text: `if c then a`, each `else if c then b` on a line of its own, and
+  // `else z`. Else each branch in the indented block under its `if c`, `else if c` or `else` line.
+  private ifLines(v: Expr, level: int, at: int)
+    val (arms, last) = ifArms(v)
+    val heads = Buffer[string]()
+    var short = oneLine(level, s"else ${showExpr(last)}")
+    for (c, t) in arms
+      heads += s"${if heads.isEmpty then "" else "else "}if ${showExpr(c)}"
+      short = short && oneLine(level, s"${heads.last} then ${showExpr(t)}")
+    for ((c, t), i) in arms.zipWithIndex
+      val from = if i == 0 then at else c.extent.start.line
+      if i > 0 then gap(from, level, false)
+      if short
+        line(level, s"${heads(i)} then ${showExpr(t)}", from)
+      else
+        line(level, heads(i), from)
+        gap(t.extent.start.line, level + 1, false)
+        value("", t, level + 1, t.extent.start.line, "")
+    gap(last.extent.start.line, level, false)
+    if short
+      line(level, s"else ${showExpr(last)}", last.extent.start.line)
+    else
+      // The `else` line takes no comment: one on the line of the branch under it stays with that.
+      line(level, "else", 0)
+      value("", last, level + 1, last.extent.start.line, "")
 
   // `open(args)tail` at `level`, on one line where it may stay whole, else one argument a line, each
   // followed by a comma, and `)tail` on a line of its own.
@@ -426,7 +529,10 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
     BinaryE(op, _, _, _) if continuing(op) ->
       val p = precedence(op)
       val operands = chain(e, p)
-      forcedOperand(operands.head.1, p) || operands.tail.exists(o -> forcedOperand(o.1, p + 1))
+      forcedOperand(
+        operands.head.1,
+        leftLeast(operands.head.1, p)
+      ) || operands.tail.exists(o -> forcedOperand(o.1, p + 1))
     _ -> false
 
   // Whether the operand `x`, of an operator binding as tightly as `least`, is written as a value that
@@ -448,13 +554,32 @@ private indented(text: string, level: int) -> string
   if !text.contains("\n") then return text
   text.split("\n").zipWithIndex.map((l, i) -> if i == 0 || l.isEmpty then l else pad(level) + l).mkString("\n")
 
+// Whether `text` stays on one line at `level`: it fits and holds no line end.
+private oneLine(level: int, text: string) -> bool = !text.contains("\n") && fits(level, text)
+
+// The branches of the `if` expression `e` with a condition, in order, each `else if` among them, and
+// the last `else`'s value.
+private ifArms(e: Expr) -> (List[(Expr, Expr)], Expr) = e match
+  IfE(c, t, f, _) ->
+    val (rest, last) = ifArms(f)
+    ((c, t) :: rest, last)
+  other -> (List[(Expr, Expr)](), other)
+
+// How many method calls the chain `e` makes, each `.name(…)` called on what comes before it.
+private methodCalls(e: Expr) -> int = e match
+  CallE(FieldE(t, _, _), _, _) if tightness(t) >= 7 -> 1 + methodCalls(t)
+  FieldE(t, _, _) if tightness(t) >= 7 -> methodCalls(t)
+  _ -> 0
+
 // Whether a line may begin with `op` to carry on the line before, so a chain of it may be broken.
 private continuing(op: string) -> bool = op != ".." && op != "..<"
 
 // The operands of the chain `e` of operators binding as tightly as `p`, each after the operator
 // before it; the first after none.
 private chain(e: Expr, p: int) -> List[(string, Expr)] = e match
-  BinaryE(op, l, r, _) if precedence(op) == p -> chain(l, p) ++ [(op, r)]
+  BinaryE(op, l, r, _) if precedence(op) == p -> (
+    if leftLeast(l, p) > p then List[(string, Expr)](("", l)) else chain(l, p)
+  ) ++ [(op, r)]
   _ -> [("", e)]
 
 showImport(i: Import) -> string = i.names match
@@ -484,6 +609,12 @@ precedence(op: string) -> int = op match
   ".." | "..<" -> 4
   "+" | "-" -> 5
   _ -> 6
+
+// How tightly `l`, the left operand of an operator binding as tightly as `p`, must bind to go without
+// parentheses: as tightly as the operator, which reads left to right, except that a comparison keeps
+// parentheses around a comparison on its left (`(a == b) == c`), which reads to people as a chain of
+// comparisons otherwise. An `is` there needs none (`x is none == true`).
+private leftLeast(l: Expr, p: int) -> int = if p == 3 && (l is BinaryE(_, _, _, _)) && tightness(l) == 3 then 4 else p
 
 // The precedence of an expression where it is an operand: an operator's, or above every operator.
 private tightness(e: Expr) -> int = e match
@@ -520,7 +651,7 @@ showExpr(e: Expr) -> string = e match
   UnaryE(op, x, _) -> s"$op${operand(x, 7)}"
   BinaryE(op, l, r, _) ->
     val p = precedence(op)
-    s"${operand(l, p)} $op ${operand(r, p + 1)}"
+    s"${operand(l, leftLeast(l, p))} $op ${operand(r, p + 1)}"
   IfE(c, t, f, _) -> s"if ${showExpr(c)} then ${showExpr(t)} else ${showExpr(f)}"
   MatchE(
     s,

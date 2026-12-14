@@ -20,7 +20,7 @@ import dev.avinlang.fettle.syntax.{
   FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS,
   RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD,
-  ValS, Variant, VariantP, WildP, WithE
+  ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -159,6 +159,8 @@ class Checker(
   private val calls = Table[string, Buffer[(string, Span)]]()
   // Where the last `.stdin(…)` given a secret stands, so a kind's `probe` can refuse one.
   private var secretStdin: Option[Span] = None
+  // The names the `val`s of the kind being checked bind after the line being checked.
+  private var laterVals: List[string] = []
   private var caller = ""
 
   // --- Reporting ----------------------------------------------------------------------------
@@ -635,7 +637,10 @@ class Checker(
   // parameters and the probe's result, `probe`; `makes`, which it may leave out, a `[path]` over the
   // parameters alone, as a plan reads it before any probe. Each action it declares is a `Command` over the
   // parameters alone, as it runs when a trigger fires whatever the probe found, and has a name of
-  // its own.
+  // its own. A `val` in the block is seen by the lines after it, and by nothing before it; it may
+  // read the probe's result, and one that does, directly or through another `val`, is then refused
+  // to `probe`, `makes` and the actions as the result itself is (decision 237). It takes no part's
+  // name and, as any binding, shadows nothing.
   private checkKind(k: KindDecl)
     checkParams(k.params)
     k.params.headOption match
@@ -666,7 +671,17 @@ class Checker(
       else scoped([Local("probe", DataTy("Probe"), k.span, false)], params)
     val seen = Buffer[string]()
     val actions = Buffer[string]()
-    for s in k.body
+    // What the lines after each `val` see: `plain` for `probe`, `makes` and the actions, which run
+    // without the probe's result, and `withProbe` for `ok`, `apply` and `show`. A `val` that reads the
+    // result is in both, so a line that may not read it is told why rather than that it is unknown.
+    val readers = k.probeNames
+    var plain = params
+    var withProbe = probed
+    val vals = Buffer[Local]()
+    for (s, i) in k.body.zipWithIndex
+      laterVals = k.body.drop(i + 1).flatMap(x -> x match
+        ValS(p, _, _) -> patternNames(p)
+        _ -> [])
       s match
         FieldS(name, value, sp) ->
           if seen.contains(name) then error("E0235", s"`$name` is set twice", sp, "set again here")
@@ -674,7 +689,8 @@ class Checker(
           name match
             "probe" ->
               secretStdin = None
-              mismatch(expr(value, params, Some(CommandTy)), CommandTy, value, "a kind's `probe`")
+              mismatch(expr(value, plain, Some(CommandTy)), CommandTy, value, "a kind's `probe`")
+              withoutProbe(value, "a kind's `probe`", "it is the command whose result it would read", readers)
               secretStdin.foreach(at ->
                 error(
                   "E0281",
@@ -683,10 +699,12 @@ class Checker(
                   "a secret",
                   "a probe runs inside the host's probe script, whose text is no place for a secret; give the secret to `apply`"
                 ))
-            "ok" -> mismatch(expr(value, probed, Some(BoolTy)), BoolTy, value, "a kind's `ok`")
-            "apply" -> mismatch(expr(value, probed, Some(CommandTy)), CommandTy, value, "a kind's `apply`")
-            "show" -> mismatch(expr(value, probed, Some(StrTy)), StrTy, value, "a kind's `show`")
-            "makes" -> mismatch(expr(value, params, Some(ListTy(PathTy))), ListTy(PathTy), value, "a kind's `makes`")
+            "ok" -> mismatch(expr(value, withProbe, Some(BoolTy)), BoolTy, value, "a kind's `ok`")
+            "apply" -> mismatch(expr(value, withProbe, Some(CommandTy)), CommandTy, value, "a kind's `apply`")
+            "show" -> mismatch(expr(value, withProbe, Some(StrTy)), StrTy, value, "a kind's `show`")
+            "makes" ->
+              mismatch(expr(value, plain, Some(ListTy(PathTy))), ListTy(PathTy), value, "a kind's `makes`")
+              withoutProbe(value, "a kind's `makes`", "a plan reads it before any probe", readers)
             other -> error(
               "E0278",
               s"a kind has no part `$other`",
@@ -701,8 +719,33 @@ class Checker(
           if actions.contains(name)
             error("E0235", s"the kind `${k.name}` declares the action `$name` twice", sp, "declared again here")
           actions += name
-          mismatch(expr(value, params, Some(CommandTy)), CommandTy, value, s"the action `$name`")
-        other -> error("E0278", "a kind's block holds only its parts and actions", stmtSpan(other), "not a part")
+          mismatch(expr(value, plain, Some(CommandTy)), CommandTy, value, s"the action `$name`")
+          withoutProbe(value, s"the action `$name`", "an action runs whatever the probe found", readers)
+        ValS(p, value, _) ->
+          val bound = bindPattern(p, expr(value, withProbe, None), true)
+          for l in bound
+            // `probe` is bound already, the probe's result, which `scoped` reports.
+            if l.name != "probe" && kindPartsAll.contains(l.name)
+              error(
+                "E0303",
+                s"a kind's `val` cannot be named `${l.name}`, which names one of its parts",
+                l.span,
+                "a part's name",
+                "give it another name"
+              )
+          withProbe = scoped(bound, withProbe)
+          plain = bound ++ plain
+          vals ++= bound
+        other -> error(
+          "E0278",
+          "a kind's block holds only its parts, its `val`s and its actions",
+          stmtSpan(other),
+          "not a part"
+        )
+    laterVals = []
+    for l in vals
+      if !l.used && l.warnUnused
+        warn("W0216", s"`${l.name}` is never used", l.span, "unused value", "remove it, or name it `_`")
     for part in kindParts
       if !seen.contains(part)
         error(
@@ -711,6 +754,19 @@ class Checker(
           k.span,
           s"no `$part`",
           "a kind sets `probe`, `ok`, `apply` and `show`"
+        )
+
+  // Reports each of `readers`, the kind's values that read the probe's result, that `value`, the
+  // kind's `what`, names: it runs without the result, `why`.
+  private withoutProbe(value: Expr, what: string, why: string, readers: List[string])
+    for n in readers
+      if mentions(value, [n])
+        error(
+          "E0304",
+          s"$what cannot read `$n`, which reads the probe's result",
+          value.extent,
+          "reads the probe's result",
+          s"$why; compute what it needs from the kind's parameters"
         )
 
   // The type of a top-level `val`, worked out on first use.
@@ -2048,6 +2104,15 @@ class Checker(
     if find(n, m -> m.vals.get(n)).isDefined then return valType(n)
     if findRole(n).isDefined || findFn(n).isDefined
       error("E0239", s"`$n` is a function value only when called: `$n(…)`", s, "not called")
+      return ErrTy
+    if laterVals.contains(n)
+      error(
+        "E0305",
+        s"`$n` is a `val` of the kind declared after this line",
+        s,
+        "used before its `val`",
+        s"a kind's `val` is seen only by the lines after it: move `val $n` above this line"
+      )
       return ErrTy
     error(
       "E0201",

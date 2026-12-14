@@ -106,9 +106,58 @@ data FnDecl(name: string, params: List[Param], result: TypeExpr, body: Expr, spa
 data RoleDecl(name: string, params: List[Param], body: List[Stmt], isPrivate: bool, span: Span)
 
 // `kind name(title: T, params…)`: a resource kind of the program's own. Its first parameter is its
-// title; its block sets `probe`, `ok`, `apply` and `show`, each a `FieldS`, and declares its
-// actions, each an `ActionS`.
+// title; its block sets `probe`, `ok`, `apply` and `show`, each a `FieldS`, declares its actions,
+// each an `ActionS`, and binds values for the lines after them, each a `ValS`.
 data KindDecl(name: string, params: List[Param], body: List[Stmt], isPrivate: bool, span: Span)
+
+impl KindDecl
+  // The names the kind's `val`s bind that read the probe's result: each bound by a `val` whose value
+  // names `probe`, or a name bound so by a `val` before it.
+  probeNames -> List[string]
+    val out = Buffer[string]()
+    out += "probe"
+    for s in body
+      s match
+        ValS(p, v, _) if mentions(v, out.toList) -> out ++= patternNames(p)
+        _ -> ()
+    out.toList.tail
+
+// The names `p` binds. A lone name stands as a binding, though the checker may find it a variant.
+patternNames(p: Pattern) -> List[string] = p match
+  WildP(_) -> []
+  BindP(n, _) -> [n]
+  VariantP(_, fs, _) -> fs.flatMap(f -> patternNames(f))
+  TupleP(items, _) -> items.flatMap(i -> patternNames(i))
+  LitP(_, _) -> []
+  AltP(alts, _) -> alts.flatMap(a -> patternNames(a))
+
+// Whether `e` names one of `names` anywhere in it. No binding inside it shadows a name around it,
+// so every such name it holds is that one.
+mentions(e: Expr, names: List[string]) -> bool = e match
+  NameE(n, _) -> names.contains(n)
+  StrE(ps, _, _) -> partsMention(ps, names)
+  ShE(ps, _, _) -> partsMention(ps, names)
+  CmdE(ps, _, _) -> partsMention(ps, names)
+  FieldE(t, _, _) -> mentions(t, names)
+  CallE(c, args, _) -> mentions(c, names) || args.exists(a -> mentions(a.value, names))
+  ListE(items, _) -> items.exists(x -> mentions(x, names))
+  TupleE(items, _) -> items.exists(x -> mentions(x, names))
+  MapE(entries, _) -> entries.exists((k, v) -> mentions(k, names) || mentions(v, names))
+  UnaryE(_, x, _) -> mentions(x, names)
+  BinaryE(_, l, r, _) -> mentions(l, names) || mentions(r, names)
+  IfE(c, t, f, _) -> mentions(c, names) || mentions(t, names) || mentions(f, names)
+  MatchE(s, arms, _) -> mentions(s, names) || arms.exists(a -> mentions(a.body, names))
+  ForE(_, over, filter, body, _) ->
+    mentions(over, names) || filter.exists(c -> mentions(c, names)) || mentions(body, names)
+  WithE(t, fields, _) -> mentions(t, names) || fields.exists(f -> mentions(f.value, names))
+  LambdaE(_, body, _) -> mentions(body, names)
+  FailE(m, _) -> mentions(m, names)
+  IsE(x, _, _) -> mentions(x, names)
+  _ -> false
+
+private partsMention(parts: List[StrPart], names: List[string]) -> bool = parts.exists(p -> p match
+  ExprP(x) -> mentions(x, names)
+  TextP(_) -> false)
 
 data ValDecl(pattern: Pattern, value: Expr, span: Span)
 

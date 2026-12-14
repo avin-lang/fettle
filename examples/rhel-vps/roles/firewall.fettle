@@ -1,18 +1,24 @@
-/* The firewall and the guard on SSH: firewalld lets in what `allowed` names,
-   besides what the image's default zone already lets in (`cockpit` and
-   `dhcpv6-client` on Rocky and AlmaLinux), and fail2ban bans an address
-   that keeps failing to log in.
+/* The firewall and the guard on SSH: firewalld lets in what `allowed` names
+   and shuts what `closed` names, so the default zone keeps open only those
+   and `dhcpv6-client`, and fail2ban bans an address that keeps failing to
+   log in.
    */
 module roles
 
 import kinds.{firewalldService}
 
-/* `allowed` holds firewalld's own service names, such as `ssh` and `https`
-   (`firewall-cmd --get-services` lists them). Each is let in by the
-   project's own kind `firewalldService` (kinds/firewalld.fettle).
+/* `allowed` and `closed` hold firewalld's own service names, such as `ssh`
+   and `https` (`firewall-cmd --get-services` lists them), each let in or
+   shut by the project's own kind `firewalldService` (kinds/firewalld.fettle).
+   Besides SSH, the images' default zone also lets in `cockpit`, the web
+   console on port 9090 (on Rocky and AlmaLinux), or `mdns` (on Fedora),
+   which `closed` shuts by default, and `dhcpv6-client`, which stays because
+   a host that gets its IPv6 address over DHCPv6 needs it. Shutting a service
+   the image never opened is already as declared.
    */
 role firewall(
   allowed: [string],
+  closed: [string] = ["cockpit", "mdns"],
   bantime: duration = 1h,
   maxRetry: int = 5,
 )
@@ -30,6 +36,10 @@ role firewall(
 
   for service in allowed
     firewalldService service
+
+  for service in closed
+    firewalldService service
+      allowed = false
 
   /* fail2ban reads sshd's failures from the systemd journal, which needs
      python3-systemd, and bans through firewalld, which its packaging in

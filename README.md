@@ -243,6 +243,28 @@ role tools()
   kept in the host's pending record until it has run, as a service's `restart` is, and the plan
   shows it as `> appUser app rotate (file /etc/app/vault.version)`. An `on` naming an action the
   kind does not declare is E0214, which lists those it does; one declared twice is E0235.
+- A `val` in the block names a value for the parts and actions after it (decision 237), worked out
+  for each resource as the parts are. One may read `probe`'s result, directly or through another
+  `val`; `ok`, `apply` and `show` may then read it, but `probe`, `makes` and the actions, which run
+  without a result, may not (E0304):
+
+  ```fettle
+  kind firewalldService(name: string, allowed: bool = true)
+    probe = cmd"firewall-cmd --permanent --query-service=$name"
+    ok = (probe.exit == 0) == allowed
+    val change =
+      if allowed then "--add-service=$name"
+      else "--remove-service=$name"
+    apply = sh"""
+      firewall-cmd $change &&
+        firewall-cmd --permanent $change
+      """
+    show = if allowed then "allow $name" else "close $name"
+  ```
+
+  A `val` is seen only by the lines after it (E0305 names one used above it), shadows nothing (a
+  parameter, `probe`, another `val` or a module's name is E0246), and takes no part's name (`ok`,
+  `show`, `makes`: E0303); one never used is a warning (W0216).
 
 ## Built-in functions
 
@@ -290,6 +312,36 @@ A quote inside `"""…"""` text is text, and one may end it: in a run of four or
 three close the text. So a one-line `"""…"""` is the way to write quotes without `\"`:
 `"""APT::Periodic::Update-Package-Lists "1";"""`, `"""DEFAULT_INPUT_POLICY="DROP""""`. Details in
 `docs/design.md` decision 217.
+
+Any value after `=` may start on the line under it, alone in the block indented below: a resource's
+field, a kind's part or action, a `val`, a function's body, a group's, host's or `connect`'s
+setting. An `if` there may run over lines, `else` lined up under its `if`, or each branch in a
+block of its own; a call chain breaks before a `.`, a level in (decision 237):
+
+```
+val banner =
+  if host.distro is Ubuntu(_) then "managed by fettle on Ubuntu: do not edit"
+  else "managed by fettle: do not edit"
+apply =
+  if allowed
+    sh"""
+      firewall-cmd --add-service=$name
+      """
+  else
+    sh"""
+      firewall-cmd --remove-service=$name
+      """
+state(report: string) -> string = report.split("\n")
+  .filter(l -> l.startsWith("Status: "))
+  .mkString("")
+  .replace("Status: ", "")
+```
+
+A line ending at `=` with nothing indented under it is an error (E0150). `fettle fmt` puts a value
+back after its `=` where it fits, and lays out in these forms an `if` that does not (a branch in a
+block where one does not fit on its line or holds `"""…"""` text over lines), a call chain that does
+not, one call a line, and a function's body that does not fit after its header but does on the
+line under it.
 
 The encoders write typed data as a config file, Ansible's `to_json`, `to_nice_yaml`, `b64encode`
 and `hash('sha256')`: `file "/etc/app.yaml"` with `content = cfg.toYaml()`. Keys keep their order

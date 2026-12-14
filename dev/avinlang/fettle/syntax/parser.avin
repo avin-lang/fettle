@@ -587,9 +587,18 @@ object Grammar: TokenParsers[Token]
   // An interpolation: one expression and nothing after it.
   lazy val holeExpr: P[Expr] = expr
 
-  lazy val ifExpr: P[Expr] = kw("if") ~! (expr ~ (kw("then") ~> expr) ~ (kw("else") ~> expr)) ^^ (
+  // `if c then a else b` on one line; over lines, `else b` on the line under `if c then a`, lined up
+  // with it, or each branch in the indented block under its `if c` or `else` line.
+  lazy val ifExpr: P[Expr] = kw("if") ~! (expr ~ (kw("then") ~> expr | valueBlock) ~ (opt(newline) ~> kw("else") ~> (valueBlock | expr))) ^^ (
     match (i, ((c, t), e)) -> IfE(c, t, e, i.extent.through(e.extent))
   )
+
+  // A value alone in the indented block under the line before, which it ends.
+  lazy val valueBlock: P[Expr] = newline ~> indent ~> expr <~ lineEnd <~ dedent
+
+  // A value after `=`: on its line, or alone in the indented block under a line that ends at the `=`.
+  // Either way its line is ended.
+  lazy val rhs: P[Expr] = valueBlock | expr <~ lineEnd
 
   lazy val matchExpr: P[Expr] = kw("match") ~! (orExpr ~ (inlineArms | blockArms)) ^^ (
     match (m, (s, (arms, end))) -> MatchE(s, arms, m.extent.through(end))
@@ -728,7 +737,7 @@ object Grammar: TokenParsers[Token]
 
   // `field = value`. A field may be named `group` (a user's primary group, a file's group), which is
   // also the inventory's word.
-  lazy val fieldStmt: P[Stmt] = fieldName ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+  lazy val fieldStmt: P[Stmt] = fieldName ~ (sym("=") ~! rhs) ^^ (
     match ((n, s), (_, v)) -> FieldS(n, v, s.through(v.extent))
   )
 
@@ -757,7 +766,7 @@ object Grammar: TokenParsers[Token]
 
   lazy val resourceStmt: P[Stmt] = resourceDecl ^^ (r -> ResourceS(r, "", r.span))
 
-  lazy val valStmt: P[Stmt] = kw("val") ~! (pattern ~ (sym("=") ~> (valResource | valValue))) ^^ (match (v, (p, rhs)) ->
+  lazy val valStmt: P[Stmt] = kw("val") ~! (pattern ~ (sym("=") ~> (valResource | valBlock | valValue))) ^^ (match (v, (p, rhs)) ->
     val bound = p match
       BindP(n, _) -> n
       _ -> ""
@@ -772,6 +781,9 @@ object Grammar: TokenParsers[Token]
   lazy val valValue: P[Stmt] = expr ~ opt(kw("after") ~> refs) <~ lineEnd ^^ (match (e, after) -> after match
     Some(list) -> CallS(e, list, "", e.extent.through(list.last.extent))
     None -> ValS(WildP(e.extent), e, e.extent))
+
+  // A `val`'s value alone in the indented block under its line, which ends at the `=`.
+  lazy val valBlock: P[Stmt] = newline ~> indent ~> valValue <~ dedent
 
   lazy val ifStmt: P[Stmt] = kw("if") ~! (expr ~ (newline ~> block) ~ opt(kw("else") ~! (ifStmt ^^ (s -> List(s)) | newline ~> block))) ^^ (match (i, ((c, t), e)) ->
     val elseS: List[Stmt] = e match
@@ -838,7 +850,8 @@ object Grammar: TokenParsers[Token]
     val start = p.map(t -> t.extent).getOrElse(r.extent)
     RoleD(RoleDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
 
-  // `[private] kind name(params)` and its block of `part = value` and `action name = value` lines.
+  // `[private] kind name(params)` and its block of `part = value`, `val pattern = value` and
+  // `action name = value` lines.
   // `apply` names a part here although it is a keyword; which parts a kind has is the checker's to
   // say. `action` starts a line only where a name follows it, so it stays a name everywhere else.
   lazy val kindDecl: P[Decl] = opt(kw("private")) ~ (kw("kind") ~! (name ~ params ~ (newline ~> kindBody))) ^^ (match (p, (k, (((n, s), ps), body))) ->
@@ -848,16 +861,21 @@ object Grammar: TokenParsers[Token]
   lazy val kindBody: P[List[Stmt]] = indent ~> rep(kindLine) <~ dedent ^^ (ss -> ss.flatMap(s -> s.toList))
 
   lazy val kindLine: P[Option[Stmt]] = not(dedent | eof) ~> recover(
-    (kindAction | kindPart) ^^ (s -> Some(s)),
+    (kindAction | kindVal | kindPart) ^^ (s -> Some(s)),
     skipLine,
     (msg, at) -> None
   )
 
-  lazy val kindAction: P[Stmt] = guard(kw("action") ~ nameTok) ~> kw("action") ~ name ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+  lazy val kindAction: P[Stmt] = guard(kw("action") ~ nameTok) ~> kw("action") ~ name ~ (sym("=") ~! rhs) ^^ (
     match ((a, (n, _)), (_, v)) -> ActionS(n, v, a.extent.through(v.extent))
   )
 
-  lazy val kindPart: P[Stmt] = kindPartName ~ (sym("=") ~! (expr <~ lineEnd)) ^^ (
+  // `val pattern = value` in a kind's block: a value its parts and actions after it read.
+  lazy val kindVal: P[Stmt] = kw("val") ~! (pattern ~ (sym("=") ~> rhs)) ^^ (
+    match (v, (p, e)) -> ValS(p, e, v.extent.through(e.extent))
+  )
+
+  lazy val kindPart: P[Stmt] = kindPartName ~ (sym("=") ~! rhs) ^^ (
     match ((n, s), (_, v)) -> FieldS(n, v, s.through(v.extent))
   )
 
@@ -866,11 +884,11 @@ object Grammar: TokenParsers[Token]
     t -> isName(t) || isWord(t, "apply")
   ) ^^ (t -> (textOf(t), t.extent))
 
-  lazy val valDecl: P[Decl] = kw("val") ~! (pattern ~ (sym("=") ~> expr) <~ lineEnd) ^^ (
+  lazy val valDecl: P[Decl] = kw("val") ~! (pattern ~ (sym("=") ~> rhs)) ^^ (
     match (v, (p, e)) -> ValD(ValDecl(p, e, v.extent.through(e.extent)))
   )
 
-  lazy val fnDecl: P[Decl] = name ~ params ~ (sym("->") ~! (typeExpr ~ (sym("=") ~> expr) <~ lineEnd)) ^^ (
+  lazy val fnDecl: P[Decl] = name ~ params ~ (sym("->") ~! (typeExpr ~ (sym("=") ~> rhs))) ^^ (
     match (((n, s), ps), (_, (t, body))) -> FnD(FnDecl(n, ps, t, body, s.through(body.extent)))
   )
 
