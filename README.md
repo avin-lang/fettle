@@ -824,13 +824,42 @@ web1, db1: done in 4 s. 3 changed, 0 failed, 1 unreachable.
 
 On each host, every resource is applied in order: probed again, changed, and probed once
 more to verify it. The order puts each resource after what it needs (a path after its directory, a
-user after its groups, a job after its user, an owner after its user and group, whatever `after` and
-a trigger name), and otherwise keeps the program's order. What is declared `present = false` is
-removed after everything else, in the reverse of that order: whatever must exist before a resource
-to create it is removed after it, so a user goes before its groups, a file before its directory, a
-service stopped before its package goes; only a removed source of a trigger still goes before what
-it triggers. The plan lists the resources in the order they run. A resource that fails skips only
-what depends on it. A file's content travels on
+user after its groups, a job after its user, an owner after its user and group, whatever `after`
+names), and otherwise keeps the program's order. What is declared `present = false` is removed after
+everything else, in the reverse of that order: whatever must exist before a resource to create it is
+removed after it, so a user goes before its groups, a file before its directory, a service stopped
+before its package goes. The plan lists the resources in the order they run. A resource that fails
+skips only what depends on it.
+
+A trigger, `on a, b -> action`, orders only its action, as an Ansible handler: the resource's own
+state (`running`, `enabled`, its fields) applies where the order puts it, and the action runs once,
+right after the last of its sources, and only if one of them changed. A role that installs and
+starts nginx can come first, so nginx serves certbot's challenge, and the site's reload follow the
+configuration written after the certificate:
+
+```
+role site()
+  // `server()` installs nginx and starts it.
+  server()
+  val root = "/usr/share/nginx/html"
+  val cert = command "cert"
+    run = cmd"certbot certonly --webroot -w $root -d a.example.com"
+    creates = "/etc/letsencrypt/live/a.example.com/fullchain.pem"
+  val conf = file "/etc/nginx/conf.d/a.conf"
+    content = "server {}\n"
+    after cert
+  service "nginx"
+    running = true
+    on conf -> reload
+```
+
+The plan shows the reload where it runs, after the file's line:
+`> service nginx  reload (file /etc/nginx/conf.d/a.conf)`. A source of `on` may also be a value the
+role binds later, in the resource's block or one around it, so a service may be declared with its
+trigger before its configuration. A reload and a restart of one service run as one restart after
+the sources of both. An action whose source failed is skipped and stays pending for the next run.
+
+A file's content travels on
 standard input to a temporary file beside the target, is checked by `validate` (`%s` names the staged
 file) and moved into place, so a file that does not validate never replaces a working one. Before a
 change that triggers an action, the action is written to the host's pending record

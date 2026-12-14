@@ -149,6 +149,10 @@ class Checker(
   // Top-level vals' types once worked out, and those being worked out.
   private val valTypes = Table[string, Ty]()
   private val computing = Buffer[string]()
+  // For each block being checked, innermost last, the sources of `on` written in it or in a block
+  // inside it that name nothing visible where they stand: each name, its expression and the scope
+  // there. A value the block binds later is what such a name means (decision 233).
+  private val laterOns = Buffer[Buffer[(string, Expr, List[Local])]]()
   // The calls each fn and role makes, for the cycle check.
   private val calls = Table[string, Buffer[(string, Span)]]()
   // Where the last `.stdin(…)` given a secret stands, so a kind's `probe` can refuse one.
@@ -821,14 +825,22 @@ class Checker(
     ActionS(_, _, x) -> x
     AssertS(_, _, x) -> x
 
-  // Checks a block of statements; the bindings it makes end with it.
+  // Checks a block of statements; the bindings it makes end with it. A source of `on` that names a
+  // value this block binds after it means that value; one it does not bind is left to the block
+  // around it, and one no block binds is an unknown name.
   private block(stmts: List[Stmt], outer: List[Local], where: Where)
+    laterOns += Buffer[(string, Expr, List[Local])]()
     var env = outer
     val mine = Buffer[Local]()
     for s in stmts
       val bound = stmt(s, env, where)
       env = scoped(bound, env)
       mine ++= bound
+    val later = laterOns.remove(laterOns.length - 1)
+    for (n, src, at) in later
+      if lookupLocal(n, env).isDefined then refExpr(src, env, "on")
+      else if laterOns.isEmpty then refExpr(src, at, "on")
+      else laterOns.last += (n, src, at)
     for l in mine
       if !l.used && l.warnUnused
         warn("W0216", s"`${l.name}` is never used", l.span, "unused value", "remove it, or name it `_`")
@@ -968,7 +980,7 @@ class Checker(
         OnS(sources, action, sp) ->
           triggered = true
           for src in sources
-            refExpr(src, env, "on")
+            onSource(src, env)
           if !spec.hasAction(action)
             val offered = if spec.actions.isEmpty then s"`${r.kind}` offers no actions" else s"`${r.kind}` offers ${spec.actions.map(a -> s"`$a`").mkString(", ")}"
             error(
@@ -1035,7 +1047,7 @@ class Checker(
             Some(w) -> fieldMismatch(expr(value, env, Some(w)), w, value, r.kind, name)
         OnS(sources, action, sp) ->
           for src in sources
-            refExpr(src, env, "on")
+            onSource(src, env)
           val actions = kindActions(k)
           if !actions.contains(action)
             val offered =
@@ -1258,6 +1270,19 @@ class Checker(
               None -> ()
             _ -> ()
         None -> ()
+
+  // A source of `on`: a name that means nothing where it stands is left to the end of the block, to
+  // mean a value bound after it there (`block`); anything else names a resource now.
+  private onSource(src: Expr, env: List[Local])
+    src match
+      NameE(n, _) if !laterOns.isEmpty && !visible(n, env) -> laterOns.last += (n, src, env)
+      _ -> refExpr(src, env, "on")
+
+  // Whether the name `n` means something in `env`, as `name` finds it.
+  private visible(n: string, env: List[Local]) -> bool =
+    lookupLocal(n, env).isDefined || ["staged", "host", "none", "true", "false"].contains(n) || variantOf.contains(
+      n
+    ) || find(n, m -> m.vals.get(n)).isDefined || findRole(n).isDefined || findFn(n).isDefined
 
   // An expression `on` or `after` names: a resource reference, or for `after` a role's group.
   private refExpr(e: Expr, env: List[Local], what: string)

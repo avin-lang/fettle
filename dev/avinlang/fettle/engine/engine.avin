@@ -61,8 +61,9 @@ impl Entry
     None -> false
 
 // An action the plan runs: `action` on the resource at `target`, because the resources at
-// `sources` change, or because an earlier run left it pending.
-data PlannedAction(target: int, action: string, sources: Vector[int], pending: bool)
+// `sources` change, or because an earlier run left it pending; it runs right after the resource at
+// `after`, the last of its target and every source of a trigger of it (decision 233).
+data PlannedAction(target: int, action: string, sources: Vector[int], pending: bool, after: int)
 
 // A host's plan: its graph, what each resource needs (one entry per node, in the graph's order), the
 // actions to run, what the host's pending record holds, and the pending actions whose resource the
@@ -259,7 +260,7 @@ class Engine(
     Ok(Plan(host, facts, graph, entries.toVector, actionsOf(graph, entries.toVector, declared), recorded, dropped))
 
   // The actions a plan runs: each trigger with a source that changes, and each pending action, once
-  // each, in the order of the resources they run on.
+  // each, in the order they run: each right after the resource `actionAfter` answers.
   private actionsOf(graph: Graph, entries: Vector[Entry], pending: Vector[Pending]) -> Vector[PlannedAction]
     val out = Buffer[PlannedAction]()
     for t in graph.triggers
@@ -267,20 +268,18 @@ class Engine(
       val left = pending.contains(Pending(graph.nodes(t.target).id, t.action))
       if !changing.isEmpty || left
         val at = out.indexWhere(a -> a.target == t.target && a.action == t.action)
-        if at < 0 then out += PlannedAction(t.target, t.action, changing, left)
+        if at < 0 then out += PlannedAction(t.target, t.action, changing, left, actionAfter(graph, t.target, t.action))
         else
           val a = out(at)
-          out(at) = PlannedAction(
-            a.target,
-            a.action,
-            a.sources ++ changing.filter(s -> !a.sources.contains(s)),
-            a.pending || left
-          )
+          out(at) = a with {
+            sources = a.sources ++ changing.filter(s -> !a.sources.contains(s)),
+            pending = a.pending || left
+          }
     for p in pending
       val target = graph.nodes.indexWhere(n -> n.id == p.id)
       if !out.exists(
         a -> a.target == target && a.action == p.action
-      ) then out += PlannedAction(target, p.action, [], true)
+      ) then out += PlannedAction(target, p.action, [], true, actionAfter(graph, target, p.action))
     // An action another on the same resource does too (a reload under a restart) is folded into it.
     val kept = Buffer[PlannedAction]()
     for a in out
@@ -288,18 +287,38 @@ class Engine(
         var merged = a
         for b in out
           if b.target == a.target && subsumes(a.target, graph, a.action, b.action)
-            merged = PlannedAction(
-              merged.target,
-              merged.action,
-              merged.sources ++ b.sources.filter(s -> !merged.sources.contains(s)),
-              merged.pending || b.pending
-            )
+            merged = merged with {
+              sources = merged.sources ++ b.sources.filter(s -> !merged.sources.contains(s)),
+              pending = merged.pending || b.pending
+            }
         kept += merged
-    kept.toVector.sortBy(a -> a.target)
+    val n = graph.nodes.length
+    kept.toVector.sortBy(a -> a.after * n + a.target)
 
   // Whether the action `action` on the resource at `target` also does what `other` would.
   private subsumes(target: int, graph: Graph, action: string, other: string) -> bool =
     action != other && providers(graph.nodes(target).id.kind).exists(p -> p.subsumes(action, other))
+
+  // The resource after which the action `action` on the resource at `target` runs: the last of the
+  // target and the sources of every trigger on it of that action, or of an action that does its
+  // work or whose work it does, at any remove (a restart and a reload of one service run together,
+  // after the sources of both, as one).
+  private actionAfter(graph: Graph, target: int, action: string) -> int
+    val related = Buffer[string]()
+    related += action
+    var grew = true
+    while grew
+      grew = false
+      for t in graph.triggers
+        if t.target == target && !related.contains(t.action) && related.exists(
+          b -> subsumes(target, graph, b, t.action) || subsumes(target, graph, t.action, b)
+        )
+          related += t.action
+          grew = true
+    var last = target
+    for t in graph.triggers
+      if t.target == target && related.contains(t.action) && t.runsAfter > last then last = t.runsAfter
+    last
 
   // Runs `commands` as one probe script, answering their outputs.
   private runProbes(commands: Vector[Command]) -> Result[Vector[Output], string]
@@ -357,7 +376,8 @@ class Engine(
         Step(script, text.utf8, s"write the pending record $f")
     run(step).map(x -> Failure(s"the pending record cannot be written", x.command, x.ending, x.stderr))
 
-  // Applies `plan`: each resource in the graph's order, then the actions on it.
+  // Applies `plan`: each resource in the graph's order, each followed by the actions that run after
+  // it (`actionAfter`).
   apply(plan: Plan) -> Applied
     touched = false
     probed.clear()
@@ -390,15 +410,23 @@ class Engine(
         (None, None, Some(e)) -> Skipped(g.earlier(e))
         (None, None, None) -> resource(plan, i, outcomes, record, fired, decided)
       listener(node, "", outcomes(i))
-      if !outcomes(i).blocks && stopped.isEmpty
-        for a in actionsFor(plan, i, record, fired)
-          val outcome = timed(resourceTimeout(node), () -> action(node, a, record))
-          runs += ActionRun(i, a, outcome)
-          listener(node, a, outcome)
-          if outcome.blocks
-            outcomes(i) = outcome
-            break
       if stopped.isEmpty && halts(outcomes(i)) then stopped = Some(i)
+      if stopped.isEmpty
+        for (j, a) in actionsAfter(plan, i, record, fired)
+          // An action on a resource that failed, or whose run failed, does not run.
+          if outcomes(j).blocks then continue
+          val target = g.nodes(j)
+          val outcome = sourceBlocked(g, j, a, outcomes) match
+            Some(k) -> Skipped(k)
+            None -> timed(resourceTimeout(target), () -> action(target, a, record))
+          runs += ActionRun(j, a, outcome)
+          listener(target, a, outcome)
+          outcome match
+            Failed(_) -> outcomes(j) = outcome
+            _ -> ()
+          if halts(outcome)
+            stopped = Some(j)
+            break
     Applied(plan, outcomes.toVector, runs.toVector, noted.toVector)
 
   // Whether the outcome `o` stops the host: a timeout always, any failure under `stopOnFailure`.
@@ -418,18 +446,37 @@ class Engine(
       Some(o) -> o
       None -> Failed(timedOutFailure(ms, running))
 
-  // The actions to run on the resource at `i`: those a source fired this run, then those pending.
-  private actionsFor(plan: Plan, i: int, record: Buffer[Pending], fired: Buffer[(int, string)]) -> Vector[string]
-    val id = plan.graph.nodes(i).id
-    val out = Buffer[string]()
-    for t in plan.graph.triggers
-      if t.target == i && !out.contains(t.action) && (
-        fired.contains((i, t.action)) || record.contains(Pending(id, t.action))
-      )
-        out += t.action
+  // The actions to run right after the resource at `i`, each with the resource it runs on: those a
+  // source fired this run, then those pending, whose `actionAfter` is `i`. An action another on the
+  // same resource does the work of is left to that one.
+  private actionsAfter(
+      plan: Plan,
+      i: int,
+      record: Buffer[Pending],
+      fired: Buffer[(int, string)]
+  ) -> Vector[(int, string)]
+    val g = plan.graph
+    val wanted = Buffer[(int, string)]()
+    for t in g.triggers
+      val want = (t.target, t.action)
+      if !wanted.contains(want) && (fired.contains(want) || record.contains(Pending(g.nodes(t.target).id, t.action)))
+        wanted += want
     for p in record
-      if p.id == id && !out.contains(p.action) then out += p.action
-    out.toVector.filter(a -> !out.exists(b -> subsumes(i, plan.graph, b, a)))
+      val j = g.nodes.indexWhere(n -> n.id == p.id)
+      if j >= 0 && !wanted.contains((j, p.action)) then wanted += (j, p.action)
+    wanted.toVector.filter((j, a) ->
+      actionAfter(g, j, a) == i && !wanted.exists((k, b) -> k == j && subsumes(j, g, b, a))
+    )
+
+  // The source of a trigger of the action `a` on the resource at `j`, or of an action whose work it
+  // does, that failed or was skipped, if one did: the action does not run, and stays pending for the
+  // next run.
+  private sourceBlocked(g: Graph, j: int, a: string, outcomes: Buffer[Outcome]) -> Option[int]
+    for t in g.triggers
+      if t.target == j && (t.action == a || subsumes(j, g, a, t.action))
+        for s in t.sources
+          if outcomes(s).blocks then return Some(s)
+    None
 
   // What the resource at `i` needs now: the plan's finding, or a fresh probe once the host has
   // changed in this run.

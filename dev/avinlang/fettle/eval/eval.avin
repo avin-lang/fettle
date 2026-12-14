@@ -36,6 +36,10 @@ import dev.avinlang.fettle.syntax.{
 // kinds the program declares, which applying the graph asks.
 data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic], kinds: OwnKinds = NoOwnKinds)
 
+// A trigger, of `action` on the resource at `target` and written at `span`, that names a value bound
+// after it: the resources its sources name so far, and the names not yet bound.
+data LaterOn(found: List[ResourceId], names: List[string], target: int, action: string, span: Span)
+
 // Evaluates `files` for the host `hostName` of the inventory, with `facts`; `readLocal` reads a file
 // next to the program for `local(…)`; `vaults` what a vault holds, by its path relative to the project,
 // for `secret.vault(…)`; `listTree` lists the local tree a `directory`'s `source` copies; `login` the
@@ -89,6 +93,9 @@ class Evaluator(
   private val touched = Buffer[ResourceId]()
   // The resources the role being called has declared, for `after` and `val g = role(…)`.
   private var made = Buffer[ResourceId]()
+  // For each block being run, innermost last, the triggers written in it or in a block inside it
+  // that name a value the block binds after them (decision 233), made once the block has bound it.
+  private val laterOns = Buffer[Buffer[LaterOn]]()
 
   run(hostName: string, facts: Facts, login: Option[string] = None) -> Evaluated
     declare()
@@ -391,11 +398,42 @@ class Evaluator(
     (MapV(es), MapOfT(_, e, _)) -> MapV(es.map((k, x) -> (k, conform(x, e))))
     _ -> v
 
+  // Runs a block of statements. A trigger in it naming a value it binds later is made once the
+  // block has run; one naming a value it does not bind is left to the block around it.
   private block(stmts: List[Stmt], outer: List[(string, Value)], user: string)
+    laterOns += Buffer[LaterOn]()
     var env = outer
     for s in stmts
-      if stopped then return
+      if stopped then break
       env = stmt(s, env, user)
+    for o in laterOns.remove(laterOns.length - 1)
+      val bound = Buffer[ResourceId]()
+      for n in o.names
+        env.find((k, _) -> k == n) match
+          Some((_, v)) -> bound ++= refsOf(v)
+          None -> ()
+      val left = o.names.filter(n -> !env.exists((k, _) -> k == n))
+      val found = o.found ++ bound.toList
+      if left.isEmpty then builder.trigger(found.flatMap(x -> builder.find(x).toList), o.target, o.action, o.span)
+      else if !laterOns.isEmpty then laterOns.last += o with {found = found, names = left}
+
+  // Makes the trigger `on sources -> action` on the resource at `target`, written at `span`, or, when
+  // a source names a value not yet bound, leaves it to the end of the block (`block`).
+  private trigger(sources: List[Expr], env: List[(string, Value)], target: int, action: string, span: Span)
+    val now = Buffer[ResourceId]()
+    val later = Buffer[string]()
+    for x in sources
+      x match
+        NameE(n, _) if !laterOns.isEmpty && !visible(n, env) -> later += n
+        _ -> now ++= refsOf(expr(x, env))
+    if later.isEmpty then builder.trigger(now.toList.flatMap(x -> builder.find(x).toList), target, action, span)
+    else laterOns.last += LaterOn(now.toList, later.toList, target, action, span)
+
+  // Whether the name `n` has a value in `env`, as `name` finds it.
+  private visible(n: string, env: List[(string, Value)]) -> bool =
+    env.exists((k, _) -> k == n) || ["host", "none", "true", "false"].contains(n) || variants.contains(n) || vals.contains(
+      n
+    )
 
   // Runs a statement, answering the scope after it.
   private stmt(s: Stmt, env: List[(string, Value)], user: string) -> List[(string, Value)] = s match
@@ -465,7 +503,7 @@ class Evaluator(
     val titleRefs = touched.toList
     val title = if spec.title == PathT then normalPath(text(titleValue), r.title.extent) else text(titleValue)
     val given = Table[string, (Value, List[ResourceId])]()
-    val ons = Buffer[(List[ResourceId], string, Span)]()
+    val ons = Buffer[(List[Expr], string, Span)]()
     val afters = Buffer[(List[ResourceId], Span)]()
     for s in r.body
       s match
@@ -479,7 +517,7 @@ class Evaluator(
             Some(f) -> if f.kind == PathT then value = PathV(normalPath(text(value), v.extent))
             None -> ()
           given(n) = (value, touched.toList)
-        OnS(sources, action, sp) -> ons += (sources.flatMap(x -> refsOf(expr(x, env))), action, sp)
+        OnS(sources, action, sp) -> ons += (sources, action, sp)
         AfterS(refs, sp) -> afters += (refs.flatMap(x -> refsOf(expr(x, env))), sp)
         _ -> ()
     val fields = spec.allFields.flatMap(f -> given.get(f.name).map((v, _) -> (f.name, v)).toList)
@@ -493,7 +531,7 @@ class Evaluator(
       for t in refs
         builder.find(t).foreach(from -> builder.order(from, index, Reference(f.name), r.span))
     for (sources, action, sp) in ons
-      builder.trigger(sources.flatMap(x -> builder.find(x).toList), index, action, sp)
+      trigger(sources, env, index, action, sp)
     for (refs, sp) in afters
       for t in refs
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
@@ -514,7 +552,7 @@ class Evaluator(
     val isPath = isPathType(titleParam.declared)
     val title = if isPath then normalPath(text(titleValue), r.title.extent) else text(titleValue)
     val given = Table[string, Value]()
-    val ons = Buffer[(List[ResourceId], string, Span)]()
+    val ons = Buffer[(List[Expr], string, Span)]()
     val afters = Buffer[(List[ResourceId], Span)]()
     for s in r.body
       s match
@@ -523,7 +561,7 @@ class Evaluator(
           given(n) = expr(v, env)
           for t in touched
             refs += (n, t)
-        OnS(sources, action, sp) -> ons += (sources.flatMap(x -> refsOf(expr(x, env))), action, sp)
+        OnS(sources, action, sp) -> ons += (sources, action, sp)
         AfterS(list, sp) -> afters += (list.flatMap(x -> refsOf(expr(x, env))), sp)
         _ -> ()
     var bound: List[(string, Value)] = [(titleParam.name, if isPath then PathV(title) else titleValue)]
@@ -542,7 +580,7 @@ class Evaluator(
     for (field, t) in refs
       builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))
     for (sources, action, sp) in ons
-      builder.trigger(sources.flatMap(x -> builder.find(x).toList), index, action, sp)
+      trigger(sources, env, index, action, sp)
     for (list, sp) in afters
       for t in list
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))

@@ -41,16 +41,21 @@ data Why
   Tool
   // `after from` in `to`'s declaration.
   After
-  // `on from -> action` in `to`'s declaration.
-  Trigger(action: string)
   // `from` is the directory whose undeclared entries the `purge` `to` removes.
   Purges
 
 // `to` comes after `from`, because of `why`, as written at `span`.
 data Edge(from: int, to: int, why: Why, span: Span)
 
-// `on sources -> action` on `target`: the action runs once, after every source, if any changed.
+// `on sources -> action` on `target`: the action runs once, after the last of its sources and the
+// target, if a source changed. A trigger orders only its action: the target's own state applies
+// where the order puts it (decision 233).
 data TriggerEdge(sources: List[int], target: int, action: string, span: Span)
+
+impl TriggerEdge
+  // The resource after which the action runs, in a graph whose resources are in run order: the
+  // last of its sources and its target.
+  runsAfter -> int = (target :: sources).max
 
 // A host's desired state: its resources in the order they are to be applied, the ordering edges
 // between them (indices into `nodes`), and its triggers.
@@ -59,8 +64,7 @@ data Graph(nodes: Vector[Node], edges: Vector[Edge], triggers: Vector[TriggerEdg
 impl Graph
   // Whether `e` runs the other way round: `e.from` is removed, so it goes after `e.to` (section
   // 4.4, decision 135).
-  reversed(e: Edge) -> bool =
-    runsReversed(nodes(e.from), triggers.exists(t -> t.target == e.to && t.sources.contains(e.from)))
+  reversed(e: Edge) -> bool = removal(nodes(e.from))
 
   // The resource `e` makes run first.
   earlier(e: Edge) -> int = if reversed(e) then e.to else e.from
@@ -69,13 +73,9 @@ impl Graph
   later(e: Edge) -> int = if reversed(e) then e.from else e.to
 
 // Whether applying `n` removes: it is declared absent (`present = false`), or it is a directory's
-// `purge` (decision 168).
+// `purge` (decision 168). What must exist before a resource to create it is removed after it, so an
+// edge out of a resource being removed runs the other way round.
 removal(n: Node) -> bool = n.id.kind == "purge" || n.field("present") == Some(BoolV(false))
-
-// Whether an edge out of `from` runs the other way round: what must exist before a resource to create
-// it is removed after it, so an edge out of a resource being removed is reversed, unless `from` is a
-// source of a trigger on the edge's other end, whose action still runs after its source changed.
-private runsReversed(from: Node, triggered: bool) -> bool = removal(from) && !triggered
 
 impl Why
   shown -> string = self match
@@ -91,11 +91,11 @@ impl Why
     CheckedOut -> "it checks out into that directory"
     Tool -> "it runs the program that package installs"
     After -> "`after` says so"
-    Trigger(a) -> s"it triggers `$a`"
     Purges -> "it removes what that directory holds undeclared"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
-// it, then the edges and the triggers.
+// it, then the edges and the triggers, each naming the resource its action runs after when that is
+// not its target.
 showGraph(g: Graph) -> string
   val out = StringWriter()
   var i = 0
@@ -116,7 +116,8 @@ showGraph(g: Graph) -> string
     out.write("triggers:\n")
     for t in g.triggers
       val sources = t.sources.map(s -> g.nodes(s).id.shown).mkString(", ")
-      out.write(s"  $sources -> ${g.nodes(t.target).id.shown} ${t.action}\n")
+      val after = if t.runsAfter == t.target then "" else s"; runs after `${g.nodes(t.runsAfter).id.shown}`"
+      out.write(s"  $sources -> ${g.nodes(t.target).id.shown} ${t.action}$after\n")
   out.text
 
 // Builds one host's graph from the resources evaluation declares, in the order it declares them.
@@ -165,11 +166,21 @@ class GraphBuilder
     if from != to && !edges.exists(e -> e.from == from && e.to == to && e.why == why)
       edges += Edge(from, to, why, span)
 
-  // Adds a trigger on `target` from `sources`, which also orders `target` after each of them.
+  // Adds a trigger of `action` on `target` from `sources`. It orders nothing: the action runs after
+  // the last of them and `target`, wherever the order puts them (decision 233). A resource that
+  // triggers an action on itself is an error.
   trigger(sources: List[int], target: int, action: string, span: Span)
+    if sources.contains(target)
+      diagnostics += Diagnostic(
+        "E0405",
+        s"`${nodes(target).id.shown}` triggers its own `$action`",
+        span,
+        "a trigger on itself",
+        [],
+        "name the resources whose change calls for the action, not the one it runs on"
+      )
+      return
     triggers += TriggerEdge(sources, target, action, span)
-    for s in sources
-      order(s, target, Trigger(action), span)
 
   // Every declared `directory` with a `source`, copied: each entry of the local tree `list` finds a
   // `directory` or a `file` of its own, made by that directory (decisions 163 to 165), unless a
@@ -212,8 +223,6 @@ class GraphBuilder
         val tr = triggers(t)
         if tr.sources.contains(k)
           triggers(t) = TriggerEdge(tr.sources ++ fresh.toList, tr.target, tr.action, tr.span)
-          for m in fresh
-            order(m, tr.target, Trigger(tr.action), tr.span)
 
   // The resource a tree's `entry`, read from the local `source`, makes at `path`: a `directory` with
   // the tree's `mode`, or a `file` with its `fileMode`, either the local entry's permission bits when
@@ -254,7 +263,7 @@ class GraphBuilder
           placed(m) = true
           d += 1
     // The order that creates everything: each resource after what it needs, else as declared.
-    val forward = arrange(edges.map(e -> (e, false)).toVector, k -> declaredAt(k))
+    val forward = arrange(edges.toVector, k -> declaredAt(k))
     val order = if diagnostics.length > reported then forward else removalsReversed(forward)
     // Renumber everything by the order.
     val position = Buffer[int]()
@@ -273,8 +282,8 @@ class GraphBuilder
   // The order that applies everything (decision 135): what is created or changed first, each after
   // what it needs, else in the order `forward` creates it; then what is removed, in the reverse of
   // `forward`, as every edge out of a resource being removed is reversed: what had to exist before
-  // it is removed after it. A removal that something not removed must wait for (the source of a
-  // trigger on it, or what that source's removal waits for) is placed among the first part.
+  // it is removed after it. Nothing that is not removed then waits for a removal, and the removals
+  // wait for each other in the reverse of an order that has no cycle, so this order has none.
   private removalsReversed(forward: Vector[int]) -> Vector[int]
     val n = nodes.length
     val at = Buffer[int]()
@@ -284,32 +293,18 @@ class GraphBuilder
     for k in forward
       at(k) = p
       p += 1
-    val runs = Buffer[(Edge, bool)]()
-    for e in edges
-      val triggered = triggers.exists(t -> t.target == e.to && t.sources.contains(e.from))
-      runs += (if runsReversed(nodes(e.from), triggered) then (Edge(e.to, e.from, e.why, e.span), true) else (e, false))
-    // Whether something not removed waits for the resource, itself included.
-    val first = Buffer[bool]()
-    for k in 0 ..< n
-      first += !removal(nodes(k))
-    var grew = true
-    while grew
-      grew = false
-      for (e, _) in runs
-        if first(e.to) && !first(e.from)
-          first(e.from) = true
-          grew = true
-    arrange(runs.toVector, k -> if first(k) then at(k) else 2 * n - 1 - at(k))
+    val runs = edges.map(e -> if removal(nodes(e.from)) then Edge(e.to, e.from, e.why, e.span) else e).toVector
+    arrange(runs, k -> if removal(nodes(k)) then 2 * n - 1 - at(k) else at(k))
 
-  // The resources in an order that puts each edge of `runs` (an edge and whether it is reversed)
-  // `from` before `to`, choosing among the ready resources the one `rank` answers least; those left
-  // in a cycle are reported and follow in declaration order.
-  private arrange(runs: Vector[(Edge, bool)], rank: (int) -> int) -> Vector[int]
+  // The resources in an order that puts each edge of `runs` `from` before `to`, choosing among the
+  // ready resources the one `rank` answers least; those left in a cycle are reported and follow in
+  // declaration order.
+  private arrange(runs: Vector[Edge], rank: (int) -> int) -> Vector[int]
     val n = nodes.length
     val incoming = Buffer[int]()
     for _ in 0 ..< n
       incoming += 0
-    for (e, _) in runs
+    for e in runs
       incoming(e.to) = incoming(e.to) + 1
     val placed = Buffer[bool]()
     for _ in 0 ..< n
@@ -324,7 +319,7 @@ class GraphBuilder
       if best >= 0
         placed(best) = true
         order += best
-        for (e, _) in runs
+        for e in runs
           if e.from == best then incoming(e.to) = incoming(e.to) - 1
         progress = true
     if order.length < n
@@ -333,14 +328,11 @@ class GraphBuilder
         if !placed(k) then order += k
     order.toVector
 
-  // How a cycle report shows the edge `e` of a run's order, `turned` when removing reversed it.
-  private cycleLink(e: Edge, turned: bool) -> string
-    val after = if turned then "removed after" else "after"
-    s"`${nodes(e.to).id.shown}` $after `${nodes(e.from).id.shown}`: ${e.why.shown}"
+  // How a cycle report shows the edge `e`.
+  private cycleLink(e: Edge) -> string = s"`${nodes(e.to).id.shown}` after `${nodes(e.from).id.shown}`: ${e.why.shown}"
 
-  // Reports one cycle among the resources not placed: each edge of `runs` with why it exists.
-  private reportCycle(placed: Buffer[bool], runs: Vector[(Edge, bool)])
-    val edges = runs.map((e, _) -> e)
+  // Reports one cycle among the resources not placed: each edge of `edges` with why it exists.
+  private reportCycle(placed: Buffer[bool], edges: Vector[Edge])
     var start = 0
     while placed(start)
       start += 1
@@ -356,14 +348,14 @@ class GraphBuilder
     // Begin the cycle at its earliest declared resource, so a report is the same however it is found.
     val least = found.indexOf(found.min)
     val cycle = found.slice(least, found.length) ++ found.slice(0, least)
-    val links = Buffer[(Edge, bool)]()
+    val links = Buffer[Edge]()
     for i in 0 ..< cycle.length
       val from = cycle(i)
       val to = cycle((i + 1) % cycle.length)
-      runs.find((e, _) -> e.from == from && e.to == to) match
+      edges.find(e -> e.from == from && e.to == to) match
         Some(r) -> links += r
         None -> ()
-    val first = links.headOption.map((e, _) -> e.span).getOrElse(nodes(start).span)
+    val first = links.headOption.map(e -> e.span).getOrElse(nodes(start).span)
     val names = cycle.map(k -> nodes(k).id.shown).mkString(" -> ")
     diagnostics += Diagnostic(
       "E0402",
@@ -373,7 +365,7 @@ class GraphBuilder
       [],
       "remove one of these orderings",
       false,
-      links.map((e, turned) -> (e.span, cycleLink(e, turned))).toList
+      links.map(e -> (e.span, cycleLink(e))).toList
     )
 
   // Puppet's autorequire: a path after its parent directory, an owner (a path's or an archive's)
@@ -532,11 +524,10 @@ private standsElsewhere(path: string, top: string, claimed: Table[string, Node])
   false
 
 // Whether an edge out of a tree's directory, of the kind `why`, holds for every resource the tree
-// made too: one the program wrote (a reference, an `after`, a trigger), not a known relationship.
+// made too: one the program wrote (a reference, an `after`), not a known relationship.
 private followsTree(why: Why) -> bool = why match
   Reference(_) -> true
   After -> true
-  Trigger(_) -> true
   _ -> false
 
 // Whether the `file` `n` declares only attributes: present, with neither `content` nor `source`, so
