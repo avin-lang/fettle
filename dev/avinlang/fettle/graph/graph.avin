@@ -43,6 +43,8 @@ data Why
   After
   // `from` is the directory whose undeclared entries the `purge` `to` removes.
   Purges
+  // `from` is the `mount` whose file system holds `to`'s path.
+  Mounted
 
 // `to` comes after `from`, because of `why`, as written at `span`.
 data Edge(from: int, to: int, why: Why, span: Span)
@@ -92,6 +94,7 @@ impl Why
     Tool -> "it runs the program that package installs"
     After -> "`after` says so"
     Purges -> "it removes what that directory holds undeclared"
+    Mounted -> "it is on the file system mounted there"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
 // it, then the edges and the triggers, each naming the resource its action runs after when that is
@@ -369,10 +372,11 @@ class GraphBuilder
     )
 
   // Puppet's autorequire: a path after its parent directory, an owner (a path's or an archive's)
-  // after its user and group, a
-  // user after its groups, a cron job after the user it runs as, a symlink after its managed target,
-  // an archive after the directory it unpacks into, a git checkout after the directory at or above
-  // its path and the package `git`; and a package or an upgrade after every apt repository.
+  // after its user and group, a user after its groups, a cron job after the user it runs as, a
+  // symlink after its managed target, an archive after the directory it unpacks into, a git checkout
+  // after the directory at or above its path and the package `git`; a path, and a mount, after the
+  // mount whose file system holds it (a directory at its mount point too, decision 236); and a
+  // package or an upgrade after every apt repository.
   private addKnownRelationships()
     var k = 0
     for node in nodes
@@ -432,6 +436,10 @@ class GraphBuilder
                 [(nodes(i).span, s"`${nodes(i).id.shown}` declared here")]
               )
             None -> ()
+      if pathKinds.contains(kind) || kind == "gitCheckout" || kind == "mount" || editsLines(kind)
+        mountAbove(node.id.title, kind == "directory") match
+          Some(i) if i != k -> order(i, k, Mounted, node.span)
+          _ -> ()
       if kind == "cron"
         node.field("user") match
           Some(StrV(name)) -> find(ResourceId("user", name)) match
@@ -491,6 +499,18 @@ class GraphBuilder
             None -> ()
     if previous >= 0 then order(previous, k, SameFile, node.span)
 
+  // The `mount` whose mount point holds `path`, the deepest of them, if one does: at `path` itself
+  // as well when `inclusive` (a directory at a mount point is the mounted file system's top).
+  private mountAbove(path: string, inclusive: bool) -> Option[int]
+    var dir = if inclusive || path == "/" then path else upOf(path)
+    while true
+      find(ResourceId("mount", if dir.isEmpty then "/" else dir)) match
+        Some(i) -> return Some(i)
+        None -> ()
+      if dir.isEmpty || dir == "/" then return None
+      dir = upOf(dir)
+    None
+
   // The nearest managed directory above `file`, if any.
   private parentDirectory(file: string) -> Option[int]
     var dir = file
@@ -534,6 +554,12 @@ private followsTree(why: Why) -> bool = why match
 // its lines are not the program's and a `lineInFile` may edit them.
 private attributesOnly(n: Node) -> bool =
   n.field("content").isEmpty && n.field("source").isEmpty && n.field("present") != Some(BoolV(false))
+
+// The directory `path` is in, without a trailing slash: `/a` for `/a/b`, and the empty string for
+// `/a`.
+private upOf(path: string) -> string
+  val slash = path.lastIndexOf("/")
+  if slash <= 0 then "" else path.slice(0, slash)
 
 // Whether `kind` edits some lines of a file whose other lines are not the program's.
 editsLines(kind: string) -> bool = kind == "lineInFile" || kind == "blockInFile"

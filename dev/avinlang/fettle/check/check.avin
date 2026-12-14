@@ -4,8 +4,9 @@ import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
-  cronVariableValueError, failTextEmpty, gitRevisionError, kindNamed, linePatternError, normalAbsolute, okStatusError,
-  PathWait, refusedPurge, retriesError, sha256Error, upgradeModeError, waitAddressError, waitContainsError,
+  cronVariableValueError, failTextEmpty, gitRevisionError, hostnameError, kindNamed, linePatternError, mountNumberError,
+  mountPointError, mountWordError, mountedAbsent, normalAbsolute, okStatusError, PathWait, refusedPurge, retriesError,
+  sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError, waitAddressError, waitContainsError,
   waitFieldError, waitStatusError, waitTargetOf
 }
 
@@ -1020,6 +1021,7 @@ class Checker(
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
+    if r.kind == "sysctl" || r.kind == "hostname" || r.kind == "timezone" || r.kind == "mount" then baseSetting(r)
     if r.kind == "waitFor" then waitFor(r) else retriesField(r)
     RefTy(r.kind)
 
@@ -1154,6 +1156,60 @@ class Checker(
             why -> error("E0264", why, sp, "refused", "purge a directory below it that the program owns")
           )
         _ -> ()
+
+  // What a `sysctl`, `hostname`, `timezone` or `mount` owes beyond its fields' types (decision 236),
+  // checked where it is written out: a key and a `value` the kernel takes (`E0299`), a host name
+  // (`E0300`), a time zone's name (`E0301`), a mount point and the words and numbers of its
+  // `/etc/fstab` line (`E0302`); and, unless declared `present = false`, a sysctl's `value` and a
+  // mount's `src` and `fstype` (`E0245`). Computed ones are checked when the host is planned, in the
+  // same words.
+  private baseSetting(r: ResourceDecl)
+    val title: Option[(string, Span)] = r.title match
+      StrE(parts, _, sp) -> literalText(parts).map(t -> (t, sp))
+      _ -> None
+    val (code, check, label, help): (string, (string) -> Option[string], string, string) = r.kind match
+      "sysctl" -> (
+        "E0299",
+        sysctlKeyError,
+        "not a setting",
+        "write the key as `sysctl -a` lists it: `net.ipv4.ip_forward`"
+      )
+      "hostname" -> ("E0300", hostnameError, "not a host name", "")
+      "timezone" -> ("E0301", timezoneError, "not a time zone", "`timedatectl list-timezones` lists them")
+      _ -> ("E0302", mountPointError, "not a mount point", "")
+    title.foreach((t, sp) -> check(t).foreach(e -> error(code, e, sp, label, help)))
+    var absent = false
+    for s in r.body
+      s match
+        FieldS("present", BoolE(true, _), _) -> ()
+        FieldS("present", _, _) -> absent = true
+        _ -> ()
+    for s in r.body
+      s match
+        FieldS("value", StrE(parts, _, sp), _) if r.kind == "sysctl" ->
+          literalText(parts).flatMap(t -> sysctlValueError(t)).foreach(e -> error("E0299", e, sp, "not a value"))
+        FieldS(f, StrE(parts, _, sp), _) if r.kind == "mount" && (f == "src" || f == "fstype" || f == "options") ->
+          literalText(parts).flatMap(t -> mountWordError(f, t)).foreach(e -> error("E0302", e, sp, "not one word"))
+        FieldS(f, UnaryE("-", IntE(n, _), sp), _) if r.kind == "mount" && (f == "dump" || f == "passno") ->
+          mountNumberError(f, -n).foreach(e -> error("E0302", e, sp, "negative"))
+        FieldS("mounted", BoolE(true, _), sp) if r.kind == "mount" && r.body.exists(
+          x -> x match
+            FieldS("present", BoolE(false, _), _) -> true
+            _ -> false
+        ) -> error("E0302", mountedAbsent, sp, "mounted", "leave `mounted` out: a mount that is not present is unmounted")
+        _ -> ()
+    if !absent
+      val needed: List[string] = r.kind match
+        "sysctl" -> ["value"]
+        "mount" -> ["src", "fstype"]
+        _ -> []
+      for f in needed
+        if !r.body.exists(
+          x -> x match
+            FieldS(n, _, _) -> n == f
+            _ -> false
+        )
+          error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `$f`", r.span, s"no `$f`")
 
   // An `upgrade`'s title written out (without interpolation) as anything but `safe` or `full`. A
   // computed one is checked when the host is planned, in the same words (decision 228).

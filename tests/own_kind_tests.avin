@@ -16,9 +16,10 @@ import dev.avinlang.fettle.syntax.{ActionS, FieldS, KindD, parseSource}
 // The resource kinds a program declares (`kind`, section 2.6): parsed, formatted, checked, evaluated
 // into the graph, and planned and applied on a stub host whose `sysctl` keeps each key in a file.
 
-// The `sysctl` of section 2.6.
+// A kind setting a kernel setting through the program `sysctl`, as a program would declare one where
+// no built-in kind does: the kind `kernel`, named apart from the built-in `sysctl` (E0276).
 val sysctlKind: Vector[string] = [
-  "kind sysctl(key: string, value: string)",
+  "kind kernel(key: string, value: string)",
   "  probe = cmd(\"sysctl\", \"-n\", key)",
   "  ok = probe.stdout.trim() == value",
   "  apply = cmd(\"sysctl\", \"-w\", \"$key=$value\")",
@@ -89,7 +90,7 @@ parsesKind()
   assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
   f.file.decls match
     [KindD(k)] ->
-      assertEq(k.name, "sysctl")
+      assertEq(k.name, "kernel")
       assertEq(k.isPrivate, true)
       assertEq(k.params.map(p -> p.name).mkString(" "), "key value")
       assertEq(k.body.map(s -> s match
@@ -140,13 +141,13 @@ kindAdvice(k: Vector[string], r: Vector[string]) -> string = checkProject(
   projectOf([("main.fettle", src(k ++ r ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]))])
 ).filter(d -> !d.warning).map(d -> s"${d.code} | ${d.help} | ${d.notes.mkString("; ")}").mkString("\n")
 
-@test("section 2.6's kind and the role that uses it check clean")
+@test("a declared kind and the role that uses it check clean")
 section26Checks()
   val role = [
     "role r()",
     "  val settings = {\"net.ipv4.ip_forward\": \"1\", \"vm.swappiness\": \"10\"}",
     "  for (k, v) in settings",
-    "    sysctl k",
+    "    kernel k",
     "      value = v",
     "  file \"/etc/sysctl.d/90-fettle.conf\"",
     "    content = lines(for (k, v) in settings yield \"$k = $v\")"
@@ -164,15 +165,15 @@ ownKindNames()
     "main.fettle:1:1 E0276 `file` is a built-in resource kind, so a `kind` cannot be named so"
   )
   assertEq(
-    kindErrors(sysctlKind ++ ["role sysctl()", "  package \"y\""]),
-    "main.fettle:6:1 E0230 `sysctl` is already a resource kind (line 1)"
+    kindErrors(sysctlKind ++ ["role kernel()", "  package \"y\""]),
+    "main.fettle:6:1 E0230 `kernel` is already a resource kind (line 1)"
   )
 
 @test("a kind needs each of its four parts, once, and has no other")
 kindParts()
   assertEq(
     kindErrors(sysctlKind.slice(0, 3)),
-    "main.fettle:1:1 E0277 the kind `sysctl` needs `apply`\nmain.fettle:1:1 E0277 the kind `sysctl` needs `show`"
+    "main.fettle:1:1 E0277 the kind `kernel` needs `apply`\nmain.fettle:1:1 E0277 the kind `kernel` needs `show`"
   )
   assertEq(kindErrors(sysctlKind ++ ["  oops = 1"]), "main.fettle:6:3 E0278 a kind has no part `oops`")
   assertEq(kindErrors(sysctlKind ++ ["  ok = true"]), "main.fettle:6:3 E0235 `ok` is set twice")
@@ -224,7 +225,7 @@ kindPartTypes()
       + "main.fettle:5:10 E0203 a kind's `show` is a `string`, but this is an `int`"
   )
 
-// Section 2.6's `sysctl` with `makes = makes` after its parts.
+// The kind `kernel` with `makes = makes` after its parts.
 private sysctlMakes(makes: string) -> Vector[string] = sysctlKind ++ [s"  makes = $makes"]
 
 @test("a kind may set `makes`, once, a `[path]` over its parameters alone, absolute where it is written out")
@@ -289,14 +290,14 @@ kindSecrets()
 )
 kindResources()
   val role = [
-    "role r()", "  sysctl 1", "    value = \"1\"", "  sysctl \"b\"", "    valu = \"1\"", "  sysctl \"c\"",
-    "    value = 2", "    timeout = 1m", "  sysctl \"d\"", "    value = \"1\"", "    value = \"2\""
+    "role r()", "  kernel 1", "    value = \"1\"", "  kernel \"b\"", "    valu = \"1\"", "  kernel \"c\"",
+    "    value = 2", "    timeout = 1m", "  kernel \"d\"", "    value = \"1\"", "    value = \"2\""
   ]
   assertEq(
     kindErrors(sysctlKind, role),
-    "main.fettle:7:10 E0203 a `sysctl`'s title is a `string`, but this is an `int`\n" + "main.fettle:10:5 E0202 `sysctl` has no field `valu`\n"
-      + "main.fettle:9:3 E0245 a `sysctl` needs the field `value`\n"
-      + "main.fettle:12:13 E0207 the field `value` of `sysctl` is a `string`, but this is an `int`\n"
+    "main.fettle:7:10 E0203 a `kernel`'s title is a `string`, but this is an `int`\n" + "main.fettle:10:5 E0202 `kernel` has no field `valu`\n"
+      + "main.fettle:9:3 E0245 a `kernel` needs the field `value`\n"
+      + "main.fettle:12:13 E0207 the field `value` of `kernel` is a `string`, but this is an `int`\n"
       + "main.fettle:16:5 E0235 `value` is set twice"
   )
 
@@ -320,22 +321,22 @@ kindTriggers()
   assertEq(
     kindErrors(
       sysctlKind,
-      ["role r()", "  val c = file \"/c\"", "  sysctl \"a\"", "    value = \"1\"", "    on c -> restart"]
+      ["role r()", "  val c = file \"/c\"", "  kernel \"a\"", "    value = \"1\"", "    on c -> restart"]
     ),
-    "main.fettle:10:5 E0214 `sysctl` has no action `restart`"
+    "main.fettle:10:5 E0214 `kernel` has no action `restart`"
   )
   assertEq(
     kindAdvice(
       sysctlKind,
-      ["role r()", "  val c = file \"/c\"", "  sysctl \"a\"", "    value = \"1\"", "    on c -> restart"]
+      ["role r()", "  val c = file \"/c\"", "  kernel \"a\"", "    value = \"1\"", "    on c -> restart"]
     ),
-    "E0214 |  | `sysctl` declares no actions: give it one as `action name = command`"
+    "E0214 |  | `kernel` declares no actions: give it one as `action name = command`"
   )
   assertEq(
     kindErrors(
       sysctlKind,
       [
-        "role r()", "  val s = sysctl \"a\"", "    value = \"1\"", "  service \"procps\"", "    on s -> restart",
+        "role r()", "  val s = kernel \"a\"", "    value = \"1\"", "  service \"procps\"", "    on s -> restart",
         "    after s"
       ]
     ),
@@ -345,8 +346,8 @@ kindTriggers()
 @test("an unknown kind suggests a kind the program declares")
 unknownKindSuggests()
   assertEq(
-    errorsIn(sysctlKind ++ ["role r()", "  sysctll \"a\"", "", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]).contains(
-      "E0201 there is no resource kind `sysctll`"
+    errorsIn(sysctlKind ++ ["role r()", "  kernell \"a\"", "", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]).contains(
+      "E0201 there is no resource kind `kernell`"
     ),
     true
   )
@@ -358,7 +359,7 @@ unknownKindSuggests()
           src(
             sysctlKind ++ [
               "role r()",
-              "  sysctll \"a\"",
+              "  kernell \"a\"",
               "",
               "group web",
               "  host web1 at \"10.0.0.1\"",
@@ -370,7 +371,7 @@ unknownKindSuggests()
       ]
     )
   )
-  assertEq(d.map(x -> x.help).mkString(""), "did you mean `sysctl`?")
+  assertEq(d.map(x -> x.help).mkString(""), "did you mean `kernel`?")
 
 @test("a kind is imported from its module as a role is, and a private one is not")
 kindModules()
@@ -385,7 +386,7 @@ kindModules()
     ]
   )
   val inventory = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
-  val main = src(["import kinds.{sysctl}", "", "role r()", "  sysctl \"a\"", "    value = \"1\""] ++ inventory)
+  val main = src(["import kinds.{kernel}", "", "role r()", "  kernel \"a\"", "    value = \"1\""] ++ inventory)
   assertEq(projectDiags([("kinds/kinds.fettle", kinds), ("main.fettle", main)]), "")
   val hidden = src(["import kinds.{hidden}", "", "role r()", "  hidden \"a\""] ++ inventory)
   assertEq(
@@ -420,13 +421,13 @@ kindGraph()
 
 // --- Planning and applying ----------------------------------------------------------------------
 
-// `sysctl` for `key` set to `value`, in the role `r`.
+// A `kernel` for `key` set to `value`, in the role `r`.
 sysctlRole(settings: List[(string, string)]) -> Vector[string]
   val out = Buffer[string]()
   out ++= sysctlKind
   out ++= ["", "role r()"]
   for (k, v) in settings
-    out ++= [s"  sysctl \"$k\"", s"    value = \"$v\""]
+    out ++= [s"  kernel \"$k\"", s"    value = \"$v\""]
   out.toVector
 
 @test("a resource whose `ok` holds is in sync: nothing is applied")
@@ -448,7 +449,7 @@ kindApplies()
   val e = kindProgram(sysctlRole([("vm.swappiness", "10"), ("net.ipv4.ip_forward", "1")]))
   assertEq(
     planText(kindPlan(dir, e), dir),
-    "web1 (debian 12, amd64)\n ~ sysctl vm.swappiness vm.swappiness = 60 -> 10\n ~ sysctl net.ipv4.ip_forward net.ipv4.ip_forward = -> 1\n\nPlan: 1 host; 0 to create, 2 to change, 0 to remove, 0 actions.\n"
+    "web1 (debian 12, amd64)\n ~ kernel vm.swappiness vm.swappiness = 60 -> 10\n ~ kernel net.ipv4.ip_forward net.ipv4.ip_forward = -> 1\n\nPlan: 1 host; 0 to create, 2 to change, 0 to remove, 0 actions.\n"
   )
   val a = kindApply(dir, e)
   assertEq(kindOutcomes(a), "changed changed")
@@ -585,7 +586,7 @@ installersBefore()
     ("directory", "/opt/x", [], false),
     ("user", "app", [], false),
     ("gitCheckout", "/opt/x", [("repo", StrV("/srv/x.git"))], false),
-    ("sysctl", "vm.swappiness", [], false)
+    ("kernel", "vm.swappiness", [], false)
   ]
     val first = node(kind, title, 1, fields.toList)
     val g = graphOf([first, node("tooled", "a", 2)])
@@ -679,13 +680,13 @@ kindTriggersOut()
     sysctlKind ++ [
       "",
       "role r()",
-      "  val s = sysctl \"vm.swappiness\"",
+      "  val s = kernel \"vm.swappiness\"",
       "    value = \"10\"",
       "  service \"procps\"",
       "    on s -> restart"
     ]
   )
-  assertEq(planText(kindPlan(dir, e), dir).contains("> service procps restart (sysctl vm.swappiness)"), true)
+  assertEq(planText(kindPlan(dir, e), dir).contains("> service procps restart (kernel vm.swappiness)"), true)
   val a = kindApply(dir, e)
   assertEq(a.actions.length, 1)
   assertEq(logOf(dir), "sysctl -w vm.swappiness=10\nsystemctl restart procps\n")
@@ -701,9 +702,9 @@ kindAfter()
     sysctlKind ++ [
       "",
       "role r()",
-      "  val a = sysctl \"a\"",
+      "  val a = kernel \"a\"",
       "    value = \"1\"",
-      "  sysctl \"b\"",
+      "  kernel \"b\"",
       "    value = \"2\"",
       "    after a"
     ]
@@ -716,7 +717,7 @@ kindAfter()
 @test("a kind's commands run as the user `as` names, through `su`, which needs a root login")
 kindAsUser()
   val dir = kindHost("kind-as")
-  val e = kindProgram(sysctlKind ++ ["", "role r()", "  as \"postgres\"", "    sysctl \"a\"", "      value = \"1\""])
+  val e = kindProgram(sysctlKind ++ ["", "role r()", "  as \"postgres\"", "    kernel \"a\"", "      value = \"1\""])
   assertEq(planText(kindPlan(dir, e), dir).contains("running as `postgres` needs a root login"), true)
   val probes = OwnKindProvider(e.kinds).probes(e.graph.nodes(0), rootContext())
   assertEq(probes, Ok([Shell("su -s /bin/sh postgres -c 'sysctl -n a'")]))
@@ -781,7 +782,7 @@ val vpsKinds: Vector[string] = sysctlKind ++ [
   "  for rule in [\"OpenSSH\", \"443/tcp\"]",
   "    ufwRule rule",
   "  ufwEnabled \"ufw\"",
-  "  sysctl \"net.ipv4.ip_forward\"",
+  "  kernel \"net.ipv4.ip_forward\"",
   "    value = \"1\"",
   "  pgRole \"app\"",
   "    password = secret.literal(\"s3cret\")",
@@ -806,7 +807,7 @@ vpsKindsConverge()
     "web1 (debian 12, amd64)\n" + " ~ ufwRule OpenSSH allow OpenSSH\n"
       + " ~ ufwRule 443/tcp allow 443/tcp\n"
       + " ~ ufwEnabled ufw enable ufw\n"
-      + " ~ sysctl net.ipv4.ip_forward net.ipv4.ip_forward = 0 -> 1\n"
+      + " ~ kernel net.ipv4.ip_forward net.ipv4.ip_forward = 0 -> 1\n"
       + " ~ pgRole app role app\n"
       + " ~ pgDatabase app database app owned by app\n"
       + "\nPlan: 1 host; 0 to create, 6 to change, 0 to remove, 0 actions.\n"

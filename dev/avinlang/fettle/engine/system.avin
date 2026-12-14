@@ -1,0 +1,432 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{IntV, Node}
+
+import dev.avinlang.fettle.kinds.{
+  hostnameError, mountNumberError, mountPointError, mountWordError, mountedAbsent, sysctlKeyError, sysctlPath,
+  sysctlValueError, timezoneError
+}
+
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The providers of the host's base settings (decision 236): `sysctl`, `hostname`, `timezone` and
+// `mount`. Each probe is POSIX `sh` with `awk`, `head`, `cmp` and `readlink`, as BusyBox has them,
+// reads only, and takes no lock.
+
+// What the one probe of a resource printed, read; an error where it failed.
+private probedOnce(outputs: Vector[Output]) -> Result[Probed, string]
+  if outputs.length != 1 then return Err("the probe gave no output")
+  val o = outputs(0)
+  if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+  Ok(readProbed(o.stdout))
+
+// `text` with every run of white space one space and none at its ends: a setting of several values
+// as the kernel prints it (tabs between them) and as a program declares it compare alike.
+spacedValue(text: string) -> string =
+  text.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ").filter(w -> w.nonEmpty).mkString(" ")
+
+// Whether the host whose facts `ctx` holds runs systemd.
+private onSystemd(ctx: Context) -> bool = ctx.facts.exists(f -> f.init == "Systemd")
+
+// The script lines that write the bytes on standard input to `file` (a shell word) whole: a
+// temporary file in its directory, mode 0644, moved over it.
+private writeWhole(file: string) -> string =
+  s"t=$file\n"
+    + "s=$(mktemp \"${t%/*}/.fettle.XXXXXX\")\n"
+    + "trap 'rm -f \"$s\"' EXIT\n"
+    + "cat >\"$s\"\n"
+    + "chmod 0644 \"$s\"\n"
+    + "mv -f \"$s\" \"$t\"\n"
+    + "trap - EXIT\n"
+
+// --- sysctl ----------------------------------------------------------------------------------------
+
+// The drop-in file of the setting `key` in the directory `dir`: `99-fettle-<key>.conf`, a slash of
+// the key a dot, so it is read after the distribution's own.
+sysctlFile(dir: string, key: string) -> string = s"$dir/99-fettle-${key.replace("/", ".")}.conf"
+
+// The text of the drop-in file setting `key` to `value`.
+sysctlFileText(key: string, value: string) -> string =
+  s"# Managed by fettle (sysctl $key): changes made here are overwritten.\n$key = ${spacedValue(value)}\n"
+
+// The value a drop-in's `content` gives `key`, white space made single, if it gives one.
+sysctlFileValue(content: string, key: string) -> Option[string]
+  for l in content.lines
+    val eq = l.indexOf("=")
+    if eq > 0 && l.slice(0, eq).trim == key then return Some(spacedValue(l.slice(eq + 1, l.byteLength)))
+  None
+
+// The probe of a setting whose file under `/proc/sys` is `p` and whose drop-in is `f`, with `proc`
+// the root of the settings (shell words).
+sysctlProbe(proc: string, p: string, f: string) -> string =
+  s"export LC_ALL=C\np=$p\nf=$f\n"
+    + s"if [ -d $proc ]; then echo proc=yes; else echo proc=no; fi\n"
+    + "if [ -f \"$p\" ]; then echo known=yes; printf 'running=%s\\n' \"$(tr '\\t\\n' '  ' <\"$p\")\"; else echo known=no; fi\n"
+    + "if [ -f \"$f\" ]; then echo file=yes; echo --; cat \"$f\"; else echo file=no; fi"
+
+// The key of a `sysctl`, checked.
+private sysctlKeyOf(node: Node) -> Result[string, string]
+  val key = node.id.title
+  sysctlKeyError(key) match
+    Some(e) -> Err(e)
+    None -> Ok(key)
+
+// The `value` of a `sysctl` that is present, checked.
+private sysctlValueOf(node: Node) -> Result[string, string] = text(node, "value") match
+  None -> Err("a `sysctl` needs the field `value`")
+  Some(v) -> sysctlValueError(v) match
+    Some(e) -> Err(e)
+    None -> Ok(v)
+
+// The provider of `sysctl`. The running value is the file under `proc` (`/proc/sys`) that the key
+// names, read and written as `sysctl -n` and `sysctl -w` read and write it, so the host needs no
+// `sysctl` program; the value at boot is the drop-in `sysctlFile` under `dir` (`/etc/sysctl.d`),
+// which systemd-sysctl and OpenRC's `sysctl` service read. The probe prints `proc=` (whether `proc`
+// is there), `known=` (whether the running kernel has the setting), `running=` and `file=`, then the
+// drop-in after `--`. A setting declared `present = false` loses its drop-in; its running value stays
+// as it is until the next boot, as there is no value to set it back to.
+class SysctlProvider(val dir: string = "/etc/sysctl.d", val proc: string = "/proc/sys"): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val key = sysctlKeyOf(node)?
+    val p = quote(s"$proc/${sysctlPath(key)}")?
+    Ok([Shell(sysctlProbe(quote(proc)?, p, quote(sysctlFile(dir, key))?))])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedOnce(outputs)?
+    val key = sysctlKeyOf(node)?
+    if p.value("proc") != "yes" then return Err(s"this host has no $proc, so it has no kernel settings fettle can set")
+    val file = sysctlFile(dir, key)
+    val hasFile = p.value("file") == "yes"
+    val content = p.rest.getOrElse("")
+    if !flag(node, "present").getOrElse(true)
+      if !hasFile then return Ok(Delta(InSync, "", [], None, p))
+      return Ok(Delta(Remove, s"remove $file", [FieldChange("present", "true", "false")], None, p))
+    val value = spacedValue(sysctlValueOf(node)?)
+    val known = p.value("known") == "yes"
+    val running = spacedValue(p.value("running"))
+    val runningOk = known && running == value
+    val fileOk = hasFile && content == sysctlFileText(key, value)
+    if runningOk && fileOk then return Ok(Delta(InSync, "", [], None, p))
+    val absent = s"the running kernel has no setting `$key` (no $proc/${sysctlPath(key)})"
+    if !known && !installsBefore(node, ctx) then return Err(absent)
+    val changes = Buffer[FieldChange]()
+    if !runningOk then changes += FieldChange("value", if known then running else "none", value)
+    if !fileOk then changes += FieldChange("file", sysctlFileValue(content, key).getOrElse("none"), value)
+    val summary =
+      if runningOk then s"$value at boot"
+      else if known then s"$running -> $value"
+      else s"$value (not in the running kernel yet)"
+    Ok(Delta(if hasFile then Modify else Create, summary, changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val key = sysctlKeyOf(node)?
+    val file = sysctlFile(dir, key)
+    val f = quote(file)?
+    if delta.op == Remove
+      val line = s"rm -f $f"
+      return Ok([Step(s"set -e\n$line\n", Array.empty[byte](), line)])
+    val value = spacedValue(sysctlValueOf(node)?)
+    val script = StringWriter()
+    val shown = Buffer[string]()
+    script.write("set -e\numask 022\n")
+    // The running value first, so a value the kernel refuses is never kept for the next boot.
+    if delta.changes.exists(c -> c.field == "value")
+      val p = quote(s"$proc/${sysctlPath(key)}")?
+      script.write(
+        s"[ -f $p ] || { echo ${quote(s"the running kernel has no setting $key")?} >&2; exit 1; }\n" + s"printf '%s\\n' ${quote(value)?} >$p\n"
+      )
+      shown += s"set $key = $value"
+    var input = Array.empty[byte]()
+    if delta.changes.exists(c -> c.field == "file")
+      script.write(s"mkdir -p ${quote(dir)?}\n" + writeWhole(f))
+      input = sysctlFileText(key, value).utf8
+      shown += s"write $file"
+    Ok([Step(script.text, input, shown.mkString("; "))])
+
+// --- hostname --------------------------------------------------------------------------------------
+
+// The probe of the host name, with `/etc/hostname` at `f`, the kernel's name at `k` and the mount
+// table at `m` (shell words): `kernel=` and `running=`, `file=` and `saved=` (its first line that is
+// neither blank nor a comment), `bound=` (whether `f` is a mount point, as a container's is), and
+// `ctl=` (whether `hostnamectl` is there).
+hostnameProbe(f: string, k: string, m: string) -> string =
+  s"export LC_ALL=C\nF=$f\nexport F\nk=$k\nm=$m\n"
+    + "if [ -r \"$k\" ]; then echo kernel=yes; printf 'running=%s\\n' \"$(cat \"$k\")\"; else echo kernel=no; fi\n"
+    + "if [ -f \"$F\" ]; then echo file=yes; printf 'saved=%s\\n' \"$(awk '!/^[[:space:]]*(#|$)/ { print; exit }' \"$F\")\"; else echo file=no; fi\n"
+    + "if [ -r \"$m\" ] && awk '$2 == ENVIRON[\"F\"] { found = 1 } END { exit !found }' \"$m\"; then echo bound=yes; else echo bound=no; fi\n"
+    + "if command -v hostnamectl >/dev/null 2>&1; then echo ctl=yes; else echo ctl=no; fi"
+
+// The name a `hostname` declares, checked.
+private hostnameOf(node: Node) -> Result[string, string]
+  val name = node.id.title
+  hostnameError(name) match
+    Some(e) -> Err(e)
+    None -> Ok(name)
+
+// The provider of `hostname`: the name the kernel runs with (`kernel`, `/proc/sys/kernel/hostname`)
+// and the one `file` (`/etc/hostname`) gives it at boot. On systemd both are set by `hostnamectl
+// set-hostname`. Elsewhere, and where the file is a mount point (`mounts` says so: a container's,
+// which systemd cannot replace), the file is written where it stands and the running name set by
+// `hostname`. `/etc/hosts` is left alone, as Ansible's `hostname` leaves it: a `lineInFile`
+// declares the line it needs.
+class HostnameProvider(
+    val file: string = "/etc/hostname",
+    val kernel: string = "/proc/sys/kernel/hostname",
+    val mounts: string = "/proc/mounts"
+): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    _ = hostnameOf(node)?
+    Ok([Shell(hostnameProbe(quote(file)?, quote(kernel)?, quote(mounts)?))])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedOnce(outputs)?
+    val name = hostnameOf(node)?
+    if p.value("kernel") != "yes"
+      return Err(s"this host has no $kernel, and fettle sets the host name of Linux hosts")
+    val running = p.value("running")
+    val saved = if p.value("file") == "yes" then p.value("saved") else ""
+    if running == name && saved == name then return Ok(Delta(InSync, "", [], None, p))
+    val changes = Buffer[FieldChange]()
+    if running != name then changes += FieldChange("running", running, name)
+    if saved != name then changes += FieldChange("file", if saved.isEmpty then "none" else saved, name)
+    val summary = if running != name then s"$running -> $name" else s"$name at boot"
+    Ok(Delta(Modify, summary, changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val name = hostnameOf(node)?
+    val n = quote(name)?
+    val lines = Buffer[string]()
+    val bound = delta.current.value("bound") == "yes"
+    if onSystemd(ctx) && delta.current.value("ctl") == "yes" && !bound then lines += s"hostnamectl set-hostname $n"
+    else
+      if delta.changes.exists(c -> c.field == "file") then lines += s"printf '%s\\n' $n >${quote(file)?}"
+      if delta.changes.exists(c -> c.field == "running") then lines += s"hostname $n"
+    Ok([Step(s"set -e\n${lines.mkString("\n")}\n", Array.empty[byte](), lines.mkString("; "))])
+
+// --- timezone --------------------------------------------------------------------------------------
+
+// The probe of the zone `z`, with the zone data under `d`, the link `/etc/localtime` at `l` and
+// Debian's `/etc/timezone` at `t` (shell words): `data=` (whether `d` is there), `zone=` (whether it
+// holds `z`), `link=` (where `l` points), or `copy=` and `same=` (whether `l` is a file holding `z`'s
+// bytes), or `none=yes`; `file=` and `saved=` for `t`, and `ctl=` (whether `timedatectl` is there).
+timezoneProbe(z: string, d: string, l: string, t: string) -> string =
+  s"export LC_ALL=C\nz=$z\nd=$d\nl=$l\nt=$t\n"
+    + "if [ -d \"$d\" ]; then echo data=yes; else echo data=no; fi\n"
+    + "if [ -f \"$d/$z\" ]; then echo zone=yes; else echo zone=no; fi\n"
+    + "if [ -L \"$l\" ]; then printf 'link=%s\\n' \"$(readlink \"$l\")\"\n"
+    + "elif [ -f \"$l\" ]; then echo copy=yes; if [ -f \"$d/$z\" ] && cmp -s \"$l\" \"$d/$z\"; then echo same=yes; else echo same=no; fi\n"
+    + "else echo none=yes; fi\n"
+    + "if [ -f \"$t\" ]; then echo file=yes; printf 'saved=%s\\n' \"$(head -n 1 \"$t\")\"; else echo file=no; fi\n"
+    + "if command -v timedatectl >/dev/null 2>&1; then echo ctl=yes; else echo ctl=no; fi"
+
+// The zone a link to zone data names: what follows its last `zoneinfo/`, else the link itself.
+zoneOfLink(target: string) -> string
+  val i = target.lastIndexOf("zoneinfo/")
+  if i < 0 then target else target.slice(i + 9, target.byteLength)
+
+// The zone a `timezone` declares, checked.
+private zoneOf(node: Node) -> Result[string, string]
+  val zone = node.id.title
+  timezoneError(zone) match
+    Some(e) -> Err(e)
+    None -> Ok(zone)
+
+// The provider of `timezone`: `/etc/localtime` a link to the zone's file under `zoneinfo`
+// (`/usr/share/zoneinfo`), and Debian's `/etc/timezone` naming it where the host has that file. On
+// systemd the link is made by `timedatectl set-timezone`, elsewhere (Alpine, a container) by `ln
+// -sf`. A link already naming the zone, or a copy of its file (as Alpine's `setup-timezone` may
+// make), is in sync. A host with no zone data plans `(tzdata is not installed yet)` where a resource
+// before it may install it (decision 229), and cannot be planned otherwise.
+class TimezoneProvider(
+    val zoneinfo: string = "/usr/share/zoneinfo",
+    val localtime: string = "/etc/localtime",
+    val timezoneFile: string = "/etc/timezone"
+): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val zone = zoneOf(node)?
+    Ok([Shell(timezoneProbe(quote(zone)?, quote(zoneinfo)?, quote(localtime)?, quote(timezoneFile)?))])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedOnce(outputs)?
+    val zone = zoneOf(node)?
+    val current =
+      if p.get("link").isDefined then zoneOfLink(p.value("link"))
+      else if p.value("same") == "yes" then zone
+      else if p.value("copy") == "yes" then "a copy of another zone"
+      else "none"
+    val hasFile = p.value("file") == "yes"
+    val saved = p.value("saved")
+    val linkOk = current == zone
+    val fileOk = !hasFile || saved == zone
+    if linkOk && fileOk then return Ok(Delta(InSync, "", [], None, p))
+    var note = ""
+    if p.value("data") != "yes"
+      if !installsBefore(node, ctx)
+        return Err(s"this host has no time zone data ($zoneinfo): install the package `tzdata` before it")
+      note = " (tzdata is not installed yet)"
+    else if p.value("zone") != "yes" then return Err(s"there is no time zone `$zone` in $zoneinfo")
+    val changes = Buffer[FieldChange]()
+    if !linkOk then changes += FieldChange("zone", current, zone)
+    if !fileOk then changes += FieldChange("file", saved, zone)
+    val from = if linkOk then saved else current
+    Ok(Delta(Modify, s"$from -> $zone$note", changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val zone = zoneOf(node)?
+    val z = quote(zone)?
+    val data = quote(s"$zoneinfo/$zone")?
+    val lines = Buffer[string]()
+    if delta.changes.exists(c -> c.field == "zone")
+      lines += s"[ -f $data ] || { echo ${quote(s"there is no time zone $zone in $zoneinfo: install the package tzdata")?} >&2; exit 1; }"
+      if onSystemd(ctx) && delta.current.value("ctl") == "yes" then lines += s"timedatectl set-timezone $z"
+      else lines += s"ln -sf $data ${quote(localtime)?}"
+    if delta.changes.exists(c -> c.field == "file") then lines += s"printf '%s\\n' $z >${quote(timezoneFile)?}"
+    val shown = lines.filter(l -> !l.startsWith("[ "))
+    Ok([Step(s"set -e\n${lines.mkString("\n")}\n", Array.empty[byte](), shown.mkString("; "))])
+
+// --- mount -----------------------------------------------------------------------------------------
+
+// The probe of the mount point `p`, with `/etc/fstab` at `f` and the mount table at `m` (shell
+// words): `dir=` (whether `p` is a directory), `table=` (whether `m` can be read), `lines=` (how many
+// lines of `f` mount at `p`) and `line=` (the first of them), and `mounted=` with the `source=` and
+// `type=` of what is mounted there now.
+mountProbe(p: string, f: string, m: string) -> string =
+  s"export LC_ALL=C\nP=$p\nexport P\nf=$f\nm=$m\n"
+    + "if [ -d \"$P\" ]; then echo dir=yes; else echo dir=no; fi\n"
+    + "if [ -f \"$f\" ]; then awk '$1 !~ /^#/ && $2 == ENVIRON[\"P\"] { n++; if (n == 1) print \"line=\" $0 } END { print \"lines=\" n + 0 }' \"$f\"; else echo lines=0; fi\n"
+    + "if [ -r \"$m\" ]; then echo table=yes; awk '$2 == ENVIRON[\"P\"] { s = $1; t = $3 } END { if (s != \"\") { print \"mounted=yes\"; print \"source=\" s; print \"type=\" t } else print \"mounted=no\" }' \"$m\"; else echo table=no; fi"
+
+// The words of an `/etc/fstab` line, with the `dump` and `passno` it leaves out as 0.
+fstabWords(line: string) -> Vector[string]
+  val words = line.replace("\t", " ").split(" ").filter(w -> w.nonEmpty).toVector
+  if words.length == 4 then words ++ ["0", "0"] else if words.length == 5 then words ++ ["0"] else words
+
+// What a `mount` declares, checked: its mount point, and for a mount that is present its line in
+// `/etc/fstab` and whether it is mounted.
+data MountSpec(path: string, present: bool, line: Vector[string], mounted: bool)
+
+// The word `field` of a mount's line, `default` when it is not set, checked.
+private mountWord(node: Node, field: string, default: Option[string]) -> Result[string, string] =
+  text(node, field).orElse(default) match
+    None -> Err(s"a `mount` needs the field `$field`")
+    Some(t) -> mountWordError(field, t) match
+      Some(e) -> Err(e)
+      None -> Ok(t)
+
+// The number `field` of a mount's line, 0 when it is not set, checked.
+private mountNumber(node: Node, field: string) -> Result[string, string] = node.field(field) match
+  Some(IntV(n)) -> mountNumberError(field, n) match
+    Some(e) -> Err(e)
+    None -> Ok(s"$n")
+  _ -> Ok("0")
+
+// What the mount `node` declares, its line's words `src`, the path, `fstype`, `options`, `dump` and
+// `passno`.
+mountSpecOf(node: Node) -> Result[MountSpec, string]
+  val path = node.id.title
+  mountPointError(path) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val present = flag(node, "present").getOrElse(true)
+  val mounted = flag(node, "mounted")
+  if !present
+    if mounted == Some(true) then return Err(mountedAbsent)
+    return Ok(MountSpec(path, false, [], false))
+  val line = [
+    mountWord(node, "src", None)?,
+    path,
+    mountWord(node, "fstype", None)?,
+    mountWord(node, "options", Some("defaults"))?,
+    mountNumber(node, "dump")?,
+    mountNumber(node, "passno")?
+  ]
+  Ok(MountSpec(path, true, line, mounted.getOrElse(true)))
+
+// The provider of `mount`: the mount point's one line in `fstab` (`/etc/fstab`) and whether it is
+// mounted now, as `mounts` (`/proc/mounts`) says. A mount is never formatted (no `mkfs`); its mount
+// point is made when it is mounted. Its line replaces every line of `fstab` mounting at its path, the
+// others kept as they are, in their order. A mounted line whose `src` or `fstype` changes is
+// unmounted and mounted again, and one whose `options` change is remounted (`mount -o remount`). A
+// mount declared `mounted = false` keeps its line and is unmounted; one declared `present = false`
+// loses it and is unmounted.
+class MountProvider(val fstab: string = "/etc/fstab", val mounts: string = "/proc/mounts"): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val spec = mountSpecOf(node)?
+    Ok([Shell(mountProbe(quote(spec.path)?, quote(fstab)?, quote(mounts)?))])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedOnce(outputs)?
+    val spec = mountSpecOf(node)?
+    if p.value("table") != "yes" then return Err(s"this host has no $mounts to say what is mounted")
+    val lines = p.value("lines").toLongOption().getOrElse(0)
+    val current = if lines > 0 then fstabWords(p.value("line")) else []
+    val mounted = p.value("mounted") == "yes"
+    val shown = (words: Vector[string]) -> if words.isEmpty then "none" else words.mkString(" ")
+    val changes = Buffer[FieldChange]()
+    val words = Buffer[string]()
+    if !spec.present
+      if lines > 0
+        changes += FieldChange("fstab", shown(current), "none")
+        words += "remove from /etc/fstab"
+      if mounted
+        changes += FieldChange("mounted", "true", "false")
+        words += "unmount"
+      if changes.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+      return Ok(Delta(Remove, words.mkString(", "), changes.toVector, None, p))
+    val lineOk = lines == 1 && current == spec.line
+    if !lineOk
+      changes += FieldChange("fstab", shown(current), shown(spec.line))
+      if lines > 0 then words += "change /etc/fstab" else words += s"${spec.line(0)} (${spec.line(2)})"
+    if spec.mounted && !mounted
+      changes += FieldChange("mounted", "false", "true")
+      words += "mount"
+    else if spec.mounted && mounted && !lineOk && current.length >= 4
+      if current(0) != spec.line(0) || current(2) != spec.line(2)
+        changes += FieldChange("mounted", s"${current(0)} (${current(2)})", s"${spec.line(0)} (${spec.line(2)})")
+        words += "unmount and mount again"
+      else if current(3) != spec.line(3)
+        changes += FieldChange("options", current(3), spec.line(3))
+        words += "remount"
+    else if !spec.mounted && mounted
+      changes += FieldChange("mounted", "true", "false")
+      words += "unmount"
+    if changes.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+    Ok(Delta(if lines > 0 then Modify else Create, words.mkString(", "), changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val spec = mountSpecOf(node)?
+    val change = (field: string) -> delta.changes.find(c -> c.field == field)
+    val mountedChange = change("mounted")
+    val unmount = mountedChange.exists(c -> c.after != "true")
+    val mountAgain = mountedChange.exists(c -> c.before != "false" && c.after != "false")
+    val mount = mountedChange.exists(c -> c.after != "false")
+    val script = StringWriter()
+    val shown = Buffer[string]()
+    val p = quote(spec.path)?
+    script.write(s"set -e\numask 022\nP=$p\nexport P\n")
+    if unmount || mountAgain
+      script.write("umount \"$P\"\n")
+      shown += s"umount ${spec.path}"
+    if change("fstab").isDefined
+      val l = if spec.present then spec.line.mkString(" ") else ""
+      script.write(
+        s"f=${quote(fstab)?}\nL=${quote(l)?}\nexport L\n" + "s=$(mktemp \"${f%/*}/.fettle.XXXXXX\")\n"
+          + "trap 'rm -f \"$s\"' EXIT\n"
+          + "if [ -f \"$f\" ]; then o=$f; else o=/dev/null; fi\n"
+          + "awk '$1 !~ /^#/ && $2 == ENVIRON[\"P\"] { if (ENVIRON[\"L\"] != \"\" && !done) { print ENVIRON[\"L\"]; done = 1 } next } { print } END { if (ENVIRON[\"L\"] != \"\" && !done) print ENVIRON[\"L\"] }' \"$o\" >\"$s\"\n"
+          + "chmod 0644 \"$s\"\n"
+          + "mv -f \"$s\" \"$f\"\n"
+          + "trap - EXIT\n"
+      )
+      shown += if spec.present then s"write ${spec.path}'s line in $fstab" else s"remove ${spec.path}'s line from $fstab"
+    if mount
+      script.write("mkdir -p \"$P\"\nmount \"$P\"\n")
+      shown += s"mount ${spec.path}"
+    if change("options").isDefined
+      script.write("mount -o remount \"$P\"\n")
+      shown += s"remount ${spec.path}"
+    Ok([Step(script.text, Array.empty[byte](), shown.mkString("; "))])
+
+  // Mounting makes the mount point and the directories above it (`mkdir -p`).
+  override mayMakeDirectory(node: Node, dir: string) -> bool =
+    flag(node, "mounted").getOrElse(true) && (node.id.title == dir || node.id.title.startsWith(dir + "/"))

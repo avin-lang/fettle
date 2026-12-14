@@ -36,6 +36,122 @@ val commonFields: List[FieldSpec] = [
   FieldSpec("delay", DurationT, false, "5s")
 ]
 
+// A kernel setting (decision 236): titled by its key, its `value` both the running one and the one
+// a drop-in file under `/etc/sysctl.d` sets at boot; `present = false` removes the file.
+val sysctlKind: KindSpec = KindSpec(
+  "sysctl",
+  StringT,
+  "Sysctl",
+  [FieldSpec("value", StringT), FieldSpec("present", BoolT, false, "true")]
+)
+
+// The host's name (decision 236), the title: the running name and `/etc/hostname`.
+val hostnameKind: KindSpec = KindSpec("hostname", StringT, "Hostname", [])
+
+// The host's time zone (decision 236), the title, a zone of `/usr/share/zoneinfo`.
+val timezoneKind: KindSpec = KindSpec("timezone", StringT, "Timezone", [])
+
+// A file system mounted at the path of the title (decision 236): its `/etc/fstab` line, made of `src`,
+// `fstype`, `options`, `dump` and `passno`, and whether it is mounted now. A mount that is present
+// needs `src` and `fstype`; one declared `present = false` needs neither, so the schema requires none.
+val mountKind: KindSpec = KindSpec(
+  "mount",
+  PathT,
+  "Mount",
+  [
+    FieldSpec("src", StringT),
+    FieldSpec("fstype", StringT),
+    FieldSpec("options", StringT, false, "defaults"),
+    FieldSpec("dump", IntT, false, "0"),
+    FieldSpec("passno", IntT, false, "0"),
+    FieldSpec("mounted", BoolT, false, "true"),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// Whether `c` may be in a sysctl key: a letter, a digit, or one of `_-.:/@+`.
+private sysctlKeyChar(c: char) -> bool =
+  'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || "_-.:/@+".contains(s"$c")
+
+// Why `key` is not a kernel setting's name written with dots (`net.ipv4.ip_forward`), or `None` when
+// it is one: words of letters, digits and `_-:@+` joined by single dots, a word after the first
+// holding a `/` where the name it stands for holds a dot (`eth0/100`), never at a word's end. A key
+// written with slashes (`net/ipv4/ip_forward`) is refused, as its first word would hold one.
+sysctlKeyError(key: string) -> Option[string]
+  val words = key.split(".")
+  val good = key.nonEmpty && !key.startsWith("-") && key.forall(c -> sysctlKeyChar(c)) && words.forall(
+    w -> w.nonEmpty && !w.startsWith("/") && !w.endsWith("/") && !w.contains("//")
+  )
+  if good && words(0).contains("/") then Some(
+    s"`$key` is written with slashes: write a sysctl key with dots, as `sysctl -a` lists it (`net.ipv4.ip_forward`)"
+  )
+  else if good then None
+  else Some(
+    s"`$key` is not a kernel setting: a sysctl key is words joined by dots (`net.ipv4.ip_forward`), of letters, digits and `_-:@+`"
+  )
+
+// The path under `/proc/sys` of the setting `key` (checked by `sysctlKeyError`): its dots are the
+// path's slashes, and a slash in a word the dot of a name (`eth0/100` is the interface `eth0.100`).
+sysctlPath(key: string) -> string = key.split(".").map(w -> w.replace("/", ".")).mkString("/")
+
+// Why a sysctl's `value` is refused, or `None`: it is one line, and not empty.
+sysctlValueError(value: string) -> Option[string] =
+  if value.trim.isEmpty then Some("`value` is empty, and a kernel setting is set to a value")
+  else if value.exists(c -> int(c) < 32 && c != '\t' || int(c) == 127) then Some(
+    "`value` is one line of text, and this holds a line end or a control character"
+  )
+  else None
+
+// Why `name` is not a host name, or `None` when it is one: labels of letters, digits and `-`, each
+// 1 to 63 of them and neither beginning nor ending with `-`, joined by dots, at most 64 characters
+// in all, as the kernel keeps it.
+hostnameError(name: string) -> Option[string]
+  val label = (l: string) ->
+    1 <= l.byteLength <= 63 && !l.startsWith("-") && !l.endsWith("-") && l.forall(
+      c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '-'
+    )
+  if name.byteLength > 64 then Some(s"`$name` is longer than a host name's 64 characters")
+  else if name.nonEmpty && name.split(".").forall(l -> label(l)) then None
+  else Some(
+    s"`$name` is not a host name: labels of letters, digits and `-`, joined by dots, none beginning or ending with `-`"
+  )
+
+// Why `zone` is not a time zone's name (`UTC`, `America/Montreal`, `Etc/GMT+5`), or `None` when it
+// is one: words of letters, digits and `_-+` joined by single slashes.
+timezoneError(zone: string) -> Option[string] =
+  if zone.nonEmpty && zone.split("/").forall(
+    w -> w.nonEmpty && w.forall(
+      c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '_' || c == '-' || c == '+'
+    )
+  ) then None
+  else Some(s"`$zone` is not a time zone: a zone is named as under /usr/share/zoneinfo (`UTC`, `Europe/Paris`)")
+
+// Why the field `field` (`src`, `fstype` or `options`) of a `mount` is refused, or `None`: one
+// word of `/etc/fstab`, not empty and holding no white space or `#`.
+mountWordError(field: string, text: string) -> Option[string] =
+  if text.isEmpty then Some(s"`$field` is empty, and it is a field of the mount's /etc/fstab line")
+  else if text.exists(c -> int(c) <= 32 || int(c) == 127 || c == '#') then Some(
+    s"`$field` is one word of the mount's /etc/fstab line, and `$text` holds white space or a `#`"
+  )
+  else None
+
+// Why the path `path` cannot be a mount point, or `None`: a word of an `/etc/fstab` line holds no
+// white space, `#` or `\`, which the file would need escaped.
+mountPointError(path: string) -> Option[string] =
+  if path.exists(c -> int(c) <= 32 || int(c) == 127 || c == '#' || c == '\\') then Some(
+    s"`$path` holds white space, a `#` or a `\\`, which a mount point's /etc/fstab line cannot hold as written"
+  )
+  else None
+
+// Why a mount's `dump` or `passno` is refused, or `None`: 0 or more.
+mountNumberError(field: string, n: long) -> Option[string] =
+  if n >= 0 then None else Some(s"`$field` is 0 or more, and this is $n")
+
+// Why a mount declared `present = false` and `mounted = true` is refused: without its line it is
+// unmounted.
+val mountedAbsent: string =
+  "a mount declared `present = false` loses its /etc/fstab line and is unmounted, so it cannot be `mounted = true`"
+
 // Why a resource's `retries` is refused, at check and at plan: `n` is negative.
 retriesError(
     n: long
@@ -424,7 +540,8 @@ val failTextEmpty: string = "`failIfOutputHas` is empty, and every output holds 
 // Every built-in kind, in the order the design lists them.
 val builtinKinds: List[KindSpec] = [
   packageKind, upgradeKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind,
-  blockInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind, waitForKind
+  blockInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind, waitForKind,
+  sysctlKind, hostnameKind, timezoneKind, mountKind
 ]
 
 // The built-in kind named `name`.
