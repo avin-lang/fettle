@@ -604,6 +604,10 @@ preview, the per-resource probe is the truth.
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
+| `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
+
+Every kind also has `timeout`, `retries` (`0`) and `delay` (`5s`): a change or an action that fails
+is tried again `retries` more times, `delay` apart (decision 235).
 
 `render(template, args…)` makes a `file`'s `content`. Templates are text files whose first line
 declares typed parameters (`@params(site: Site)`); the body uses `${expr}` and `@for`/`@if` lines.
@@ -3193,3 +3197,51 @@ user.
     first, so a package such as a vendor's `*-archive-keyring`, whose sources file needs a refresh,
     is followed by one. (g) A package declared absent is never looked for. No diagnostic code: these
     are plan outcomes, as 148's and 229's.
+235. **Polling: `retries` and `delay` on every resource, and the kind `waitFor`** (2026-12-14;
+    Ansible's `retries`/`delay`/`until`, `wait_for` and `uri`). (a) Every kind, built-in or declared,
+    has `retries` (an `int`, `0`) and `delay` (a `duration`, `5s`, Ansible's default) beside
+    `timeout`, so one rule covers them all and a declared kind's parameter may not take either name
+    (`E0280`). A change whose try fails is tried again after `delay`, up to `retries` more times:
+    the resource is probed again first, so a try that failed but left it as declared counts as
+    changed with no further try, and one that still differs gets fresh steps from the new probe.
+    The same holds for an action a trigger runs, which is run again whole. Resources applied
+    together (packages in one transaction) are tried together, with the largest `retries` and
+    `delay` among them. (b) `timeout` bounds each try, not their sum: a try that runs past it is
+    never tried again, as the session it was cut off in cannot be trusted (124), nor is a failure
+    that stops the host; `--host-timeout` bounds the whole. (c) The plan says nothing of retries.
+    The apply prints a line for each try that failed before another, `web1  retry   command
+    migrate: try 1 of 4 failed (a command failed, exited with status 1); again in 5s`, and a
+    change that fails at last reports the last try's error, its reason ending `(tried 4 times)`.
+    (d) No `until`: Ansible's mostly tests a registered result, which fettle does not have; a
+    command whose success is another program's answer runs it as its last step (`run =
+    sh"migrate && check"`) or reads its own output (`failIfOutputHas`, 226), and waiting for a
+    condition is a `waitFor` after the command. (e) **`waitFor` is titled by what it waits for**,
+    so the frequent forms are one line: `waitFor "port 5432"` (a TCP port that takes a connection,
+    at `address`, `127.0.0.1` when not given), `waitFor "http://localhost:8000/health"` (an `http`
+    or `https` URL answering with a 2xx status, or `status`) and `waitFor "/run/app.sock"` (an
+    absolute path that exists); `contains = "ok"` asks a URL's body or a path's file to hold that
+    text, matched as written, as 226's is. The title is also the identity, so two waits differ by
+    what they wait for, and a field-per-form spelling (`port = 5432`) would have needed a title
+    that says nothing. `timeout` is how long it waits in all (`5m` when not given, Ansible's 300
+    s) and `delay` how long between probes (`1s`). (f) Its probe is POSIX `sh`. A port is
+    connected to with `bash`'s `/dev/tcp`; on a host without `bash` (BusyBox), a loopback address
+    is found listening in `/proc/net/tcp` and `/proc/net/tcp6` by `awk`; else `nc -z`; `timeout 5`
+    bounds a connection where the host has `timeout`. A URL is fetched with `curl`, else `wget`
+    (as `download`'s), following redirects, ten seconds at most. (g) A condition that holds is in
+    sync; one that does not plans `~ waitFor port 5432 (wait up to 5m)`, counted apart in the
+    summary (`1 condition to wait for.`), never as a change. At apply it is probed again, as every
+    resource is once the host has changed, so a wait behind a service that starts before it
+    (decision 229's order) usually holds at once; otherwise it is probed every `delay` until it
+    holds, the outcome `waited`, which counts as no change, or until `timeout` has passed, the
+    failure saying what the last probe saw (`it did not hold within 5m: nothing took a connection
+    on 127.0.0.1 port 5432`, `status 503`, `no answer: curl: (7) …`, `no such path`). A failed
+    wait stops the host, as what follows a `waitFor` comes after it to find the condition met.
+    (h) A host with nothing to test the condition with (no `curl` or `wget`; no `bash`,
+    `/proc/net/tcp` or `nc`) cannot be planned, unless a resource before it may install one, as
+    229 says: it plans `(curl or wget is not installed yet; wait up to 5m)` and is judged at apply.
+    (i) Diagnostics, checked where written out and, computed, at plan in the same words: `E0296`
+    a title that is not `port <1–65535>`, an `http(s)` URL or an absolute path; `E0297` a field
+    the form does not read (`address` without a port, `status` without a URL, `contains` with a
+    port) and `retries` on a `waitFor`, which waits until its `timeout` instead; `E0298` a
+    negative `retries` on any resource, a `status` outside 100–599, an empty or multi-line
+    `contains` and an `address` that is empty or holds a space. A `waitFor` has no `present`.
