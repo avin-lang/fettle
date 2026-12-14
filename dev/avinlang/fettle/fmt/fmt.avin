@@ -3,9 +3,9 @@ module dev.avinlang.fettle.fmt
 import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment, ConnectD, DataD,
   Decl, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE, KindD, IfS, Import, IntE,
-  IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern,
+  IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ReE,
   ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD,
-  ValS, VariantP, WildP, WithE, octal
+  ValS, VariantP, WildP, WithE, octal, rawText
 }
 
 // The canonical text of a file: two spaces a level, nothing aligned, operators spaced. One blank line
@@ -506,6 +506,7 @@ showExpr(e: Expr) -> string = e match
   StrE(parts, multi, s) -> showString("", parts, multi, s)
   ShE(parts, multi, s) -> showString("sh", parts, multi, s)
   CmdE(parts, multi, s) -> showString("cmd", parts, multi, s)
+  ReE(parts, _) -> s"re\"${showRegexParts(parts)}\""
   NameE(n, _) -> n
   FieldE(t, n, _) -> s"${operand(t, 7)}.$n"
   CallE(callee, args, _) -> s"${operand(callee, 7)}(${args.map(a -> showArg(a)).mkString(", ")})"
@@ -578,6 +579,17 @@ showParts(parts: List[StrPart], multiline: bool, closesAfter: bool) -> string
             '\n' -> if multiline && !closesAfter then out.writeChar(c) else out.write("\\n")
             _ -> out.writeChar(c)
         if run > 0 then out.write(quoteRun(run, closesAfter && i == parts.length - 1))
+      ExprP(NameE(n, _)) if !n.isEmpty && !nameCharFollows(parts.toVector, i + 1) -> out.write(s"$$$n")
+      ExprP(x) -> out.write(s"$${${showExpr(x)}}")
+  out.text
+
+// A `re"…"`'s pieces as written: its text as it is, but for a `$` that would begin an interpolation,
+// which is doubled; an interpolation as in any string.
+private showRegexParts(parts: List[StrPart]) -> string
+  val out = StringWriter()
+  for (p, i) in parts.zipWithIndex
+    p match
+      TextP(t) -> out.write(rawText(t, i + 1 < parts.length))
       ExprP(NameE(n, _)) if !n.isEmpty && !nameCharFollows(parts.toVector, i + 1) -> out.write(s"$$$n")
       ExprP(x) -> out.write(s"$${${showExpr(x)}}")
   out.text

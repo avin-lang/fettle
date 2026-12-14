@@ -18,9 +18,9 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
   DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE,
   FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
-  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ResourceDecl, ResourceS,
-  RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD,
-  ValS, Variant, VariantP, WildP, WithE
+  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, ResourceDecl,
+  ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr,
+  UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -1735,6 +1735,21 @@ class Checker(
       shellQuoting(parts)
       CommandTy
     CmdE(parts, _, s) -> commandString(parts, s, env)
+    ReE(parts, s) ->
+      interpolations(parts, env)
+      // An interpolation is literal text, whatever its value, so it adds no group and the pattern's
+      // validity does not hang on it.
+      val pattern = parts.map(p -> p match
+        TextP(t) -> t
+        ExprP(_) -> quotedPattern("x")).mkString("")
+      val shown = parts.map(p -> p match
+        TextP(t) -> t
+        ExprP(x) -> s"$${${showExpr(x)}}").mkString("")
+      regexOf(pattern, shown) match
+        Ok(r) -> RegexTy(groupCount(r))
+        Err(why) ->
+          error("E0325", why, s, "not a regex")
+          ErrTy
     NameE(n, s) -> name(n, s, env)
     FieldE(target, field, s) -> fieldOf(target, field, s, env)
     CallE(callee, args, s) -> call(callee, args, s, env, expected)
@@ -2359,6 +2374,66 @@ class Checker(
       (StrTy, "contains") ->
         takes(method, args, [("text to find", StrTy)], s, env)
         BoolTy
+      (StrTy, "matches") ->
+        regexCall(method, args, s, env)
+        BoolTy
+      (StrTy, "find") ->
+        regexCall(method, args, s, env)
+        OptTy(StrTy)
+      (StrTy, "findAll") ->
+        regexCall(method, args, s, env)
+        ListTy(StrTy)
+      (StrTy, "groups") ->
+        val groups = regexCall(method, args, s, env)
+        if groups == unknownGroups
+          computedGroups(method, args.head, "")
+          ErrTy
+        else if groups == 0
+          error(
+            "E0327",
+            "`groups` answers a pattern's groups, and this pattern has none",
+            args.head.value.extent,
+            "no groups",
+            "group what to take out, as `re\"^v(\\d+)\"`; `find` answers the whole match"
+          )
+          ErrTy
+        else if groups == 1 then OptTy(StrTy)
+        else if groups > 1 then OptTy(TupleTy((1 .. groups).map(_ -> StrTy).toList))
+        else ErrTy
+      (StrTy, "replaceAll") -> args match
+        [pattern, Arg(name, LambdaE(ps, body, ls), fs)] ->
+          val groups = patternArg(method, pattern, env)
+          if !name.isEmpty
+            error("E0267", s"`$method` takes its arguments by position, not by name", fs, "named argument")
+          val wanted = max(groups, 1)
+          if groups == unknownGroups
+            computedGroups(method, pattern, " given a function")
+          else if groups >= 0 && ps.length != wanted
+            val what = if groups == 0 then "the whole match, as there are no groups" else s"its ${count(groups)} groups"
+            error(
+              "E0328",
+              s"this pattern gives the function ${count(wanted)} ${if wanted == 1 then "string" else "strings"}, $what, and the function takes ${count(ps.length)}",
+              ls,
+              s"${count(ps.length)} ${if ps.length == 1 then "parameter" else "parameters"}",
+              "write one parameter for each group, in order: `(major, minor) -> \"$minor.$major\"`"
+            )
+          val inner = scoped(ps.map(p -> Local(p, StrTy, ls, false)), env)
+          val result = expr(body, inner, Some(StrTy))
+          if !fits(result, StrTy)
+            error(
+              "E0267",
+              s"`replaceAll`'s function answers the replacement, a `string`, but this is ${quotedWithArticle(result.shown)}",
+              body.extent,
+              s"${article(result.shown)} ${result.shown}"
+            )
+          StrTy
+        [pattern, replacement] ->
+          patternArg(method, pattern, env)
+          argType(method, replacement, "replacement", StrTy, env)
+          StrTy
+        _ ->
+          takes(method, args, [("pattern", RegexTy(0)), ("replacement", StrTy)], s, env)
+          StrTy
       (StrTy, "toInt") ->
         takes(method, args, [], s, env)
         target match
@@ -2526,6 +2601,50 @@ class Checker(
     for (a, (d, w)) in args.zip(wanted)
       argType(fn, a, d, w, env)
     true
+
+  // Checks a regex function given its pattern alone, answering what `patternArg` does, or
+  // `refusedPattern` where the number of arguments is wrong.
+  private regexCall(fn: string, args: List[Arg], s: Span, env: List[Local]) -> int = args match
+    [a] -> patternArg(fn, a, env)
+    _ ->
+      takes(fn, args, [("pattern", RegexTy(0))], s, env)
+      refusedPattern
+
+  // Checks a regex function's pattern: a `regex`, whose number of groups it answers, or a `string`,
+  // a pattern computed at evaluation whose groups are `unknownGroups`; a string literal is compiled
+  // here all the same. Anything else is refused, answering `refusedPattern`.
+  private patternArg(fn: string, a: Arg, env: List[Local]) -> int
+    if !a.name.isEmpty
+      error("E0267", s"`$fn` takes its arguments by position, not by name", a.span, "named argument")
+    expr(a.value, env, None) match
+      RegexTy(n) -> n
+      StrTy ->
+        a.value match
+          StrE(parts, _, ps) -> literalText(parts).foreach(p -> regexOf(p, p) match
+            Err(why) -> error("E0325", why, ps, "not a regex")
+            Ok(_) -> ())
+          _ -> ()
+        unknownGroups
+      ErrTy -> refusedPattern
+      other ->
+        error(
+          "E0267",
+          s"`$fn`'s pattern is a `regex` or a `string`, but this is ${quotedWithArticle(other.shown)}",
+          a.value.extent,
+          s"${article(other.shown)} ${other.shown}"
+        )
+        refusedPattern
+
+  // Refuses `fn`'s use, with `pattern` a string, of the pattern's groups, which only a `re"…"` makes
+  // known before evaluation.
+  private computedGroups(fn: string, pattern: Arg, given: string)
+    error(
+      "E0326",
+      s"`$fn`$given needs the pattern's groups, and a pattern in a `string` has them only at evaluation",
+      pattern.value.extent,
+      "a string",
+      "write the pattern as `re\"…\"`, whose groups `check` counts"
+    )
 
   // Checks one argument of a built-in function: given by position, and of type `wanted`, which is
   // what the argument's own checking expects unless `expecting` is false.

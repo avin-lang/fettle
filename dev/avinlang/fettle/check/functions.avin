@@ -2,6 +2,7 @@ module dev.avinlang.fettle.check
 
 import avin.crypto
 import avin.encoding
+import avin.regex.{Regex}
 
 import dev.avinlang.fettle.kinds.{normalAbsolute}
 
@@ -14,7 +15,7 @@ functionsOf(t: Ty) -> List[string]
   val own: List[string] = t match
     StrTy -> [
       "trim", "toLower", "toUpper", "length", "split", "replace", "startsWith", "endsWith", "contains", "toInt",
-      "basename", "dirname", "toBase64", "fromBase64", "sha256"
+      "basename", "dirname", "toBase64", "fromBase64", "sha256", "matches", "find", "findAll", "groups", "replaceAll"
     ]
     PathTy -> ["basename", "dirname"]
     ListTy(_) -> [
@@ -43,6 +44,10 @@ fettleName(jinja: string) -> Option[string] = jinja match
   "b64encode" -> Some("toBase64")
   "b64decode" -> Some("fromBase64")
   "hash" -> Some("sha256")
+  "regex_replace" -> Some("replaceAll")
+  "regex_search" -> Some("find")
+  "regex_findall" -> Some("findAll")
+  "match" | "search" -> Some("matches")
   _ -> None
 
 // Whether a value of type `t` has a text form: what `${…}` interpolates and `toString` writes.
@@ -124,6 +129,25 @@ base64Text(text: string) -> Result[string, string]
 
 // The SHA-256 digest of `text`'s UTF-8 bytes, in lower-case hexadecimal, as `sha256sum` writes it.
 sha256Hex(text: string) -> string = encoding.toHex(crypto.sha256(text))
+
+// The regex `pattern` compiles to, or why there is none (E0325's message), the pattern named as
+// `shown`, as the source writes it; where that is other text, the error's index is left out.
+regexOf(pattern: string, shown: string) -> Result[Regex, string] = Regex.compile(pattern) match
+  Ok(r) -> Ok(r)
+  Err(e) ->
+    val near = if e.index >= 0 && pattern == shown then s" near index ${e.index}" else ""
+    Err(s"`$shown` is not a valid regex: ${e.description}$near")
+
+// What the checker counts as the groups of a pattern in a `string`, known only at evaluation, and of
+// a pattern already refused.
+val unknownGroups: int = -1
+val refusedPattern: int = -2
+
+// The number of capturing groups `r` has.
+groupCount(r: Regex) -> int = r.pattern.groupCount
+
+// The pattern an interpolation's `text` stands for in a `re"…"`: the text matched literally.
+quotedPattern(text: string) -> string = Regex.quote(text)
 
 private withoutTrailingSlashes(p: string) -> string
   var out = p

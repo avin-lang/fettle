@@ -484,6 +484,10 @@ class Lexer(val file: string, val text: string)
       advance()
       val (parts, multi) = lexString(start)
       out += CmdLit(parts, multi, spanFrom(start))
+    else if c == 'r' && peekAt(1) == 'e' && peekAt(2) == '"'
+      advance()
+      advance()
+      out += RegexLit(lexRegex(start), spanFrom(start))
     else if isNameStart(c)
       val from = at
       while !atEnd && isNameChar(peek())
@@ -648,6 +652,62 @@ class Lexer(val file: string, val text: string)
         advance()
     flushChunk(parts, buf, chunkStart)
     (parts.toList, false)
+
+  // Lexes a regex literal whose opening quote is at `at`. Its text is the regex's own: a backslash and
+  // the character after it are kept as written, an escaped quote among them, so `\d` and `\.` need no
+  // doubling. `$name`, `${expr}` and `$$` are as in any string; any other `$` is the regex's anchor.
+  private lexRegex(start: Pos) -> List[Piece]
+    val parts = Buffer[Piece]()
+    if peekAt(1) == '"' && peekAt(2) == '"'
+      advance()
+      advance()
+      advance()
+      error(
+        "E0119",
+        "a regex is written on one line, as `re\"…\"`",
+        spanFrom(start),
+        "`re\"\"\"`",
+        "a regex has no `\"\"\"…\"\"\"` form"
+      )
+      // The text up to its closing quotes is passed over, so it adds no errors of its own.
+      while !atEnd && !(peek() == '"' && peekAt(1) == '"' && peekAt(2) == '"')
+        advance()
+      for _ in 0 ..< 3
+        if !atEnd then advance()
+      return []
+    advance()
+    val buf = StringWriter()
+    var chunkStart = pos()
+    while true
+      if atEnd || peek() == '\n' || peek() == '\r'
+        error(
+          "E0111",
+          "this regex is not closed on its line",
+          spanFrom(start),
+          "regex begins here",
+          "end it with `\"`; a `\\\"` is a quote in the pattern, not its end"
+        )
+        break
+      val c = peek()
+      if c == '"'
+        advance()
+        break
+      if c == '\\'
+        buf.writeChar(c)
+        advance()
+        if !atEnd && peek() != '\n' && peek() != '\r'
+          buf.writeChar(peek())
+          advance()
+      else if c == '$' && (peekAt(1) == '$' || peekAt(1) == '{' || isNameStart(peekAt(1)))
+        val hole = lexDollar(parts, buf, chunkStart, false)
+        if hole.isDefined
+          chunkStart = pos()
+          if hole == Some(false) then break
+      else
+        buf.writeChar(c)
+        advance()
+    flushChunk(parts, buf, chunkStart)
+    parts.toList
 
   private flushChunk(parts: Buffer[Piece], buf: StringWriter, chunkStart: Pos)
     val t = buf.text
