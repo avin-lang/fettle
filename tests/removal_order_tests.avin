@@ -168,26 +168,27 @@ planInRunOrder()
   assertEq(planText(p, dir).lines.slice(1, 4).toVector, [" + package git", " - user ana", " - group staff"])
   _ = fs.removeDirAll(dir)
 
-@test("a removed source of a trigger goes before the resource it triggers, and the action runs")
+@test("a removed source of a trigger is removed with the other removals, and the action runs after it")
 triggerSourceRemoved()
   val b = GraphBuilder()
   b.add(node("package", "x", 1, [absent]))
   val old = b.add(node("file", "/etc/app/old.conf", 2, [absent]))
   val reload = b.add(node("command", "reload", 3))
   b.trigger([old], reload, "run", at(3))
-  assertEq(orderOf(b), "file /etc/app/old.conf, command reload, package x")
+  assertEq(orderOf(b), "command reload, file /etc/app/old.conf, package x")
   assertEq(ran(b), "file /etc/app/old.conf remove; reload run; package x remove")
 
-@test("a removal that something created must wait for, through a trigger, takes what it waits for along")
-earlyRemovalChain()
+@test("a removed source of a trigger keeps the removals' reversed order, its action following it")
+removedSourceKeepsOrder()
   val b = GraphBuilder()
   b.add(node("directory", "/etc/app", 1, [absent]))
   val old = b.add(node("file", "/etc/app/old.conf", 2, [absent]))
   val reload = b.add(node("command", "reload", 3))
   b.add(node("package", "x", 4, [absent]))
   b.trigger([old], reload, "run", at(3))
-  // The file goes before the reload it triggers; the directory still goes after the file in it.
-  assertEq(orderOf(b), "file /etc/app/old.conf, command reload, package x, directory /etc/app")
+  // The file goes before the directory it is in; the reload runs right after the file.
+  assertEq(orderOf(b), "command reload, package x, file /etc/app/old.conf, directory /etc/app")
+  assertEq(ran(b), "package x remove; file /etc/app/old.conf remove; reload run; directory /etc/app remove")
 
 @test("a failed removal skips the removal that must follow it, and nothing else")
 failedRemovalSkips()
@@ -198,8 +199,8 @@ failedRemovalSkips()
   // Run order: package old, user ana, group staff.
   assertEq(ranOf(b, ["ana"]), ("package old remove", "changed failed skipped"))
 
-@test("an ordering that removing makes circular is a cycle error naming the reversed edges")
-removalCycle()
+@test("a trigger from a removed directory beside an `after` on the file in it is no ordering cycle")
+removalTriggerNoCycle()
   val b = GraphBuilder()
   val d = b.add(node("directory", "/etc/app", 1, [absent]))
   val f = b.add(node("file", "/etc/app/old.conf", 2, [absent]))
@@ -207,20 +208,23 @@ removalCycle()
   b.trigger([d], c, "run", at(3))
   b.order(f, c, After, at(3))
   val g = b.finish()
-  assertEq(
-    errorsOf(b),
-    "3 E0402 the resources form an ordering cycle: directory /etc/app -> command reload -> file /etc/app/old.conf -> directory /etc/app"
-  )
-  assertEq(
-    b.diagnostics(0).secondary.map((_, m) -> m).toVector,
-    [
-      "`command reload` after `directory /etc/app`: it triggers `run`",
-      "`file /etc/app/old.conf` removed after `command reload`: `after` says so",
-      "`directory /etc/app` removed after `file /etc/app/old.conf`: it is in that directory"
-    ]
-  )
-  // The graph keeps the order that creates it.
-  assertEq(g.nodes.map(n -> n.id.shown).mkString(", "), "directory /etc/app, file /etc/app/old.conf, command reload")
+  assertEq(errorsOf(b), "")
+  // The removals follow what is not removed, the file before its directory; the action runs last.
+  assertEq(g.nodes.map(n -> n.id.shown).mkString(", "), "command reload, file /etc/app/old.conf, directory /etc/app")
+  assertEq(g.triggers.map(t -> t.runsAfter), [2])
+  assertEq(ran(b), "file /etc/app/old.conf remove; directory /etc/app remove; reload run")
+
+@test("removing never makes an ordering circular: every edge out of a removal is reversed")
+removalNeverCircular()
+  val b = GraphBuilder()
+  val d = b.add(node("directory", "/etc/app", 1, [absent]))
+  val f = b.add(node("file", "/etc/app/old.conf", 2, [absent]))
+  val c = b.add(node("command", "reload", 3))
+  b.order(d, c, After, at(3))
+  b.order(f, c, After, at(3))
+  val g = b.finish()
+  assertEq(errorsOf(b), "")
+  assertEq(g.nodes.map(n -> n.id.shown).mkString(", "), "command reload, file /etc/app/old.conf, directory /etc/app")
 
 @test("the graph shows which edges removing reverses")
 graphShowsReversed()

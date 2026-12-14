@@ -4,13 +4,14 @@ import avin.fs
 
 import dev.avinlang.fettle.engine.{
   Apk, Apt, Context, Create, Delta, Dnf, InSync, Modify, Op, PackageProvider, PackageState, Remove, Run, Step, Wait,
-  apkProbe, aptProbe, dnfProbe, lockWait, managerCommand, managerFor, packageState, readProbed, validPackageName,
-  validVersion
+  apkProbe, aptIndexAge, aptProbe, dnfProbe, lockWait, managerCommand, managerFor, packageState, readProbed,
+  validPackageName, validVersion
 }
 
 import dev.avinlang.fettle.graph.{After, BoolV, DurationV, GraphBuilder, Node, StrV, Value}
 import dev.avinlang.fettle.report.{showApplied}
 import dev.avinlang.fettle.shell.{Output, Shell}
+import dev.avinlang.fettle.transport.{LocalTransport}
 
 // The `package` provider: its probe (one command for every package of a host), what it finds
 // against what is declared on Debian 12, Ubuntu 24.04, Rocky 9 and Alpine 3.20, its steps (one
@@ -60,9 +61,7 @@ stepsFor(nodes: Vector[Node], fixture: string, text: string) -> string
 
 val aptGolden: string = "export LC_ALL=C\n"
   + "command -v dpkg-query >/dev/null 2>&1 || { echo 'dpkg-query is not on this host' >&2; exit 1; }\n"
-  + "f=/var/lib/apt/periodic/update-success-stamp\n"
-  + "[ -e \"$f\" ] || f=/var/lib/apt/lists\n"
-  + "if [ -e \"$f\" ]; then m=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
+  + aptIndexAge("")
   + "dpkg-query -W -f 'installed:${Package}=${db:Status-Status} ${Version}\\n' caddy curl 2>/dev/null\n"
   + "apt-cache policy caddy curl 2>/dev/null | awk '/^[^ ]/ { p = $1; sub(/:$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $2 } "
   + "/^     [^ ]/ { print \"version:\" p \"=\" $1 } $1 == \"***\" { print \"version:\" p \"=\" $2 }'\n"
@@ -84,8 +83,8 @@ otherProbes()
   assertEq(
     dnfProbe("nginx git"),
     "export LC_ALL=C\n" + "command -v rpm >/dev/null 2>&1 || { echo 'rpm is not on this host' >&2; exit 1; }\n"
-      + "rpm -q --qf 'installed:%{NAME}=installed %{VERSION}-%{RELEASE}\\n' nginx git 2>/dev/null\n"
-      + "dnf -q repoquery --latest-limit 1 --qf 'candidate:%{name}=%{version}-%{release}\\n' nginx git 2>/dev/null\n"
+      + "for w in nginx git; do rpm -q --whatprovides --qf \"installed:$w=installed %{VERSION}-%{RELEASE}\\nprovider:$w=%{NAME}\\n\" \"$w\" 2>/dev/null | head -n 2; done\n"
+      + "for w in nginx git; do dnf -q repoquery --whatprovides \"$w\" --latest-limit 1 --qf \"candidate:$w=%{version}-%{release}\\n\" 2>/dev/null | head -n 1; done\n"
       + "exit 0"
   )
   assertEq(PackageProvider().probes(g.nodes(1), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git"))]))
@@ -97,7 +96,8 @@ otherProbes()
 
 @test("dnf's probe lists every version of the packages that pin one, and only when one does")
 dnfPinnedVersions()
-  val versions = "dnf -q repoquery --qf 'version:%{name}=%{version}-%{release}\\n' git 2>/dev/null\n"
+  val versions =
+    "for w in git; do dnf -q repoquery --whatprovides \"$w\" --qf \"version:$w=%{version}-%{release}\\n\" 2>/dev/null; done\n"
   assert(dnfProbe("nginx git", "git").contains(versions))
   assert(!dnfProbe("nginx git").contains("version:"))
   val g = graphOf([pkg("nginx", 1, [("version", StrV("latest"))]), pkg("git", 2, [("version", StrV("2.43.5"))])])
@@ -722,6 +722,65 @@ otherManagersOnStub()
   assertEq(stubPlan(stubEngine(alpine, StubTransport(alpine)), ga, "alpine320").hasWork, false)
   _ = fs.removeDirAll(alpine)
 
+@test("on a dnf host a name another package provides is that package: in sync, installed, removed")
+providedNames()
+  val rocky = stubHost("pkg-provides")
+  put(rocky, "repo/dnf5-plugin-automatic", "5.2.1-1.fc41")
+  put(rocky, "provides/dnf-automatic", "dnf5-plugin-automatic\n")
+  put(rocky, "repo/git", "2.43.5-1.el9_4")
+  put(rocky, "dpkg/git", "installed 2.43.5-1.el9_4")
+  val g = graphOf([pkg("dnf-automatic", 1), pkg("git", 2)])
+  val e = stubEngine(rocky, StubTransport(rocky))
+  // Not installed: planned as an install of the version the provider has, not as a missing package.
+  val p = stubPlan(e, g, "rocky93")
+  assertEq(planText(p, rocky).lines.slice(1, 2), [" + package dnf-automatic install 5.2.1-1.fc41"])
+  val a = e.apply(p)
+  assertEq(outcomesOf(a), "changed ok")
+  assertEq(logOf(rocky), "dnf install -y dnf-automatic\n")
+  assertEq(textAt(s"$rocky/dpkg/dnf5-plugin-automatic"), "installed 5.2.1-1.fc41\n")
+  // Installed by the provider: in sync, and the plain name beside it is as before.
+  assertEq(stubPlan(stubEngine(rocky, StubTransport(rocky)), g, "rocky93").hasWork, false)
+  // Declared absent: the providing package is removed, and the plan says so.
+  val gone = graphOf([pkg("dnf-automatic", 1, [("present", BoolV(false))])])
+  val pr = stubPlan(stubEngine(rocky, StubTransport(rocky)), gone, "rocky93")
+  assertEq(
+    planText(pr, rocky).lines.slice(1, 2),
+    [
+      " - package dnf-automatic remove 5.2.1-1.fc41 (`dnf-automatic` is provided by `dnf5-plugin-automatic`, which is removed)"
+    ]
+  )
+  val ar = stubEngine(rocky, StubTransport(rocky)).apply(pr)
+  if outcomesOf(ar) != "changed" then fail(showApplied([ar], 0))
+  assertEq(logOf(rocky), "dnf install -y dnf-automatic\ndnf remove -y dnf-automatic\n")
+  assertEq(stubPlan(stubEngine(rocky, StubTransport(rocky)), gone, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(rocky)
+
+@test("a pin or `latest` on a provided name is judged against the providing package's versions")
+providedVersions()
+  val have = "installed:dnf-automatic=installed 5.2.1-1.fc41\nprovider:dnf-automatic=dnf5-plugin-automatic\n"
+  val held = "candidate:dnf-automatic=5.2.2-1.fc41\nversion:dnf-automatic=5.2.2-1.fc41\nversion:dnf-automatic=5.2.1-1.fc41\n"
+  assertEq(needs(pkg("dnf-automatic", 1, [("version", StrV("5.2.1"))]), "rocky93", have + held), "=")
+  assertEq(
+    needs(pkg("dnf-automatic", 1, [("version", StrV("latest"))]), "rocky93", have + held),
+    "~ upgrade 5.2.1-1.fc41 -> 5.2.2-1.fc41"
+  )
+  assertEq(
+    needs(pkg("dnf-automatic", 1), "rocky93", ""),
+    "error: there is no package `dnf-automatic` in the host's repositories"
+  )
+
+@test("a name nothing provides on a dnf host is still a missing package, and a plain name's removal names no provider")
+providedNamesMissing()
+  val rocky = stubHost("pkg-provides-none")
+  put(rocky, "repo/git", "2.43.5-1.el9_4")
+  put(rocky, "dpkg/git", "installed 2.43.5-1.el9_4")
+  val e = stubEngine(rocky, StubTransport(rocky))
+  val missing = e.apply(stubPlan(e, graphOf([pkg("nothing-here", 1)]), "rocky93"))
+  assertEq(outcomesOf(missing), "failed")
+  val gone = stubPlan(e, graphOf([pkg("git", 1, [("present", BoolV(false))])]), "rocky93")
+  assertEq(planText(gone, rocky).lines.slice(1, 2), [" - package git remove 2.43.5-1.el9_4"])
+  _ = fs.removeDirAll(rocky)
+
 @test("a package no repository holds is `x` in the plan, and the packages beside it still apply")
 missingOnStub()
   val dir = debianHost("pkg-missing")
@@ -806,6 +865,44 @@ addedRepositoryOnApt()
     s"$install vendor-archive\napt-get update -o DPkg::Lock::Timeout=300\n$install vendor-tool curl\n"
   )
   assertEq(textAt(s"$dir/dpkg/vendor-tool"), "installed 2.0\n")
+  _ = fs.removeDirAll(dir)
+
+// The `index-age=` the apt index probe prints under `root`, run by the local shell; -1 for none.
+private aptAgeUnder(root: string) -> long
+  val out = LocalTransport().run(aptIndexAge(root), Array.empty[byte]()) match
+    Ok(o) -> o.out
+    Err(e) -> fail(s"the probe did not run: $e")
+  readProbed(out).get("index-age").flatMap(a -> a.toLongOption()).getOrElse(-1)
+
+// Sets the modification time of `f` to 2000-01-01, long before any refresh limit.
+private makeOld(f: string)
+  _ = LocalTransport().run(s"touch -t 200001010000 ${sq(f)}", Array.empty[byte]())
+
+@test("apt's index age is that of its newest sign of an update: an update that found nothing new is fresh")
+aptIndexAgeNewest()
+  val dir = stubHost("apt-age")
+  val apt = s"$dir/root/var/lib/apt"
+  // No apt at all: no age, so the index counts as of unknown age.
+  assertEq(aptAgeUnder(s"$dir/root"), -1)
+  _ = fs.createDirAll(s"$apt/lists/partial")
+  _ = fs.createDirAll(s"$apt/periodic")
+  makeOld(s"$apt/lists")
+  // `apt-get update` touched only `lists/partial` (Debian's images have no stamp hook).
+  val fresh = aptAgeUnder(s"$dir/root")
+  if fresh < 0 || fresh > 60 then fail(s"expected a fresh index, found index-age=$fresh")
+  // Every sign old: stale.
+  makeOld(s"$apt/lists/partial")
+  if aptAgeUnder(s"$dir/root") < 3600 then fail("expected a stale index")
+  // The stamp apt's hook touches, newer than the rest, decides.
+  _ = fs.writeText(s"$apt/periodic/update-success-stamp", "")
+  val stamped = aptAgeUnder(s"$dir/root")
+  if stamped < 0 || stamped > 60 then fail(s"expected the stamp's age, found index-age=$stamped")
+  // An old stamp does not hide a newer update.
+  makeOld(s"$apt/periodic/update-success-stamp")
+  _ = fs.removeDirAll(s"$apt/lists/partial")
+  _ = fs.createDirAll(s"$apt/lists/partial")
+  val after = aptAgeUnder(s"$dir/root")
+  if after < 0 || after > 60 then fail(s"expected the newest sign to win, found index-age=$after")
   _ = fs.removeDirAll(dir)
 
 @test("apk: a package an earlier `command`'s repository holds refreshes the index, then installs")

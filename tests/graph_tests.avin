@@ -96,7 +96,7 @@ symlinkTarget()
   b.add(node("file", "/opt/t", 2))
   assertEq(orderOf(b), "file /opt/t, symlink /etc/l")
 
-@test("a trigger orders the target after every source and is kept once")
+@test("a trigger leaves its target where it is declared, its action after every source, and is kept once")
 triggers()
   val b = GraphBuilder()
   val svc = b.add(node("service", "nginx", 1))
@@ -104,9 +104,18 @@ triggers()
   val crt = b.add(node("file", "/etc/a.crt", 3))
   b.trigger([conf, crt], svc, "reload", at(4))
   val g = b.finish()
-  assertEq(g.nodes.map(n -> n.id.shown).mkString(", "), "file /etc/nginx.conf, file /etc/a.crt, service nginx")
-  assertEq(g.triggers.map(t -> s"${t.sources} ${t.target} ${t.action}").mkString(""), "[0, 1] 2 reload")
-  assertEq(showGraph(g).contains("triggers:\n  file /etc/nginx.conf, file /etc/a.crt -> service nginx reload\n"), true)
+  assertEq(g.nodes.map(n -> n.id.shown).mkString(", "), "service nginx, file /etc/nginx.conf, file /etc/a.crt")
+  assertEq(g.edges.length, 0)
+  assertEq(
+    g.triggers.map(t -> s"${t.sources} ${t.target} ${t.action} ${t.runsAfter}").mkString(""),
+    "[1, 2] 0 reload 2"
+  )
+  assertEq(
+    showGraph(g).contains(
+      "triggers:\n  file /etc/nginx.conf, file /etc/a.crt -> service nginx reload; runs after `file /etc/a.crt`\n"
+    ),
+    true
+  )
 
 @test("a cycle is an error naming each edge and why it exists, and every resource is still in the graph")
 cycles()
