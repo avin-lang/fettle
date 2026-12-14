@@ -3,7 +3,7 @@ module dev.avinlang.fettle.engine
 import dev.avinlang.fettle.graph.{BoolV, DurationV, ListV, Node, StrV, durationText, removal}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
-// The providers of `package` and `aptRepository`.
+// The providers of `package`, `aptRepository` and `rpmRepository`.
 //
 // A host's packages are probed by one command, which every `package` of the host shares (the engine
 // runs a command two probes share once): it prints `installed:<name>=installed <version>` for each
@@ -35,6 +35,38 @@ managerFor(distro: string) -> Result[Manager, string] = distro match
 private managerOf(ctx: Context) -> Result[Manager, string] = ctx.facts match
   Some(f) -> managerFor(f.distro)
   None -> Err("the host's facts are not known")
+
+private managerName(m: Manager) -> string = m match
+  Apt -> "apt"
+  Dnf -> "dnf"
+  Apk -> "apk"
+
+// The distributions whose manager is `m`, as a message names them.
+private familyOf(m: Manager) -> string = m match
+  Apt -> "Debian and Ubuntu"
+  Dnf -> "the RHEL family and Fedora"
+  Apk -> "Alpine"
+
+// The kind of the repositories of the manager `m`, where fettle has one.
+private repositoryKindOf(m: Manager) -> Option[string] = m match
+  Apt -> Some("aptRepository")
+  Dnf -> Some("rpmRepository")
+  Apk -> None
+
+// Whether a repository of `kind`, read by the manager `m`, can be planned on the host whose facts
+// `ctx` holds: only where `m` is the host's manager. A program for several distributions declares
+// each repository under a `match` on the host's `distro`.
+repositoryHost(kind: string, m: Manager, ctx: Context) -> Result[unit, string]
+  val f = ctx.facts match
+    Some(x) -> x
+    None -> return Err("the host's facts are not known")
+  val want = s"an $kind is for ${managerName(m)} hosts (${familyOf(m)})"
+  managerFor(f.distro) match
+    Ok(h) if h == m -> Ok(())
+    Ok(h) ->
+      val other = repositoryKindOf(h).map(k -> s", whose repositories are an $k").getOrElse("")
+      Err(s"$want; this host's packages come from ${managerName(h)}$other")
+    Err(_) -> Err(s"$want, not ${f.distro}")
 
 // Whether `c` may stand in a package name or version: ASCII letters and digits and `. + _ -`, and
 // in a version also `~` and `:`.
@@ -222,10 +254,11 @@ private unavailable(m: Manager, name: string, wanted: Option[string], state: Pac
     _ -> if listed then None else Some(noPackage)
 
 // Whether applying a resource of kind `kind` titled `title` may add a package to the host's
-// repositories: an `aptRepository`; a `package`, as one such as `epel-release` adds a repository; a
-// `command`; or a file written under the files a manager reads its repositories from (decision 232).
+// repositories: an `aptRepository` or an `rpmRepository`; a `package`, as one such as `epel-release`
+// adds a repository; a `command`; or a file written under the files a manager reads its repositories
+// from (decision 232).
 addsRepositories(kind: string, title: string) -> bool = kind match
-  "aptRepository" | "package" | "command" -> true
+  "aptRepository" | "rpmRepository" | "package" | "command" -> true
   "file" | "download" | "lineInFile" | "blockInFile" | "replaceInFile" ->
     title.startsWith("/etc/apt/") || title.startsWith("/etc/yum.repos.d/") || title.startsWith("/etc/apk/repositories")
   _ -> false
@@ -471,17 +504,30 @@ aptRepoOf(node: Node) -> Result[AptRepo, string]
   if suites.isEmpty then return Err("an aptRepository needs `suites`")
   if components.isEmpty && suites.exists(s -> !s.endsWith("/"))
     return Err("an aptRepository with no `components` names each suite as an exact path ending in `/`")
-  val key = node.field("key") match
-    Some(StrV(k)) if deb822Word(k) && (
-      k.startsWith("https://") || k.startsWith("http://") || k.startsWith("file:///")
-    ) -> k
-    Some(StrV(k)) -> return Err(s"`key` is the URL of the signing key (https://…), not `$k`")
-    _ -> return Err("an aptRepository needs `key`, the URL of its signing key")
-  val sha = node.field("keySha256") match
-    Some(StrV(h)) if h.byteLength == 64 && !h.exists(c -> !('0' <= c <= '9' || 'a' <= c <= 'f')) -> h
-    Some(StrV(h)) -> return Err(s"`keySha256` is 64 lowercase hexadecimal digits, not `$h`")
-    _ -> return Err("an aptRepository needs `keySha256`, the SHA-256 its key must have")
+  val declaredKey = keyUrlOf(node)?
+  val key = declaredKey match
+    Some(k) -> k
+    None -> return Err("an aptRepository needs `key`, the URL of its signing key")
+  val declaredPin = keyPinOf(node)?
+  val sha = declaredPin match
+    Some(h) -> h
+    None -> return Err("an aptRepository needs `keySha256`, the SHA-256 its key must have")
   Ok(AptRepo(name, uris, suites, components, architectures, key, sha))
+
+// The URL of the signing key `node` declares in `key`, if it declares one.
+private keyUrlOf(node: Node) -> Result[Option[string], string] = node.field("key") match
+  None -> Ok(None)
+  Some(StrV(k)) if deb822Word(k) && (k.startsWith("https://") || k.startsWith("http://") || k.startsWith("file:///")) ->
+    Ok(Some(k))
+  Some(StrV(k)) -> Err(s"`key` is the URL of the signing key (https://…), not `$k`")
+  Some(other) -> Err(s"`key` is the URL of the signing key (https://…), not `${other.shown}`")
+
+// The SHA-256 `node` pins its key to in `keySha256`, if it declares one.
+private keyPinOf(node: Node) -> Result[Option[string], string] = node.field("keySha256") match
+  None -> Ok(None)
+  Some(StrV(h)) if h.byteLength == 64 && !h.exists(c -> !('0' <= c <= '9' || 'a' <= c <= 'f')) -> Ok(Some(h))
+  Some(StrV(h)) -> Err(s"`keySha256` is 64 lowercase hexadecimal digits, not `$h`")
+  Some(other) -> Err(s"`keySha256` is 64 lowercase hexadecimal digits, not `${other.shown}`")
 
 // The deb822 lines of `r`, its key at `keyFile`.
 aptSourcesLines(r: AptRepo, keyFile: string) -> Vector[string]
@@ -515,6 +561,7 @@ private val hashFunction: string = "hash() {\n"
 // once. `dir` is `/etc/apt` (a scratch directory in tests).
 class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    _ = repositoryHost("aptRepository", Apt, ctx)?
     if wantsRepo(node)
       _ = aptRepoOf(node)?
     val d = quote(dir)?
@@ -645,3 +692,200 @@ class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
     body.write("mv -f \"$s\" \"$d/sources.list.d/$n.sources\"\n")
     body.write("trap - EXIT\n")
     Ok(Step(body.text, Array.empty[byte](), s"write $dir/sources.list.d/${node.id.title}.sources"))
+
+// --- rpmRepository ---------------------------------------------------------------------------------
+
+// What an `rpmRepository` declares (decision 241): its id, the fields of its `.repo` file, and its
+// signing key's URL and pinned SHA-256 where it has one.
+data RpmRepo(
+    name: string,
+    description: string,
+    baseurl: Option[string],
+    metalink: Option[string],
+    mirrorlist: Option[string],
+    enabled: bool,
+    gpgcheck: bool,
+    repoGpgcheck: bool,
+    key: Option[string],
+    keySha256: Option[string]
+)
+
+// The URL `node` declares in `field`, if it declares one: one dnf fetches from, a single word.
+private repoUrlOf(node: Node, field: string) -> Result[Option[string], string] = node.field(field) match
+  None -> Ok(None)
+  Some(StrV(u)) if !deb822Word(u) -> Err(s"`$u` in `$field` holds white space, a control character or `#`")
+  Some(StrV(u)) if u.startsWith("https://") || u.startsWith("http://") || u.startsWith("ftp://") || u.startsWith(
+    "file:///"
+  ) -> Ok(Some(u))
+  Some(StrV(u)) -> Err(s"`$field` is an https://, http://, ftp:// or file:/// URL, not `$u`")
+  Some(other) -> Err(s"`$field` is a string, not `${other.shown}`")
+
+// The bool `node` declares in `field`, or `default`.
+private repoFlagOf(node: Node, field: string, default: bool) -> Result[bool, string] = node.field(field) match
+  None -> Ok(default)
+  Some(BoolV(b)) -> Ok(b)
+  Some(other) -> Err(s"`$field` is a bool, not `${other.shown}`")
+
+// The repository `node` declares, checked.
+rpmRepoOf(node: Node) -> Result[RpmRepo, string]
+  val name = node.id.title
+  if name.isEmpty || name.exists(c -> !repoNameChar(c)) || name.startsWith(".") || name.startsWith("-")
+    return Err(s"`$name` is not a repository id (letters, digits, `_`, `-` and `.`)")
+  val description = node.field("description") match
+    None -> name
+    Some(StrV(d)) if d.trim.nonEmpty && !d.exists(c -> int(c) < 32 || int(c) == 127) -> d
+    Some(StrV(_)) -> return Err("`description` is one line of text, not empty, without control characters")
+    Some(other) -> return Err(s"`description` is a string, not `${other.shown}`")
+  val baseurl = repoUrlOf(node, "baseurl")?
+  val metalink = repoUrlOf(node, "metalink")?
+  val mirrorlist = repoUrlOf(node, "mirrorlist")?
+  if baseurl.isEmpty && metalink.isEmpty && mirrorlist.isEmpty
+    return Err("an rpmRepository needs `baseurl`, `metalink` or `mirrorlist`")
+  if metalink.isDefined && mirrorlist.isDefined
+    return Err("an rpmRepository takes `metalink` or `mirrorlist`, not both: dnf reads only the metalink")
+  val enabled = repoFlagOf(node, "enabled", true)?
+  val gpgcheck = repoFlagOf(node, "gpgcheck", true)?
+  val repoGpgcheck = repoFlagOf(node, "repoGpgcheck", false)?
+  val key = keyUrlOf(node)?
+  val pin = keyPinOf(node)?
+  if key.isDefined && pin.isEmpty
+    return Err("an rpmRepository with a `key` needs `keySha256`, the SHA-256 its key must have")
+  if key.isEmpty && pin.isDefined then return Err("`keySha256` pins a `key`, and this rpmRepository has none")
+  if key.isEmpty && (gpgcheck || repoGpgcheck)
+    return Err(
+      "an rpmRepository that checks signatures (`gpgcheck`, unless set false, or `repoGpgcheck`) needs `key`, the URL of its signing key"
+    )
+  Ok(RpmRepo(name, description, baseurl, metalink, mirrorlist, enabled, gpgcheck, repoGpgcheck, key, pin))
+
+private flag(b: bool) -> string = if b then "1" else "0"
+
+// The lines of the `.repo` file of `r`, its key at `keyFile`.
+rpmRepoLines(r: RpmRepo, keyFile: string) -> Vector[string]
+  val out = Buffer[string]()
+  out += s"[${r.name}]"
+  out += s"name=${r.description}"
+  if r.baseurl.isDefined then out += s"baseurl=${r.baseurl.get}"
+  if r.metalink.isDefined then out += s"metalink=${r.metalink.get}"
+  if r.mirrorlist.isDefined then out += s"mirrorlist=${r.mirrorlist.get}"
+  out += s"enabled=${flag(r.enabled)}"
+  out += s"gpgcheck=${flag(r.gpgcheck)}"
+  out += s"repo_gpgcheck=${flag(r.repoGpgcheck)}"
+  if r.key.isDefined then out += s"gpgkey=file://$keyFile"
+  out.toVector
+
+// The provider of `rpmRepository` (decision 241): a `<id>.repo` file in `reposDir` naming its key,
+// which is fetched on the host, checked against its pinned SHA-256 and found ASCII-armored before
+// anything is written, kept as `RPM-GPG-KEY-<id>` in `keyDir` and imported with `rpm --import`, so
+// that dnf trusts it before its first use of the repository. dnf reads a new repository's metadata,
+// and a changed one's, on its next use, so nothing is refreshed. `reposDir` is `/etc/yum.repos.d` and
+// `keyDir` `/etc/pki/rpm-gpg` (scratch directories in tests).
+class RpmRepositoryProvider(
+    val reposDir: string = "/etc/yum.repos.d",
+    val keyDir: string = "/etc/pki/rpm-gpg"
+): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    _ = repositoryHost("rpmRepository", Dnf, ctx)?
+    if wantsRepo(node)
+      _ = rpmRepoOf(node)?
+    val r = quote(reposDir)?
+    val k = quote(keyDir)?
+    val n = quote(node.id.title)?
+    Ok(
+      [
+        Shell(
+          s"r=$r\nk=$k\nn=$n\n" + hashFunction
+            + "if [ -f \"$k/RPM-GPG-KEY-$n\" ]; then hash \"$k/RPM-GPG-KEY-$n\"; printf 'key=%s\\n' \"$h\"; fi\n"
+            + "if [ -f \"$r/$n.repo\" ]; then echo repo=yes; echo --; cat \"$r/$n.repo\"; fi"
+        )
+      ]
+    )
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(o.stdout)
+    val key = p.get("key")
+    val repo = p.get("repo").isDefined
+    if !wantsRepo(node)
+      return Ok(
+        if key.isDefined || repo then Delta(
+          Remove,
+          "remove",
+          [FieldChange("present", "true", "false")],
+          None,
+          p
+        ) else Delta(InSync, "", [], None, p)
+      )
+    val r = rpmRepoOf(node)?
+    val url = r.baseurl.orElse(r.metalink).orElse(r.mirrorlist).getOrElse("")
+    val shown = if r.enabled then url else s"$url (disabled)"
+    if !(key.isDefined || repo) then return Ok(Delta(Create, shown, [], None, p))
+    val changes = Buffer[FieldChange]()
+    val words = Buffer[string]()
+    r.keySha256 match
+      Some(pin) if key != Some(pin) ->
+        val now = key.map(h -> shortHash(h)).getOrElse("absent")
+        changes += FieldChange("key", now, shortHash(pin))
+        words += s"key $now -> ${shortHash(pin)}"
+      None if key.isDefined ->
+        val now = shortHash(key.get)
+        changes += FieldChange("key", now, "none")
+        words += s"key $now -> none"
+      _ -> ()
+    val expected = rpmRepoLines(r, s"$keyDir/RPM-GPG-KEY-${r.name}").map(l -> l + "\n").mkString("")
+    var diff: Option[(string, string)] = None
+    val current = if repo then p.rest.getOrElse("") else ""
+    if !repo || current != expected
+      changes += FieldChange("repo", if repo then "differs" else "absent", "declared")
+      if repo then diff = Some((current, expected)) else words += "repo file missing"
+    if changes.isEmpty then Ok(Delta(InSync, "", [], None, p))
+    else Ok(Delta(Modify, words.mkString(", "), changes.toVector, diff, p))
+
+  // The step that writes the repository `node` from the state `delta` found, or removes it with its
+  // key file. A key rpm imported stays imported: another repository, or a package installed from
+  // this one, may be checked against it.
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val rd = quote(reposDir)?
+    val kd = quote(keyDir)?
+    val n = quote(node.id.title)?
+    if delta.op == Remove
+      val line = s"rm -f $rd/$n.repo $kd/RPM-GPG-KEY-$n"
+      return Ok([Step(s"set -e\n$line\n", Array.empty[byte](), line)])
+    val r = rpmRepoOf(node)?
+    val body = StringWriter()
+    body.write(s"set -e\numask 022\nr=$rd\nk=$kd\nn=$n\n")
+    body.write("mkdir -p \"$r\"\n")
+    r.keySha256 match
+      Some(pin) ->
+        body.write("mkdir -p \"$k\"\n")
+        if delta.current.get("key") != Some(pin)
+          val url = quote(r.key.getOrElse(""))?
+          body.write(hashFunction)
+          body.write("t=$(mktemp \"$k/.fettle.XXXXXX\")\n")
+          body.write("trap 'rm -f \"$t\"' EXIT\n")
+          body.write(s"if command -v curl >/dev/null 2>&1; then curl -fsSL -o \"$$t\" $url\n")
+          body.write(s"elif command -v wget >/dev/null 2>&1; then wget -q -O \"$$t\" $url\n")
+          body.write("else echo 'the key cannot be fetched: neither curl nor wget is on this host' >&2; exit 1; fi\n")
+          body.write("hash \"$t\"\n")
+          body.write(s"if [ \"$$h\" != $pin ]; then\n")
+          body.write(s"  echo \"the key at \"$url\" has SHA-256 $$h, not the pinned $pin\" >&2\n")
+          body.write("  exit 1\nfi\n")
+          body.write("if ! head -c 64 \"$t\" | grep -q 'BEGIN PGP PUBLIC KEY BLOCK'; then\n")
+          body.write(s"  echo \"the key at \"$url\" is not ASCII-armored, as rpm imports a key\" >&2\n")
+          body.write("  exit 1\nfi\n")
+          body.write("chmod 0644 \"$t\"\n")
+          body.write("mv -f \"$t\" \"$k/RPM-GPG-KEY-$n\"\n")
+          body.write("trap - EXIT\n")
+        body.write("rpm --import \"$k/RPM-GPG-KEY-$n\"\n")
+      None -> body.write("rm -f \"$k/RPM-GPG-KEY-$n\"\n")
+    val lines = Buffer[string]()
+    for l in rpmRepoLines(r, s"$keyDir/RPM-GPG-KEY-${r.name}")
+      lines += quote(l)?
+    body.write("s=$(mktemp \"$r/.fettle.XXXXXX\")\n")
+    body.write("trap 'rm -f \"$s\"' EXIT\n")
+    body.write(s"printf '%s\\n' ${lines.mkString(" ")} >\"$$s\"\n")
+    body.write("chmod 0644 \"$s\"\n")
+    body.write("mv -f \"$s\" \"$r/$n.repo\"\n")
+    body.write("trap - EXIT\n")
+    Ok([Step(body.text, Array.empty[byte](), s"write $reposDir/${node.id.title}.repo")])
