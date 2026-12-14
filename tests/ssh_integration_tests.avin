@@ -983,6 +983,52 @@ private waitsForLock(alias: string, holder: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
+// The plan on the target `alias`, its index just refreshed, of a package its repositories hold, of
+// one they do not hold, and of a version they do not hold: the first is to install, the others
+// cannot be planned (decision 232).
+private missingPackages(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val fresh = "if command -v apk >/dev/null; then apk del tree >/dev/null 2>&1; apk update >/dev/null 2>&1\n"
+    + "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
+  if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
+    _ = t.close()
+    _ = fs.removeDirAll(dir)
+    skipping(s"$alias has no package index (no network?)")
+    return
+  writeProject(dir, target, "Sudo", ["package \"tree\""])
+  assertEq(planCommand(args), 2)
+  writeProject(dir, target, "Sudo", ["package \"fettle-no-such-package\""])
+  assertEq(planCommand(args), 1)
+  writeProject(dir, target, "Sudo", ["package \"tree\"", "  version = \"0.0.0-fettle\""])
+  assertEq(planCommand(args), 1)
+  // After a `command` that may add a repository, the missing package waits for it.
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      "command \"repo\"",
+      "  run = cmd\"true\"",
+      "  always = true",
+      "package \"fettle-no-such-package\""
+    ]
+  )
+  assertEq(planCommand(args), 2)
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a package no repository holds cannot be planned on debian12", timeout: 240)
+missingDebian() = missingPackages("fettle-debian12")
+
+@test("ssh target: a package no repository holds cannot be planned on alpine3", timeout: 240)
+missingAlpine() = missingPackages("fettle-alpine3")
+
 @test("ssh target: a package waits for the dpkg lock another process holds on debian12", timeout: 240)
 lockDebian() = waitsForLock(
   "fettle-debian12",

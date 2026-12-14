@@ -598,6 +598,22 @@ own message. apt waits through `-o DPkg::Lock::Timeout` (apt 1.9.11 and later: D
 20.04), apk through `--wait`, and dnf waits for its own lock. A restart asked for in the same
 run as a reload or a start does both.
 
+A package the host's repositories do not hold cannot be planned, and the plan says so before
+anything is applied: `package "epel-release"` on a Fedora host is `x`, with ``there is no package
+`epel-release` in the host's repositories``. The same goes for `version = "latest"` of such a
+package, for an exact `version` they do not hold (`there is no version ...`; dnf takes a version
+without its release, as it installs one), and for an apt virtual package, which no version
+installs. Something before the package in the order
+may still add it: an `aptRepository`, another `package` (`epel-release` adds EPEL), a `command`,
+or a `file`, `download`, `lineInFile` or `blockInFile` under `/etc/apt/`, `/etc/yum.repos.d/` or
+`/etc/apk/repositories`. While one of those is still to apply, the package plans as
+`install (not in the repositories yet)`, installs in its own transaction after them, and is
+probed again first: a package still missing then fails with the same reason. On apt and apk, an
+index older than `refresh` is refreshed before the install, so a package it lacks plans as
+`install (not in the index yet; it is refreshed first)`, and the manager has the last word; the
+index is refreshed again before such a package once a resource that may add a repository has
+changed since.
+
 ### Keeping a host upgraded
 
 `upgrade` upgrades every installed package that has a newer version, in one transaction. Its title

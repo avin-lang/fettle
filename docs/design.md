@@ -3160,3 +3160,36 @@ user.
     half its `timeout` too, which defaults to an hour: 30 minutes, the time an upgrade of a freshly
     booted host may queue behind unattended-upgrades. `--host-timeout` still bounds the whole host,
     the wait included.
+232. **A package the host's repositories do not hold cannot be planned, unless something before it
+    may still add it** (found 2026-12-14: on Fedora 44, `package "epel-release"` planned as an
+    install and failed at apply with dnf's "No match for argument"). (a) The probe, still POSIX `sh`
+    and `awk` taking no lock, lists the versions the repositories hold as `version:<name>=<v>`: apt
+    from `apt-cache policy`'s version table, apk from `apk policy` (a version whose only source is
+    `lib/apk/db/installed` is not held), dnf from a second `repoquery` run only when a package of
+    the host pins an exact version. (b) A package to install, by name or `latest`, with no candidate
+    (apt, dnf) or no version held (apk) is `x` with ``there is no package `epel-release` in the
+    host's repositories``; on apt a name with a `Candidate: (none)`, a virtual package, says ``package
+    `mta` has no version to install in the host's repositories (a virtual package is installed by
+    the name of a package that provides it)``, since apt installs no version of it. (c) An exact
+    `version` none of whose held versions matches — equal, or for dnf the version without its
+    release, as `sameVersion` matches an installed one — is ``there is no version `2.6.0` of package
+    `caddy` in the host's repositories``, whether the package is installed (no downgrade to it) or
+    not; the candidate counts as held where no list was printed. (d) The exception is 229's order
+    rule: where an `aptRepository`, a `package` or a `command`, none declared absent, or a `file`,
+    `download`, `lineInFile` or `blockInFile` whose path is under `/etc/apt/`, `/etc/yum.repos.d/`
+    or `/etc/apk/repositories` comes before the package in the order apply follows and the plan
+    found it still to apply or could not plan it, the package plans its change with `(not in the
+    repositories yet)`. Such a plan waits (`Delta.waits`): the engine ends a batch of packages before
+    it, so it never installs in one transaction with the `epel-release` that adds its repository,
+    and is probed again once what came before it has applied, as every resource is; it is then
+    judged as any other, so a package still missing fails with (b)'s or (c)'s words. (e) The probe of
+    apt and apk reads the local index. When the install will refresh it first — older than
+    `refresh` and not yet refreshed this run — a package it lacks plans with `(not in the index
+    yet; it is refreshed first)` and joins its batch, and the manager has the last word after the
+    refresh; a fresh index, or one this run refreshed already, is trusted. dnf fetches its own
+    metadata and is always trusted. (f) At apply, once a resource of (d)'s kinds other than an
+    `aptRepository` (which refreshes the index itself) has changed since the index was last
+    refreshed, a package apt or apk lacks plans as (e) says and its install refreshes the index
+    first, so a package such as a vendor's `*-archive-keyring`, whose sources file needs a refresh,
+    is followed by one. (g) A package declared absent is never looked for. No diagnostic code: these
+    are plan outcomes, as 148's and 229's.
