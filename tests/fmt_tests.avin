@@ -83,13 +83,33 @@ precedence()
 
 @test("strings print with their escapes, and an interpolation as written")
 formattedStrings()
-  assertEq(showExpr(StrE([TextP("a\"b\\c\td\n$x ${")], false, sp(1))), "\"a\\\"b\\\\c\\td\\n$x \\${\"")
+  assertEq(showExpr(StrE([TextP("a\"b\\c\td\n$x ${")], false, sp(1))), "\"a\\\"b\\\\c\\td\\n$$x $${\"")
   assertEq(
     showExpr(StrE([ExprP(FieldE(nm("tls"), "path", sp(1))), TextP("/"), ExprP(nm("d"))], false, sp(1))),
-    "\"${tls.path}/${d}\""
+    "\"${tls.path}/$d\""
   )
-  assertEq(showExpr(StrE([TextP("$")], false, sp(1))), "\"$\"")
+  assertEq(showExpr(StrE([TextP("$")], false, sp(1))), "\"$$\"")
   assertEq(showExpr(ModeE(0, sp(1))), "0o0")
+
+@test("fmt writes an interpolated name as `$name` where no name character follows it")
+formattedDollarName()
+  assertEq(reformat("val a = \"${x}\"\n"), "val a = \"$x\"\n")
+  assertEq(reformat("val a = \"${x}.conf ${x}-y ${x}/y\"\n"), "val a = \"$x.conf $x-y $x/y\"\n")
+  assertEq(reformat("val a = \"${x}${y}\"\n"), "val a = \"$x$y\"\n")
+  assertEq(reformat("val a = cmd\"ls ${d}\"\n"), "val a = cmd\"ls $d\"\n")
+  assertEq(reformat("val a = sh\"cd ${d} && ls\"\n"), "val a = sh\"cd $d && ls\"\n")
+  assertEq(reformat("val a = \"\"\"x ${d}\"\"\"\n"), "val a = \"\"\"x $d\"\"\"\n")
+
+@test("fmt keeps `${x}` where a name character follows it, and `${…}` around any other expression")
+formattedDollarBraces()
+  val kept = "val a = \"${x}y ${x}1 ${x}_ ${x.f} ${f(x)} ${1}\"\n"
+  assertEq(reformat(kept), kept)
+
+@test("fmt writes `$name` and `$$` back as they are, and a `$` in text as `$$`")
+formattedDollarRoundTrip()
+  val text = "val a = \"$x $$y $${z} a$$ $$$x\"\n"
+  assertEq(stable(text), text)
+  assertEq(stable("val a = cmd\"echo '$$HOME' $x\"\n"), "val a = cmd\"echo '$$HOME' $x\"\n")
 
 @test("comments are kept, on their own lines and at the ends of lines, at the level of what follows")
 formattedComments()
@@ -402,7 +422,7 @@ formattedHuggedMarginText()
     [
       "kind k(name: string)",
       "  probe = cmd\"psql -tA\".stdin(\"\"\"",
-      "    SELECT ${name} FROM t;",
+      "    SELECT $name FROM t;",
       "    " + "y".repeat(90),
       "    \"\"\")"
     ]
@@ -415,8 +435,8 @@ formattedOneLineText()
   val one = src(["val t = \"\"\"say \"hi\" to :\"r\\\"\"\"\""])
   assertEq(reformat(one), src(["val t = \"\"\"say \"hi\" to :\"r\"\"\"\""]))
   assertEq(toks(reformat(one)), toks(one))
-  val escaped = src(["val t = \"\"\"say \\\"hi\\\" ${x}\"\"\""])
-  assertEq(reformat(escaped), src(["val t = \"\"\"say \"hi\" ${x}\"\"\""]))
+  val escaped = src(["val t = \"\"\"say \\\"hi\\\" $x\"\"\""])
+  assertEq(reformat(escaped), src(["val t = \"\"\"say \"hi\" $x\"\"\""]))
   assertEq(toks(reformat(escaped)), toks(escaped))
   val runs = src(["val t = \"\"\"a\\\"\\\"\\\"b\\\"\\\"\"\"\""])
   assertEq(reformat(runs), src(["val t = \"\"\"a\"\"\\\"b\"\"\"\"\""]))
@@ -599,8 +619,8 @@ formattedShortChain()
 
 @test("a method call whose line up to its `(` does not fit goes on a continued line from its `.`")
 formattedMethodChain()
-  val args = "\"psql\", \"--quiet\", \"-v\", \"ON_ERROR_STOP=1\", \"-v\", \"r=${owner}\""
-  // `run = cmd(…)` fits in 77 characters, with `.stdin(` after it it does not.
+  val args = "\"psql\", \"--quiet\", \"-v\", \"ON_ERROR_STOP=1\", \"-v\", \"r=$owner\""
+  // `run = cmd(…)` fits in 75 characters, with `.stdin(` after it it does not.
   val text = s"role r()\n  command \"c\"\n    run = cmd($args).stdin(secret.concat(\"ALTER ROLE\", pw))\n"
   assertEq(
     stable(text),

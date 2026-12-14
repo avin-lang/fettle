@@ -97,8 +97,8 @@ server {
 @end
   server_name ${site.domain};
   root ${site.root};
-  ssl_certificate ${crt};
-  ssl_certificate_key ${key};
+  ssl_certificate $crt;
+  ssl_certificate_key $key;
 }
 ```
 
@@ -165,12 +165,12 @@ role timeSync(servers: [string])
     Debian(_) | Ubuntu(_) -> ("chrony", "/etc/chrony/chrony.conf")
     Fedora(_) | Rhel(_) -> ("chronyd", "/etc/chrony.conf")
     Alpine(_) -> ("chronyd", "/etc/chrony/chrony.conf")
-    other -> fail "timeSync does not support ${other}"
+    other -> fail "timeSync does not support $other"
 
   package "chrony"
 
   val conf = file config
-    content = lines(for s in servers yield "server ${s} iburst")
+    content = lines(for s in servers yield "server $s iburst")
 
   service unit
     running = true
@@ -219,17 +219,17 @@ private role database(db: Database)
 // psql reads its query on standard input, where `:'v'` quotes the variable set by `-v`,
 // so no name is ever spliced into SQL text.
 private kind pgRole(name: string)
-  probe = cmd("psql", "-tA", "-v", "r=${name}").stdin("SELECT 1 FROM pg_roles WHERE rolname = :'r'")
+  probe = cmd("psql", "-tA", "-v", "r=$name").stdin("SELECT 1 FROM pg_roles WHERE rolname = :'r'")
   ok = probe.stdout.trim() == "1"
-  apply = cmd("psql", "-v", "r=${name}").stdin("CREATE ROLE :\"r\" LOGIN")
-  show = "role ${name}"
+  apply = cmd("psql", "-v", "r=$name").stdin("CREATE ROLE :\"r\" LOGIN")
+  show = "role $name"
 
 private kind pgDatabase(name: string, owner: string)
-  probe = cmd("psql", "-tA", "-v", "d=${name}")
+  probe = cmd("psql", "-tA", "-v", "d=$name")
     .stdin("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = :'d'")
   ok = probe.stdout.trim() == owner
   apply = cmd("createdb", "-O", owner, name)
-  show = "database ${name} owned by ${owner}"
+  show = "database $name owned by $owner"
 ```
 
 and its use:
@@ -300,15 +300,15 @@ module kinds
 kind sysctl(key: string, value: string)
   probe = cmd("sysctl", "-n", key)
   ok = probe.stdout.trim() == value
-  apply = cmd("sysctl", "-w", "${key}=${value}")
-  show = "${key} = ${probe.stdout.trim()} -> ${value}"
+  apply = cmd("sysctl", "-w", "$key=$value")
+  show = "$key = ${probe.stdout.trim()} -> $value"
 
 role tuned(settings: {string: string})
   for (k, v) in settings
     sysctl k
       value = v
   file "/etc/sysctl.d/90-fettle.conf"
-    content = lines(for (k, v) in settings yield "${k} = ${v}")
+    content = lines(for (k, v) in settings yield "$k = $v")
 ```
 
 A `kind` is a new primitive whose first parameter is its title: `probe` reads the current state, `ok` is a pure expression over the
@@ -322,11 +322,11 @@ a path the program puts in one may leave it to the kind's resource (decisions 22
 
 ```fettle
 kind appSetup(name: string)
-  probe = cmd("test", "-d", "/etc/${name}")
+  probe = cmd("test", "-d", "/etc/$name")
   ok = probe.exit == 0
   apply = cmd("app-setup", name)
-  show = "set up ${name}"
-  makes = ["/etc/${name}"]
+  show = "set up $name"
+  makes = ["/etc/$name"]
 ```
 
 A kind may also declare actions, which run only when a trigger fires them (section 4.6), never on a
@@ -337,7 +337,7 @@ kind appUser(name: string, password: secret)
   probe = cmd("appctl", "has-user", name)
   ok = probe.exit == 0
   apply = cmd("appctl", "add-user", name).stdin(password)
-  show = "add ${name}"
+  show = "add $name"
   action rotate = cmd("appctl", "set-password", name).stdin(password)
 
 role app(password: secret)
@@ -416,7 +416,7 @@ field     = name "=" expr
 expr      = literal | name | expr "." name | call | "if" … "then" … "else" …
           | "match" expr arms | "for" pattern "in" expr ["if" expr] "yield" expr
           | "[" … "]" | "{" key ":" expr … "}" | "(" exprs ")" | operator forms
-string    = "…" with ${expr} interpolation; """…""" for multi-line text
+string    = "…" with $name and ${expr} interpolation, $$ a $; """…""" over lines  // 225
           | sh"…" | sh"""…""" | cmd"…" | cmd"""…"""     // decisions 213, 217
 ```
 
@@ -1060,7 +1060,7 @@ the user.
       header cannot make opening take minutes or exhaust memory; new vaults use libsodium's moderate
       limits (3 passes, 256 MiB). Reading accepts CRLF line ends.
     - **The plaintext** allows `//` and `/* … */` comments and blank lines, kept as written since the text is sealed
-      as it is; a line is not indented, and a string holds no `${…}` (`\$` writes a dollar). Its errors
+      as it is; a line is not indented, and a string holds no `$name` or `${…}` (`$$` writes a dollar). Its errors
       are `E05xx` (`E0501` a line that is no secret, `E0502` a name given twice, `E0503` an
       interpolation); `secret.vault`'s are `E0250`–`E0253` in the checker and `E0322`–`E0323` in
       evaluation.
@@ -1099,9 +1099,9 @@ user.
 3. **Duration and size units** are `ms`, `s`, `m`, `h`, `d`, and `B`, `kB`, `MB`, `GB`, `TB`,
    `KiB`, `MiB`, `GiB`, `TiB`, written right after the digits; any other letters there are an
    error. Digits may be grouped with `_` (`1_000`). Review with the user.
-4. **String escapes** are `\n \t \r \0 \\ \" \$` and `\u{…}` (one to six hex digits, not a
-   surrogate). A `$` not followed by `{` is text. A one-line string, and an interpolation in it,
-   ends with its line. Review with the user.
+4. **String escapes** are `\n \t \r \0 \\ \"` and `\u{…}` (one to six hex digits, not a
+   surrogate); a `$` is written `$$` (decision 225), and `\$` is no escape (E0112). A one-line
+   string, and an interpolation in it, ends with its line. Review with the user.
 5. **`"""…"""` text** drops a line end right after the opening quotes; the closing quotes alone on
    their line set a margin, which is taken off every line, and the line end before them is dropped.
    Review with the user.
@@ -1128,7 +1128,7 @@ user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
     line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
     template's block structure, decision 145, `E0156` a host declared outside a group, decision
-    197, `E0115` a block comment never closed and `E0116` a `*/` outside one, decision 199, `E0117` a template comment never closed, decision 209), `E02xx` checker (`W02xx` warnings), `E03xx`
+    197, `E0115` a block comment never closed and `E0116` a `*/` outside one, decision 199, `E0117` a template comment never closed, decision 209, `E0118` a `$` that begins no interpolation, decision 225), `E02xx` checker (`W02xx` warnings), `E03xx`
     evaluation, `E04xx` the graph. Review with the user.
 14. **The parser reads tokens by predicate** (avin-lang/parsing's `token(what, p)` and `tokenMatch`),
     not by `==` (decided 2026-11-19). A `Span` keeps its real equality: the graph's duplicate check,
@@ -1141,7 +1141,8 @@ user.
     binds a value. The parser cannot tell the two apart, so the project resolves it once every file
     is parsed. Review with the user.
 17. **Templates** are `*.tmpl` files. The first line is `@params(name: Type, …)`; the rest is text in
-    which `${expr}` is an interpolation, `$${` writes `${`, and nothing else is an escape, so a
+    which `$name` and `${expr}` are interpolations and `$$` writes `$` (decision 225), and nothing
+    else is an escape, so a
     configuration file's backslashes stay as written. A template's module is its directory's.
     `render("name.tmpl", arg = …)` reads the template relative to the file that renders it, checks
     its arguments against the parameters as a call's, and checks the template's interpolations
@@ -2522,12 +2523,13 @@ user.
     functions and methods are matched by shape, not listed, so a new built-in needs no grammar
     change; (g) numbers by the lexer's shapes — `0o…`, digits then letters (a duration or a size;
     the unit is not listed, an unknown one being the lexer's error), digits — not by a unit list;
-    (h) the three string forms with their escapes, an unknown escape as `invalid.illegal`, and a
-    `${…}` hole as `meta.embedded.expression` whose names and punctuation carry scopes of their own
+    (h) the three string forms with their escapes, an unknown escape and a `$` that begins no
+    interpolation as `invalid.illegal`, `$$` as an escape, `$name` as `variable.other.interpolated`,
+    and a `${…}` hole as `meta.embedded.expression` whose names and punctuation carry scopes of their own
     so they do not take the string's colour; braces nest inside it; (i) operators as
     `keyword.operator.*` except a lone `=`, which stands on nearly every line and is left to the body
     colour. The template grammar colours `@params`, the directive lines (the lexer's
-    `directiveWords`), `@@`, `$${` and `${…}`, and embeds `source.fettle` for the expressions;
+    `directiveWords`), `@@`, `$$`, `$name` and `${…}`, and embeds `source.fettle` for the expressions;
     juicer's highlighter resolves no include of another grammar, so on the documentation site those
     expressions render uncoloured. `tests/grammar_tests.avin` holds the keyword, kind and directive
     lists equal to the source's tables and checks that each built-in type the grammar names is one
@@ -2734,9 +2736,10 @@ user.
     `cmd"certbot --nginx -d ${domain} ${emailFlags}"` is the `Command` that `cmd("certbot",
     "--nginx", "-d", domain, emailFlags)` is, equal to it, shown the same in a plan, taking
     `.stdin(…)` and fitting every field a command does; no shell runs. (a) Literal text splits into
-    words at white space (spaces, tabs, line ends); the first word is the program. (b) Each `${x}`
-    is one word, white space in its value and all; one touching literal text or another
-    interpolation with no white space between (`--dir=${d}`, `${a}${b}`) joins that word, as text.
+    words at white space (spaces, tabs, line ends); the first word is the program. (b) Each
+    interpolation, `$x` or `${x}`, is one word, white space in its value and all; one touching
+    literal text or another interpolation with no white space between (`--dir=$d`, `$a$b`) joins
+    that word, as text.
     The interpolations take what `cmd(…)` takes: a `string`, `path` or `int`, else E0203. A word that
     is one interpolation and nothing else keeps its value, so `cmd"seq ${1}"` equals `cmd("seq", 1)`.
     (c) A `[string|path|int]` that is a whole word splices its elements in as words, an empty
@@ -2745,21 +2748,22 @@ user.
     of them, is E0209 as in `cmd(…)`; a secret reaches the command only by `.stdin(…)`. (e) Quoting:
     single quotes make one word of literal text, white space and shell characters included, with no
     escape inside (`cmd"grep 'a b' f"`, `''` an empty word), the shell's own rule for `'…'`, so a
-    reader's habit holds; an interpolation inside them joins the word (`-m 'deploy ${v}'`). So a
+    reader's habit holds; an interpolation inside them joins the word (`-m 'deploy $v'`). So a
     `"` or a `$` reaches the program as it is from inside single quotes (`cmd"echo 'say \"hi\"'"`,
-    `cmd"echo '$HOME'"`), and an interpolated value carries either untouched. Nothing
+    `cmd"echo '$$HOME'"`, the `$` written `$$` there as in every string, decision 225), and an
+    interpolated value carries either untouched. Nothing
     else quotes: an interpolation is already one word, so a value with spaces needs no quoting, and
     a backslash is an ordinary character. A double quote (`\"` in the source) is E0286, since it
     would read as the shell's quoting yet escaping it inside fettle's own quotes is clumsy; an
     unclosed `'` is E0286 too. (f) A shell character outside single quotes, `|`, `<`, `>`, `;`, `&`,
-    `` ` `` or `$`, is E0285, "`|` is shell syntax, but a command string runs no shell", whose help
-    points at `sh"…"`: the user asked for "one string and string interpolation", not a second shell,
-    and a pipe or `$HOME` written there would otherwise reach the program as text, silently. `$` is
-    refused alone (not just `$(`), since `$VAR` would never expand either; `*`, `?`, `~`, `(` and `#`
+    `` ` `` or a `$` (written `$$`), is E0285, "`|` is shell syntax, but a command string runs no
+    shell", whose help points at `sh"…"`: the user asked for "one string and string interpolation",
+    not a second shell, and a pipe or `$$HOME` written there would otherwise reach the program as
+    text, silently. `$$` is refused alone (not just `$$(`), since `$$VAR` would never expand either; `*`, `?`, `~`, `(` and `#`
     are ordinary characters, as `find -name *.conf` wants without a shell. (g) An empty or blank
     `cmd""` is E0284, "a command string needs a program". (h) `cmd"` is one token only where `cmd`
     touches the quote (decision 6); `cmd "…"` and `cmd(…)` are unchanged. (i) The formatter writes it
-    back as written; the TextMate grammar colours it as `sh"…"` (`string.quoted.double.command`).
+    back as it writes any string (decision 225); the TextMate grammar colours it as `sh"…"` (`string.quoted.double.command`).
     Review with the user.
 214. **A kind declares actions that only a trigger runs** (user, 2026-12-13: "Should a custom kind
     be able to declare actions that only a trigger runs (e.g. rotating a database password when the
@@ -2852,7 +2856,7 @@ user.
     ```
     run = cmd"""
       certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
-        --non-interactive --agree-tos ${contact}
+        --non-interactive --agree-tos $contact
       """
     ```
     (b) `sh"""…"""` is `sh"…"` the same way, its line ends kept as real line ends of the script.
@@ -3015,3 +3019,25 @@ user.
     RSA signed with SHA-2. A host the file does not list, and so the key `fettle trust` and
     `--accept-new` record, is Ed25519 where the host has one, as `ssh` would record. A pinned
     `hostKey` reads no file and asks in the default order.
+225. **Interpolation follows Scala's rules: `$name` where it can, `${…}` where it must** (user,
+    2026-12-14: "templates should use `$name` when possible, but ${...} when necessary - less
+    clutter"). In every interpolating form — `"…"`, `"""…"""`, `sh"…"`, `cmd"…"` and their
+    `"""…"""` forms, and a template's text — (a) `$name` interpolates the name, the longest run of
+    name characters after the `$` (a letter or `_`, then letters, digits and `_`), so `$a1` is one
+    name; what follows is text, so `$name/x`, `$name-x` and `$name.conf` interpolate only `name`, and
+    a field needs `${site.domain}`. A keyword after the `$` (`$if`, `$true`) is E0118, since it is no
+    name. (b) `${expr}` interpolates any expression, as before. (c) `$$` writes one `$`, before
+    anything (`$$HOME`, `$${x}`, a `$$` at the end); a template's old `$${` escape is this rule's
+    case. (d) Any other `$` — before a digit, `?`, `(`, a space, a quote or the end of the text — is
+    E0118, "a `$` must begin `$name` or `${…}`", whose help is "write `$$` for a `$` that is text":
+    a shell's `$1` or `$?`, or nginx's `$host`, written by habit would otherwise vanish or become an
+    unknown name silently, and Scala refuses it the same way. (e) `\$` is no escape (E0112, its help
+    `$$`), so a `$` has one spelling. A `$name` naming nothing is the checker's unknown name (in a
+    template, checked against its `@params` and module), and a `$name` holding a secret is refused
+    as `${name}` is (E0209, E0210): the two are one interpolation, and the tree does not tell them
+    apart. (f) `fmt` writes an interpolation that is a plain name as `$name` wherever no name
+    character follows it, so `"${x}/y"` becomes `"$x/y"` but `"${x}y"`, `"${x.f}"` and `"${f(x)}"`
+    stay; it writes a `$` of text as `$$`. A vault's plaintext writes a `$` in a secret as `$$` too.
+    Inside `cmd"…"` single quotes a `$` is `$$` as well (`cmd"echo '$$HOME'"`), and `$name` there
+    interpolates, joining the quoted word. The TextMate grammars colour `$name` as
+    `variable.other.interpolated`, `$$` as an escape and a stray `$` as `invalid.illegal`.

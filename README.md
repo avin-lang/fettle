@@ -87,8 +87,16 @@ fettle --version
   ends with one line on standard output naming the directory as given and saying what was checked
   (`fettle check site` prints `checked site: 4 files, 1 template, 3 hosts`; with no directory it
   prints `checked .: …`), and exits 0; with an error it exits 1.
+- Strings interpolate as Scala's do, in `"…"`, `"""…"""`, `sh"…"`, `cmd"…"` and templates alike:
+  `$name` interpolates a name (the longest run of letters, digits and `_` after the `$`, so
+  `"$dir/app.conf"` and `"$name.service"` interpolate only `dir` and `name`), `${expr}` any
+  expression (`"${site.domain}"`, `"${x}y"`), and `$$` writes a `$`. Any other `$` — `$1`, `$?`,
+  `$(`, a `$` at the end — is E0118, its help `$$`, so a shell's or nginx's `$` written by habit
+  is caught rather than lost; `\$` is no escape. `fmt` writes `${name}` as `$name` wherever no name
+  character follows it.
 - A template (`*.tmpl`, made a `file`'s content by `render("name.tmpl", arg = …)`) begins with
-  `@params(name: Type, …)`; the rest is text in which `${expr}` interpolates and `$${` writes `${`.
+  `@params(name: Type, …)`; the rest is text in which `$name` and `${expr}` interpolate and `$$`
+  writes `$` (`proxy_set_header Host $$host;`).
   A line whose first non-blank characters are `@for p in xs`, `@if cond`, `@else if cond`, `@else`
   or `@end` is a directive line and writes nothing — its indentation and line end included; the
   lines between are written as they stand, once per element of a `@for` (the binding forms and
@@ -168,8 +176,8 @@ to manage (design 2.6, decisions 200–206 and 214):
 kind sysctl(key: string, value: string)
   probe = cmd("sysctl", "-n", key)
   ok = probe.stdout.trim() == value
-  apply = cmd("sysctl", "-w", "${key}=${value}")
-  show = "${key} = ${probe.stdout.trim()} -> ${value}"
+  apply = cmd("sysctl", "-w", "$key=$value")
+  show = "$key = ${probe.stdout.trim()} -> $value"
 
 role tuned()
   sysctl "net.ipv4.ip_forward"
@@ -186,7 +194,7 @@ role tuned()
   makes the change; and `show`, the plan's line for the change. `ok`, `apply` and `show` read
   `probe`; `probe` reads only the parameters (and `host` and the module's values).
 - A kind whose `apply` makes directories may say which with a fifth part, `makes`, a `[path]` over
-  the parameters (`makes = [dir]`, `makes = ["/etc/${name}"]`; decision 222). A path the program
+  the parameters (`makes = [dir]`, `makes = ["/etc/$name"]`; decision 222). A path the program
   creates in a missing directory may then be left to a resource of the kind that comes before it,
   when an entry of its `makes` is that directory or one below it (`mkdir -p` makes every directory
   on the way). A kind without `makes` is never taken to make a directory.
@@ -214,7 +222,7 @@ role tuned()
     probe = cmd("appctl", "has-user", name)
     ok = probe.exit == 0
     apply = cmd("appctl", "add-user", name).stdin(password)
-    show = "add ${name}"
+    show = "add $name"
     action rotate = cmd("appctl", "set-password", name).stdin(password)
 
   role app(password: secret)
@@ -241,7 +249,7 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 | Function | What it does |
 |---|---|
 | `cmd(program, args…)` | A command of quoted words; an argument is a string, a path, or a list of them, whose elements are spliced in as separate words (`cmd("certbot", "certonly", if mail then ["--email", addr] else [])`); an empty list adds nothing |
-| `cmd"program args…"` | The same command written as one string, with no shell: the text splits into words at white space, each `${x}` is one word (spaces and all), `--dir=${d}` joins into one word, a `${list}` standing alone splices its elements, and `'a b'` is one word of literal text. A shell character (`\|`, `>`, `;`, `&`, `$`, …) is refused: that is what `sh"…"` is for |
+| `cmd"program args…"` | The same command written as one string, with no shell: the text splits into words at white space, each `$x` or `${x}` is one word (spaces and all), `--dir=$d` joins into one word, a `$list` standing alone splices its elements, and `'a b'` is one word of literal text (`'$$HOME'` passes `$HOME`). A shell character (`\|`, `>`, `;`, `&`, `$$`, …) is refused: that is what `sh"…"` is for |
 | `cmd"""program args…"""` | The same over several lines, for a command too long for one: line ends are white space between words, and the layout is that of `"""…"""` text, so a continuation line may sit further in. `sh"""…"""` is shell text over lines, its line ends kept |
 | `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
 | `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
@@ -268,7 +276,7 @@ A command too long for one line is written over several, the closing quotes sett
 ```
 run = cmd"""
   certbot certonly --webroot -w ${site.webroot} -d ${site.domain}
-    --non-interactive --agree-tos ${contact}
+    --non-interactive --agree-tos $contact
   """
 ```
 
