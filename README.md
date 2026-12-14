@@ -995,9 +995,11 @@ and their comments (`//`, and `/* … */` nesting) equal to the lexer's.
 `tests/golden` the graphs they evaluate to on Debian and Alpine. `examples/ubuntu-vps` is a whole
 Ubuntu VPS — an operator account, hardened SSH, ufw and fail2ban, swap, unattended upgrades,
 PostgreSQL with nightly dumps, a Python app under systemd, nginx with a Let's Encrypt certificate —
-applied to a real machine; the documentation site walks through it file by file. Its database
-password is in `examples/ubuntu-vps/secrets.vault`, whose passphrase is not in the repository:
-make your own with `fettle vault create`.
+applied to a real machine; the documentation site walks through it file by file. `examples/rhel-vps`
+is the same machine on RHEL 9 and 10, Rocky Linux, AlmaLinux and Fedora, with EPEL, firewalld and
+SELinux, and has its own page on the site. Each database password is in the example's
+`secrets.vault`, whose passphrase is not in the repository: make your own with `fettle vault
+create`.
 
 ```
 avin test .
