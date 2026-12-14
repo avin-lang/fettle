@@ -154,31 +154,46 @@ private versioned(m: Manager, name: string, v: string) -> string = m match
   Dnf -> s"$name-$v"
   _ -> s"$name=$v"
 
+// How long a manager's command waits for the manager's lock, in seconds, when the resources it
+// changes may take `timeout` milliseconds: half of that (five minutes under the default ten), at
+// least one second, so a lock still held fails with the manager's own message before the timeout
+// ends and the other half is left for the change itself.
+lockWait(timeout: long) -> long
+  val s = timeout / 2000
+  if s < 1 then 1 else s
+
+// The start of the command line that runs the manager `m`'s subcommand `sub` (with its own
+// options), waiting up to `wait` seconds for the manager's lock: apt's `DPkg::Lock::Timeout`
+// (apt 1.9.11 on), apk's `--wait`. dnf waits for its lock itself. Every command that takes the lock
+// starts here.
+managerCommand(m: Manager, sub: string, wait: long) -> string = m match
+  Apt -> s"DEBIAN_FRONTEND=noninteractive apt-get $sub -o DPkg::Lock::Timeout=$wait"
+  Dnf -> s"dnf $sub"
+  Apk -> s"apk $sub --wait $wait"
+
 // The command that refreshes the index, for apt and apk.
-private refreshLine(m: Manager) -> string = m match
-  Apk -> "apk update"
-  _ -> "apt-get update"
+private refreshLine(m: Manager, wait: long) -> string = managerCommand(m, "update", wait)
 
 // The line that installs `words`; `downgrade` lets apt go to an older exact version.
-private installLine(m: Manager, words: string, downgrade: bool) -> string = m match
+private installLine(m: Manager, words: string, downgrade: bool, wait: long) -> string = m match
   Apt ->
     val down = if downgrade then " --allow-downgrades" else ""
-    s"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold$down $words"
-  Dnf -> s"dnf install -y $words"
-  Apk -> s"apk add $words"
+    val apt = managerCommand(m, "install -y", wait)
+    s"$apt --no-install-recommends -o Dpkg::Options::=--force-confold$down $words"
+  Dnf -> s"${managerCommand(m, "install -y", wait)} $words"
+  Apk -> s"${managerCommand(m, "add", wait)} $words"
 
 // The line that upgrades the installed `words` to their newest version.
-private upgradeLine(m: Manager, words: string) -> string = m match
-  Apt ->
-    s"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold $words"
-  Dnf -> s"dnf upgrade -y $words"
-  Apk -> s"apk add -u $words"
+private upgradeLine(m: Manager, words: string, wait: long) -> string = m match
+  Apt -> installLine(m, words, false, wait)
+  Dnf -> s"${managerCommand(m, "upgrade -y", wait)} $words"
+  Apk -> s"${managerCommand(m, "add -u", wait)} $words"
 
 // The line that removes `words`.
-private removeLine(m: Manager, words: string) -> string = m match
-  Apt -> s"DEBIAN_FRONTEND=noninteractive apt-get remove -y $words"
-  Dnf -> s"dnf remove -y $words"
-  Apk -> s"apk del $words"
+private removeLine(m: Manager, words: string, wait: long) -> string = m match
+  Apt -> s"${managerCommand(m, "remove -y", wait)} $words"
+  Dnf -> s"${managerCommand(m, "remove -y", wait)} $words"
+  Apk -> s"${managerCommand(m, "del", wait)} $words"
 
 // `items` as shell words, one each.
 private wordsOf(items: Vector[string]) -> Result[string, string]
@@ -253,10 +268,12 @@ class PackageProvider(val root: string = ""): Provider
     val removes = Buffer[string]()
     var downgrade = false
     var limit = long.MaxValue
+    var timeout: long = 0
     var probe: Option[Probed] = None
     for (node, d) in items
       val name = node.id.title
       probe = Some(d.current)
+      if resourceTimeout(node) > timeout then timeout = resourceTimeout(node)
       if d.op == Remove then removes += name
       else if d.op != InSync
         val state = packageState(m, name, d.current)
@@ -271,12 +288,14 @@ class PackageProvider(val root: string = ""): Provider
     val out = Buffer[Step]()
     val installing = !installs.isEmpty || !upgrades.isEmpty
     val stale = probe.map(p -> indexStale(p, limit)).getOrElse(false)
+    // The engine gives the group its largest timeout.
+    val wait = lockWait(timeout)
     if installing && m != Dnf && stale && !ctx.marked("index")
-      out += lineStep(refreshLine(m))
+      out += lineStep(refreshLine(m, wait))
       ctx.mark("index")
-    if !removes.isEmpty then out += lineStep(removeLine(m, wordsOf(removes.toVector)?))
-    if !installs.isEmpty then out += lineStep(installLine(m, wordsOf(installs.toVector)?, downgrade))
-    if !upgrades.isEmpty then out += lineStep(upgradeLine(m, wordsOf(upgrades.toVector)?))
+    if !removes.isEmpty then out += lineStep(removeLine(m, wordsOf(removes.toVector)?, wait))
+    if !installs.isEmpty then out += lineStep(installLine(m, wordsOf(installs.toVector)?, downgrade, wait))
+    if !upgrades.isEmpty then out += lineStep(upgradeLine(m, wordsOf(upgrades.toVector)?, wait))
     Ok(out.toVector)
 
 // --- aptRepository ---------------------------------------------------------------------------------
@@ -445,11 +464,13 @@ class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
   override together(items: Vector[(Node, Delta)], ctx: Context) -> Result[Vector[Step], string]
     val out = Buffer[Step]()
     var wrote = false
+    var timeout: long = 0
     for (node, delta) in items
       out += repoStep(node, delta)?
       if delta.op != Remove then wrote = true
+      if resourceTimeout(node) > timeout then timeout = resourceTimeout(node)
     if wrote
-      out += lineStep("apt-get update")
+      out += lineStep(refreshLine(Apt, lockWait(timeout)))
       ctx.mark("index")
     Ok(out.toVector)
 

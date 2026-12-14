@@ -4,7 +4,7 @@ import avin.fs
 
 import dev.avinlang.fettle.engine.{
   Apk, Apt, Context, Create, Delta, Dnf, InSync, Modify, Op, PackageProvider, PackageState, Remove, Run, Step, apkProbe,
-  aptProbe, dnfProbe, managerFor, packageState, readProbed, validPackageName, validVersion
+  aptProbe, dnfProbe, lockWait, managerCommand, managerFor, packageState, readProbed, validPackageName, validVersion
 }
 
 import dev.avinlang.fettle.graph.{After, BoolV, DurationV, GraphBuilder, Node, StrV, Value}
@@ -17,6 +17,14 @@ import dev.avinlang.fettle.shell.{Output, Shell}
 
 // A package resource.
 pkg(name: string, line: int, fields: List[(string, Value)] = []) -> Node = node("package", name, line, fields)
+
+// The lock wait under the default ten-minute timeout, as apt is given it, and apt's refresh with it.
+val lock300: string = "-o DPkg::Lock::Timeout=300"
+
+val aptUpdate: string = s"DEBIAN_FRONTEND=noninteractive apt-get update $lock300"
+
+// A `timeout` of `ms` milliseconds, as a resource's fields.
+timeoutOf(ms: long) -> List[(string, Value)] = [("timeout", DurationV(ms))]
 
 // The mark of an operation, as the plan writes it, `=` for in sync.
 opMark(op: Op) -> string = op match
@@ -225,8 +233,8 @@ failedProbe()
 oneTransaction()
   val stale = "installed:caddy=installed 2.8.4\ncandidate:caddy=2.9.1\ncandidate:curl=7.88.1\ncandidate:git=1:2.39.5\n"
   val fresh = "index-age=10\n" + stale
-  val install = "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold"
-  assertEq(stepsFor([pkg("curl", 1), pkg("git", 2)], "debian12", stale), s"apt-get update\n$install curl git")
+  val install = s"DEBIAN_FRONTEND=noninteractive apt-get install -y $lock300 --no-install-recommends -o Dpkg::Options::=--force-confold"
+  assertEq(stepsFor([pkg("curl", 1), pkg("git", 2)], "debian12", stale), s"$aptUpdate\n$install curl git")
   assertEq(stepsFor([pkg("curl", 1), pkg("git", 2)], "debian12", fresh), s"$install curl git")
   assertEq(stepsFor([pkg("curl", 1)], "debian12", fresh), s"$install curl")
   assertEq(
@@ -239,15 +247,15 @@ oneTransaction()
   )
   assertEq(
     stepsFor([pkg("caddy", 1, [("version", StrV("2.7.6"))])], "debian12", fresh),
-    "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold --allow-downgrades 'caddy=2.7.6'"
+    s"$install --allow-downgrades 'caddy=2.7.6'"
   )
   assertEq(
     stepsFor([pkg("caddy", 1, [("present", BoolV(false))]), pkg("curl", 2)], "debian12", stale),
-    s"apt-get update\nDEBIAN_FRONTEND=noninteractive apt-get remove -y caddy\n$install curl"
+    s"$aptUpdate\nDEBIAN_FRONTEND=noninteractive apt-get remove -y $lock300 caddy\n$install curl"
   )
   assertEq(
     stepsFor([pkg("caddy", 1, [("present", BoolV(false))])], "debian12", stale),
-    "DEBIAN_FRONTEND=noninteractive apt-get remove -y caddy"
+    s"DEBIAN_FRONTEND=noninteractive apt-get remove -y $lock300 caddy"
   )
   assertEq(stepsFor([pkg("caddy", 1)], "debian12", stale), "")
 
@@ -270,10 +278,13 @@ otherTransactions()
       "alpine320",
       alpine
     ),
-    "apk update\napk add curl 'jq=1.7.1-r0'\napk add -u caddy"
+    "apk update --wait 300\napk add --wait 300 curl 'jq=1.7.1-r0'\napk add -u --wait 300 caddy"
   )
-  assertEq(stepsFor([pkg("curl", 1)], "alpine320", "index-age=5\n" + alpine), "apk add curl")
-  assertEq(stepsFor([pkg("caddy", 1, [("present", BoolV(false))])], "alpine320", alpine), "apk del caddy")
+  assertEq(stepsFor([pkg("curl", 1)], "alpine320", "index-age=5\n" + alpine), "apk add --wait 300 curl")
+  assertEq(
+    stepsFor([pkg("caddy", 1, [("present", BoolV(false))])], "alpine320", alpine),
+    "apk del --wait 300 caddy"
+  )
 
 @test("the index is refreshed at most once a run, whatever installs after")
 refreshOnce()
@@ -285,10 +296,43 @@ refreshOnce()
   assertEq(
     second.map(s -> shownOf(s)),
     Ok(
-      "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold git"
+      s"DEBIAN_FRONTEND=noninteractive apt-get install -y $lock300 --no-install-recommends -o Dpkg::Options::=--force-confold git"
     )
   )
   assertEq(ctx.marked("index"), true)
+
+@test("each command that takes the manager's lock waits for half the timeout, five minutes by default")
+lockWaits()
+  assertEq(lockWait(600000), 300)
+  assertEq(lockWait(1800000), 900)
+  assertEq(lockWait(60000), 30)
+  // A timeout under two seconds still waits one second, never zero (apt's "do not wait").
+  assertEq(lockWait(1500), 1)
+  assertEq(lockWait(1), 1)
+  assertEq(managerCommand(Apt, "update", 300), aptUpdate)
+  assertEq(managerCommand(Apk, "add", 300), "apk add --wait 300")
+  // dnf waits for its own lock, so its command carries no wait.
+  assertEq(managerCommand(Dnf, "install -y", 300), "dnf install -y")
+
+@test("a package's `timeout` sets the lock wait; a batch waits for its largest timeout")
+lockWaitFromTimeout()
+  val fresh = "index-age=10\ncandidate:curl=1\ncandidate:git=2\n"
+  val flags = "--no-install-recommends -o Dpkg::Options::=--force-confold"
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(1800000))], "debian12", fresh),
+    s"DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=900 $flags curl"
+  )
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(60000)), pkg("git", 2, timeoutOf(120000))], "debian12", fresh),
+    s"DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=60 $flags curl git"
+  )
+  // The refresh before the install waits as long.
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(60000))], "debian12", "candidate:curl=1\n"),
+    "DEBIAN_FRONTEND=noninteractive apt-get update -o DPkg::Lock::Timeout=30\n" + s"DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=30 $flags curl"
+  )
+  assertEq(stepsFor([pkg("curl", 1, timeoutOf(60000))], "alpine320", "index-age=5\n"), "apk add --wait 30 curl")
+  assertEq(stepsFor([pkg("curl", 1, timeoutOf(60000))], "rocky93", "candidate:curl=1\n"), "dnf install -y curl")
 
 // --- on a stub host ----------------------------------------------------------------------------
 
@@ -321,7 +365,7 @@ batchedOnStub()
   assertEq(outcomesOf(a), "changed changed changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl git\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl git\n"
   )
   // The plan's probe, the refresh, the install, and one verifying probe that all three share.
   assertEq(t.scripts.length, 4)
@@ -338,7 +382,7 @@ splitByFile()
   assertEq(outcomesOf(e.apply(stubPlan(e, g, "debian12"))), "changed changed changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n" + "apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold curl\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n" + "apt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold curl\n"
   )
   _ = fs.removeDirAll(dir)
 
@@ -367,7 +411,10 @@ freshIndexOnStub()
     [" ~ package caddy upgrade 2.8.4 -> 2.9.1", " + package curl install 7.88.1-10+deb12u8"]
   )
   assertEq(outcomesOf(e.apply(p)), "changed changed")
-  assertEq(logOf(dir), "apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl\n")
+  assertEq(
+    logOf(dir),
+    "apt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl\n"
+  )
   assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
   _ = fs.removeDirAll(dir)
 
@@ -384,7 +431,7 @@ latestRefreshOnStub()
   assertEq(outcomesOf(e.apply(p)), "changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n"
   )
   assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
   _ = fs.removeDirAll(dir)
@@ -405,7 +452,7 @@ versionAndAbsentOnStub()
   assertEq(outcomesOf(e.apply(p)), "changed changed")
   assertEq(
     logOf(dir),
-    "apt-get remove -y git\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold --allow-downgrades caddy=2.8.4\n"
+    "apt-get remove -y -o DPkg::Lock::Timeout=300 git\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold --allow-downgrades caddy=2.8.4\n"
   )
   assertEq(fs.exists(s"$dir/dpkg/git"), false)
   _ = fs.removeDirAll(dir)
@@ -422,7 +469,7 @@ failedTransaction()
   val e = stubEngine(dir, StubTransport(dir))
   val a = e.apply(stubPlan(e, b.finish(), "debian12"))
   assertEq(outcomesOf(a), "failed failed skipped")
-  assertEq(logOf(dir), "apt-get update\n")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
   _ = fs.removeDirAll(dir)
 
 @test("Ubuntu 24.04, Rocky 9 and Alpine 3.20 stub hosts install through their own managers")
@@ -463,6 +510,6 @@ otherManagersOnStub()
     [" + package caddy install", " ~ package curl upgrade 8.9.0-r0 -> 8.9.1-r0"]
   )
   assertEq(outcomesOf(ea.apply(pa)), "changed changed")
-  assertEq(logOf(alpine), "apk update\napk add caddy\napk add -u curl\n")
+  assertEq(logOf(alpine), "apk update --wait 300\napk add --wait 300 caddy\napk add -u --wait 300 curl\n")
   assertEq(stubPlan(stubEngine(alpine, StubTransport(alpine)), ga, "alpine320").hasWork, false)
   _ = fs.removeDirAll(alpine)

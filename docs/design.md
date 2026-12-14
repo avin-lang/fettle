@@ -699,7 +699,8 @@ Chosen from facts per host; a program can force one (`package "x"` with `provide
 
 Adjacent `package` resources with no ordering edge between them install in one command. A provider's
 index refresh (`apt-get update`) happens once per run, only when something will be installed, and
-only if older than `refresh` (1 h by default).
+only if older than `refresh` (1 h by default). Every command that takes the package manager's lock
+waits for it for half the resource's `timeout` (decision 231).
 
 ---
 
@@ -3071,3 +3072,20 @@ user.
     Inside `cmd"…"` single quotes a `$` is `$$` as well (`cmd"echo '$$HOME'"`), and `$name` there
     interpolates, joining the quoted word. The TextMate grammars colour `$name` as
     `variable.other.interpolated`, `$$` as an escape and a stray `$` as `invalid.illegal`.
+231. **A package manager's lock held by another process is waited for, for half the resource's
+    `timeout`** (2026-12-14; Ansible's `lock_timeout`). On a freshly booted Ubuntu,
+    unattended-upgrades holds the dpkg lock for minutes, and an install that does not wait fails at
+    once (`Could not get lock /var/lib/dpkg/lock-frontend`). Every command that takes the lock is
+    built in one place (`managerCommand`) with the wait: apt's `-o DPkg::Lock::Timeout=<s>` on
+    `install`, `remove` and `update` (apt 2.x's `update` takes the frontend lock too; older apt
+    ignores the option, and apt 1.9.11 and later — Debian 11, Ubuntu 20.04 — honour it), apk's
+    `--wait <s>` on `add`, `del` and `update` (apk 2 and 3), and nothing for dnf, which waits for
+    its own lock without a limit. The probes take no lock (`dpkg-query`, `apt-cache policy`,
+    `apk version`, `rpm -q`). The wait is half the resource's `timeout` in seconds, at least one:
+    five minutes under the default ten, longer than Ansible's 60 s because a first boot's upgrades
+    take minutes, and short enough that a lock still held fails with the manager's own message
+    before the timeout ends, with the other half left for the change. No field of its own: the
+    frequent form writes nothing, and `timeout = 30m` waits 15 minutes. Packages that install
+    together wait for half their largest `timeout`, the one the engine gives the batch; an
+    `aptRepository`'s refresh waits for half its own. `--host-timeout` still bounds the whole host,
+    the wait included.
