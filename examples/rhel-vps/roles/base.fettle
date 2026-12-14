@@ -4,8 +4,6 @@
    */
 module roles
 
-import kinds.{hostname, sysctl}
-
 /* curl is not in the list: the images have curl-minimal, which provides
    the same command and which the full package conflicts with.
    */
@@ -46,11 +44,11 @@ role baseSystem(name: string, timezone: string, swap: size)
     line = "127.0.1.1 $name"
     replaces = "127\\.0\\.1\\.1[[:space:]].*"
 
+  // The running name and /etc/hostname, set by `hostnamectl`.
   hostname name
 
-  // The time zone is what `timedatectl set-timezone` writes: one link.
-  symlink "/etc/localtime"
-    target = "/usr/share/zoneinfo/$timezone"
+  // /etc/localtime, set by `timedatectl set-timezone`.
+  timezone timezone
 
   /* EPEL, the Fedora project's extra packages for Enterprise Linux, where
      RHEL and its rebuilds find htop, certbot, fail2ban and gunicorn. Fedora
@@ -103,18 +101,12 @@ role baseSystem(name: string, timezone: string, swap: size)
   lineInFile "/etc/fstab"
     line = "/swapfile none swap defaults 0 0"
 
-  /* Each setting twice: `sysctl` (kinds/system.fettle) for the running
-     kernel, the file for the next boot. Ansible's sysctl module does both in
-     one task.
+  /* Each setting in the running kernel and in a file of /etc/sysctl.d for
+     the next boot, as Ansible's sysctl module does.
      */
   for (key, value) in kernelSettings
     sysctl key
       value = value
-
-  file "/etc/sysctl.d/90-fettle.conf"
-    content = lines(
-      for (key, value) in kernelSettings yield "$key = $value",
-    )
 
   /* Security updates installed every day, unattended, by dnf-automatic.
      Fedora 41 and later run dnf5, whose `dnf5-plugin-automatic` provides the
