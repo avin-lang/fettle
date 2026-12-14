@@ -106,9 +106,15 @@ data Failure(
 // minutes (section 5.4), in milliseconds.
 val defaultResourceTimeout: long = 600000
 
+// How long an `upgrade` may take when its `timeout` does not say: an hour, as a host's first upgrade
+// can be hundreds of packages, and one cut off leaves the package manager's work half done
+// (decision 228).
+val defaultUpgradeTimeout: long = 3600000
+
 // How long the change of `node`, or an action on it, may take, in milliseconds.
 resourceTimeout(node: Node) -> long = node.field("timeout") match
   Some(DurationV(ms)) -> ms
+  _ if node.id.kind == "upgrade" -> defaultUpgradeTimeout
   _ -> defaultResourceTimeout
 
 // The failure of a change or action that ran longer than its timeout of `ms` milliseconds, the
@@ -135,8 +141,9 @@ impl Outcome
 // An action that ran: on the resource at `target`, `Changed` when it succeeded.
 data ActionRun(target: int, action: string, outcome: Outcome)
 
-// What applying a plan did: each resource's outcome, in the graph's order, and the actions run.
-data Applied(plan: Plan, outcomes: Vector[Outcome], actions: Vector[ActionRun])
+// What applying a plan did: each resource's outcome, in the graph's order, the actions run, and the
+// notes of the resources that ended as declared (`Provider.notes`), each with the resource's index.
+data Applied(plan: Plan, outcomes: Vector[Outcome], actions: Vector[ActionRun], notes: Vector[(int, string)] = [])
 
 impl Applied
   // The resources and actions that changed something.
@@ -188,6 +195,9 @@ class Engine(
 
   // The outputs of the probes run since the host last changed, by their commands.
   private val probed = Table[string, Vector[Output]]()
+
+  // The notes of the resources applied so far, each with the resource's index.
+  private val noted = Buffer[(int, string)]()
 
   // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe, the
   // pending record and the directories paths are to be created in read in one round trip. A
@@ -351,6 +361,7 @@ class Engine(
   apply(plan: Plan) -> Applied
     touched = false
     probed.clear()
+    noted.clear()
     // The providers read the host's facts and graph from the plan, whichever engine made it.
     ctx.facts = Some(plan.facts)
     ctx.graph = Some(plan.graph)
@@ -388,7 +399,7 @@ class Engine(
             outcomes(i) = outcome
             break
       if stopped.isEmpty && halts(outcomes(i)) then stopped = Some(i)
-    Applied(plan, outcomes.toVector, runs.toVector)
+    Applied(plan, outcomes.toVector, runs.toVector, noted.toVector)
 
   // Whether the outcome `o` stops the host: a timeout always, any failure under `stopOnFailure`.
   private halts(o: Outcome) -> bool = o match
@@ -444,7 +455,9 @@ class Engine(
     val delta = current(plan, provider, i) match
       Ok(d) -> d
       Err(e) -> return Failed(Failure(e, "", "", []))
-    if delta.inSync then return Unchanged
+    if delta.inSync
+      note(i, node, provider, delta)
+      return Unchanged
     awaitedFailure(plan.entries(i).awaits) match
       Some(f) -> return Failed(f)
       None -> ()
@@ -558,7 +571,9 @@ class Engine(
           Ok(after) if !after.inSync ->
             val what = if after.summary.nonEmpty then after.summary else after.changes.map(c -> c.field).mkString(", ")
             Err(Failure(s"it did not converge: $what", "", "", []))
-          Ok(_) -> Ok(())
+          Ok(after) ->
+            note(k, node, provider, after)
+            Ok(())
       val outcome = verified match
         Err(f) -> Failed(f)
         Ok(_) ->
@@ -568,6 +583,12 @@ class Engine(
           Changed
       out += outcome
     out.toVector
+
+  // Keeps the notes `provider` has of `node`, the resource at `k`, from the probe that found it as
+  // declared (`d`).
+  private note(k: int, node: Node, provider: Provider, d: Delta)
+    for n in provider.notes(node, d.current, ctx)
+      noted += (k, n)
 
   // Runs the action `a` on `node`, and clears it from the pending record once it has run.
   private action(node: Node, a: string, record: Buffer[Pending]) -> Outcome

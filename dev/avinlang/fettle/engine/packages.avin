@@ -11,8 +11,9 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 // dnf) or, for an installed package with a newer one, `upgrade:<name>-<installed>=<version>` (apk),
 // and `index-age=<seconds>` since the package index was last refreshed (apt, apk). Packages that
 // stand next to each other in the order install in one transaction. The index is refreshed at most
-// once a run, before something is installed or upgraded, when it is older than the package's
-// `refresh` (one hour unless set); a changed `aptRepository` refreshes it itself.
+// once a run, by a package or an `upgrade` (upgrades.avin), before something is installed or
+// upgraded, when it is older than the resource's `refresh` (one hour unless set); a changed
+// `aptRepository` refreshes it itself.
 
 // The package manager of a host.
 data Manager
@@ -91,13 +92,23 @@ private indexAgeLine(f: string) -> string =
   "if [ -e \"" + f + "\" ]; then m=$(stat -c %Y \"" + f + "\" 2>/dev/null || stat -f %m \"" + f
     + "\"); echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
 
+// The lines that print `index-age=` for apt's index on a host whose files are under `root`: the age
+// of the stamp of its last successful update, or of its lists.
+aptIndexAge(root: string) -> string =
+  s"f=$root/var/lib/apt/periodic/update-success-stamp\n" + s"[ -e \"$$f\" ] || f=$root/var/lib/apt/lists\n"
+    + indexAgeLine("$f")
+
+// The lines that print `index-age=` for apk's index on a host whose files are under `root`: the age
+// of its newest cached `APKINDEX`.
+apkIndexAge(root: string) -> string =
+  s"f=$$(ls -t $root/var/cache/apk/APKINDEX.*.tar.gz 2>/dev/null | head -n 1)\n" + "[ -n \"$f\" ] || f=/nonexistent\n"
+    + indexAgeLine("$f")
+
 // The probe of `words` (package names, as shell words) on an apt host whose files are under `root`.
 aptProbe(words: string, root: string) -> string =
   "export LC_ALL=C\n"
     + "command -v dpkg-query >/dev/null 2>&1 || { echo 'dpkg-query is not on this host' >&2; exit 1; }\n"
-    + s"f=$root/var/lib/apt/periodic/update-success-stamp\n"
-    + s"[ -e \"$$f\" ] || f=$root/var/lib/apt/lists\n"
-    + indexAgeLine("$f")
+    + aptIndexAge(root)
     + s"dpkg-query -W -f 'installed:$${Package}=$${db:Status-Status} $${Version}\\n' $words 2>/dev/null\n"
     + s"apt-cache policy $words 2>/dev/null | awk '/^[^ ]/ { p = $$1; sub(/:$$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $$2 }'\n"
     + "exit 0"
@@ -116,9 +127,7 @@ apkProbe(words: string, root: string) -> string =
   "export LC_ALL=C\n"
     + s"db=$root/lib/apk/db/installed\n"
     + "[ -r \"$db\" ] || { echo \"$db cannot be read\" >&2; exit 1; }\n"
-    + s"f=$$(ls -t $root/var/cache/apk/APKINDEX.*.tar.gz 2>/dev/null | head -n 1)\n"
-    + "[ -n \"$f\" ] || f=/nonexistent\n"
-    + indexAgeLine("$f")
+    + apkIndexAge(root)
     + s"awk -v want=' $words ' '/^P:/ { p = substr($$0, 3) } /^V:/ { v = substr($$0, 3) } "
     + "/^$/ { if (p != \"\" && index(want, \" \" p \" \")) print \"installed:\" p \"=installed \" v; p = \"\" } "
     + "END { if (p != \"\" && index(want, \" \" p \" \")) print \"installed:\" p \"=installed \" v }' \"$db\"\n"

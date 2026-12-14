@@ -5,7 +5,7 @@ import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
   cronVariableValueError, failTextEmpty, gitRevisionError, kindNamed, linePatternError, normalAbsolute, okStatusError,
-  refusedPurge, sha256Error
+  refusedPurge, sha256Error, upgradeModeError
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1006,6 +1006,7 @@ class Checker(
     if r.kind == "gitCheckout" then gitCheckout(r)
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
+    if r.kind == "upgrade" then upgradeMode(r)
     RefTy(r.kind)
 
   // Checks a resource of `k`, a kind the program declares: its title has the type of `k`'s first
@@ -1091,6 +1092,20 @@ class Checker(
             why -> error("E0264", why, sp, "refused", "purge a directory below it that the program owns")
           )
         _ -> ()
+
+  // An `upgrade`'s title written out (without interpolation) as anything but `safe` or `full`. A
+  // computed one is checked when the host is planned, in the same words (decision 228).
+  private upgradeMode(r: ResourceDecl)
+    r.title match
+      StrE(parts, _, sp) ->
+        val written: Option[string] = parts match
+          [TextP(text)] -> Some(text)
+          [] -> Some("")
+          _ -> None
+        written.flatMap(t -> upgradeModeError(t)).foreach(
+          e -> error("E0295", e, sp, "not a mode", "write `upgrade \"safe\"` or `upgrade \"full\"`")
+        )
+      _ -> ()
 
   // A `gitCheckout`'s `revision` written out (without interpolation) as anything but a commit's full
   // SHA-1, and its `depth` written out as less than 1. Computed ones are checked when the host is

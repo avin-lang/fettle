@@ -3,7 +3,8 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  AptRepositoryProvider, Context, CronProvider, Engine, PackageProvider, Plan, Provider, builtinProvider
+  AptRepositoryProvider, Context, CronProvider, Engine, PackageProvider, Plan, Provider, UpgradeProvider,
+  builtinProvider
 }
 
 import dev.avinlang.fettle.graph.{Graph}
@@ -18,7 +19,9 @@ import dev.avinlang.fettle.transport.{LocalTransport, Ran, Transport, TransportE
 
 // The host's state: `dpkg/<name>` (`<status> <version>`), `repo/<name>` (the candidate version),
 // `next/<name>` (the candidate once the index is refreshed), `units/<unit>.load|enabled|active|reload`,
-// `initd/<name>`, `runlevel/<name>`, `started/<name>`, and `fail` (every changing command fails).
+// `initd/<name>`, `runlevel/<name>`, `started/<name>`, `dist/<name>` and `obsolete/<name>` (what a
+// full upgrade installs and removes), `sim` (a manager's simulated upgrade, printed as it is),
+// `reboot` (`needs-restarting -r` asks for one), and `fail` (every changing apt-get command fails).
 val dpkgQueryStub: string = "#!/bin/sh\n"
   + "fmt=\n"
   + "while [ $# -gt 0 ]; do\n"
@@ -49,16 +52,37 @@ val aptCacheStub: string = "#!/bin/sh\n"
   + "  if [ \"$i\" != '(none)' ] && [ \"$i\" != \"$c\" ]; then printf ' *** %s 100\\n        100 /var/lib/dpkg/status\\n' \"$i\"; fi\n"
   + "done\n"
 
+// What a whole-system upgrade would do on the stub host, one line each: `up <name> <installed>
+// <new>` for each installed package with another version in `repo/`, and with a non-empty first
+// argument (a full upgrade) `new <name> <version>` for each package of `dist/` not installed and
+// `gone <name> <version>` for each installed one of `obsolete/`.
+private val pendingLogic: string = "pending() {\n"
+  + "  for f in \"$STUB\"/dpkg/*; do\n"
+  + "    [ -e \"$f\" ] || continue; n=${f##*/}; read -r st ver <\"$f\"\n"
+  + "    if [ \"$st\" = installed ] && [ -f \"$STUB/repo/$n\" ]; then c=$(cat \"$STUB/repo/$n\"); [ \"$c\" = \"$ver\" ] || echo \"up $n $ver $c\"; fi\n"
+  + "  done\n"
+  + "  if [ -n \"$1\" ]; then\n"
+  + "    for f in \"$STUB\"/dist/*; do if [ -e \"$f\" ] && [ ! -e \"$STUB/dpkg/${f##*/}\" ]; then echo \"new ${f##*/} $(cat \"$f\")\"; fi; done\n"
+  + "    for f in \"$STUB\"/obsolete/*; do if [ -e \"$f\" ] && [ -e \"$STUB/dpkg/${f##*/}\" ]; then read -r st ver <\"$STUB/dpkg/${f##*/}\"; echo \"gone ${f##*/} $ver\"; fi; done\n"
+  + "  fi\n"
+  + "  true\n"
+  + "}\n"
+
 // apt-get, dnf and apk share the logic of installing and removing: each word not an option is a
 // package, `name=version` (`name-version` for dnf) an exact one; the version installed is that or
-// the candidate in `repo/`.
-private val installLogic: string = "skip=0\n"
+// the candidate in `repo/`. An upgrade naming no package upgrades the whole system as `pending`
+// says, fully under `dist-upgrade`, `--allowerasing` (dnf) or `--available` (apk).
+private val installLogic: string = pendingLogic
+  + "skip=0; words=0; full=\n"
+  + "[ \"$cmd\" = dist-upgrade ] && full=1\n"
   + "for a in \"$@\"; do\n"
   + "  if [ $skip = 1 ]; then skip=0; continue; fi\n"
   + "  case \"$a\" in\n"
   + "    -o) skip=1 ;;\n"
+  + "    --allowerasing|--available) full=1 ;;\n"
   + "    -*) ;;\n"
   + "    *)\n"
+  + "      words=$((words + 1))\n"
   + "      n=${a%%=*}; v=${a#*=}; [ \"$v\" = \"$a\" ] && v=$(cat \"$STUB/repo/$n\" 2>/dev/null)\n"
   + "      case \"$cmd\" in\n"
   + "        install|add|upgrade) [ -n \"$v\" ] || { echo \"E: Unable to locate package $n\" >&2; exit 100; }; echo \"installed $v\" >\"$STUB/dpkg/$n\" ;;\n"
@@ -66,19 +90,59 @@ private val installLogic: string = "skip=0\n"
   + "      esac ;;\n"
   + "  esac\n"
   + "done\n"
+  + "case \"$cmd\" in upgrade|dist-upgrade)\n"
+  + "  if [ $words = 0 ]; then\n"
+  + "    pending \"$full\" | while read -r w n a b; do\n"
+  + "      case \"$w\" in\n"
+  + "        up) echo \"installed $b\" >\"$STUB/dpkg/$n\" ;;\n"
+  + "        new) echo \"installed $a\" >\"$STUB/dpkg/$n\" ;;\n"
+  + "        gone) rm -f \"$STUB/dpkg/$n\" ;;\n"
+  + "      esac\n"
+  + "    done\n"
+  + "  fi ;;\n"
+  + "esac\n"
   + "case \"$cmd\" in update)\n"
   + "  if [ -d \"$STUB/next\" ]; then cp \"$STUB/next/\"* \"$STUB/repo/\" 2>/dev/null; fi\n"
   + "  mkdir -p \"$STUB/root/var/lib/apt/lists\" \"$STUB/root/var/cache/apk\"\n"
   + "  touch \"$STUB/root/var/lib/apt/lists\" \"$STUB/root/var/cache/apk/APKINDEX.0.tar.gz\" ;;\n"
   + "esac\n"
 
+// `apt-get -s -o Debug::NoLocking=1 upgrade|dist-upgrade` prints what the upgrade would do as apt
+// does (`sim` in place of it when the host has one) and changes nothing.
 val aptGetStub: string = "#!/bin/sh\n"
+  + pendingLogic
+  + "if [ \"$1\" = -s ]; then\n"
+  + "  if [ -f \"$STUB/sim\" ]; then cat \"$STUB/sim\"; exit 0; fi\n"
+  + "  full=; [ \"$4\" = dist-upgrade ] && full=1\n"
+  + "  echo 'Reading package lists...'\n"
+  + "  pending \"$full\" | while read -r w n a b; do\n"
+  + "    case \"$w\" in\n"
+  + "      up) printf 'Inst %s [%s] (%s Debian:12.8/stable [amd64])\\n' \"$n\" \"$a\" \"$b\" ;;\n"
+  + "      new) printf 'Inst %s (%s Debian:12.8/stable [amd64])\\n' \"$n\" \"$a\" ;;\n"
+  + "      gone) printf 'Remv %s [%s]\\n' \"$n\" \"$a\" ;;\n"
+  + "    esac\n"
+  + "  done\n"
+  + "  exit 0\n"
+  + "fi\n"
   + "echo \"apt-get $*\" >>\"$STUB/log\"\n"
   + "[ -f \"$STUB/fail\" ] && { echo 'E: Could not get lock /var/lib/dpkg/lock-frontend' >&2; exit 100; }\n"
   + "cmd=$1; shift\n"
   + installLogic
 
+// `apk upgrade [--available] --simulate` prints what the upgrade would do as apk does and changes
+// nothing.
 val apkStub: string = "#!/bin/sh\n"
+  + pendingLogic
+  + "case \"$*\" in\n"
+  + "  upgrade*--simulate*)\n"
+  + "    full=; case \" $* \" in *\" --available \"*) full=1 ;; esac\n"
+  + "    pending \"$full\" | awk '{ l[NR] = $0 } END { for (i = 1; i <= NR; i++) { split(l[i], w, \" \")\n"
+  + "      if (w[1] == \"up\") printf \"(%d/%d) Upgrading %s (%s -> %s)\\n\", i, NR, w[2], w[3], w[4]\n"
+  + "      if (w[1] == \"new\") printf \"(%d/%d) Installing %s (%s)\\n\", i, NR, w[2], w[3]\n"
+  + "      if (w[1] == \"gone\") printf \"(%d/%d) Purging %s (%s)\\n\", i, NR, w[2], w[3] }\n"
+  + "      print \"OK: 12 MiB in 30 packages\" }'\n"
+  + "    exit 0 ;;\n"
+  + "esac\n"
   + "if [ \"$1\" = version ]; then\n"
   + "  shift 2\n"
   + "  echo 'Installed:                                Available:'\n"
@@ -98,7 +162,12 @@ val apkStub: string = "#!/bin/sh\n"
   + ": >\"$awk_db\"\n"
   + "for f in \"$STUB\"/dpkg/*; do [ -e \"$f\" ] || continue; read -r st ver <\"$f\"; printf 'C:Q1x=\\nP:%s\\nV:%s\\nA:x86_64\\n\\n' \"${f##*/}\" \"$ver\" >>\"$awk_db\"; done\n"
 
+// `rpm -qa --qf …` prints every installed package as the upgrade probe's format asks.
 val rpmStub: string = "#!/bin/sh\n"
+  + "if [ \"$1\" = -qa ]; then\n"
+  + "  for f in \"$STUB\"/dpkg/*; do if [ -e \"$f\" ]; then read -r st ver <\"$f\"; printf 'have %s.x86_64 %s\\n' \"${f##*/}\" \"$ver\"; fi; done\n"
+  + "  exit 0\n"
+  + "fi\n"
   + "[ \"$1\" = -q ] || exit 1\n"
   + "shift 3\n"
   + "code=0\n"
@@ -108,7 +177,23 @@ val rpmStub: string = "#!/bin/sh\n"
   + "done\n"
   + "exit $code\n"
 
+// `dnf -q check-update --setopt=obsoletes=…` prints the upgrades as dnf does (`sim` in place of them
+// when the host has one), the obsoleting packages when obsoletes are on, and exits 100 when there
+// are any.
 val dnfStub: string = "#!/bin/sh\n"
+  + pendingLogic
+  + "if [ \"$1\" = -q ] && [ \"$2\" = check-update ]; then\n"
+  + "  if [ -f \"$STUB/sim\" ]; then cat \"$STUB/sim\"; exit 100; fi\n"
+  + "  full=; [ \"$3\" = --setopt=obsoletes=True ] && full=1\n"
+  + "  p=$(pending \"$full\")\n"
+  + "  [ -n \"$p\" ] || exit 0\n"
+  + "  printf '%s\\n' \"$p\" | awk '$1 == \"up\" { printf \"%-32s %-24s %s\\n\", $2 \".x86_64\", $4, \"baseos\" }'\n"
+  + "  if printf '%s\\n' \"$p\" | grep -q '^[ng]'; then\n"
+  + "    printf '\\nObsoleting Packages\\n'\n"
+  + "    printf '%s\\n' \"$p\" | awk '$1 == \"new\" { printf \"%-32s %-24s %s\\n\", $2 \".x86_64\", $3, \"baseos\" } $1 == \"gone\" { printf \"    %-28s %-24s %s\\n\", $2 \".x86_64\", $3, \"@System\" }'\n"
+  + "  fi\n"
+  + "  exit 100\n"
+  + "fi\n"
   + "if [ \"$1\" = -q ] && [ \"$2\" = repoquery ]; then\n"
   + "  shift 6\n"
   + "  for n in \"$@\"; do\n"
@@ -132,6 +217,12 @@ val dnfStub: string = "#!/bin/sh\n"
   + "}\n"
   + "set -- $(spec \"$@\")\n"
   + installLogic
+
+// `needs-restarting -r` exits 1, saying a reboot is required, when the host has `reboot`.
+val needsRestartingStub: string = "#!/bin/sh\n"
+  + "[ \"$1\" = -r ] || exit 2\n"
+  + "if [ -f \"$STUB/reboot\" ]; then echo 'Reboot is required to fully utilize these updates.'; exit 1; fi\n"
+  + "echo 'No core libraries or services have been updated since boot-up.'\n"
 
 val systemctlStub: string = "#!/bin/sh\n"
   + "unit() { case \"$1\" in *.*) echo \"$1\" ;; *) echo \"$1.service\" ;; esac; }\n"
@@ -180,7 +271,20 @@ val rcServiceStub: string = "#!/bin/sh\n"
 // directories made.
 stubHost(name: string) -> string
   val dir = scratchDir(name)
-  for d in ["bin", "dpkg", "repo", "next", "units", "initd", "runlevel", "started", "root/lib/apk/db", "apt"]
+  for d in [
+    "bin",
+    "dpkg",
+    "repo",
+    "next",
+    "dist",
+    "obsolete",
+    "units",
+    "initd",
+    "runlevel",
+    "started",
+    "root/lib/apk/db",
+    "apt"
+  ]
     _ = fs.createDirAll(s"$dir/$d")
   val stubs = [
     ("dpkg-query", dpkgQueryStub),
@@ -189,6 +293,7 @@ stubHost(name: string) -> string
     ("apk", apkStub),
     ("rpm", rpmStub),
     ("dnf", dnfStub),
+    ("needs-restarting", needsRestartingStub),
     ("systemctl", systemctlStub),
     ("rc-update", rcUpdateStub),
     ("rc-service", rcServiceStub)
@@ -229,6 +334,7 @@ class StubTransport(val dir: string): Transport
 // are written under `dir/apt`, cron's job files under `dir/cron.d` and crontabs under `dir/tabs`.
 stubProviders(dir: string) -> (string) -> Option[Provider] = k -> k match
   "package" -> Some(PackageProvider(s"$dir/root"))
+  "upgrade" -> Some(UpgradeProvider(s"$dir/root"))
   "aptRepository" -> Some(AptRepositoryProvider(s"$dir/apt"))
   "cron" -> Some(CronProvider(s"$dir/cron.d", s"$dir/tabs"))
   _ -> builtinProvider(k)

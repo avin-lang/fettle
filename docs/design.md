@@ -591,6 +591,7 @@ preview, the per-resource probe is the truth.
 | Kind | Title | Main fields |
 |---|---|---|
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age) |
+| `upgrade` | mode: `safe` or `full` | `refresh` (index age); every installed package upgraded (228) |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
@@ -694,12 +695,13 @@ Chosen from facts per host; a program can force one (`package "x"` with `provide
 | Kind | v1 providers | later |
 |---|---|---|
 | `package` | apt, dnf, apk | pacman, zypper, brew |
+| `upgrade` | apt, dnf, apk | pacman, zypper |
 | `service` | systemd, openrc | launchd |
 | `user`/`group` | shadow utils (`useradd`…), busybox (`adduser`) | macOS `dscl` |
 
 Adjacent `package` resources with no ordering edge between them install in one command. A provider's
-index refresh (`apt-get update`) happens once per run, only when something will be installed, and
-only if older than `refresh` (1 h by default).
+index refresh (`apt-get update`) happens once per run, only when something will be installed or
+upgraded (by a `package` or an `upgrade`), and only if older than `refresh` (1 h by default).
 
 ---
 
@@ -3071,3 +3073,30 @@ user.
     Inside `cmd"…"` single quotes a `$` is `$$` as well (`cmd"echo '$$HOME'"`), and `$name` there
     interpolates, joining the quoted word. The TextMate grammars colour `$name` as
     `variable.other.interpolated`, `$$` as an escape and a stray `$` as `invalid.illegal`.
+228. **`upgrade "safe"` and `upgrade "full"` keep a host's installed packages upgraded** (user,
+    2026-12-14; Ansible's `apt: upgrade=yes` and `upgrade=dist`, `dnf: name='*' state=latest`). One
+    built-in kind whose title is its mode, so the everyday form is one line: `safe` removes nothing
+    (`apt-get upgrade`, `dnf upgrade --setopt=obsoletes=False`, `apk upgrade`); `full` lets the
+    manager install, replace and remove what the upgrade needs (`apt-get dist-upgrade`, `dnf
+    upgrade --setopt=obsoletes=True --allowerasing`, `apk upgrade --available`). Any other title
+    written out is `E0295` at `fettle check`; a computed one makes the resource unplannable in the
+    same words. The manager is the host's, as for `package` (`managerFor`); apt runs with
+    `DEBIAN_FRONTEND=noninteractive` and `--force-confdef --force-confold`. The probe simulates the
+    upgrade (`apt-get -s`, `dnf check-update` with rpm's installed versions, its exit status 100
+    read as "upgrades exist", `apk upgrade --simulate`) in POSIX `sh` and `awk`, and the plan lists
+    each package under the resource (`~ name old -> new`, `+ name version`, `- name version`);
+    nothing pending is no change. The index is shared with `package`: refreshed at most once a run
+    by whichever applies first, when older than the resource's `refresh` (1 h), and dnf never. Like
+    a package it comes after every `aptRepository`; next to packages the program's order holds,
+    since either order is a sensible intent (upgrade, then install the newest; or install, then
+    upgrade everything). Its `timeout` defaults to 1 h, not 10 min: a package manager cut off
+    midway leaves its work half done.
+229. **The apply reports a reboot the host needs, and fettle never reboots.** A provider may give
+    notes of a resource that ended as declared (`Provider.notes`), from the probe that found it so;
+    the apply's ending prints each as `note: <host> <resource>: <text>`, after the failures, and a
+    note changes no count and no exit status. `upgrade` notes a required reboot whether or not it
+    had anything to do: `/var/run/reboot-required` on Debian and Ubuntu (naming the packages of
+    `reboot-required.pkgs`), `needs-restarting -r` exiting 1 on the RHEL family where it is
+    installed, and on Alpine a running kernel whose `/lib/modules` directory is gone. A reboot is
+    left to the operator (a `command` with a trigger, or a maintenance window), as an unattended
+    reboot in the middle of a run would cut the run's own session.
