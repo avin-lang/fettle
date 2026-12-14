@@ -1,0 +1,191 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node, durationText}
+import dev.avinlang.fettle.kinds.{upgradeModeError}
+import dev.avinlang.fettle.shell.{Command, Output, Shell}
+
+// The provider of `upgrade` (decision 228): every installed package the host's manager has a newer
+// version of, upgraded in one transaction. The title is the mode. `safe` upgrades and removes
+// nothing (`apt-get upgrade`, `dnf upgrade` without obsoletes, `apk upgrade`); `full` lets the
+// manager install, replace and remove what the upgrade needs (`apt-get dist-upgrade`, `dnf upgrade`
+// with obsoletes and erasing allowed, `apk upgrade --available`).
+//
+// The probe asks the manager to simulate the upgrade and prints, for each package it would touch,
+// `upgrade:<name>=<installed> <new>` (the installed version left out where it is not known),
+// `install:<name>=<version>` or `remove:<name>=<version>`; apt's and apk's `index-age=` as the
+// package probe prints it; and `reboot=<detail>` when the host says it needs a reboot. The index is
+// refreshed under the rule `package` follows, at most once a run whichever refreshes it.
+
+// The mode of an `upgrade`.
+data UpgradeMode
+  // Nothing is removed (nor, on apt, newly installed).
+  Safe
+  // What the upgrade needs may be installed, replaced or removed.
+  Full
+
+// The mode an `upgrade`'s title names.
+upgradeModeOf(title: string) -> Result[UpgradeMode, string] = upgradeModeError(title) match
+  Some(e) -> Err(e)
+  None -> Ok(if title == "full" then Full else Safe)
+
+// The awk program that reads `apt-get -s`: `Inst <name> [<installed>] (<new> …)` and `Remv <name>
+// [<installed>]`.
+private val aptSimulated: string = "$1 == \"Inst\" { if ($3 ~ /^\\[/) { o = $3; gsub(/[][]/, \"\", o); n = $4; "
+  + "sub(/^\\(/, \"\", n); print \"upgrade:\" $2 \"=\" o \" \" n } else { n = $3; sub(/^\\(/, \"\", n); "
+  + "print \"install:\" $2 \"=\" n } } $1 == \"Remv\" { o = $3; gsub(/[][]/, \"\", o); print \"remove:\" $2 \"=\" o }"
+
+// The awk program that reads rpm's installed packages (`have <name>.<arch> <version>`), then `dnf
+// check-update`: `<name>.<arch> <version> <repository>` for each upgrade (one row may wrap onto the
+// next line), then, under `Obsoleting Packages`, each package that replaces others followed by the
+// indented packages it replaces. A replacement of a package by its own newer version is already one
+// of the upgrades.
+private val dnfChecked: string = "$1 == \"have\" { have[$2] = $3; next } "
+  + "/^Obsoleting/ { obs = 1; k = 0; next } "
+  + "NF == 0 { next } "
+  + "{ if (k == 0) lead = substr($0, 1, 1); for (i = 1; i <= NF; i++) w[k++] = $i; if (k < 3) next; k = 0; "
+  + "n = w[0]; sub(/\\.[^.]*$/, \"\", n); "
+  + "if (!obs) { up[n] = 1; print \"upgrade:\" n \"=\" ((w[0] in have) ? have[w[0]] \" \" : \"\") w[1] } "
+  + "else if (lead != \" \" && lead != \"\\t\") { cur = n; if (!(n in up)) print \"install:\" n \"=\" w[1] } "
+  + "else if (n != cur) print \"remove:\" n \"=\" w[1] }"
+
+// The awk program that reads `apk upgrade --simulate`: `(i/n) Upgrading <name> (<installed> ->
+// <new>)`, `Downgrading` and `Replacing` alike, `Installing <name> (<version>)`, `Purging …`.
+private val apkSimulated: string = "$1 ~ /^\\([0-9]+\\/[0-9]+\\)$/ { a = $4; gsub(/[()]/, \"\", a); b = $6; "
+  + "gsub(/[()]/, \"\", b); if ($2 == \"Upgrading\" || $2 == \"Downgrading\" || $2 == \"Replacing\") "
+  + "print \"upgrade:\" $3 \"=\" a \" \" b; else if ($2 == \"Installing\") print \"install:\" $3 \"=\" a; "
+  + "else if ($2 == \"Purging\") print \"remove:\" $3 \"=\" a }"
+
+// The apt command that upgrades in `mode`.
+private aptVerb(mode: UpgradeMode) -> string = if mode == Full then "dist-upgrade" else "upgrade"
+
+// The probe of an upgrade in `mode` on an apt host whose files are under `root`.
+aptUpgradeProbe(mode: UpgradeMode, root: string) -> string =
+  "export LC_ALL=C\n"
+    + "command -v apt-get >/dev/null 2>&1 || { echo 'apt-get is not on this host' >&2; exit 1; }\n"
+    + aptIndexAge(root)
+    + s"s=$$(apt-get -s -o Debug::NoLocking=1 ${aptVerb(mode)}) || exit 1\n"
+    + "printf '%s\\n' \"$s\" | awk '" + aptSimulated + "'\n"
+    + s"if [ -e $root/var/run/reboot-required ]; then "
+    + s"echo \"reboot=$$(sort -u $root/var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' ')\"; fi\n"
+    + "exit 0"
+
+// The `--setopt` that turns dnf's obsoletes on or off for `mode`.
+private dnfObsoletes(mode: UpgradeMode) -> string =
+  if mode == Full then "--setopt=obsoletes=True" else "--setopt=obsoletes=False"
+
+// The probe of an upgrade in `mode` on a dnf host. `dnf check-update` exits 100 when there are
+// upgrades and 0 when there are none.
+dnfUpgradeProbe(mode: UpgradeMode) -> string =
+  "export LC_ALL=C\n"
+    + "command -v dnf >/dev/null 2>&1 || { echo 'dnf is not on this host' >&2; exit 1; }\n"
+    + s"s=$$(dnf -q check-update ${dnfObsoletes(mode)})\n"
+    + "c=$?\n"
+    + "[ $c -eq 0 ] || [ $c -eq 100 ] || exit 1\n"
+    + "{ rpm -qa --qf 'have %{NAME}.%{ARCH} %|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\n'; printf '%s\\n' \"$s\"; }"
+    + " | awk '" + dnfChecked + "'\n"
+    + "if command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1; "
+    + "[ $? -ne 1 ] || echo 'reboot='; fi\n"
+    + "exit 0"
+
+// The apk command that upgrades in `mode`.
+private apkUpgradeCommand(
+    mode: UpgradeMode
+) -> string = if mode == Full then "apk upgrade --available" else "apk upgrade"
+
+// The probe of an upgrade in `mode` on an apk host whose files are under `root`. A host whose
+// running kernel's modules are gone from `/lib/modules` has had that kernel upgraded.
+apkUpgradeProbe(mode: UpgradeMode, root: string) -> string =
+  "export LC_ALL=C\n"
+    + "command -v apk >/dev/null 2>&1 || { echo 'apk is not on this host' >&2; exit 1; }\n"
+    + apkIndexAge(root)
+    + s"s=$$(${apkUpgradeCommand(mode)} --simulate) || exit 1\n"
+    + "printf '%s\\n' \"$s\" | awk '" + apkSimulated + "'\n"
+    + "k=$(uname -r)\n"
+    + s"if [ -d $root/lib/modules ] && [ ! -d \"$root/lib/modules/$$k\" ]; then echo \"reboot=$$k\"; fi\n"
+    + "exit 0"
+
+// The line that upgrades the host in `mode`.
+upgradeAllLine(m: Manager, mode: UpgradeMode) -> string = m match
+  Apt ->
+    s"DEBIAN_FRONTEND=noninteractive apt-get ${aptVerb(mode)} -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+  Dnf -> if mode == Full then "dnf upgrade -y --setopt=obsoletes=True --allowerasing" else "dnf upgrade -y --setopt=obsoletes=False"
+  Apk -> apkUpgradeCommand(mode)
+
+// What the probe `p` found the upgrade would do, one line each as the plan shows it under the
+// resource: `~ <name> <installed> -> <new>`, `+ <name> <version>`, `- <name> <version>`.
+pendingUpgrades(p: Probed) -> Vector[string]
+  val out = Buffer[string]()
+  for (k, v) in p.entries
+    if k.startsWith("upgrade:")
+      val name = k.drop(8)
+      val words = v.split(" ").filter(w -> w.nonEmpty)
+      out += (if words.length >= 2 then s"~ $name ${words(0)} -> ${words(1)}" else s"~ $name -> $v")
+    else if k.startsWith("install:") then out += s"+ ${k.drop(8)} $v"
+    else if k.startsWith("remove:") then out += s"- ${k.drop(7)} $v"
+  out.toVector
+
+// The plan's summary of `pending`: how many packages are upgraded, installed and removed.
+upgradeSummary(pending: Vector[string]) -> string
+  val parts = Buffer[string]()
+  val up = pending.count(l -> l.startsWith("~"))
+  val add = pending.count(l -> l.startsWith("+"))
+  val gone = pending.count(l -> l.startsWith("-"))
+  if up > 0 then parts += s"$up to upgrade"
+  if add > 0 then parts += s"$add to install"
+  if gone > 0 then parts += s"$gone to remove"
+  parts.mkString(", ")
+
+// The note of a reboot the host needs, from the probe's `reboot=` line `detail` on manager `m`.
+rebootNote(m: Manager, detail: string) -> string = m match
+  Apt ->
+    val names = detail.split(" ").filter(w -> w.nonEmpty)
+    if names.isEmpty then "a reboot is required (/var/run/reboot-required)"
+    else s"a reboot is required (/var/run/reboot-required, for ${names.mkString(", ")})"
+  Dnf -> "a reboot is required (`needs-restarting -r` says so)"
+  Apk -> s"a reboot is required (the running kernel, $detail, is no longer installed)"
+
+// The provider of `upgrade`, on apt, dnf or apk as the host's distribution says. `root` is where the
+// host's files are (empty, but a scratch directory in tests).
+class UpgradeProvider(val root: string = ""): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val mode = upgradeModeOf(node.id.title)?
+    val m = managerOf(ctx)?
+    val text = m match
+      Apt -> aptUpgradeProbe(mode, root)
+      Dnf -> dnfUpgradeProbe(mode)
+      Apk -> apkUpgradeProbe(mode, root)
+    Ok([Shell(text)])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(o.stdout)
+    val m = managerOf(ctx)?
+    val pending = pendingUpgrades(p)
+    val stale = m != Dnf && !ctx.marked("index") && indexStale(p, refreshOf(node))
+    val limit = durationText(refreshOf(node))
+    if pending.isEmpty && !stale then return Ok(Delta(InSync, "", [], None, p))
+    if pending.isEmpty
+      val why = s"refresh the index (older than $limit) for newer versions"
+      return Ok(Delta(Modify, why, [FieldChange("index", "stale", "fresh")], None, p))
+    val first = if stale then s"; the index (older than $limit) is refreshed first" else ""
+    Ok(Delta(Modify, upgradeSummary(pending) + first, [], None, p, pending))
+
+  // A refresh of the index when it is stale and no resource refreshed it in this run, then the
+  // upgrade.
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val mode = upgradeModeOf(node.id.title)?
+    val m = managerOf(ctx)?
+    val out = Buffer[Step]()
+    if m != Dnf && !ctx.marked("index") && indexStale(delta.current, refreshOf(node))
+      out += lineStep(refreshLine(m))
+      ctx.mark("index")
+    out += lineStep(upgradeAllLine(m, mode))
+    Ok(out.toVector)
+
+  override notes(node: Node, found: Probed, ctx: Context) -> Vector[string] = found.get("reboot") match
+    None -> []
+    Some(detail) -> managerOf(ctx) match
+      Ok(m) -> [rebootNote(m, detail)]
+      Err(_) -> []

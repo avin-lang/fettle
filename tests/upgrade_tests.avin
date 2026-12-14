@@ -1,0 +1,557 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{
+  Apk, Apt, Context, Delta, Dnf, Full, PackageProvider, Safe, UpgradeProvider, apkIndexAge, apkUpgradeProbe,
+  aptIndexAge, aptUpgradeProbe, dnfUpgradeProbe, pendingUpgrades, readProbed, rebootNote, resourceTimeout,
+  upgradeAllLine, upgradeModeOf
+}
+
+import dev.avinlang.fettle.graph.{DurationV, GraphBuilder, Node, Repository, Value}
+import dev.avinlang.fettle.kinds.{StringT, kindNamed}
+import dev.avinlang.fettle.report.{showApplied}
+import dev.avinlang.fettle.shell.{Output, Shell}
+
+// The `upgrade` kind (decision 228): its mode, its probe on apt, dnf and apk (the simulated upgrade
+// read into what the plan lists), its steps (one upgrade, after at most one refresh of the index a
+// run, shared with `package`), the reboot it reports, and the engine driving it on a stub host.
+
+// An upgrade resource in mode `mode`.
+upgrade(mode: string, line: int, fields: List[(string, Value)] = []) -> Node = node("upgrade", mode, line, fields)
+
+// What `n` needs on the host of `fixture` whose upgrade probe printed `text`, as `<mark> <summary>`
+// followed by the lines listed under it.
+upgradeNeeds(n: Node, fixture: string, text: string) -> string =
+  UpgradeProvider().delta(n, stubbed(text), contextOn(fixture, graphOf([n]))) match
+    Ok(d) -> ([s"${opMark(d.op)} ${d.summary}".trim] ++ d.hunks).mkString("\n")
+    Err(e) -> s"error: $e"
+
+// The steps of `n` on `fixture` for the probe text `text`, one command a line.
+upgradeSteps(n: Node, fixture: string, text: string) -> string
+  val ctx = contextOn(fixture, graphOf([n]))
+  val d = UpgradeProvider().delta(n, stubbed(text), ctx) match
+    Ok(d) -> d
+    Err(e) -> fail(s"no delta: $e")
+  UpgradeProvider().steps(n, d, ctx) match
+    Ok(s) -> shownOf(s)
+    Err(e) -> s"error: $e"
+
+val aptUpgradeLine: string =
+  "DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+
+val aptDistUpgradeLine: string =
+  "DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+
+// apt-get as the stub host logs the lines above: the environment is not part of the command.
+val aptUpgradeLogged: string = "apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+
+val aptInstallLogged: string = "apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold"
+
+@test("an upgrade is titled by its mode, `safe` or `full`, takes `refresh`, and offers no action")
+upgradeSchema()
+  val k = kindNamed("upgrade").get
+  assertEq(k.title == StringT, true)
+  assertEq(k.refType, "Upgrade")
+  assertEq(k.fields.map(f -> f.name).mkString(" "), "refresh")
+  assertEq(k.actions.isEmpty, true)
+  assertEq(upgradeModeOf("safe"), Ok(Safe))
+  assertEq(upgradeModeOf("full"), Ok(Full))
+  val why = (t: string) ->
+    s"an `upgrade` is titled by its mode, `safe` (nothing is removed) or `full` (what the upgrade needs may be installed or removed), and `$t` is neither"
+  for bad in ["dist", "Safe", "yes", "", " safe"]
+    assertEq(upgradeModeOf(bad), Err(why(bad)))
+  // A computed title that is not a mode cannot be planned, in the same words.
+  val g = graphOf([upgrade("dist", 1)])
+  assertEq(UpgradeProvider().probes(g.nodes(0), contextOn("debian12", g)), Err(why("dist")))
+
+@test("an upgrade's title written out as anything but `safe` or `full` is E0295")
+upgradeModeChecked()
+  val lines = (title: string) -> ["role r()", s"  upgrade $title", "    refresh = 1d"]
+  assertEq(errorsIn(lines("\"safe\"")), "")
+  assertEq(errorsIn(lines("\"full\"")), "")
+  assertEq(
+    errorsIn(lines("\"dist\"")),
+    "main.fettle:2:11 E0295 an `upgrade` is titled by its mode, `safe` (nothing is removed) or `full` (what the upgrade needs may be installed or removed), and `dist` is neither"
+  )
+  assertEq(errorsIn(lines("\"\"")).contains("E0295"), true)
+  // An interpolated title is checked when the host is planned.
+  assertEq(errorsIn(["role r(mode: string)", "  upgrade \"$mode\""]), "")
+
+@test("each manager's probe simulates the upgrade of its mode, with POSIX tools")
+upgradeProbes()
+  val aptSafe = aptUpgradeProbe(Safe, "")
+  assert(aptSafe.startsWith("export LC_ALL=C\ncommand -v apt-get >/dev/null 2>&1 || "))
+  assert(aptSafe.contains(aptIndexAge("")))
+  assert(aptSafe.contains("s=$(apt-get -s -o Debug::NoLocking=1 upgrade) || exit 1\n"))
+  assert(
+    aptSafe.contains(
+      "if [ -e /var/run/reboot-required ]; then echo \"reboot=$(sort -u /var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' ')\"; fi\n"
+    )
+  )
+  assert(aptUpgradeProbe(Full, "").contains("s=$(apt-get -s -o Debug::NoLocking=1 dist-upgrade) || exit 1\n"))
+  assert(aptUpgradeProbe(Safe, "/R").contains("if [ -e /R/var/run/reboot-required ]"))
+  val dnfSafe = dnfUpgradeProbe(Safe)
+  assert(
+    dnfSafe.contains(
+      "s=$(dnf -q check-update --setopt=obsoletes=False)\nc=$?\n[ $c -eq 0 ] || [ $c -eq 100 ] || exit 1\n"
+    )
+  )
+  assert(dnfSafe.contains("rpm -qa --qf 'have %{NAME}.%{ARCH} %|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\n'"))
+  assert(dnfSafe.contains("needs-restarting -r >/dev/null 2>&1; [ $? -ne 1 ] || echo 'reboot='; fi\n"))
+  assertEq(dnfSafe.contains("index-age"), false)
+  assert(dnfUpgradeProbe(Full).contains("s=$(dnf -q check-update --setopt=obsoletes=True)\n"))
+  val apkSafe = apkUpgradeProbe(Safe, "")
+  assert(apkSafe.contains(apkIndexAge("")))
+  assert(apkSafe.contains("s=$(apk upgrade --simulate) || exit 1\n"))
+  assert(apkSafe.contains("if [ -d /lib/modules ] && [ ! -d \"/lib/modules/$k\" ]; then echo \"reboot=$k\"; fi\n"))
+  assert(apkUpgradeProbe(Full, "").contains("s=$(apk upgrade --available --simulate) || exit 1\n"))
+  for probe in [aptSafe, dnfSafe, apkSafe]
+    for gnuOnly in ["--no-", "sed -i", "grep -P", "readlink -f", "xargs -r", "date -d"]
+      assert(!probe.contains(gnuOnly))
+  // The host's distribution picks the probe.
+  val g = graphOf([upgrade("safe", 1)])
+  assertEq(UpgradeProvider().probes(g.nodes(0), contextOn("ubuntu2404", g)), Ok([Shell(aptSafe)]))
+  assertEq(UpgradeProvider().probes(g.nodes(0), contextOn("rocky93", g)), Ok([Shell(dnfSafe)]))
+  assertEq(UpgradeProvider().probes(g.nodes(0), contextOn("alpine320", g)), Ok([Shell(apkSafe)]))
+  assertEq(UpgradeProvider().probes(g.nodes(0), contextOn("nope", g)).isErr, true)
+
+@test("the upgrade commands are non-interactive and exactly these, by manager and mode")
+upgradeLines()
+  assertEq(upgradeAllLine(Apt, Safe), aptUpgradeLine)
+  assertEq(upgradeAllLine(Apt, Full), aptDistUpgradeLine)
+  assertEq(upgradeAllLine(Dnf, Safe), "dnf upgrade -y --setopt=obsoletes=False")
+  assertEq(upgradeAllLine(Dnf, Full), "dnf upgrade -y --setopt=obsoletes=True --allowerasing")
+  assertEq(upgradeAllLine(Apk, Safe), "apk upgrade")
+  assertEq(upgradeAllLine(Apk, Full), "apk upgrade --available")
+
+@test("what the probe printed becomes the plan's list: upgraded, installed and removed packages")
+upgradePendingLines()
+  val p = readProbed(
+    "index-age=60\nupgrade:libssl3=3.0.14-1~deb12u2 3.0.15-1~deb12u1\ninstall:linux-image-6.1.0-28-amd64=6.1.119-1\n" + "remove:oldpkg=1.0-1\nupgrade:python3-x=1.2.3-4.el9\nreboot=\n"
+  )
+  assertEq(
+    pendingUpgrades(p),
+    [
+      "~ libssl3 3.0.14-1~deb12u2 -> 3.0.15-1~deb12u1",
+      "+ linux-image-6.1.0-28-amd64 6.1.119-1",
+      "- oldpkg 1.0-1",
+      "~ python3-x -> 1.2.3-4.el9"
+    ]
+  )
+  assertEq(pendingUpgrades(readProbed("index-age=60\nreboot=libc6\n")), [])
+
+@test("apt: no pending upgrade on a fresh index is in sync; pending ones are listed; the plan names a refresh")
+aptDeltas()
+  val safe = upgrade("safe", 1)
+  assertEq(upgradeNeeds(safe, "debian12", "index-age=60\n"), "=")
+  assertEq(
+    upgradeNeeds(
+      safe,
+      "debian12",
+      "index-age=60\nupgrade:curl=7.88.1-10+deb12u7 7.88.1-10+deb12u8\nupgrade:libssl3=3.0.14 3.0.15\n"
+    ),
+    "~ 2 to upgrade\n~ curl 7.88.1-10+deb12u7 -> 7.88.1-10+deb12u8\n~ libssl3 3.0.14 -> 3.0.15"
+  )
+  assertEq(
+    upgradeNeeds(upgrade("full", 1), "debian12", "index-age=60\nupgrade:a=1 2\ninstall:b=3\nremove:c=4\nremove:d=5\n"),
+    "~ 1 to upgrade, 1 to install, 2 to remove\n~ a 1 -> 2\n+ b 3\n- c 4\n- d 5"
+  )
+  // An index older than `refresh` (one hour unless set), or of unknown age, is refreshed first.
+  assertEq(upgradeNeeds(safe, "debian12", "index-age=7200\n"), "~ refresh the index (older than 1h) for newer versions")
+  assertEq(upgradeNeeds(safe, "debian12", ""), "~ refresh the index (older than 1h) for newer versions")
+  assertEq(
+    upgradeNeeds(safe, "debian12", "upgrade:curl=1 2\n"),
+    "~ 1 to upgrade; the index (older than 1h) is refreshed first\n~ curl 1 -> 2"
+  )
+  assertEq(upgradeNeeds(upgrade("safe", 1, [("refresh", DurationV(86400000))]), "debian12", "index-age=7200\n"), "=")
+  assertEq(
+    upgradeNeeds(upgrade("safe", 1, [("refresh", DurationV(60000))]), "debian12", "index-age=120\n"),
+    "~ refresh the index (older than 1m) for newer versions"
+  )
+  // A failed probe cannot be planned and says why.
+  val broken = [Output(1, "", "E: The package lists or status file could not be parsed\n")]
+  UpgradeProvider().delta(safe, broken, contextOn("debian12", graphOf([safe]))) match
+    Err(e) -> assertEq(e, "the probe failed with status 1: E: The package lists or status file could not be parsed")
+    Ok(_) -> fail("a failed probe was planned")
+
+@test("dnf keeps its own metadata, so its index is never stale; apk's is, as for packages")
+otherDeltas()
+  val safe = upgrade("safe", 1)
+  assertEq(upgradeNeeds(safe, "rocky93", ""), "=")
+  assertEq(
+    upgradeNeeds(safe, "rocky93", "upgrade:nginx=1.20.1-14.el9 1.20.1-16.el9\n"),
+    "~ 1 to upgrade\n~ nginx 1.20.1-14.el9 -> 1.20.1-16.el9"
+  )
+  assertEq(upgradeNeeds(safe, "alpine320", "index-age=10\n"), "=")
+  assertEq(upgradeNeeds(safe, "alpine320", ""), "~ refresh the index (older than 1h) for newer versions")
+  assertEq(
+    upgradeNeeds(safe, "alpine320", "index-age=10\nupgrade:musl=1.2.5-r0 1.2.5-r1\n"),
+    "~ 1 to upgrade\n~ musl 1.2.5-r0 -> 1.2.5-r1"
+  )
+
+@test("the steps: a refresh of a stale index, then one upgrade; dnf never refreshes")
+upgradeStepLines()
+  assertEq(upgradeSteps(upgrade("safe", 1), "debian12", "index-age=60\nupgrade:curl=1 2\n"), aptUpgradeLine)
+  assertEq(upgradeSteps(upgrade("safe", 1), "debian12", "upgrade:curl=1 2\n"), s"apt-get update\n$aptUpgradeLine")
+  assertEq(upgradeSteps(upgrade("full", 1), "ubuntu2404", "index-age=9999\n"), s"apt-get update\n$aptDistUpgradeLine")
+  assertEq(upgradeSteps(upgrade("safe", 1), "rocky93", "upgrade:git=1 2\n"), "dnf upgrade -y --setopt=obsoletes=False")
+  assertEq(
+    upgradeSteps(upgrade("full", 1), "rocky93", "upgrade:git=1 2\n"),
+    "dnf upgrade -y --setopt=obsoletes=True --allowerasing"
+  )
+  assertEq(upgradeSteps(upgrade("safe", 1), "alpine320", "upgrade:musl=1 2\n"), "apk update\napk upgrade")
+  assertEq(upgradeSteps(upgrade("full", 1), "alpine320", "index-age=5\nupgrade:musl=1 2\n"), "apk upgrade --available")
+
+@test("one refresh of the index a run, whether a package or the upgrade refreshes it first")
+refreshShared()
+  // A package refreshes the stale index; the upgrade after it does not, and plans in sync on it.
+  val g = graphOf([node("package", "curl", 1), upgrade("safe", 2)])
+  val ctx = contextOn("debian12", g)
+  val pkgDelta = packageDelta(g.nodes(0), ctx)
+  assertEq(PackageProvider().together([(g.nodes(0), pkgDelta)], ctx).map(s -> s.length), Ok(2))
+  assertEq(upgradeNeedsIn(g.nodes(1), ctx, "index-age=7200\n"), "=")
+  assertEq(upgradeStepsIn(g.nodes(1), ctx, "index-age=7200\nupgrade:caddy=1 2\n"), aptUpgradeLine)
+  // The upgrade refreshes it; a package after it does not.
+  val h = graphOf([upgrade("safe", 1), node("package", "curl", 2)])
+  val c2 = contextOn("debian12", h)
+  assertEq(upgradeStepsIn(h.nodes(0), c2, "upgrade:caddy=1 2\n"), s"apt-get update\n$aptUpgradeLine")
+  assertEq(c2.marked("index"), true)
+  val after = packageDelta(h.nodes(1), c2)
+  assertEq(
+    PackageProvider().together([(h.nodes(1), after)], c2).map(s -> shownOf(s)),
+    Ok(s"DEBIAN_FRONTEND=noninteractive $aptInstallLogged curl")
+  )
+
+// The delta of the package `n`, not installed and with a candidate, with the context `ctx`.
+packageDelta(n: Node, ctx: Context) -> Delta = PackageProvider().delta(
+  n,
+  stubbed(s"candidate:${n.id.title}=1.0\n"),
+  ctx
+) match
+  Ok(d) -> d
+  Err(e) -> fail(s"no delta: $e")
+
+// What `n` needs with the context `ctx`, as `upgradeNeeds` writes it.
+upgradeNeedsIn(n: Node, ctx: Context, text: string) -> string = UpgradeProvider().delta(n, stubbed(text), ctx) match
+  Ok(d) -> s"${opMark(d.op)} ${d.summary}".trim
+  Err(e) -> s"error: $e"
+
+// The steps of `n` with the context `ctx`, as `upgradeSteps` writes them.
+upgradeStepsIn(n: Node, ctx: Context, text: string) -> string
+  val d = UpgradeProvider().delta(n, stubbed(text), ctx) match
+    Ok(d) -> d
+    Err(e) -> fail(s"no delta: $e")
+  UpgradeProvider().steps(n, d, ctx) match
+    Ok(s) -> shownOf(s)
+    Err(e) -> s"error: $e"
+
+@test("the note of a reboot the host needs names what says so")
+rebootNotes()
+  assertEq(rebootNote(Apt, ""), "a reboot is required (/var/run/reboot-required)")
+  assertEq(
+    rebootNote(Apt, "libc6 linux-image-6.1.0-28-amd64 "),
+    "a reboot is required (/var/run/reboot-required, for libc6, linux-image-6.1.0-28-amd64)"
+  )
+  assertEq(rebootNote(Dnf, ""), "a reboot is required (`needs-restarting -r` says so)")
+  assertEq(
+    rebootNote(Apk, "6.6.31-0-lts"),
+    "a reboot is required (the running kernel, 6.6.31-0-lts, is no longer installed)"
+  )
+  val n = upgrade("safe", 1)
+  val ctx = contextOn("debian12", graphOf([n]))
+  assertEq(UpgradeProvider().notes(n, readProbed("index-age=1\n"), ctx), [])
+  assertEq(UpgradeProvider().notes(n, readProbed("index-age=1\nreboot=\n"), ctx), [rebootNote(Apt, "")])
+
+@test("an upgrade may take an hour unless its `timeout` says, and comes after every apt repository")
+upgradeTimeoutAndOrder()
+  assertEq(resourceTimeout(upgrade("safe", 1)), 3600000)
+  assertEq(resourceTimeout(upgrade("full", 1, [("timeout", DurationV(120000))])), 120000)
+  assertEq(resourceTimeout(node("package", "curl", 1)), 600000)
+  val b = GraphBuilder()
+  b.add(upgrade("full", 1))
+  b.add(node("aptRepository", "caddy-stable", 2))
+  b.add(node("package", "curl", 3))
+  val g = b.finish()
+  assertEq(g.nodes.map(n -> n.id.shown).mkString(", "), "aptRepository caddy-stable, upgrade full, package curl")
+  assertEq(g.edges.filter(e -> e.why == Repository).length, 2)
+  // Between an upgrade and a package, the program's order holds, either way.
+  assertEq(graphOf([node("package", "curl", 1), upgrade("safe", 2)]).edges.length, 0)
+  assertEq(graphOf([upgrade("safe", 1), node("package", "curl", 2)]).nodes(0).id.kind, "upgrade")
+
+// --- on a stub host ----------------------------------------------------------------------------
+
+// A Debian stub host with caddy 2.8.4 and curl 7.88.1-10+deb12u7 installed and newer versions of
+// both in its index, which is fresh when `fresh`.
+upgradableDebian(name: string, fresh: bool) -> string
+  val dir = stubHost(name)
+  put(dir, "dpkg/caddy", "installed 2.8.4")
+  put(dir, "repo/caddy", "2.9.1")
+  put(dir, "dpkg/curl", "installed 7.88.1-10+deb12u7")
+  put(dir, "repo/curl", "7.88.1-10+deb12u8")
+  if fresh
+    _ = fs.createDirAll(s"$dir/root/var/lib/apt/lists")
+  dir
+
+@test("apt safe upgrade: the plan lists each package, the apply upgrades them, a second plan is empty")
+aptUpgradeOnStub()
+  val dir = upgradableDebian("up-apt", true)
+  val g = graphOf([upgrade("safe", 1)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "debian12")
+  assertEq(
+    planText(p, dir).lines.slice(1, 4),
+    [" ~ upgrade safe 2 to upgrade", " ~ caddy 2.8.4 -> 2.9.1", " ~ curl 7.88.1-10+deb12u7 -> 7.88.1-10+deb12u8"]
+  )
+  val a = e.apply(p)
+  assertEq(outcomesOf(a), "changed")
+  assertEq(logOf(dir), s"$aptUpgradeLogged\n")
+  assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
+  assertEq(textAt(s"$dir/dpkg/curl"), "installed 7.88.1-10+deb12u8\n")
+  assertEq(a.notes, [])
+  val again = stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12")
+  assertEq(again.hasWork, false)
+  assertEq(planText(again, dir).lines(1), " no changes")
+  _ = fs.removeDirAll(dir)
+
+@test("apt with nothing to upgrade on a fresh index plans no change and runs nothing")
+aptNothingOnStub()
+  val dir = stubHost("up-none")
+  put(dir, "dpkg/caddy", "installed 2.9.1")
+  put(dir, "repo/caddy", "2.9.1")
+  _ = fs.createDirAll(s"$dir/root/var/lib/apt/lists")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([upgrade("safe", 1)]), "debian12")
+  assertEq(p.hasWork, false)
+  assertEq(outcomesOf(e.apply(p)), "ok")
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("apt full upgrade installs and removes what dist-upgrade does; safe leaves them")
+aptFullOnStub()
+  val dir = upgradableDebian("up-full", true)
+  put(dir, "dpkg/oldpkg", "installed 1.0-1")
+  put(dir, "obsolete/oldpkg", "")
+  put(dir, "dist/linux-image-6.1.0-28-amd64", "6.1.119-1")
+  val safe = stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([upgrade("safe", 1)]), "debian12")
+  assertEq(planText(safe, dir).lines(1), " ~ upgrade safe 2 to upgrade")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([upgrade("full", 1)]), "debian12")
+  assertEq(
+    planText(p, dir).lines.slice(1, 6),
+    [
+      " ~ upgrade full 2 to upgrade, 1 to install, 1 to remove",
+      " ~ caddy 2.8.4 -> 2.9.1",
+      " ~ curl 7.88.1-10+deb12u7 -> 7.88.1-10+deb12u8",
+      " + linux-image-6.1.0-28-amd64 6.1.119-1",
+      " - oldpkg 1.0-1"
+    ]
+  )
+  assertEq(outcomesOf(e.apply(p)), "changed")
+  assertEq(
+    logOf(dir),
+    "apt-get dist-upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold\n"
+  )
+  assertEq(textAt(s"$dir/dpkg/linux-image-6.1.0-28-amd64"), "installed 6.1.119-1\n")
+  assertEq(fs.exists(s"$dir/dpkg/oldpkg"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("apt's own simulation output is read: Inst with and without an installed version, Remv, Conf")
+aptSimulationRead()
+  val dir = stubHost("up-aptsim")
+  _ = fs.createDirAll(s"$dir/root/var/lib/apt/lists")
+  put(
+    dir,
+    "sim",
+    "Reading package lists...\nBuilding dependency tree...\nReading state information...\nCalculating upgrade...\n" + "The following NEW packages will be installed:\n  linux-image-6.1.0-28-amd64\n"
+      + "The following packages will be REMOVED:\n  oldpkg\n"
+      + "The following packages have been kept back:\n  held\n"
+      + "2 upgraded, 1 newly installed, 1 to remove and 1 not upgraded.\n"
+      + "Remv oldpkg [1.0-1]\n"
+      + "Inst linux-image-6.1.0-28-amd64 (6.1.119-1 Debian-Security:12/stable-security [amd64])\n"
+      + "Inst libssl3 [3.0.14-1~deb12u2] (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64]) []\n"
+      + "Inst openssl [3.0.14-1~deb12u2] (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64])\n"
+      + "Conf linux-image-6.1.0-28-amd64 (6.1.119-1 Debian-Security:12/stable-security [amd64])\n"
+      + "Conf libssl3 (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64])"
+  )
+  val p = stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([upgrade("full", 1)]), "debian12")
+  assertEq(
+    planText(p, dir).lines.slice(1, 6),
+    [
+      " ~ upgrade full 2 to upgrade, 1 to install, 1 to remove",
+      " - oldpkg 1.0-1",
+      " + linux-image-6.1.0-28-amd64 6.1.119-1",
+      " ~ libssl3 3.0.14-1~deb12u2 -> 3.0.15-1~deb12u1",
+      " ~ openssl 3.0.14-1~deb12u2 -> 3.0.15-1~deb12u1"
+    ]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a stale index is refreshed once with a package and an upgrade, in either order")
+refreshSharedOnStub()
+  for first in [true, false]
+    val dir = upgradableDebian("up-shared", false)
+    put(dir, "repo/git", "1:2.39.5-0+deb12u1")
+    val pkgNode = node("package", "git", if first then 1 else 2)
+    val upNode = upgrade("safe", if first then 2 else 1)
+    val g = graphOf(if first then [pkgNode, upNode] else [upNode, pkgNode])
+    val e = stubEngine(dir, StubTransport(dir))
+    val p = stubPlan(e, g, "debian12")
+    assertEq(
+      planText(p, dir).contains(" ~ upgrade safe 2 to upgrade; the index (older than 1h) is refreshed first"),
+      true
+    )
+    assertEq(outcomesOf(e.apply(p)), "changed changed")
+    val install = s"$aptInstallLogged git"
+    val expected =
+      if first then s"apt-get update\n$install\n$aptUpgradeLogged\n" else s"apt-get update\n$aptUpgradeLogged\n$install\n"
+    assertEq(logOf(dir), expected)
+    assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
+    _ = fs.removeDirAll(dir)
+
+@test("a reboot the host needs is a note of the apply, after an upgrade and when there was none to do")
+rebootOnStub()
+  val dir = upgradableDebian("up-reboot", true)
+  _ = fs.createDirAll(s"$dir/root/var/run")
+  put(dir, "root/var/run/reboot-required", "*** System restart required ***")
+  put(dir, "root/var/run/reboot-required.pkgs", "linux-image-6.1.0-28-amd64\nlibc6\nlibc6")
+  val g = graphOf([upgrade("safe", 1)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, g, "debian12"))
+  assertEq(outcomesOf(a), "changed")
+  val note = "a reboot is required (/var/run/reboot-required, for libc6, linux-image-6.1.0-28-amd64)"
+  assertEq(a.notes, [(0, note)])
+  assertEq(showApplied([a], 3).contains(s"\nnote: web1 upgrade safe: $note\n"), true)
+  // Nothing more to upgrade: the resource is as declared, and the reboot is still noted.
+  val e2 = stubEngine(dir, StubTransport(dir))
+  val again = e2.apply(stubPlan(e2, g, "debian12"))
+  assertEq(outcomesOf(again), "ok")
+  assertEq(again.notes, [(0, note)])
+  assertEq(
+    showApplied([again], 1),
+    "web1  [0/0]  changed 0\nweb1: done in 1 s. 0 changed, 0 failed, 0 unreachable.\n\nnote: web1 upgrade safe: " + note
+      + "\n"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("dnf: the plan lists check-update's upgrades with rpm's installed versions; safe and full upgrade")
+dnfOnStub()
+  val dir = stubHost("up-dnf")
+  put(dir, "dpkg/nginx", "installed 1.20.1-14.el9_2.1")
+  put(dir, "repo/nginx", "1.20.1-16.el9_4.1")
+  put(dir, "dpkg/oldthing", "installed 1.0-1.el9")
+  put(dir, "obsolete/oldthing", "")
+  put(dir, "dist/newthing", "2.0-1.el9")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([upgrade("safe", 1)]), "rocky93")
+  assertEq(
+    planText(p, dir).lines.slice(1, 3),
+    [" ~ upgrade safe 1 to upgrade", " ~ nginx 1.20.1-14.el9_2.1 -> 1.20.1-16.el9_4.1"]
+  )
+  assertEq(outcomesOf(e.apply(p)), "changed")
+  assertEq(logOf(dir), "dnf upgrade -y --setopt=obsoletes=False\n")
+  assertEq(textAt(s"$dir/dpkg/oldthing"), "installed 1.0-1.el9\n")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([upgrade("safe", 1)]), "rocky93").hasWork, false)
+  // Full: what obsoletes says is installed and removed.
+  put(dir, "repo/nginx", "1.20.1-17.el9_5")
+  val ef = stubEngine(dir, StubTransport(dir))
+  val pf = stubPlan(ef, graphOf([upgrade("full", 1)]), "rocky93")
+  assertEq(
+    planText(pf, dir).lines.slice(1, 5),
+    [
+      " ~ upgrade full 1 to upgrade, 1 to install, 1 to remove",
+      " ~ nginx 1.20.1-16.el9_4.1 -> 1.20.1-17.el9_5",
+      " + newthing 2.0-1.el9",
+      " - oldthing 1.0-1.el9"
+    ]
+  )
+  val af = ef.apply(pf)
+  assertEq(outcomesOf(af), "changed")
+  assertEq(af.notes, [])
+  assertEq(logOf(dir).lines.last, "dnf upgrade -y --setopt=obsoletes=True --allowerasing")
+  assertEq(fs.exists(s"$dir/dpkg/oldthing"), false)
+  assertEq(textAt(s"$dir/dpkg/newthing"), "installed 2.0-1.el9\n")
+  _ = fs.removeDirAll(dir)
+
+@test("dnf's own check-update output is read: a wrapped row, epochs, and obsoleting packages")
+dnfSimulationRead()
+  val dir = stubHost("up-dnfsim")
+  put(dir, "dpkg/kernel", "installed 5.14.0-427.13.1.el9_4")
+  put(dir, "dpkg/openssl-libs", "installed 1:3.0.7-27.el9")
+  put(dir, "dpkg/grub2-tools", "installed 1:2.06-80.el9")
+  put(dir, "dpkg/oldthing", "installed 1.0-1.el9")
+  put(
+    dir,
+    "sim",
+    "\nkernel.x86_64                     5.14.0-503.16.1.el9_5            baseos\n" + "python3-a-package-name-long-enough-to-wrap.noarch\n"
+      + "                                  1.2.3-4.el9                      appstream\n"
+      + "openssl-libs.x86_64               1:3.2.2-6.el9_5                  baseos\n"
+      + "grub2-tools.x86_64                1:2.06-92.el9                    baseos\n"
+      + "\nObsoleting Packages\n"
+      + "grub2-tools.x86_64                1:2.06-92.el9                    baseos\n"
+      + "    grub2-tools.x86_64            1:2.06-80.el9                    @baseos\n"
+      + "newthing.x86_64                   2.0-1.el9                        baseos\n"
+      + "    oldthing.x86_64               1.0-1.el9                        @anaconda"
+  )
+  val p = stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([upgrade("full", 1)]), "rocky93")
+  assertEq(
+    planText(p, dir).lines.slice(1, 8),
+    [
+      " ~ upgrade full 4 to upgrade, 1 to install, 1 to remove",
+      " ~ kernel 5.14.0-427.13.1.el9_4 -> 5.14.0-503.16.1.el9_5",
+      " ~ python3-a-package-name-long-enough-to-wrap -> 1.2.3-4.el9",
+      " ~ openssl-libs 1:3.0.7-27.el9 -> 1:3.2.2-6.el9_5",
+      " ~ grub2-tools 1:2.06-80.el9 -> 1:2.06-92.el9",
+      " + newthing 2.0-1.el9",
+      " - oldthing 1.0-1.el9"
+    ]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("dnf: `needs-restarting -r` asking for a reboot is a note; a host without it notes nothing")
+dnfRebootOnStub()
+  val dir = stubHost("up-dnfreboot")
+  put(dir, "dpkg/nginx", "installed 1.20.1-16.el9_4.1")
+  put(dir, "repo/nginx", "1.20.1-16.el9_4.1")
+  val e = stubEngine(dir, StubTransport(dir))
+  assertEq(e.apply(stubPlan(e, graphOf([upgrade("safe", 1)]), "rocky93")).notes, [])
+  put(dir, "reboot", "")
+  val e2 = stubEngine(dir, StubTransport(dir))
+  assertEq(e2.apply(stubPlan(e2, graphOf([upgrade("safe", 1)]), "rocky93")).notes, [(0, rebootNote(Dnf, ""))])
+  _ = fs.removeDirAll(dir)
+
+@test("apk: a stale index is refreshed, then `apk upgrade`; full adds and purges; a removed kernel is a note")
+apkOnStub()
+  val dir = stubHost("up-apk")
+  put(dir, "dpkg/musl", "installed 1.2.5-r0")
+  put(dir, "repo/musl", "1.2.5-r1")
+  put(dir, "dpkg/olddep", "installed 0.9-r2")
+  put(dir, "obsolete/olddep", "")
+  put(dir, "dist/newdep", "1.0-r0")
+  apkDb(dir)
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([upgrade("safe", 1)]), "alpine320")
+  assertEq(
+    planText(p, dir).lines.slice(1, 3),
+    [" ~ upgrade safe 1 to upgrade; the index (older than 1h) is refreshed first", " ~ musl 1.2.5-r0 -> 1.2.5-r1"]
+  )
+  val a = e.apply(p)
+  assertEq(outcomesOf(a), "changed")
+  assertEq(a.notes, [])
+  assertEq(logOf(dir), "apk update\napk upgrade\n")
+  assertEq(textAt(s"$dir/dpkg/musl"), "installed 1.2.5-r1\n")
+  // Full, on the now fresh index; the running kernel's modules are gone from /lib/modules.
+  _ = fs.createDirAll(s"$dir/root/lib/modules/0.0.0-no-such-kernel")
+  val ef = stubEngine(dir, StubTransport(dir))
+  val pf = stubPlan(ef, graphOf([upgrade("full", 1)]), "alpine320")
+  assertEq(
+    planText(pf, dir).lines.slice(1, 4),
+    [" ~ upgrade full 1 to install, 1 to remove", " + newdep 1.0-r0", " - olddep 0.9-r2"]
+  )
+  val af = ef.apply(pf)
+  assertEq(outcomesOf(af), "changed")
+  assertEq(logOf(dir).lines.last, "apk upgrade --available")
+  assertEq(af.notes.length, 1)
+  assertEq(af.notes(0).1.startsWith("a reboot is required (the running kernel, "), true)
+  assertEq(af.notes(0).1.endsWith(", is no longer installed)"), true)
+  _ = fs.removeDirAll(dir)

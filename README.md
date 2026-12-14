@@ -447,6 +447,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
 | `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
+| `upgrade` | mode: `safe` or `full` | `refresh` (index age, `1h`); `timeout` is `1h` | apt, dnf, apk, as for `package` |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
@@ -591,6 +592,61 @@ A host's packages are probed in one command and those next to each other install
 transaction; the package index is refreshed at most once a run. Packages come after every
 `aptRepository`, and a changed repository refreshes the index itself. A restart asked for in the same
 run as a reload or a start does both.
+
+### Keeping a host upgraded
+
+`upgrade` upgrades every installed package that has a newer version, in one transaction. Its title
+is the mode:
+
+```fettle
+upgrade "safe"
+```
+
+| Mode | apt | dnf | apk |
+|---|---|---|---|
+| `safe`: nothing is removed | `apt-get upgrade` | `dnf upgrade` without obsoletes | `apk upgrade` |
+| `full`: what the upgrade needs may be installed, replaced or removed | `apt-get dist-upgrade` | `dnf upgrade` with obsoletes and `--allowerasing` | `apk upgrade --available` |
+
+apt's `safe` installs no new package either, and keeps back an upgrade that needs one; dnf and apk
+may install a new dependency in either mode. apt runs with `DEBIAN_FRONTEND=noninteractive` and keeps
+a configuration file the administrator changed (`--force-confdef --force-confold`). Any other title
+is `E0295` at `fettle check`.
+
+The probe asks the manager to simulate the upgrade (`apt-get -s`, `dnf check-update`, `apk upgrade
+--simulate`), and the plan lists every package it would touch under the resource:
+
+```
+web1 (debian 12, amd64)
+  ~ upgrade full                                    2 to upgrade, 1 to install
+      ~ libssl3 3.0.14-1~deb12u2 -> 3.0.15-1~deb12u1
+      ~ openssl 3.0.14-1~deb12u2 -> 3.0.15-1~deb12u1
+      + linux-image-6.1.0-28-amd64 6.1.119-1
+```
+
+Nothing to upgrade is no change. The package index is shared with `package`: it is refreshed at
+most once a run, by whichever of them comes first, when it is older than the resource's `refresh`
+(one hour unless set); the plan says `the index (older than 1h) is refreshed first`, and with nothing
+pending on a stale index it plans `refresh the index (older than 1h) for newer versions`. dnf keeps
+its own metadata and is never refreshed. A host whose index a daily job refreshes (unattended-upgrades)
+plans quietly with `refresh = 1d`.
+
+An `upgrade` comes after every `aptRepository`; next to `package` resources it goes where the
+program declares it (`after` orders it otherwise). Declared before them, the packages install the
+newest versions on an upgraded host; after them, it upgrades what they installed too. It may take
+an hour unless its `timeout` says otherwise, since a package manager cut off midway leaves its work
+half done.
+
+fettle never reboots. When the host says it needs one, the apply's ending says so, whether or not
+the upgrade had anything to do:
+
+```
+note: web1 upgrade safe: a reboot is required (/var/run/reboot-required,
+  for libc6, linux-image-6.1.0-28-amd64)
+```
+
+(printed as one line). Debian and Ubuntu say so in `/var/run/reboot-required`; the RHEL family through `needs-restarting -r`
+when it is installed (dnf-utils); on Alpine, a running kernel whose modules are gone from
+`/lib/modules` has been upgraded.
 
 A `lineInFile` is one line of a file whose other lines are not the program's: a file a package
 installed, or one the host's administrator keeps.
