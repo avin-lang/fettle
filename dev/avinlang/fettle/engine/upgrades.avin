@@ -104,12 +104,16 @@ apkUpgradeProbe(mode: UpgradeMode, root: string) -> string =
     + s"if [ -d $root/lib/modules ] && [ ! -d \"$root/lib/modules/$$k\" ]; then echo \"reboot=$$k\"; fi\n"
     + "exit 0"
 
-// The line that upgrades the host in `mode`.
-upgradeAllLine(m: Manager, mode: UpgradeMode) -> string = m match
+// The line that upgrades the host in `mode`, waiting up to `wait` seconds for the manager's lock
+// (decision 231).
+upgradeAllLine(m: Manager, mode: UpgradeMode, wait: long) -> string = m match
   Apt ->
-    s"DEBIAN_FRONTEND=noninteractive apt-get ${aptVerb(mode)} -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
-  Dnf -> if mode == Full then "dnf upgrade -y --setopt=obsoletes=True --allowerasing" else "dnf upgrade -y --setopt=obsoletes=False"
-  Apk -> apkUpgradeCommand(mode)
+    val conf = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+    s"${managerCommand(m, s"${aptVerb(mode)} -y", wait)} $conf"
+  Dnf ->
+    val obsoletes = if mode == Full then "--setopt=obsoletes=True --allowerasing" else "--setopt=obsoletes=False"
+    s"${managerCommand(m, "upgrade -y", wait)} $obsoletes"
+  Apk -> managerCommand(m, apkUpgradeCommand(mode).drop(4), wait)
 
 // What the probe `p` found the upgrade would do, one line each as the plan shows it under the
 // resource: `~ <name> <installed> -> <new>`, `+ <name> <version>`, `- <name> <version>`.
@@ -178,10 +182,11 @@ class UpgradeProvider(val root: string = ""): Provider
     val mode = upgradeModeOf(node.id.title)?
     val m = managerOf(ctx)?
     val out = Buffer[Step]()
+    val wait = lockWait(resourceTimeout(node))
     if m != Dnf && !ctx.marked("index") && indexStale(delta.current, refreshOf(node))
-      out += lineStep(refreshLine(m))
+      out += lineStep(refreshLine(m, wait))
       ctx.mark("index")
-    out += lineStep(upgradeAllLine(m, mode))
+    out += lineStep(upgradeAllLine(m, mode, wait))
     Ok(out.toVector)
 
   override notes(node: Node, found: Probed, ctx: Context) -> Vector[string] = found.get("reboot") match
