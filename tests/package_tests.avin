@@ -4,12 +4,14 @@ import avin.fs
 
 import dev.avinlang.fettle.engine.{
   Apk, Apt, Context, Create, Delta, Dnf, InSync, Modify, Op, PackageProvider, PackageState, Remove, Run, Step, apkProbe,
-  aptProbe, dnfProbe, lockWait, managerCommand, managerFor, packageState, readProbed, validPackageName, validVersion
+  aptIndexAge, aptProbe, dnfProbe, lockWait, managerCommand, managerFor, packageState, readProbed, validPackageName,
+  validVersion
 }
 
 import dev.avinlang.fettle.graph.{After, BoolV, DurationV, GraphBuilder, Node, StrV, Value}
 import dev.avinlang.fettle.report.{showApplied}
 import dev.avinlang.fettle.shell.{Output, Shell}
+import dev.avinlang.fettle.transport.{LocalTransport}
 
 // The `package` provider: its probe (one command for every package of a host), what it finds
 // against what is declared on Debian 12, Ubuntu 24.04, Rocky 9 and Alpine 3.20, its steps (one
@@ -58,9 +60,7 @@ stepsFor(nodes: Vector[Node], fixture: string, text: string) -> string
 
 val aptGolden: string = "export LC_ALL=C\n"
   + "command -v dpkg-query >/dev/null 2>&1 || { echo 'dpkg-query is not on this host' >&2; exit 1; }\n"
-  + "f=/var/lib/apt/periodic/update-success-stamp\n"
-  + "[ -e \"$f\" ] || f=/var/lib/apt/lists\n"
-  + "if [ -e \"$f\" ]; then m=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
+  + aptIndexAge("")
   + "dpkg-query -W -f 'installed:${Package}=${db:Status-Status} ${Version}\\n' caddy curl 2>/dev/null\n"
   + "apt-cache policy caddy curl 2>/dev/null | awk '/^[^ ]/ { p = $1; sub(/:$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $2 } "
   + "/^     [^ ]/ { print \"version:\" p \"=\" $1 } $1 == \"***\" { print \"version:\" p \"=\" $2 }'\n"
@@ -864,6 +864,44 @@ addedRepositoryOnApt()
     s"$install vendor-archive\napt-get update -o DPkg::Lock::Timeout=300\n$install vendor-tool curl\n"
   )
   assertEq(textAt(s"$dir/dpkg/vendor-tool"), "installed 2.0\n")
+  _ = fs.removeDirAll(dir)
+
+// The `index-age=` the apt index probe prints under `root`, run by the local shell; -1 for none.
+private aptAgeUnder(root: string) -> long
+  val out = LocalTransport().run(aptIndexAge(root), Array.empty[byte]()) match
+    Ok(o) -> o.out
+    Err(e) -> fail(s"the probe did not run: $e")
+  readProbed(out).get("index-age").flatMap(a -> a.toLongOption()).getOrElse(-1)
+
+// Sets the modification time of `f` to 2000-01-01, long before any refresh limit.
+private makeOld(f: string)
+  _ = LocalTransport().run(s"touch -t 200001010000 ${sq(f)}", Array.empty[byte]())
+
+@test("apt's index age is that of its newest sign of an update: an update that found nothing new is fresh")
+aptIndexAgeNewest()
+  val dir = stubHost("apt-age")
+  val apt = s"$dir/root/var/lib/apt"
+  // No apt at all: no age, so the index counts as of unknown age.
+  assertEq(aptAgeUnder(s"$dir/root"), -1)
+  _ = fs.createDirAll(s"$apt/lists/partial")
+  _ = fs.createDirAll(s"$apt/periodic")
+  makeOld(s"$apt/lists")
+  // `apt-get update` touched only `lists/partial` (Debian's images have no stamp hook).
+  val fresh = aptAgeUnder(s"$dir/root")
+  if fresh < 0 || fresh > 60 then fail(s"expected a fresh index, found index-age=$fresh")
+  // Every sign old: stale.
+  makeOld(s"$apt/lists/partial")
+  if aptAgeUnder(s"$dir/root") < 3600 then fail("expected a stale index")
+  // The stamp apt's hook touches, newer than the rest, decides.
+  _ = fs.writeText(s"$apt/periodic/update-success-stamp", "")
+  val stamped = aptAgeUnder(s"$dir/root")
+  if stamped < 0 || stamped > 60 then fail(s"expected the stamp's age, found index-age=$stamped")
+  // An old stamp does not hide a newer update.
+  makeOld(s"$apt/periodic/update-success-stamp")
+  _ = fs.removeDirAll(s"$apt/lists/partial")
+  _ = fs.createDirAll(s"$apt/lists/partial")
+  val after = aptAgeUnder(s"$dir/root")
+  if after < 0 || after > 60 then fail(s"expected the newest sign to win, found index-age=$after")
   _ = fs.removeDirAll(dir)
 
 @test("apk: a package an earlier `command`'s repository holds refreshes the index, then installs")

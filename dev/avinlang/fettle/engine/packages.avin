@@ -111,11 +111,18 @@ private indexAgeLine(f: string) -> string =
   "if [ -e \"" + f + "\" ]; then m=$(stat -c %Y \"" + f + "\" 2>/dev/null || stat -f %m \"" + f
     + "\"); echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
 
-// The lines that print `index-age=` for apt's index on a host whose files are under `root`: the age
-// of the stamp of its last successful update, or of its lists.
+// The lines that print `index-age=` for apt's index on a host whose files are under `root`: the
+// age of the newest of the stamp apt's hook touches after a successful update (where a package
+// installs the hook), `lists/partial`, which every `apt-get update` touches, and `lists`. The
+// index files keep their servers' times, and `lists` changes only when an update adds or drops
+// one, so an update that found nothing new leaves both old.
 aptIndexAge(root: string) -> string =
-  s"f=$root/var/lib/apt/periodic/update-success-stamp\n" + s"[ -e \"$$f\" ] || f=$root/var/lib/apt/lists\n"
-    + indexAgeLine("$f")
+  "m=0\n"
+    + s"for f in $root/var/lib/apt/periodic/update-success-stamp $root/var/lib/apt/lists/partial $root/var/lib/apt/lists; do\n"
+    + "  if [ -e \"$f\" ]; then t=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); "
+    + "if [ \"$t\" -gt \"$m\" ]; then m=$t; fi; fi\n"
+    + "done\n"
+    + "if [ \"$m\" -gt 0 ]; then echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
 
 // The lines that print `index-age=` for apk's index on a host whose files are under `root`: the age
 // of its newest cached `APKINDEX`.
