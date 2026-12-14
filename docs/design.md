@@ -294,21 +294,19 @@ apply web as h ->
 ### 2.6 A custom resource kind
 
 ```fettle
-// kinds/sysctl.fettle
+// kinds/git.fettle
 module kinds
 
-kind sysctl(key: string, value: string)
-  probe = cmd("sysctl", "-n", key)
+kind gitConfig(key: string, value: string)
+  probe = cmd"git config --system --get $key"
   ok = probe.stdout.trim() == value
-  apply = cmd("sysctl", "-w", "$key=$value")
+  apply = cmd"git config --system $key $value"
   show = "$key = ${probe.stdout.trim()} -> $value"
 
-role tuned(settings: {string: string})
+role tools(settings: {string: string})
   for (k, v) in settings
-    sysctl k
+    gitConfig k
       value = v
-  file "/etc/sysctl.d/90-fettle.conf"
-    content = lines(for (k, v) in settings yield "$k = $v")
 ```
 
 A `kind` is a new primitive whose first parameter is its title: `probe` reads the current state, `ok` is a pure expression over the
@@ -605,6 +603,10 @@ preview, the per-resource probe is the truth.
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
 | `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
+| `sysctl` | key | `value`, `present`; the running value and a drop-in in `/etc/sysctl.d` (236) |
+| `hostname` | the name | the running name and `/etc/hostname` (236) |
+| `timezone` | the zone | `/etc/localtime` and Debian's `/etc/timezone` (236) |
+| `mount` | mount point | `src`, `fstype`, `options`, `dump`, `passno`, `mounted`, `present`; its `/etc/fstab` line and the mount (236) |
 
 Every kind also has `timeout`, `retries` (`0`) and `delay` (`5s`): a change or an action that fails
 is tried again `retries` more times, `delay` apart (decision 235).
@@ -2669,7 +2671,7 @@ user.
     `as "user"` both commands run through `su` as a `command`'s do, which needs a root login. Review
     with the user.
 206. **Editors.** The grammar reserves `kind` and colours a declared kind's name, after `kind`, as
-    a resource kind; a use of a declared kind (`sysctl "…"`) is not coloured as one, as the grammar
+    a resource kind; a use of a declared kind (`ufwAllow "…"`) is not coloured as one, as the grammar
     cannot know the program's kinds. fettleops.sh's copy of `fettle.tmLanguage.json` is synced with
     each change of it. Review with the user.
 207. **A `match` on a `T?` narrows after `none`, and `Some(p)` matches a present value** (user,
@@ -3327,3 +3329,58 @@ user.
     port) and `retries` on a `waitFor`, which waits until its `timeout` instead; `E0298` a
     negative `retries` on any resource, a `status` outside 100–599, an empty or multi-line
     `contains` and an `address` that is empty or holds a space. A `waitFor` has no `present`.
+236. **The host's base settings are built-in kinds: `sysctl`, `hostname`, `timezone` and `mount`**
+    (2026-12-14; Ansible's `sysctl`, `hostname`, `timezone` and `mount`, which every base and
+    hardening role uses). (a) Each is titled by what it sets, so the frequent forms are one line
+    or two: `sysctl "net.ipv4.ip_forward"` with `value = "1"`, `hostname "web1"`, `timezone
+    "Europe/Paris"`, and `mount "/data"` with `src = "/dev/vdb"` and `fstype = "ext4"`. A program's
+    own `kind` may not take any of these names (`E0276`, as for every built-in kind): one name is
+    one kind, and a kind that shadowed a built-in would change what every role of the program
+    means; the example's own `sysctl` and `hostname` kinds are gone, replaced by these. (b)
+    **`sysctl`**: the key written with dots (`E0299` otherwise, the slash form `net/ipv4/…`
+    refused, a `/` inside a word standing for a dot of a name, `eth0/100`), `value` a string (a
+    setting may hold several values, `"4096 87380 6291456"`, compared with single spaces), needed
+    unless `present = false`. The running value is the file under `/proc/sys` the key names, read
+    and written as `sysctl -n` and `sysctl -w` do, so no `sysctl` program is needed (minimal
+    Debian images lack procps). The boot value is one drop-in per key,
+    `/etc/sysctl.d/99-fettle-<key>.conf` (a slash of the key a dot), holding a comment and `key =
+    value`: one file a key is removed whole and never edits another's, and `99-` comes after the
+    distribution's own files. The running value is written first, so one the kernel refuses is
+    never kept for the boot. `present = false` removes the drop-in and leaves the running value,
+    as there is no value to go back to. A key the running kernel lacks cannot be planned unless a
+    `package`, `command` or `archive` before it may still load it (229): `(not in the running
+    kernel yet)`. (c) **`hostname`**: a host name of labels of letters, digits and `-`, at most
+    64 characters (`E0300`). It sets the running name (`/proc/sys/kernel/hostname`) and
+    `/etc/hostname`, with `hostnamectl set-hostname` on systemd; elsewhere, and where
+    `/etc/hostname` is a mount point (a container's, which systemd fails to replace with
+    `Device or resource busy`), the file is written in place and `hostname` sets the running
+    name. `/etc/hosts` is not touched, as Ansible's module leaves it: a `lineInFile` declares the
+    line, as the example does. The fact `host.hostname` keeps the name the run connected to. (d)
+    **`timezone`**: a zone's name, words of letters, digits and `_-+` joined by slashes (`E0301`).
+    `/etc/localtime` becomes a link to `/usr/share/zoneinfo/<zone>`, by `timedatectl
+    set-timezone` on systemd (the RHEL family included) and by `ln -sf` elsewhere (Alpine), and
+    Debian's `/etc/timezone` is written where the host has one. A link naming the zone, or a copy
+    of its file (Alpine's `setup-timezone` may copy), is in sync. A zone the data does not hold
+    cannot be planned; with no zone data at all (Alpine's images lack `tzdata`) it plans
+    `(tzdata is not installed yet)` where a resource before it may install it (229), else cannot
+    be planned and names the package. (e) **`mount`**: titled by its mount point, with `src`,
+    `fstype` (both needed unless `present = false`), `options` (`defaults`), `dump` and `passno`
+    (`0`), and two booleans for Ansible's four states: `mounted` (`true`) and `present` (`true`).
+    Ansible's `mounted` is the default; its `unmounted` is `mounted = false`, which keeps the line;
+    its `absent` is `present = false`, which removes the line and unmounts (`mounted = true` with
+    it is `E0302`). Its `present`, a line whose mount state is left alone, has no spelling, as
+    every field of a resource declares a state. The line is `src path fstype options dump passno`;
+    every uncommented line mounting at the path is replaced by it and the other lines are kept in
+    their order, the file replaced whole. Mounting makes the mount point (`mkdir -p`, so a path
+    below it may leave its directory to the mount, 220); nothing is ever formatted. A mounted
+    line whose `src` or `fstype` changes is unmounted and mounted again, one whose `options`
+    change is remounted (`mount -o remount`). A path declared on the mounted file system, a
+    directory at the mount point, and a mount below it come after the mount (the edge `it is on
+    the file system mounted there`). The mount point and the words of the line hold no white
+    space, `#` or `\`, which fstab would need escaped, and `dump` and `passno` are not negative
+    (`E0302`). Swap has no mount point and is a `lineInFile` of `/etc/fstab`. (f) Every probe is
+    POSIX `sh` with `awk`, `head`, `cmp` and `readlink`, as BusyBox has them, reads only and takes
+    no lock. Codes are checked where written out and, computed, at plan in the same words. (g)
+    `locale` is not among them: it is a mechanism of each family (Debian's `/etc/locale.gen` and
+    `locale-gen`, Ubuntu's `locale-gen <name>`, RHEL's `localectl` and a langpack package), and
+    Alpine's musl has no locales to generate, so it is decided on its own.

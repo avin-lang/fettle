@@ -173,21 +173,21 @@ A program declares a resource kind of its own with `kind` where no built-in kind
 to manage (design 2.6, decisions 200–206 and 214):
 
 ```fettle
-kind sysctl(key: string, value: string)
-  probe = cmd("sysctl", "-n", key)
+kind gitConfig(key: string, value: string)
+  probe = cmd"git config --system --get $key"
   ok = probe.stdout.trim() == value
-  apply = cmd("sysctl", "-w", "$key=$value")
+  apply = cmd"git config --system $key $value"
   show = "$key = ${probe.stdout.trim()} -> $value"
 
-role tuned()
-  sysctl "net.ipv4.ip_forward"
-    value = "1"
+role tools()
+  gitConfig "init.defaultBranch"
+    value = "main"
 ```
 
 - The first parameter is the title, a `string` or a `path`; the others are the resource's fields,
   required unless they have a default. Every resource of the kind also takes `timeout` and `after`,
-  and may be the source of another resource's `on … -> action`. A reference to one (`val s = sysctl "…"`) reads its
-  parameters as fields (`s.value`).
+  and may be the source of another resource's `on … -> action`. A reference to one (`val g =
+  gitConfig "…"`) reads its parameters as fields (`g.value`).
 - The block sets four parts, each once: `probe`, the `Command` that reads the current state;
   `ok`, a `bool` over `probe`, what it printed (`probe.stdout`, `probe.stderr`, both strings) and
   its exit status (`probe.exit`, an `int`, the kind's own to read); `apply`, the one `Command` that
@@ -214,7 +214,7 @@ role tuned()
   (`.stdin(…)`), never `show` (a string) or the plan, and an `apply` handling one keeps its error
   output out of reports. `probe` takes a string on standard input but never a secret, as its text
   becomes part of the host's probe script.
-- A kind is declared in a module and imported like a role (`import kinds.{sysctl}`), `private`
+- A kind is declared in a module and imported like a role (`import kinds.{gitConfig}`), `private`
   keeping it in its module; its name may not be a built-in kind's (E0276) nor any other declaration's
   in its module (E0230). The checker's own errors for kinds are E0277 (a part missing), E0278 (no
   such part), E0279 (no title, or one that is not a `string` or a `path`), E0280 (a parameter named
@@ -453,6 +453,10 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
 | `waitFor` | `port <n>`, an `http://` or `https://` URL, or an absolute path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` is `5m`, `delay` `1s` | `bash`, `/proc/net/tcp` or `nc` for a port; `curl` or `wget` for a URL |
+| `sysctl` | key (`net.ipv4.ip_forward`) | `value` (needed unless `present = false`), `present` | `/proc/sys` and a drop-in in `/etc/sysctl.d` |
+| `hostname` | the host name | none | `hostnamectl` (systemd), else `/etc/hostname` and `hostname` |
+| `timezone` | the zone (`UTC`, `Europe/Paris`) | none | `timedatectl` (systemd), else the link `/etc/localtime`; zone data from `tzdata` |
+| `mount` | the mount point | `src`, `fstype` (both needed unless `present = false`), `options` (`defaults`), `dump` (`0`), `passno` (`0`), `mounted` (`true`), `present` | `/etc/fstab`, `mount`, `umount` |
 
 Every kind also takes `timeout` (`10m`), `retries` (`0`) and `delay` (`5s`); see "Waiting and
 retrying" below.
@@ -880,6 +884,59 @@ cleared once the action has run, so an action a failed run left behind runs on t
 exits 0 when everything applied and 1 when anything failed or a host was not reached, not applied,
 timed out or not run.
 
+### The host's base settings
+
+Four kinds set what every base role sets, each in its one-line form where it has one:
+
+```fettle
+sysctl "net.ipv4.ip_forward"
+  value = "1"
+
+hostname "web1"
+
+timezone "Europe/Paris"
+
+mount "/data"
+  src = "/dev/vdb"
+  fstype = "ext4"
+  options = "noatime,nofail"
+```
+
+- `sysctl` sets a kernel setting now and at boot: its file under `/proc/sys`, written as `sysctl -w`
+  writes it (so the host needs no `sysctl` program), and the drop-in
+  `/etc/sysctl.d/99-fettle-<key>.conf` holding `key = value`, which systemd-sysctl and OpenRC's
+  `sysctl` service read at boot. The running value is set first, so a value the kernel refuses is
+  never kept for the next boot. The plan shows `~ sysctl vm.swappiness  60 -> 10`, or `10 at boot`
+  when only the drop-in differs; a setting of several values (`net.ipv4.tcp_rmem`) compares with
+  single spaces between them. `present = false` removes the drop-in, and the running value stays
+  until the next boot. A key the running kernel does not have cannot be planned, unless a
+  `package`, `command` or `archive` before it may still load what makes it (a `modprobe`): it
+  plans `(not in the running kernel yet)`.
+- `hostname` sets the running name and `/etc/hostname`, with `hostnamectl set-hostname` on
+  systemd. Elsewhere, and where `/etc/hostname` is a mount point (a container's), it writes the
+  file where it stands and runs `hostname`. It leaves `/etc/hosts` alone, as Ansible's does; a
+  `lineInFile` declares the line the name needs there. `host.hostname` is a fact gathered when the
+  run connects, so it keeps the old name for the rest of that run.
+- `timezone` links `/etc/localtime` to the zone's file under `/usr/share/zoneinfo`, with
+  `timedatectl set-timezone` on systemd and `ln -sf` elsewhere, and writes Debian's
+  `/etc/timezone` where the host has one. A copy of the zone's file at `/etc/localtime` is in
+  sync. A zone that is not there cannot be planned. A host with no zone data (Alpine's images have
+  no `tzdata`) needs `package "tzdata"` before the zone, which then plans `(tzdata is not
+  installed yet)` and is set in the same run.
+- `mount` keeps the mount point's line in `/etc/fstab`, `src path fstype options dump passno`, and
+  keeps it mounted. It makes the mount point and never formats anything. New `options` remount it
+  (`mount -o remount`), and a new `src` or `fstype` unmounts it and mounts it again. Every line
+  mounting at its path is replaced by its one line; the other lines stay as they are. `mounted =
+  false` keeps the line and unmounts it; `present = false` removes the line and unmounts it. What
+  is on the mounted file system (a path below it, a directory at it, a mount below it) comes after
+  the mount in the order. Swap has no mount point: its line is a `lineInFile "/etc/fstab"`.
+
+The checker refuses a key or a `value` the kernel cannot take (`E0299`), a host name that is not
+one (`E0300`), a zone's name that is not one (`E0301`), and a mount point or a word of the fstab
+line holding white space, a negative `dump` or `passno`, or `mounted = true` with `present =
+false` (`E0302`). A value computed by the program is checked when the host is planned, in the same
+words.
+
 ### Waiting and retrying
 
 `waitFor` waits for a condition on the host, a port, a URL or a path, before what follows it runs.
@@ -936,7 +993,8 @@ each try, and a try that runs past it is not tried again. The plan does not ment
 apply prints each failed try, and a resource that fails every time reports the last error:
 
 ```
-web1  retry   command migrate: try 1 of 4 failed (a command failed, exited with status 1); again in 10s
+web1  retry   command migrate: try 1 of 4 failed (a command failed, exited with
+status 1); again in 10s
 web1  changed command migrate
 ```
 
