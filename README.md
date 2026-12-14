@@ -459,8 +459,9 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `file` | path | `content` (string or secret) or `source`, `owner`, `group`, `mode`, `validate`, `present` | POSIX shell |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `source` (a local tree to copy) with `fileMode`, `purge` (`false`) | POSIX shell |
 | `symlink` | path | `target`, `present` | POSIX shell |
-| `lineInFile` | path and line | `line` (required), `replaces`, `validate`, `present` | POSIX shell and `awk` |
+| `lineInFile` | path and line | `line` (required), `replaces`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
+| `replaceInFile` | path and pattern | `pattern` and `replacement` (both required), `onlyAfter`, `onlyBefore`, `validate` | POSIX shell and `cksum` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `removes`, `unless`, `onlyIf`, `always`, `okStatus` (`[0]`), `failIfOutputHas`; action `run` | POSIX shell |
@@ -747,6 +748,18 @@ no change. With `present = false`, every line that is the line or matches the pa
 `fettle check` refuses a pattern that is empty or whose parentheses, brackets or backslashes are not
 complete (`E0256`); one the host's `awk` refuses cannot be planned, saying what `awk` said.
 
+A line that is added goes where `insertAfter`, `insertBefore` or `atStart` puts it, as for a block
+below: after the last line matching `insertAfter`, before the last line matching `insertBefore`, at
+the start with `atStart = true`, and otherwise, or when no line matches, at the end. One of them at
+most (`E0262`); the patterns are `replaces`' kind. A line already in the file, or a line `replaces`
+matches, stays where it is:
+
+```
+lineInFile "/etc/default/grub"
+  line = "GRUB_DISABLE_OS_PROBER=true"
+  insertAfter = "GRUB_CMDLINE_LINUX=.*"
+```
+
 A `lineInFile` is its path and its line, so a path takes several with different lines; the same
 line twice with different fields is an error (`E0218` in a role, `E0401` across roles). They apply in
 the order declared, those with `present = false` after the rest and in the reverse of it, as every
@@ -786,6 +799,32 @@ a block of a path declared whole `E0403`. The rest is a `lineInFile`'s: the host
 with `awk`, a missing file cannot be planned unless something before the block may make it, the
 plan shows the hunks of a diff (`block added`, `block changed`, `block removed`), and `validate`
 checks the staged file.
+
+A `replaceInFile` replaces every match of a pattern in a file, Ansible's `replace`; it is also how
+fettle writes `lineinfile` with `backrefs`:
+
+```
+replaceInFile "/etc/ssh/sshd_config"
+  pattern = re"^(\s*)#?PermitRootLogin .*$"
+  replacement = indent -> "${indent}PermitRootLogin no"
+```
+
+`pattern` is a regex as `re"…"` and `replaceAll` read it (`\s`, `\d`, `\b`, `(?i)`), run on the
+control machine over the whole file, with `^` and `$` at each line's edges and `.` matching no line
+break, so a pattern may also span lines (`a\nb`). `replacement` is a string, written as it is, or a
+function given each group of the pattern, in order (one parameter for the whole match where there
+is no group; a group that took no part is `""`), whose parameters are only put into its text
+(`E0330`); a function needs a `re"…"` pattern, whose groups `check` counts (`E0326`, `E0328`).
+`onlyAfter` and `onlyBefore` limit the search to after the first match of one and before the first
+match of the other; a bound that matches nothing, like a pattern that does, changes nothing. A match
+whose replacement is its own text is no change, so a pattern may match what it writes. The plan
+says `2 matches replaced` and shows the lines each touches. The file's text is sent to the control
+machine and back, so a file over 16 MiB, or one that is not UTF-8 text, cannot be planned; the step
+writes only while the file's `cksum` is the one the plan read, so what it writes is what the plan
+showed. A `replaceInFile` is its path and its pattern. It comes after the `lineInFile`s and
+`blockInFile`s of its path, which the host's `awk` edits first, so one of those declared after it
+is an error (`E0331`). The rest is a line's: the file is never created, `validate` checks the
+staged file, and a path declared whole is `E0403`.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs

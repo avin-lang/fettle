@@ -2602,6 +2602,77 @@ blocksDebian() = blocksOn("fettle-debian12")
 @test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on alpine3 (BusyBox awk)")
 blocksAlpine() = blocksOn("fettle-alpine3")
 
+// Lines placed and text replaced under `replaceDir` (decision 239): in `sshd.conf` a line after a
+// pattern and a line at the start, then a replacement keeping each matching line's indent; in
+// `my.cnf` a replacement bounded to one section; in a CRLF file a replacement of two groups.
+private val replaceDir: string = named("/opt/fettle-replace")
+
+private val replaceBody: Vector[string] = [
+  s"lineInFile \"$replaceDir/sshd.conf\"",
+  "  line = \"AddressFamily inet\"",
+  "  insertAfter = \"Port .*\"",
+  s"lineInFile \"$replaceDir/sshd.conf\"",
+  "  line = \"# managed\"",
+  "  atStart = true",
+  s"replaceInFile \"$replaceDir/sshd.conf\"",
+  "  pattern = re\"^(\\s*)#?PermitRootLogin .*$$\"",
+  "  replacement = indent -> \"$${indent}PermitRootLogin no\"",
+  "  validate = cmd(\"grep\", \"-q\", \"^Port\", staged)",
+  s"replaceInFile \"$replaceDir/my.cnf\"",
+  "  pattern = re\"^port = \\d+$$\"",
+  "  replacement = \"port = 3307\"",
+  "  onlyAfter = re\"^\\[mysqld\\]$$\"",
+  "  onlyBefore = re\"^\\[\"",
+  s"replaceInFile \"$replaceDir/crlf.ini\"",
+  "  pattern = re\"^(\\w+)=(.*)$$\"",
+  "  replacement = (k, v) -> \"$${k} = $$v\""
+]
+
+// `lineInFile` placements and `replaceInFile` on the target `alias`: lines where they are placed,
+// replacements made on the control machine and written back with the owner and mode kept, a CRLF
+// file kept in CRLF, nothing to do the second time.
+private replaceOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val fresh = [
+    s"rm -rf $replaceDir",
+    s"mkdir -p $replaceDir",
+    s"printf 'Port 22\\nPermitRootLogin yes\\nMatch User a\\n  #PermitRootLogin yes\\n' >$replaceDir/sshd.conf",
+    s"chmod 640 $replaceDir/sshd.conf",
+    s"printf '[client]\\nport = 1\\n[mysqld]\\nport = 2\\n[other]\\nport = 3\\n' >$replaceDir/my.cnf",
+    s"printf 'a=1\\r\\nb=x y\\r\\n' >$replaceDir/crlf.ini"
+  ].mkString("\n")
+  assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
+  val conf = "# managed\nPort 22\nAddressFamily inet\nPermitRootLogin no\nMatch User a\n  PermitRootLogin no\n"
+  writeProject(dir, target, "Sudo", replaceBody)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cat $replaceDir/sshd.conf"), conf)
+  assertEq(outOf(root, s"stat -c %a $replaceDir/sshd.conf").trim, "640")
+  assertEq(
+    outOf(root, s"cat $replaceDir/my.cnf"),
+    "[client]\nport = 1\n[mysqld]\nport = 3307\n[other]\nport = 3\n"
+  )
+  assertEq(outOf(root, s"cat $replaceDir/crlf.ini"), "a = 1\r\nb = x y\r\n")
+  // Nothing is left to do.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cat $replaceDir/sshd.conf"), conf)
+  _ = root.run(s"rm -rf $replaceDir", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: lineInFile placements and replaceInFile on debian12 (mawk)")
+replaceDebian() = replaceOn("fettle-debian12")
+
+@test("ssh target: lineInFile placements and replaceInFile on alpine3 (BusyBox awk and cksum)")
+replaceAlpine() = replaceOn("fettle-alpine3")
+
 // `waitFor` on a target (decision 235): a listener that starts six seconds after it is launched,
 // written in Python's `socket` alone (`python3-minimal` on Debian), takes connections on a loopback
 // port, answers each with a small HTTP response, and writes a file once it listens.

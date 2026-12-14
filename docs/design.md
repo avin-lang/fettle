@@ -603,8 +603,9 @@ preview, the per-resource probe is the truth.
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168) |
 | `symlink` | path | `target`, `present` |
-| `lineInFile` | path and line | `line`, `replaces` (anchored regex), `validate`, `present` |
+| `lineInFile` | path and line | `line`, `replaces` (anchored regex), `insertAfter`/`insertBefore` or `atStart` (239), `validate`, `present` |
 | `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
+| `replaceInFile` | path and pattern | `pattern` (Avin regex), `replacement` (a string or a function of the groups), `onlyAfter`, `onlyBefore`, `validate` (239) |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
@@ -3440,9 +3441,90 @@ user.
     `E0329` at evaluation, never a hang. A wrong argument is `E0267`, and `regex_replace`,
     `regex_search`, `regex_findall`, `match` and `search` are named in `E0202`'s hint. (h)
     **`lineInFile`'s `replaces` is POSIX ERE, run by `awk` on the host**, a different engine
-    (item 7 of the Ansible gaps decides whether it moves to the control machine). The two agree
+    (it stays there, and `replaceInFile`'s pattern is Avin's, decision 239). The two agree
     on the everyday core: literal text, `.`, `*`, `+`, `?`, `{n,m}`, bracket classes, `^`, `$`,
     `|` and groups. Only `re"…"` has `\d`, `\w`, `\s`, `\b`, lazy repetition, lookaround and back
     references; only ERE has `[[:digit:]]` (Avin writes `\p{Digit}`); and ERE takes the
     leftmost-longest match where Avin takes the leftmost-first, which differs only for
     alternatives one of which is a prefix of another.
+239. **Editing part of a file the way Ansible's `lineinfile` and `replace` do: a line's place, and
+    the kind `replaceInFile`** (2026-12-14). (a) **A `lineInFile` takes `insertAfter`,
+    `insertBefore` and `atStart`**, a `blockInFile`'s placement word for word (159): a line it adds
+    goes after the last line matching `insertAfter`, before the last line matching `insertBefore`,
+    at the start with `atStart = true`, and otherwise, or when no line matches, at the end; at most
+    one of them (`E0262`; computed ones when the host is planned), each pattern the host's ERE
+    matched against whole lines (`E0256`, compiled by the host's `awk` before the file is read, a
+    refusal naming its field). A placement only places a line that is added: a line already in
+    the file, or a line `replaces` matches, stays where it is, and an absent line ignores it. The
+    one `awk` program still reports and writes; with a placement the writing program holds the
+    file's lines until its end, since only then is it known that the line is added. The record of
+    a line added becomes `+<after>`, the line it goes after (0 for the start), the hunk showing
+    it there. Ansible's `insertbefore: BOF` is `atStart`, and its `insertafter: EOF` the default.
+    (b) **Ansible's `lineinfile` with `backrefs: true` is a `replaceInFile`, not a field of
+    `lineInFile`.** A back reference needs the text of a group, and POSIX `awk` reports only where
+    a whole match begins and ends (`match`'s `RSTART` and `RLENGTH`); `gensub` is gawk's alone,
+    and mawk, Debian's default, and BusyBox lack it. Taking groups from `sed -E` on the host would
+    match with one engine and expand with another, mawk's and glibc's on Debian, which disagree at
+    the edges, and would cap the groups at nine. And 238 (f) already says how fettle writes a
+    replacement with groups: a function, one parameter per group, never `$1`, which `$`
+    interpolation makes ambiguous, nor `\1`, a string escape. Such a function can only run where
+    the matched text is, the control machine, so the pattern is Avin's regex there. A `lineInFile`
+    keeps one dialect for its fields, and backrefs' everyday use reads naturally as a replacement:
+    `pattern = re"^(\s*)#?PermitRootLogin .*$"` and `replacement = indent ->
+    "${indent}PermitRootLogin no"`, a file where nothing matches left as it is, as `backrefs`
+    leaves it. Where Ansible replaces only the last matching line, a `replaceInFile` replaces
+    every match; as 238 (f) says of `replaceAll`, an anchored or more specific pattern says which.
+    (c) **`replaceInFile`, Ansible's `replace`**: the title is the path; `pattern` (a `regex`, or a
+    `string` read as one, required), `replacement` (required), `onlyAfter`, `onlyBefore` (each a
+    pattern) and `validate`; no `present`, since nothing is declared to exist. Named as
+    `lineInFile` and `blockInFile` are, the three kinds that edit part of a file; `replace` is a
+    string function already, and `after` is a keyword, hence `onlyAfter` and `onlyBefore`. A
+    `replaceInFile` is its path and its pattern as evaluated (the `ResourceId`'s key, as 133 and
+    157), so a path takes several; the same pattern twice with different fields is `E0218` or
+    `E0401`, and its name is `replaceInFile <path> "<pattern>"`. (d) **The dialect is Avin's regex
+    (238), run on the control machine.** One pattern language for `re"…"`, `matches`,
+    `replaceAll` and `replaceInFile`; `check` compiles a written pattern (`E0325`) and counts its
+    groups; Ansible's patterns, written for Python's `re`, carry over (`\s`, `\d`, `\b`, `(?i)`,
+    lazy repetition); a pattern may span lines (`a\nb`), as Ansible's may. Matching is
+    multi-line, as Ansible's `replace` compiles it: `^` and `$` match at each line's edges (a
+    carriage return counts as one, so `.*$` stops before a CRLF line's `\r`), and `.` matches no
+    line break. The cost, weighed: the file's text travels to the control machine and back, so a
+    file over 16 MiB cannot be planned, nor one whose bytes are not UTF-8 text; and the one-`awk`
+    guarantee of 132 becomes a checksum: the probe sends the file's `cksum`, the step writes the
+    text the plan computed only while the file's `cksum` is still that (`replaceInFile: the file
+    changed after it was read`), so what is written is what the plan showed or nothing. A file's
+    `lineInFile`s and `blockInFile`s keep the host's ERE, so one file may be edited in two
+    dialects; each resource has one, named by its kind. (e) **`replacement` is a `string`, written
+    as it is** (no `$1`, no `\1`, `&` is `&`), **or a function of the groups**, `(a, b) -> …`, one
+    parameter per group of `pattern` or one for the whole match where it has none (`E0328`); a
+    group that took no part is `""`; a function needs a pattern whose groups `check` counts, a
+    `re"…"` (`E0326` for a `string`). A field takes a function only here; the parser reads one in
+    any field and the checker refuses it elsewhere (`E0239`). A parameter is put into the text and
+    nothing else, as the whole body, an interpolation, or a side of `+` (`E0330`: `x.toUpper` or
+    `if x == …` is refused), so evaluation makes the text once, with a place for each group,
+    and the plan fills the places for each match; everything else in the function is evaluated
+    as any expression is, with the role's names. (f) **Bounds**: `onlyAfter` searches only after
+    the end of its first match; `onlyBefore` only before its first match in what is left; both,
+    the text between (Ansible's `after` and `before`; where Ansible's `before` alone takes its
+    last match, this takes the first, the same rule for both bounds). A bound that matches
+    nothing leaves the file alone, as Ansible does. `^` at the start of the bounded text matches
+    there. (g) **Order on a path**: the `lineInFile`s, `blockInFile`s and `replaceInFile`s of a
+    path are one chain in the order declared (133, 160), and a `replaceInFile`'s probe sends the
+    file as the `awk` programs of the lines and blocks before it leave it, the replacements before
+    it then made on the control machine. A line or a block cannot follow a replacement, whose
+    result the host's `awk` never sees, so one declared after a `replaceInFile` of its path is
+    `E0331` (`declare the replaceInFile after it`). A replacement of a line a `lineInFile` before
+    it declares fights that line on every run (each run adds it back and replaces it), which the
+    apply reports as `it did not converge`; as for 134's patterns with special characters, no
+    engine of both dialects exists to detect it before. `E0403`
+    refuses a `replaceInFile` of a path a `file` with content, a `download`, a `symlink`, a
+    `directory` or an archive declares (`edits the text of a path that … declares whole`). (h)
+    **The plan** says `1 match replaced` or `3 matches replaced`, counting only matches whose
+    replacement differs from the matched text, so a pattern that matches its own replacement
+    (`#?PermitRootLogin .*`) converges; its hunks show whole lines, the lines a match touches (and
+    the next one, where the match takes a line break) removed and the new lines put in their
+    place, each without its carriage return. A missing file cannot be planned, or plans as `text
+    replaced (no such file yet)` where something before it may make it (148, 161); a symlink is
+    not edited through; the file is staged beside itself with its owner (as root) and mode,
+    checked by `validate`, and moved into place, as a line's is (161). A search that backtracks past
+    Avin's budget cannot be planned, the error naming the field (238 (g)).

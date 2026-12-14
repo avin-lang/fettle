@@ -12,9 +12,11 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 //
 // A line is the declared one when it equals it once a carriage return at its end is set aside, so a
 // CRLF file is matched, and the line added to it ends as the file's last line does. Present: the
-// file is as declared when any line is the declared one, and the line is otherwise added at the
-// end. Absent: every line that is the declared one is removed. With `replaces`, a POSIX extended
-// regular expression the host's `awk` matches against whole lines, a line matching it counts as the
+// file is as declared when any line is the declared one, and the line is otherwise added after the
+// last line matching `insertAfter`, before the last line matching `insertBefore`, at the start with
+// `atStart`, and otherwise (or when no line matches) at the end, as a block is placed. Absent:
+// every line that is the declared one is removed. With `replaces`, a POSIX extended regular
+// expression the host's `awk` matches against whole lines, a line matching it counts as the
 // declared one too: present, the first such line becomes the declared one and the rest are removed;
 // absent, all of them are removed. The file itself is never created or removed, and a symlink is
 // not edited through. Several `lineInFile`s of one path apply in the order declared, and the probe of
@@ -22,30 +24,45 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 //
 // The probe prints `type=` as a file's does and, for a regular file, `--` and one record per line
 // it would change: `-<number>:<text>` for a line removed, `~<number>:<text>` for a line replaced by
-// the declared one, `+<count>` for the line added after the file's `<count>` lines. A pattern the
-// host's `awk` refuses prints `type=pattern`, `--` and what `awk` said.
+// the declared one, `+<after>` for the line added after the file's line `<after>` (0 for its start).
+// A pattern the host's `awk` refuses prints `type=pattern`, `field=` naming its field, `--` and what
+// `awk` said.
 
 // The longest `line`, in bytes: a word of a command's environment has a limit on every system, and
 // 64 KiB is under each of them.
 val lineLimit: int = 65536
 
-// The `awk` program: `L` is the line, `R` the pattern of `replaces` (empty when unset), `P` whether
-// the line is to be present, `W` whether to write the changed file rather than report the changes.
-// A line matches when it is the line or, with a pattern, when the whole of it matches the pattern.
-// Present with a pattern, the first line that matches becomes the line and the others are removed;
-// present without one, any line that is the line is enough; absent, every line that matches goes.
-private val lineProgram: string = "BEGIN { l = ENVIRON[\"L\"] \"\"; r = ENVIRON[\"R\"] \"\"; want = ENVIRON[\"P\"] == \"1\"; out = ENVIRON[\"W\"] == \"1\"; same = 0; cr = \"\"; re = \"^(\" r \")$\" }\n"
+// The `awk` program: `L` is the line, `R` the pattern of `replaces` (empty when unset), `A` and `F`
+// the patterns of `insertAfter` and `insertBefore` (empty when unset), `S` whether to add the line
+// at the start, `P` whether the line is to be present, `W` whether to write the changed file rather
+// than report the changes. A line matches when it is the line or, with a pattern, when the whole of
+// it matches the pattern. Present with a pattern, the first line that matches becomes the line and
+// the others are removed; present without one, any line that is the line is enough; absent, every
+// line that matches goes. A line added goes after the last line matching `A`, before the last line
+// matching `F`, at the start with `S`, and otherwise at the end; a placed line is only known to be
+// added once the whole file is read, so the writing program then holds the file's lines until its
+// end. The record of a line added is `+<after>`, the number of the line it goes after.
+private val lineProgram: string = "BEGIN { l = ENVIRON[\"L\"] \"\"; r = ENVIRON[\"R\"] \"\"; a = ENVIRON[\"A\"] \"\"; f = ENVIRON[\"F\"] \"\"; top = ENVIRON[\"S\"] == \"1\"; want = ENVIRON[\"P\"] == \"1\"; out = ENVIRON[\"W\"] == \"1\"; same = 0; cr = \"\"; re = \"^(\" r \")$\"; ra = \"^(\" a \")$\"; rf = \"^(\" f \")$\"; h = -1; hold = out && want && (a != \"\" || f != \"\" || top); n = 0 }\n"
   + "{\n"
   + "  t = $0 \"\"; cr = \"\"\n"
   + "  if (t ~ /\\r$/) { t = substr(t, 1, length(t) - 1); cr = \"\\r\" }\n"
+  + "  if (a != \"\" && t ~ ra) h = NR\n"
+  + "  if (f != \"\" && t ~ rf) h = NR - 1\n"
   + "  if (t == l || (r != \"\" && t ~ re)) {\n"
   + "    same++\n"
   + "    if (!want || (r != \"\" && same > 1)) { if (!out) print \"-\" NR \":\" t; next }\n"
-  + "    if (t != l) { if (out) print l cr; else print \"~\" NR \":\" t; next }\n"
+  + "    if (t != l) { if (out) { if (hold) b[++n] = l cr; else print l cr } else print \"~\" NR \":\" t; next }\n"
   + "  }\n"
-  + "  if (out) print\n"
+  + "  if (hold) b[++n] = $0; else if (out) print\n"
   + "}\n"
-  + "END { if (want && same == 0) { if (out) print l cr; else print \"+\" NR } }"
+  + "END {\n"
+  + "  at = NR; if (top) at = 0; else if (h >= 0) at = h\n"
+  + "  add = want && same == 0\n"
+  + "  if (!out) { if (add) print \"+\" at; exit 0 }\n"
+  + "  if (!hold) { if (add) print l cr; exit 0 }\n"
+  + "  if (add && at == 0) print l cr\n"
+  + "  for (i = 1; i <= n; i++) { print b[i]; if (add && i == at) print l cr }\n"
+  + "}"
 
 // The `awk` program that only compiles the pattern `R` as the edit does, so that one the host's
 // `awk` refuses is reported as such, before any file is read.
@@ -72,10 +89,14 @@ private patternOf(node: Node) -> Result[string, string] = text(node, "replaces")
 private lineCommand(node: Node, write: bool, input: string) -> Result[string, string]
   val l = quote(lineOf(node)?)?
   val r = quote(patternOf(node)?)?
+  val (after, before, top) = placementOf(node)?
+  val a = quote(after)?
+  val f = quote(before)?
+  val s = if top then "1" else "0"
   val p = if present(node) then "1" else "0"
   val w = if write then "1" else "0"
   val from = if input.isEmpty then "" else s" $input"
-  Ok(s"L=$l R=$r P=$p W=$w LC_ALL=C awk '$lineProgram'$from")
+  Ok(s"L=$l R=$r A=$a F=$f S=$s P=$p W=$w LC_ALL=C awk '$lineProgram'$from")
 
 // The `lineInFile`s and `blockInFile`s of `node`'s path that the graph `ctx` holds before it, in the
 // order they apply: what each writes is what the next one reads.
@@ -87,8 +108,12 @@ private earlierEdits(node: Node, ctx: Context) -> Vector[Node] = ctx.graph match
   None -> []
 
 // The `awk` command that edits the file as `node`, a `lineInFile` or a `blockInFile`, declares.
-private editCommand(node: Node, write: bool, input: string) -> Result[string, string] =
-  if node.id.kind == "blockInFile" then blockCommand(node, write, input) else lineCommand(node, write, input)
+// A `replaceInFile` has none: its replacement is made on the control machine, and the graph orders
+// it after the lines and blocks of its path (`E0331`).
+private editCommand(node: Node, write: bool, input: string) -> Result[string, string] = node.id.kind match
+  "blockInFile" -> blockCommand(node, write, input)
+  "lineInFile" -> lineCommand(node, write, input)
+  k -> Err(s"a `$k` is not edited by the host's `awk`")
 
 // Why a `lineInFile` or `blockInFile` (`kind`) of `path` cannot go on: there is no file there to
 // edit (decisions 148 and 161).
@@ -134,19 +159,22 @@ private reportCommand(node: Node, ctx: Context) -> Result[string, string]
   Ok(stages.mkString(" | "))
 
 // The probe of `node`, a `lineInFile` or a `blockInFile`: the type of its path and, for a regular
-// file, the records of `reportCommand`; `pattern`, when not empty, is first compiled by the host's
-// `awk`, and one it refuses is reported before the file is looked at.
-private editProbe(node: Node, ctx: Context, pattern: string) -> Result[Vector[Command], string]
+// file, the records of `reportCommand`; each of `patterns`, a pattern and the field it is, is first
+// compiled by the host's `awk`, and one it refuses is reported, with its field, before the file is
+// looked at.
+private editProbe(node: Node, ctx: Context, patterns: Vector[(string, string)]) -> Result[Vector[Command], string]
   val p = quote(node.id.title)?
   val report = reportCommand(node, ctx)?
-  val first =
-    if pattern.isEmpty then "if"
-    else
-      s"if ! e=$$(R=${quote(pattern)?} LC_ALL=C awk '$patternProgram' 2>&1 </dev/null); then\n"
-        + "  echo type=pattern\n"
+  val compiled = StringWriter()
+  for (pattern, field) in patterns
+    compiled.write(
+      s"if ! e=$$(R=${quote(pattern)?} LC_ALL=C awk '$patternProgram' 2>&1 </dev/null); then\n" + "  echo type=pattern\n"
+        + s"  echo field=$field\n"
         + "  echo --\n"
         + "  printf '%s\\n' \"$e\"\n"
-        + "elif"
+        + "el"
+    )
+  val first = compiled.text + "if"
   Ok(
     [
       Shell(
@@ -169,13 +197,12 @@ private editProbe(node: Node, ctx: Context, pattern: string) -> Result[Vector[Co
 
 // What a probe of `node` that found no regular file to edit means: the path absent, as declared
 // when `node` is absent, a change when something applied before it may make the file (described by
-// `deferred` and `changes`), and an error otherwise; or the pattern of the field `field` refused,
+// `deferred` and `changes`), and an error otherwise; or a pattern refused, with the field it is,
 // or a link, a directory or a special file at the path.
 private editTrouble(
     node: Node,
     ctx: Context,
     probed: Probed,
-    field: string,
     deferred: string,
     changes: Vector[FieldChange]
 ) -> Result[Delta, string] = probed.value("type") match
@@ -185,7 +212,7 @@ private editTrouble(
     else Ok(Delta(Modify, deferred, changes, None, probed))
   "pattern" ->
     val said = probed.rest.getOrElse("").trim.lines.find(l -> l.trim.nonEmpty).getOrElse("").trim
-    Err(s"the host's `awk` refuses the pattern of `$field`: $said")
+    Err(s"the host's `awk` refuses the pattern of `${probed.value("field")}`: $said")
   "link" -> Err(s"the path is a symlink, and a `${node.id.kind}` does not edit through one")
   "" -> Err("the probe printed no type")
   k -> Err(s"the path is ${kindWords(k)}, not a file")
@@ -193,7 +220,19 @@ private editTrouble(
 // The step that edits `node`'s file, a `lineInFile` or a `blockInFile`: the file, which must still
 // be a regular file, staged beside itself through the writing `awk`, given its owner (as root) and
 // mode, checked by `validate` and moved into place.
-private editStep(node: Node, ctx: Context) -> Result[Vector[Step], string]
+private editStep(node: Node, ctx: Context) -> Result[Vector[Step], string] =
+  writeStep(node, ctx, "", editCommand(node, true, "\"$p\"")?, Array.empty[byte]())
+
+// The step that writes `node`'s file, which must still be a regular file and pass `guard` (shell
+// lines, empty for none), as `writer` prints it, reading `input`: staged beside the file, given its
+// owner (as root) and mode, checked by `validate` and moved into place.
+private writeStep(
+    node: Node,
+    ctx: Context,
+    guard: string,
+    writer: string,
+    input: Array[byte]
+) -> Result[Vector[Step], string]
   val path = node.id.title
   val kind = node.id.kind
   val p = quote(path)?
@@ -205,11 +244,12 @@ private editStep(node: Node, ctx: Context) -> Result[Vector[Step], string]
   body.write(
     s"if [ -L \"$$p\" ] || [ ! -f \"$$p\" ]; then echo '$kind: there is no such regular file' >&2; exit 1; fi\n"
   )
+  body.write(guard)
   // The owner, group and mode of the file, which the staged file is given: `uid:gid mode`.
   body.write("a=$(stat -c '%u:%g %a' \"$p\" 2>/dev/null || stat -f '%u:%g %Mp%Lp' \"$p\")\n")
   body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
   body.write("trap 'rm -f \"$t\"' EXIT\n")
-  body.write(editCommand(node, true, "\"$p\"")? + " >\"$t\"\n")
+  body.write(writer + " >\"$t\"\n")
   if ctx.root then body.write("chown \"${a% *}\" \"$t\"\n")
   body.write("chmod \"${a#* }\" \"$t\"\n")
   validateLine(node)? match
@@ -217,7 +257,7 @@ private editStep(node: Node, ctx: Context) -> Result[Vector[Step], string]
     None -> ()
   body.write("mv -f \"$t\" \"$p\"\n")
   body.write("trap - EXIT\n")
-  Ok([Step(script(body.text), Array.empty[byte](), s"edit $p")])
+  Ok([Step(script(body.text), input, s"edit $p")])
 
 // One change the probe reported: the number of the line removed and its text, the number of the
 // line replaced by the line and its text, or, for the line added, the number of lines the file has.
@@ -295,7 +335,13 @@ private numberOf(c: LineChange) -> int = c match
 private linesWord(n: int) -> string = if n == 1 then "1 line" else s"$n lines"
 
 class LineInFileProvider(): Provider
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = editProbe(node, ctx, patternOf(node)?)
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val patterns = Buffer[(string, string)]()
+    val r = patternOf(node)?
+    if r.nonEmpty then patterns += (r, "replaces")
+    val (placed, field) = placementPattern(node)?
+    if placed.nonEmpty then patterns += (placed, field)
+    editProbe(node, ctx, patterns.toVector)
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     if outputs.length != 1 then return Err("the probe gave no output")
@@ -304,6 +350,7 @@ class LineInFileProvider(): Provider
     val probed = readProbed(o.stdout)
     val line = lineOf(node)?
     _ = patternOf(node)?
+    _ = placementOf(node)?
     _ = validateLine(node)?
     probed.value("type") match
       "file" ->
@@ -322,14 +369,7 @@ class LineInFileProvider(): Provider
             Added(_) -> FieldChange("line", "", line)
         )
         Ok(Delta(Modify, words.mkString(", "), fields, None, probed, lineHunks(changes, line)))
-      _ -> editTrouble(
-        node,
-        ctx,
-        probed,
-        "replaces",
-        "1 line added (no such file yet)",
-        [FieldChange("line", "", line)]
-      )
+      _ -> editTrouble(node, ctx, probed, "1 line added (no such file yet)", [FieldChange("line", "", line)])
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = editStep(node, ctx)
 
