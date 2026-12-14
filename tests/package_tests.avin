@@ -4,12 +4,14 @@ import avin.fs
 
 import dev.avinlang.fettle.engine.{
   Apk, Apt, Context, Create, Delta, Dnf, InSync, Modify, Op, PackageProvider, PackageState, Remove, Run, Step, apkProbe,
-  aptProbe, dnfProbe, managerFor, packageState, readProbed, validPackageName, validVersion
+  aptIndexAge, aptProbe, dnfProbe, lockWait, managerCommand, managerFor, packageState, readProbed, validPackageName,
+  validVersion
 }
 
 import dev.avinlang.fettle.graph.{After, BoolV, DurationV, GraphBuilder, Node, StrV, Value}
 import dev.avinlang.fettle.report.{showApplied}
 import dev.avinlang.fettle.shell.{Output, Shell}
+import dev.avinlang.fettle.transport.{LocalTransport}
 
 // The `package` provider: its probe (one command for every package of a host), what it finds
 // against what is declared on Debian 12, Ubuntu 24.04, Rocky 9 and Alpine 3.20, its steps (one
@@ -17,6 +19,14 @@ import dev.avinlang.fettle.shell.{Output, Shell}
 
 // A package resource.
 pkg(name: string, line: int, fields: List[(string, Value)] = []) -> Node = node("package", name, line, fields)
+
+// The lock wait under the default ten-minute timeout, as apt is given it, and apt's refresh with it.
+val lock300: string = "-o DPkg::Lock::Timeout=300"
+
+val aptUpdate: string = s"DEBIAN_FRONTEND=noninteractive apt-get update $lock300"
+
+// A `timeout` of `ms` milliseconds, as a resource's fields.
+timeoutOf(ms: long) -> List[(string, Value)] = [("timeout", DurationV(ms))]
 
 // The mark of an operation, as the plan writes it, `=` for in sync.
 opMark(op: Op) -> string = op match
@@ -50,11 +60,10 @@ stepsFor(nodes: Vector[Node], fixture: string, text: string) -> string
 
 val aptGolden: string = "export LC_ALL=C\n"
   + "command -v dpkg-query >/dev/null 2>&1 || { echo 'dpkg-query is not on this host' >&2; exit 1; }\n"
-  + "f=/var/lib/apt/periodic/update-success-stamp\n"
-  + "[ -e \"$f\" ] || f=/var/lib/apt/lists\n"
-  + "if [ -e \"$f\" ]; then m=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
+  + aptIndexAge("")
   + "dpkg-query -W -f 'installed:${Package}=${db:Status-Status} ${Version}\\n' caddy curl 2>/dev/null\n"
-  + "apt-cache policy caddy curl 2>/dev/null | awk '/^[^ ]/ { p = $1; sub(/:$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $2 }'\n"
+  + "apt-cache policy caddy curl 2>/dev/null | awk '/^[^ ]/ { p = $1; sub(/:$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $2 } "
+  + "/^     [^ ]/ { print \"version:\" p \"=\" $1 } $1 == \"***\" { print \"version:\" p \"=\" $2 }'\n"
   + "exit 0"
 
 @test("every apt package of a host shares one probe command, its names in the graph's order")
@@ -73,8 +82,8 @@ otherProbes()
   assertEq(
     dnfProbe("nginx git"),
     "export LC_ALL=C\n" + "command -v rpm >/dev/null 2>&1 || { echo 'rpm is not on this host' >&2; exit 1; }\n"
-      + "rpm -q --qf 'installed:%{NAME}=installed %{VERSION}-%{RELEASE}\\n' nginx git 2>/dev/null\n"
-      + "dnf -q repoquery --latest-limit 1 --qf 'candidate:%{name}=%{version}-%{release}\\n' nginx git 2>/dev/null\n"
+      + "for w in nginx git; do rpm -q --whatprovides --qf \"installed:$w=installed %{VERSION}-%{RELEASE}\\nprovider:$w=%{NAME}\\n\" \"$w\" 2>/dev/null | head -n 2; done\n"
+      + "for w in nginx git; do dnf -q repoquery --whatprovides \"$w\" --latest-limit 1 --qf \"candidate:$w=%{version}-%{release}\\n\" 2>/dev/null | head -n 1; done\n"
       + "exit 0"
   )
   assertEq(PackageProvider().probes(g.nodes(1), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git"))]))
@@ -82,6 +91,51 @@ otherProbes()
   assert(apkProbe("nginx git", "").contains("awk -v want=' nginx git ' "))
   assert(apkProbe("nginx git", "").contains("apk version -l '<' nginx git 2>/dev/null"))
   assert(apkProbe("nginx git", "").contains("db=/lib/apk/db/installed\n"))
+  assert(apkProbe("nginx git", "").contains("apk policy nginx git 2>/dev/null | awk "))
+
+@test("dnf's probe lists every version of the packages that pin one, and only when one does")
+dnfPinnedVersions()
+  val versions =
+    "for w in git; do dnf -q repoquery --whatprovides \"$w\" --qf \"version:$w=%{version}-%{release}\\n\" 2>/dev/null; done\n"
+  assert(dnfProbe("nginx git", "git").contains(versions))
+  assert(!dnfProbe("nginx git").contains("version:"))
+  val g = graphOf([pkg("nginx", 1, [("version", StrV("latest"))]), pkg("git", 2, [("version", StrV("2.43.5"))])])
+  // Every package shares the one probe, pins and all; `latest` pins nothing.
+  assertEq(PackageProvider().probes(g.nodes(0), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git", "git"))]))
+  assertEq(PackageProvider().probes(g.nodes(1), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git", "git"))]))
+  val unpinned = graphOf([pkg("nginx", 1)])
+  assertEq(
+    PackageProvider().probes(unpinned.nodes(0), contextOn("rocky93", unpinned)),
+    Ok([Shell(dnfProbe("nginx"))])
+  )
+
+// What the `awk` that reads `program`'s output in the probe `probe` prints when `program` prints
+// `text`, run on this machine.
+awkOf(probe: string, program: string, text: string) -> string
+  val line = probe.lines.find(l -> l.startsWith(program)).getOrElse("")
+  shOut(s"printf '%s' ${sq(text)} " + line.slice(line.indexOf("| "), line.byteLength))
+
+@test("the probes' awk reads apt-cache policy's and apk policy's version lists")
+versionListsRead()
+  // The awk of each probe, run over what the real program prints on Debian 12 and Alpine 3.20.
+  val apt = "bash:\n  Installed: 5.2.15-2+b13\n  Candidate: 5.2.15-2+b13\n  Version table:\n"
+    + " *** 5.2.15-2+b13 500\n        500 http://deb.debian.org/debian bookworm/main arm64 Packages\n"
+    + "        100 /var/lib/dpkg/status\n"
+    + "caddy:\n  Installed: (none)\n  Candidate: 2.9.1\n  Version table:\n"
+    + "     2.9.1 500\n        500 https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version/main arm64 Packages\n"
+    + "     2.8.4 500\n        500 https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version/main arm64 Packages\n"
+  val apk = "musl policy:\n  1.2.5-r3:\n    lib/apk/db/installed\n  1.2.5-r4:\n"
+    + "    https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n"
+    + "curl policy:\n  8.14.1-r2:\n    https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n"
+    + "busybox policy:\n  1.36.1-r31:\n    lib/apk/db/installed\n    https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n"
+  assertEq(
+    awkOf(aptProbe("bash caddy", ""), "apt-cache policy", apt),
+    "candidate:bash=5.2.15-2+b13\nversion:bash=5.2.15-2+b13\ncandidate:caddy=2.9.1\nversion:caddy=2.9.1\nversion:caddy=2.8.4\n"
+  )
+  assertEq(
+    awkOf(apkProbe("musl curl busybox", ""), "apk policy", apk),
+    "version:musl=1.2.5-r4\nversion:curl=8.14.1-r2\nversion:busybox=1.36.1-r31\n"
+  )
 
 @test("the manager follows the distribution, and one with none is an error")
 managers()
@@ -120,24 +174,29 @@ namesAndVersions()
   val mixed = graphOf([pkg("git", 2), pkg("-y", 1)])
   assertEq(PackageProvider().probes(mixed.nodes(0), contextOn("debian12", mixed)), Ok([Shell(aptProbe("git", ""))]))
 
-// What apt's probe prints on Debian 12 for caddy installed at 2.8.4 with 2.9.1 in the index, curl
-// installed and current, git removed with its configuration left, and vim unknown.
+// What apt's probe prints on Debian 12 for caddy installed at 2.8.4 with 2.9.1 and 2.7.6 in the
+// index, curl installed and current, git removed with its configuration left, vim a virtual
+// package, and nano at 7.2-1 in the index.
 val debianProbe: string = "index-age=120\n"
   + "installed:caddy=installed 2.8.4\n"
   + "installed:curl=installed 7.88.1-10+deb12u8\n"
   + "installed:git=config-files 1:2.39.5-0+deb12u1\n"
   + "candidate:caddy=2.9.1\n"
+  + "version:caddy=2.9.1\n"
+  + "version:caddy=2.7.6\n"
+  + "version:caddy=2.8.4\n"
   + "candidate:curl=7.88.1-10+deb12u8\n"
   + "candidate:git=1:2.39.5-0+deb12u1\n"
   + "candidate:vim=(none)\n"
+  + "candidate:nano=7.2-1\n"
+  + "version:nano=7.2-1\n"
 
 @test("apt on Debian 12: missing, present, wrong version, latest with a newer candidate, absent")
 debianDeltas()
   assertEq(needs(pkg("curl", 1), "debian12", debianProbe), "=")
   assertEq(needs(pkg("caddy", 1), "debian12", debianProbe), "=")
   assertEq(needs(pkg("git", 1), "debian12", debianProbe), "+ install 1:2.39.5-0+deb12u1")
-  assertEq(needs(pkg("vim", 1), "debian12", debianProbe), "+ install")
-  assertEq(needs(pkg("nano", 1), "debian12", debianProbe), "+ install")
+  assertEq(needs(pkg("nano", 1), "debian12", debianProbe), "+ install 7.2-1")
   assertEq(needs(pkg("nano", 1, [("version", StrV("7.2-1"))]), "debian12", debianProbe), "+ install 7.2-1")
   assertEq(needs(pkg("caddy", 1, [("version", StrV("latest"))]), "debian12", debianProbe), "~ upgrade 2.8.4 -> 2.9.1")
   assertEq(needs(pkg("curl", 1, [("version", StrV("latest"))]), "debian12", debianProbe), "=")
@@ -146,7 +205,145 @@ debianDeltas()
   assertEq(needs(pkg("caddy", 1, [("present", BoolV(false))]), "debian12", debianProbe), "- remove 2.8.4")
   assertEq(needs(pkg("git", 1, [("present", BoolV(false))]), "debian12", debianProbe), "=")
   assertEq(needs(pkg("vim", 1, [("present", BoolV(false))]), "debian12", debianProbe), "=")
-  assertEq(needs(pkg("caddy", 1), "debian12", ""), "+ install")
+  assertEq(needs(pkg("caddy", 1), "debian12", ""), "+ install (not in the index yet; it is refreshed first)")
+
+// The reason a package the repositories do not hold cannot be planned, for each manager's words.
+val noEpel: string = "error: there is no package `epel-release` in the host's repositories"
+
+@test("a package no repository holds cannot be planned, on apt, dnf and apk alike")
+missingPackage()
+  assertEq(needs(pkg("epel-release", 1), "debian12", debianProbe), noEpel)
+  assertEq(needs(pkg("epel-release", 1), "rocky93", "candidate:nginx=1.20.1-16.el9_4.1\n"), noEpel)
+  assertEq(needs(pkg("epel-release", 1), "alpine320", "index-age=30\nversion:curl=8.9.1-r0\n"), noEpel)
+  // `latest` and an exact version of a package no repository holds are the same error.
+  assertEq(needs(pkg("epel-release", 1, [("version", StrV("latest"))]), "debian12", debianProbe), noEpel)
+  assertEq(needs(pkg("epel-release", 1, [("version", StrV("9-7"))]), "rocky93", ""), noEpel)
+  assertEq(needs(pkg("epel-release", 1, [("version", StrV("latest"))]), "alpine320", "index-age=30\n"), noEpel)
+  // apt's virtual package has a name and no version to install.
+  assertEq(
+    needs(pkg("vim", 1), "debian12", debianProbe),
+    "error: package `vim` has no version to install in the host's repositories (a virtual package is installed by the name of a package that provides it)"
+  )
+  // A package declared absent is never looked for.
+  assertEq(needs(pkg("epel-release", 1, [("present", BoolV(false))]), "debian12", debianProbe), "=")
+
+@test("an exact version the repositories do not hold cannot be planned; one they hold can")
+missingVersion()
+  val nano = (v: string) -> pkg("nano", 1, [("version", StrV(v))])
+  assertEq(
+    needs(nano("7.1-1"), "debian12", debianProbe),
+    "error: there is no version `7.1-1` of package `nano` in the host's repositories"
+  )
+  // An installed package pinned to a version the index lacks is not downgraded either.
+  assertEq(
+    needs(pkg("caddy", 1, [("version", StrV("2.6.0"))]), "debian12", debianProbe),
+    "error: there is no version `2.6.0` of package `caddy` in the host's repositories"
+  )
+  assertEq(needs(pkg("caddy", 1, [("version", StrV("2.7.6"))]), "debian12", debianProbe), "~ 2.8.4 -> 2.7.6")
+  // The candidate is a version the repositories hold even where no version list was printed.
+  assertEq(
+    needs(pkg("git", 1, [("version", StrV("1:2.39.5-0+deb12u1"))]), "debian12", debianProbe),
+    "+ install 1:2.39.5-0+deb12u1"
+  )
+  // dnf matches a version with or without its release, as it installs one.
+  val rocky = "candidate:nginx=1.20.1-16.el9_4.1\nversion:nginx=1.20.1-16.el9_4.1\nversion:nginx=1.20.1-14.el9_2.1\n"
+  assertEq(
+    needs(pkg("nginx", 1, [("version", StrV("1.20.1-14.el9_2.1"))]), "rocky93", rocky),
+    "+ install 1.20.1-14.el9_2.1"
+  )
+  assertEq(needs(pkg("nginx", 1, [("version", StrV("1.20.1"))]), "rocky93", rocky), "+ install 1.20.1")
+  assertEq(
+    needs(pkg("nginx", 1, [("version", StrV("1.18.0"))]), "rocky93", rocky),
+    "error: there is no version `1.18.0` of package `nginx` in the host's repositories"
+  )
+  val alpine = "index-age=30\nversion:jq=1.7.1-r0\n"
+  assertEq(needs(pkg("jq", 1, [("version", StrV("1.7.1-r0"))]), "alpine320", alpine), "+ install 1.7.1-r0")
+  assertEq(
+    needs(pkg("jq", 1, [("version", StrV("1.6-r4"))]), "alpine320", alpine),
+    "error: there is no version `1.6-r4` of package `jq` in the host's repositories"
+  )
+
+@test("a package missing from a stale index waits for the refresh its install starts with")
+missingFromStaleIndex()
+  val stale = debianProbe.replace("index-age=120", "index-age=7200")
+  val waits = "+ install (not in the index yet; it is refreshed first)"
+  assertEq(needs(pkg("epel-release", 1), "debian12", stale), waits)
+  assertEq(
+    needs(pkg("nano", 1, [("version", StrV("7.1-1"))]), "debian12", stale),
+    "+ install 7.1-1 (not in the index yet; it is refreshed first)"
+  )
+  // An index of unknown age is stale; a `refresh` longer than its age makes it fresh.
+  assertEq(needs(pkg("epel-release", 1), "debian12", stale.replace("index-age=7200\n", "")), waits)
+  assertEq(needs(pkg("epel-release", 1, [("refresh", DurationV(86400000))]), "debian12", stale), noEpel)
+  assertEq(needs(pkg("epel-release", 1), "alpine320", "index-age=7200\n"), waits)
+  // dnf keeps its own metadata fresh: what it says is missing is missing.
+  assertEq(needs(pkg("epel-release", 1), "rocky93", ""), noEpel)
+  // A run that has refreshed the index already takes its answer as it stands.
+  val n = pkg("epel-release", 1)
+  val ctx = contextOn("debian12", graphOf([n]))
+  ctx.mark("index")
+  assertEq(PackageProvider().delta(n, stubbed(stale), ctx), Err(noEpel.slice(7, noEpel.byteLength)))
+  // The stale index joins the batch: its refresh comes first in the same steps.
+  assertEq(deltaFor(n, contextOn("debian12", graphOf([n])), stale).waits, false)
+
+// What `pkg` needs on `fixture` (probe `text`) after `before`, which the plan found still to apply
+// when `pending`, as `<mark> <summary>`, with `waits` when it waits for `before`.
+planAfter(before: Node, pending: bool, n: Node, fixture: string, text: string) -> string
+  val g = graphOf([before, n])
+  val ctx = contextOn(fixture, g)
+  if pending then ctx.toApply += before.id
+  // The graph orders a removal after what it is declared before, so `n` is looked up by its id.
+  val at = g.nodes.find(x -> x.id == n.id).getOrElse(n)
+  PackageProvider().delta(at, stubbed(text), ctx) match
+    Ok(d) -> s"${opMark(d.op)} ${d.summary}${if d.waits then " waits" else ""}"
+    Err(e) -> s"error: $e"
+
+@test("a package not in the repositories waits for what before it may add a repository")
+missingAfterAdder()
+  val epel = pkg("epel-release", 2)
+  val waits = "+ install (not in the repositories yet) waits"
+  val adders = [
+    node("aptRepository", "caddy", 1),
+    pkg("dnf-plugins-core", 1),
+    node("command", "add the repository", 1),
+    node("file", "/etc/apt/sources.list.d/caddy.sources", 1),
+    node("file", "/etc/yum.repos.d/docker-ce.repo", 1),
+    node("download", "/etc/yum.repos.d/docker-ce.repo", 1),
+    node("lineInFile", "/etc/apk/repositories", 1),
+    node("blockInFile", "/etc/apt/preferences.d/pin", 1)
+  ]
+  for a in adders
+    assertEq(planAfter(a, true, epel, "debian12", debianProbe), waits)
+    assertEq(planAfter(a, true, epel, "rocky93", ""), waits)
+    assertEq(planAfter(a, true, epel, "alpine320", "index-age=30\n"), waits)
+    // One the plan found as declared adds nothing.
+    assertEq(planAfter(a, false, epel, "debian12", debianProbe), noEpel)
+  // A version pinned and not held waits the same way, as does a change of version.
+  assertEq(
+    planAfter(adders(0), true, pkg("nano", 2, [("version", StrV("7.1-1"))]), "debian12", debianProbe),
+    "+ install 7.1-1 (not in the repositories yet) waits"
+  )
+  assertEq(
+    planAfter(adders(0), true, pkg("caddy", 2, [("version", StrV("2.6.0"))]), "debian12", debianProbe),
+    "~ 2.8.4 -> 2.6.0 (not in the repositories yet) waits"
+  )
+  // What cannot add a repository does not make it wait: another file, a service, a removal.
+  for other in [
+    node("file", "/etc/motd", 1),
+    node("file", "/etc/aptitude", 1),
+    node("service", "nginx", 1),
+    pkg("dnf-plugins-core", 1, [("present", BoolV(false))]),
+    node("aptRepository", "caddy", 1, [("present", BoolV(false))])
+  ]
+    assertEq(planAfter(other, true, epel, "debian12", debianProbe), noEpel)
+  // A package the repositories hold plans as it did, whatever comes before it.
+  assertEq(planAfter(adders(0), true, pkg("nano", 2), "debian12", debianProbe), "+ install 7.2-1")
+  assertEq(planAfter(adders(0), true, pkg("curl", 2), "debian12", debianProbe), "= ")
+  // Nothing after the package counts: it applies later.
+  val g = graphOf([epel, node("command", "add the repository", 3)])
+  val ctx = contextOn("debian12", g)
+  ctx.toApply += g.nodes(1).id
+  assertEq(PackageProvider().delta(g.nodes(0), stubbed(debianProbe), ctx), Err(noEpel.slice(7, noEpel.byteLength)))
 
 @test("`latest` with an index older than `refresh` refreshes it to look for a newer version")
 latestStale()
@@ -179,12 +376,21 @@ ubuntuDeltas()
     needs(pkg("nginx", 1, [("version", StrV("latest"))]), "ubuntu2404", probe),
     "~ upgrade 1.24.0-2ubuntu7 -> 1.24.0-2ubuntu7.1"
   )
-  assertEq(needs(pkg("nginx", 1, [("version", StrV("1.24.0"))]), "ubuntu2404", probe), "~ 1.24.0-2ubuntu7 -> 1.24.0")
+  // `1.24.0` is not Ubuntu's `1.24.0-2ubuntu7`, and no repository holds a version written so.
+  assertEq(
+    needs(pkg("nginx", 1, [("version", StrV("1.24.0"))]), "ubuntu2404", probe),
+    "error: there is no version `1.24.0` of package `nginx` in the host's repositories"
+  )
+  assertEq(
+    needs(pkg("nginx", 1, [("version", StrV("1.24.0-2ubuntu7.1"))]), "ubuntu2404", probe),
+    "~ 1.24.0-2ubuntu7 -> 1.24.0-2ubuntu7.1"
+  )
   assertEq(needs(pkg("nginx", 1, [("version", StrV("1.24.0-2ubuntu7"))]), "ubuntu2404", probe), "=")
 
 @test("dnf on Rocky 9: a version matches with or without its release, and there is no index age")
 rockyDeltas()
   val probe = "installed:nginx=installed 1.20.1-14.el9_2.1\ncandidate:nginx=1.20.1-16.el9_4.1\ncandidate:git=2.43.5-1.el9_4\n"
+    + "version:nginx=1.20-3.el9\n"
   assertEq(needs(pkg("nginx", 1), "rocky93", probe), "=")
   assertEq(needs(pkg("nginx", 1, [("version", StrV("1.20.1"))]), "rocky93", probe), "=")
   assertEq(needs(pkg("nginx", 1, [("version", StrV("1.20.1-14.el9_2.1"))]), "rocky93", probe), "=")
@@ -203,7 +409,8 @@ alpineDeltas()
   assertEq(needs(pkg("caddy", 1, [("version", StrV("latest"))]), "alpine320", probe), "~ upgrade 2.7.6-r6 -> 2.8.4-r3")
   assertEq(needs(pkg("curl", 1, [("version", StrV("latest"))]), "alpine320", probe), "=")
   assertEq(needs(pkg("curl", 1, [("version", StrV("8.9.0-r0"))]), "alpine320", probe), "=")
-  assertEq(needs(pkg("jq", 1), "alpine320", probe), "+ install")
+  assertEq(needs(pkg("jq", 1), "alpine320", probe + "version:jq=1.7.1-r0\n"), "+ install")
+  assertEq(needs(pkg("jq", 1), "alpine320", probe), "error: there is no package `jq` in the host's repositories")
   assertEq(needs(pkg("caddy", 1, [("present", BoolV(false))]), "alpine320", probe), "- remove 2.7.6-r6")
   assertEq(packageState(Apk, "curl", readProbed(probe)), PackageState(Some("8.9.0-r0"), Some("8.9.0-r0")))
   assertEq(packageState(Apk, "jq", readProbed(probe)), PackageState(None, None))
@@ -224,9 +431,9 @@ failedProbe()
 @test("packages install in one transaction, after one refresh of a stale index")
 oneTransaction()
   val stale = "installed:caddy=installed 2.8.4\ncandidate:caddy=2.9.1\ncandidate:curl=7.88.1\ncandidate:git=1:2.39.5\n"
-  val fresh = "index-age=10\n" + stale
-  val install = "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold"
-  assertEq(stepsFor([pkg("curl", 1), pkg("git", 2)], "debian12", stale), s"apt-get update\n$install curl git")
+  val fresh = "index-age=10\n" + stale + "version:caddy=2.7.6\n"
+  val install = s"DEBIAN_FRONTEND=noninteractive apt-get install -y $lock300 --no-install-recommends -o Dpkg::Options::=--force-confold"
+  assertEq(stepsFor([pkg("curl", 1), pkg("git", 2)], "debian12", stale), s"$aptUpdate\n$install curl git")
   assertEq(stepsFor([pkg("curl", 1), pkg("git", 2)], "debian12", fresh), s"$install curl git")
   assertEq(stepsFor([pkg("curl", 1)], "debian12", fresh), s"$install curl")
   assertEq(
@@ -239,21 +446,22 @@ oneTransaction()
   )
   assertEq(
     stepsFor([pkg("caddy", 1, [("version", StrV("2.7.6"))])], "debian12", fresh),
-    "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold --allow-downgrades 'caddy=2.7.6'"
+    s"$install --allow-downgrades 'caddy=2.7.6'"
   )
   assertEq(
     stepsFor([pkg("caddy", 1, [("present", BoolV(false))]), pkg("curl", 2)], "debian12", stale),
-    s"apt-get update\nDEBIAN_FRONTEND=noninteractive apt-get remove -y caddy\n$install curl"
+    s"$aptUpdate\nDEBIAN_FRONTEND=noninteractive apt-get remove -y $lock300 caddy\n$install curl"
   )
   assertEq(
     stepsFor([pkg("caddy", 1, [("present", BoolV(false))])], "debian12", stale),
-    "DEBIAN_FRONTEND=noninteractive apt-get remove -y caddy"
+    s"DEBIAN_FRONTEND=noninteractive apt-get remove -y $lock300 caddy"
   )
   assertEq(stepsFor([pkg("caddy", 1)], "debian12", stale), "")
 
 @test("dnf installs and upgrades in two transactions and never refreshes; apk refreshes with `apk update`")
 otherTransactions()
   val rocky = "installed:nginx=installed 1.20.1-14.el9_2.1\ncandidate:nginx=1.20.1-16.el9_4.1\ncandidate:git=2.43.5-1.el9_4\n"
+    + "version:vim=8.2.2637-20.el9_1\n"
   assertEq(
     stepsFor(
       [pkg("git", 1), pkg("nginx", 2, [("version", StrV("latest"))]), pkg("vim", 3, [("version", StrV("8.2.2637"))])],
@@ -270,10 +478,16 @@ otherTransactions()
       "alpine320",
       alpine
     ),
-    "apk update\napk add curl 'jq=1.7.1-r0'\napk add -u caddy"
+    "apk update --wait 300\napk add --wait 300 curl 'jq=1.7.1-r0'\napk add -u --wait 300 caddy"
   )
-  assertEq(stepsFor([pkg("curl", 1)], "alpine320", "index-age=5\n" + alpine), "apk add curl")
-  assertEq(stepsFor([pkg("caddy", 1, [("present", BoolV(false))])], "alpine320", alpine), "apk del caddy")
+  assertEq(
+    stepsFor([pkg("curl", 1)], "alpine320", "index-age=5\nversion:curl=8.9.1-r0\n" + alpine),
+    "apk add --wait 300 curl"
+  )
+  assertEq(
+    stepsFor([pkg("caddy", 1, [("present", BoolV(false))])], "alpine320", alpine),
+    "apk del --wait 300 caddy"
+  )
 
 @test("the index is refreshed at most once a run, whatever installs after")
 refreshOnce()
@@ -285,10 +499,46 @@ refreshOnce()
   assertEq(
     second.map(s -> shownOf(s)),
     Ok(
-      "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold git"
+      s"DEBIAN_FRONTEND=noninteractive apt-get install -y $lock300 --no-install-recommends -o Dpkg::Options::=--force-confold git"
     )
   )
   assertEq(ctx.marked("index"), true)
+
+@test("each command that takes the manager's lock waits for half the timeout, five minutes by default")
+lockWaits()
+  assertEq(lockWait(600000), 300)
+  assertEq(lockWait(1800000), 900)
+  assertEq(lockWait(60000), 30)
+  // A timeout under two seconds still waits one second, never zero (apt's "do not wait").
+  assertEq(lockWait(1500), 1)
+  assertEq(lockWait(1), 1)
+  assertEq(managerCommand(Apt, "update", 300), aptUpdate)
+  assertEq(managerCommand(Apk, "add", 300), "apk add --wait 300")
+  // dnf waits for its own lock, so its command carries no wait.
+  assertEq(managerCommand(Dnf, "install -y", 300), "dnf install -y")
+
+@test("a package's `timeout` sets the lock wait; a batch waits for its largest timeout")
+lockWaitFromTimeout()
+  val fresh = "index-age=10\ncandidate:curl=1\ncandidate:git=2\n"
+  val flags = "--no-install-recommends -o Dpkg::Options::=--force-confold"
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(1800000))], "debian12", fresh),
+    s"DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=900 $flags curl"
+  )
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(60000)), pkg("git", 2, timeoutOf(120000))], "debian12", fresh),
+    s"DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=60 $flags curl git"
+  )
+  // The refresh before the install waits as long.
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(60000))], "debian12", "candidate:curl=1\n"),
+    "DEBIAN_FRONTEND=noninteractive apt-get update -o DPkg::Lock::Timeout=30\n" + s"DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=30 $flags curl"
+  )
+  assertEq(
+    stepsFor([pkg("curl", 1, timeoutOf(60000))], "alpine320", "index-age=5\nversion:curl=8.9.1-r0\n"),
+    "apk add --wait 30 curl"
+  )
+  assertEq(stepsFor([pkg("curl", 1, timeoutOf(60000))], "rocky93", "candidate:curl=1\n"), "dnf install -y curl")
 
 // --- on a stub host ----------------------------------------------------------------------------
 
@@ -321,7 +571,7 @@ batchedOnStub()
   assertEq(outcomesOf(a), "changed changed changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl git\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl git\n"
   )
   // The plan's probe, the refresh, the install, and one verifying probe that all three share.
   assertEq(t.scripts.length, 4)
@@ -338,7 +588,7 @@ splitByFile()
   assertEq(outcomesOf(e.apply(stubPlan(e, g, "debian12"))), "changed changed changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n" + "apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold curl\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n" + "apt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold curl\n"
   )
   _ = fs.removeDirAll(dir)
 
@@ -367,7 +617,10 @@ freshIndexOnStub()
     [" ~ package caddy upgrade 2.8.4 -> 2.9.1", " + package curl install 7.88.1-10+deb12u8"]
   )
   assertEq(outcomesOf(e.apply(p)), "changed changed")
-  assertEq(logOf(dir), "apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl\n")
+  assertEq(
+    logOf(dir),
+    "apt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy curl\n"
+  )
   assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
   _ = fs.removeDirAll(dir)
 
@@ -384,7 +637,7 @@ latestRefreshOnStub()
   assertEq(outcomesOf(e.apply(p)), "changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n"
   )
   assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
   _ = fs.removeDirAll(dir)
@@ -394,6 +647,7 @@ versionAndAbsentOnStub()
   val dir = debianHost("pkg-version")
   _ = fs.createDirAll(s"$dir/root/var/lib/apt/lists")
   put(dir, "dpkg/caddy", "installed 2.9.1")
+  put(dir, "older/caddy", "2.8.4")
   put(dir, "dpkg/git", "installed 1:2.39.5-0+deb12u1")
   val g = graphOf([pkg("caddy", 1, [("version", StrV("2.8.4"))]), pkg("git", 2, [("present", BoolV(false))])])
   val e = stubEngine(dir, StubTransport(dir))
@@ -405,7 +659,7 @@ versionAndAbsentOnStub()
   assertEq(outcomesOf(e.apply(p)), "changed changed")
   assertEq(
     logOf(dir),
-    "apt-get remove -y git\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold --allow-downgrades caddy=2.8.4\n"
+    "apt-get remove -y -o DPkg::Lock::Timeout=300 git\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold --allow-downgrades caddy=2.8.4\n"
   )
   assertEq(fs.exists(s"$dir/dpkg/git"), false)
   _ = fs.removeDirAll(dir)
@@ -422,7 +676,7 @@ failedTransaction()
   val e = stubEngine(dir, StubTransport(dir))
   val a = e.apply(stubPlan(e, b.finish(), "debian12"))
   assertEq(outcomesOf(a), "failed failed skipped")
-  assertEq(logOf(dir), "apt-get update\n")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
   _ = fs.removeDirAll(dir)
 
 @test("Ubuntu 24.04, Rocky 9 and Alpine 3.20 stub hosts install through their own managers")
@@ -463,6 +717,207 @@ otherManagersOnStub()
     [" + package caddy install", " ~ package curl upgrade 8.9.0-r0 -> 8.9.1-r0"]
   )
   assertEq(outcomesOf(ea.apply(pa)), "changed changed")
-  assertEq(logOf(alpine), "apk update\napk add caddy\napk add -u curl\n")
+  assertEq(logOf(alpine), "apk update --wait 300\napk add --wait 300 caddy\napk add -u --wait 300 curl\n")
   assertEq(stubPlan(stubEngine(alpine, StubTransport(alpine)), ga, "alpine320").hasWork, false)
   _ = fs.removeDirAll(alpine)
+
+@test("on a dnf host a name another package provides is that package: in sync, installed, removed")
+providedNames()
+  val rocky = stubHost("pkg-provides")
+  put(rocky, "repo/dnf5-plugin-automatic", "5.2.1-1.fc41")
+  put(rocky, "provides/dnf-automatic", "dnf5-plugin-automatic\n")
+  put(rocky, "repo/git", "2.43.5-1.el9_4")
+  put(rocky, "dpkg/git", "installed 2.43.5-1.el9_4")
+  val g = graphOf([pkg("dnf-automatic", 1), pkg("git", 2)])
+  val e = stubEngine(rocky, StubTransport(rocky))
+  // Not installed: planned as an install of the version the provider has, not as a missing package.
+  val p = stubPlan(e, g, "rocky93")
+  assertEq(planText(p, rocky).lines.slice(1, 2), [" + package dnf-automatic install 5.2.1-1.fc41"])
+  val a = e.apply(p)
+  assertEq(outcomesOf(a), "changed ok")
+  assertEq(logOf(rocky), "dnf install -y dnf-automatic\n")
+  assertEq(textAt(s"$rocky/dpkg/dnf5-plugin-automatic"), "installed 5.2.1-1.fc41\n")
+  // Installed by the provider: in sync, and the plain name beside it is as before.
+  assertEq(stubPlan(stubEngine(rocky, StubTransport(rocky)), g, "rocky93").hasWork, false)
+  // Declared absent: the providing package is removed, and the plan says so.
+  val gone = graphOf([pkg("dnf-automatic", 1, [("present", BoolV(false))])])
+  val pr = stubPlan(stubEngine(rocky, StubTransport(rocky)), gone, "rocky93")
+  assertEq(
+    planText(pr, rocky).lines.slice(1, 2),
+    [
+      " - package dnf-automatic remove 5.2.1-1.fc41 (`dnf-automatic` is provided by `dnf5-plugin-automatic`, which is removed)"
+    ]
+  )
+  val ar = stubEngine(rocky, StubTransport(rocky)).apply(pr)
+  if outcomesOf(ar) != "changed" then fail(showApplied([ar], 0))
+  assertEq(logOf(rocky), "dnf install -y dnf-automatic\ndnf remove -y dnf-automatic\n")
+  assertEq(stubPlan(stubEngine(rocky, StubTransport(rocky)), gone, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(rocky)
+
+@test("a pin or `latest` on a provided name is judged against the providing package's versions")
+providedVersions()
+  val have = "installed:dnf-automatic=installed 5.2.1-1.fc41\nprovider:dnf-automatic=dnf5-plugin-automatic\n"
+  val held = "candidate:dnf-automatic=5.2.2-1.fc41\nversion:dnf-automatic=5.2.2-1.fc41\nversion:dnf-automatic=5.2.1-1.fc41\n"
+  assertEq(needs(pkg("dnf-automatic", 1, [("version", StrV("5.2.1"))]), "rocky93", have + held), "=")
+  assertEq(
+    needs(pkg("dnf-automatic", 1, [("version", StrV("latest"))]), "rocky93", have + held),
+    "~ upgrade 5.2.1-1.fc41 -> 5.2.2-1.fc41"
+  )
+  assertEq(
+    needs(pkg("dnf-automatic", 1), "rocky93", ""),
+    "error: there is no package `dnf-automatic` in the host's repositories"
+  )
+
+@test("a name nothing provides on a dnf host is still a missing package, and a plain name's removal names no provider")
+providedNamesMissing()
+  val rocky = stubHost("pkg-provides-none")
+  put(rocky, "repo/git", "2.43.5-1.el9_4")
+  put(rocky, "dpkg/git", "installed 2.43.5-1.el9_4")
+  val e = stubEngine(rocky, StubTransport(rocky))
+  val missing = e.apply(stubPlan(e, graphOf([pkg("nothing-here", 1)]), "rocky93"))
+  assertEq(outcomesOf(missing), "failed")
+  val gone = stubPlan(e, graphOf([pkg("git", 1, [("present", BoolV(false))])]), "rocky93")
+  assertEq(planText(gone, rocky).lines.slice(1, 2), [" - package git remove 2.43.5-1.el9_4"])
+  _ = fs.removeDirAll(rocky)
+
+@test("a package no repository holds is `x` in the plan, and the packages beside it still apply")
+missingOnStub()
+  val dir = debianHost("pkg-missing")
+  _ = fs.createDirAll(s"$dir/root/var/lib/apt/lists")
+  val g = graphOf([pkg("epel-release", 1), pkg("curl", 2)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "debian12")
+  assertEq(
+    planText(p, dir).lines.slice(1, 3),
+    [
+      " x package epel-release cannot be planned: there is no package `epel-release` in the host's repositories",
+      " + package curl install 7.88.1-10+deb12u8"
+    ]
+  )
+  val pinned = graphOf([pkg("caddy", 1, [("version", StrV("2.6.0"))])])
+  assertEq(
+    planText(stubPlan(e, pinned, "debian12"), dir).lines(1),
+    " x package caddy cannot be planned: there is no version `2.6.0` of package `caddy` in the host's repositories"
+  )
+  // A package that cannot be planned is still one before the next, which waits for it (decision 229).
+  val first = graphOf([pkg("epel-release", 1), pkg("vendor-tool", 2)])
+  assertEq(
+    planText(stubPlan(e, first, "debian12"), dir).lines(2),
+    " + package vendor-tool install (not in the repositories yet)"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("dnf: a package an earlier package's repository holds installs after it, probed again")
+addedRepositoryOnDnf()
+  val dir = stubHost("pkg-epel")
+  put(dir, "repo/epel-release", "9-7.el9")
+  put(dir, "adds/epel-release/htop", "3.3.0-1.el9")
+  val g = graphOf([pkg("epel-release", 1), pkg("htop", 2)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "rocky93")
+  assertEq(
+    planText(p, dir).lines.slice(1, 3),
+    [" + package epel-release install 9-7.el9", " + package htop install (not in the repositories yet)"]
+  )
+  val a = e.apply(p)
+  if outcomesOf(a) != "changed changed" then fail(showApplied([a], 0))
+  // Two transactions: htop waits for epel-release, then is probed again and found.
+  assertEq(logOf(dir), "dnf install -y epel-release\ndnf install -y htop\n")
+  assertEq(textAt(s"$dir/dpkg/htop"), "installed 3.3.0-1.el9\n")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("dnf: a package still missing once what came before it applied fails, saying why")
+stillMissingOnDnf()
+  val dir = stubHost("pkg-still")
+  put(dir, "repo/epel-release", "9-7.el9")
+  val g = graphOf([pkg("epel-release", 1), pkg("nothere", 2)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, g, "rocky93"))
+  assertEq(outcomesOf(a), "changed failed")
+  assert(showApplied([a], 0).contains("there is no package `nothere` in the host's repositories"))
+  assertEq(logOf(dir), "dnf install -y epel-release\n")
+  _ = fs.removeDirAll(dir)
+
+@test("apt: a package an earlier package's repository holds refreshes the index, then installs")
+addedRepositoryOnApt()
+  val dir = debianHost("pkg-vendor")
+  _ = fs.createDirAll(s"$dir/root/var/lib/apt/lists")
+  put(dir, "repo/vendor-archive", "1.0")
+  put(dir, "adds/vendor-archive/vendor-tool", "2.0")
+  val g = graphOf([pkg("vendor-archive", 1), pkg("vendor-tool", 2), pkg("curl", 3)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "debian12")
+  assertEq(
+    planText(p, dir).lines.slice(1, 4),
+    [
+      " + package vendor-archive install 1.0",
+      " + package vendor-tool install (not in the repositories yet)",
+      " + package curl install 7.88.1-10+deb12u8"
+    ]
+  )
+  val a = e.apply(p)
+  if outcomesOf(a) != "changed changed changed" then fail(showApplied([a], 0))
+  val install = "apt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold"
+  assertEq(
+    logOf(dir),
+    s"$install vendor-archive\napt-get update -o DPkg::Lock::Timeout=300\n$install vendor-tool curl\n"
+  )
+  assertEq(textAt(s"$dir/dpkg/vendor-tool"), "installed 2.0\n")
+  _ = fs.removeDirAll(dir)
+
+// The `index-age=` the apt index probe prints under `root`, run by the local shell; -1 for none.
+private aptAgeUnder(root: string) -> long
+  val out = LocalTransport().run(aptIndexAge(root), Array.empty[byte]()) match
+    Ok(o) -> o.out
+    Err(e) -> fail(s"the probe did not run: $e")
+  readProbed(out).get("index-age").flatMap(a -> a.toLongOption()).getOrElse(-1)
+
+// Sets the modification time of `f` to 2000-01-01, long before any refresh limit.
+private makeOld(f: string)
+  _ = LocalTransport().run(s"touch -t 200001010000 ${sq(f)}", Array.empty[byte]())
+
+@test("apt's index age is that of its newest sign of an update: an update that found nothing new is fresh")
+aptIndexAgeNewest()
+  val dir = stubHost("apt-age")
+  val apt = s"$dir/root/var/lib/apt"
+  // No apt at all: no age, so the index counts as of unknown age.
+  assertEq(aptAgeUnder(s"$dir/root"), -1)
+  _ = fs.createDirAll(s"$apt/lists/partial")
+  _ = fs.createDirAll(s"$apt/periodic")
+  makeOld(s"$apt/lists")
+  // `apt-get update` touched only `lists/partial` (Debian's images have no stamp hook).
+  val fresh = aptAgeUnder(s"$dir/root")
+  if fresh < 0 || fresh > 60 then fail(s"expected a fresh index, found index-age=$fresh")
+  // Every sign old: stale.
+  makeOld(s"$apt/lists/partial")
+  if aptAgeUnder(s"$dir/root") < 3600 then fail("expected a stale index")
+  // The stamp apt's hook touches, newer than the rest, decides.
+  _ = fs.writeText(s"$apt/periodic/update-success-stamp", "")
+  val stamped = aptAgeUnder(s"$dir/root")
+  if stamped < 0 || stamped > 60 then fail(s"expected the stamp's age, found index-age=$stamped")
+  // An old stamp does not hide a newer update.
+  makeOld(s"$apt/periodic/update-success-stamp")
+  _ = fs.removeDirAll(s"$apt/lists/partial")
+  _ = fs.createDirAll(s"$apt/lists/partial")
+  val after = aptAgeUnder(s"$dir/root")
+  if after < 0 || after > 60 then fail(s"expected the newest sign to win, found index-age=$after")
+  _ = fs.removeDirAll(dir)
+
+@test("apk: a package an earlier `command`'s repository holds refreshes the index, then installs")
+addedRepositoryOnApk()
+  val dir = stubHost("pkg-community")
+  _ = fs.createDirAll(s"$dir/root/var/cache/apk")
+  _ = fs.writeText(s"$dir/root/var/cache/apk/APKINDEX.0.tar.gz", "")
+  val script = s"mkdir -p ${sq(dir)}/next; echo 1.7.1-r0 >${sq(dir)}/next/jq"
+  val g = graphOf(
+    [node("command", "enable community", 1, [("run", shc(script)), ("always", BoolV(true))]), pkg("jq", 2)]
+  )
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "alpine320")
+  val text = planText(p, dir)
+  if !text.contains(" + package jq install (not in the repositories yet)\n") then fail(text)
+  val a = e.apply(p)
+  if outcomesOf(a) != "changed changed" then fail(showApplied([a], 0))
+  assertEq(logOf(dir), "apk update --wait 300\napk add --wait 300 jq\n")
+  _ = fs.removeDirAll(dir)

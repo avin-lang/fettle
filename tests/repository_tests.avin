@@ -50,7 +50,7 @@ repositoryCreated()
     " + aptRepository caddy-stable https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main"
   )
   assertEq(outcomesOf(e.apply(p)), "changed")
-  assertEq(logOf(dir), "apt-get update\n")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
   assertEq(textAt(s"$dir/apt/keyrings/caddy-stable.asc"), armoredKey)
   assertEq(textAt(s"$dir/apt/sources.list.d/caddy-stable.sources"), sourcesIn(dir, "asc"))
   assertEq(modeOf(s"$dir/apt/keyrings/caddy-stable.asc"), "644")
@@ -127,7 +127,7 @@ sourcesChanged()
       "Components: main\nArchitectures: amd64 arm64\nSigned-By: "
     )
   )
-  assertEq(logOf(dir), "apt-get update\napt-get update\n")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\napt-get update -o DPkg::Lock::Timeout=300\n")
   _ = fs.removeDirAll(dir)
 
 @test("a repository declared absent is removed with its keys, and the index is left alone")
@@ -142,7 +142,7 @@ repositoryRemoved()
   assertEq(outcomesOf(e2.apply(p)), "changed")
   assertEq(entriesOf(s"$dir/apt/keyrings"), "")
   assertEq(entriesOf(s"$dir/apt/sources.list.d"), "")
-  assertEq(logOf(dir), "apt-get update\n")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
   assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), gone, "debian12").hasWork, false)
   _ = fs.removeDirAll(dir)
 
@@ -166,7 +166,7 @@ twoRepositories()
     outcomesOf(e.apply(stubPlan(e, graphOf([caddyRepo(s"file://$dir/key", sha(armoredKey)), other]), "debian12"))),
     "changed changed"
   )
-  assertEq(logOf(dir), "apt-get update\n")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
   assertEq(entriesOf(s"$dir/apt/sources.list.d"), "caddy-stable.sources\nnodesource.sources\n")
   _ = fs.removeDirAll(dir)
 
@@ -185,11 +185,12 @@ packageAfterRepository()
   val ordered = graphOf([node("package", "caddy", 1), caddyRepo(s"file://$dir/key", sha(armoredKey))])
   val e = stubEngine(dir, StubTransport(dir))
   val p = stubPlan(e, ordered, "debian12")
-  assertEq(planText(p, dir).lines(2), " + package caddy install")
+  // The index does not list caddy until the repository is added and refreshed (decision 232).
+  assertEq(planText(p, dir).lines(2), " + package caddy install (not in the repositories yet)")
   assertEq(outcomesOf(e.apply(p)), "changed changed")
   assertEq(
     logOf(dir),
-    "apt-get update\napt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n"
+    "apt-get update -o DPkg::Lock::Timeout=300\napt-get install -y -o DPkg::Lock::Timeout=300 --no-install-recommends -o Dpkg::Options::=--force-confold caddy\n"
   )
   assertEq(textAt(s"$dir/dpkg/caddy"), "installed 2.9.1\n")
   _ = fs.removeDirAll(dir)
@@ -278,7 +279,7 @@ caddyProgram()
   assertEq(
     planText(plan, dir),
     "vps (debian 12, amd64)\n" + " + aptRepository caddy-stable https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n"
-      + " + package caddy install\n"
+      + " + package caddy install (not in the repositories yet)\n"
       + " + file /etc/caddy/Caddyfile 3 lines (its directory /etc/caddy is to be made by `package caddy`)\n"
       + " ~ service caddy start, enable (not installed yet)\n"
       + " > service caddy reload (file /etc/caddy/Caddyfile)\n"

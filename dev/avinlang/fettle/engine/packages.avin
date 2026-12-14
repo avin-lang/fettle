@@ -1,6 +1,6 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{BoolV, DurationV, ListV, Node, StrV, durationText}
+import dev.avinlang.fettle.graph.{BoolV, DurationV, ListV, Node, StrV, durationText, removal}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The providers of `package` and `aptRepository`.
@@ -9,11 +9,14 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 // runs a command two probes share once): it prints `installed:<name>=installed <version>` for each
 // installed package, the version the manager would install as `candidate:<name>=<version>` (apt,
 // dnf) or, for an installed package with a newer one, `upgrade:<name>-<installed>=<version>` (apk),
-// and `index-age=<seconds>` since the package index was last refreshed (apt, apk). Packages that
-// stand next to each other in the order install in one transaction. The index is refreshed at most
-// once a run, by a package or an `upgrade` (upgrades.avin), before something is installed or
-// upgraded, when it is older than the resource's `refresh` (one hour unless set); a changed
-// `aptRepository` refreshes it itself.
+// each version the repositories hold as `version:<name>=<version>` (apt and apk for every package,
+// dnf for those that pin a version), and `index-age=<seconds>` since the package index was last
+// refreshed (apt, apk). Packages that stand next to each other in the order install in one
+// transaction. The index is refreshed at most once a run, by a package or an `upgrade`
+// (upgrades.avin), before something is installed or upgraded, when it is older than the resource's
+// `refresh` (one hour unless set); a changed `aptRepository` refreshes it itself. A package the
+// repositories do not hold cannot be planned, unless something before it may still add it
+// (decision 232).
 
 // The package manager of a host.
 data Manager
@@ -87,16 +90,39 @@ private packageNames(node: Node, ctx: Context) -> Vector[string]
   if !out.contains(node.id.title) then out += node.id.title
   out.toVector
 
+// Whether `n` is a package that pins an exact version (not `latest`).
+private pins(n: Node) -> bool =
+  if n.id.kind != "package" then false
+  else
+    declaredVersion(n) match
+      Ok(Some(v)) -> v != "latest"
+      _ -> false
+
+// The names among `packageNames` of the packages that pin an exact version, whose versions dnf's
+// probe lists.
+private pinnedNames(node: Node, ctx: Context) -> Vector[string]
+  val nodes = ctx.graph.map(g -> g.nodes).getOrElse([])
+  packageNames(node, ctx).filter(
+    name -> (name == node.id.title && pins(node)) || nodes.exists(n -> n.id.title == name && pins(n))
+  )
+
 // The shell line, under `root` (empty on a real host), that prints `index-age=` for the file `f`.
 private indexAgeLine(f: string) -> string =
   "if [ -e \"" + f + "\" ]; then m=$(stat -c %Y \"" + f + "\" 2>/dev/null || stat -f %m \"" + f
     + "\"); echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
 
-// The lines that print `index-age=` for apt's index on a host whose files are under `root`: the age
-// of the stamp of its last successful update, or of its lists.
+// The lines that print `index-age=` for apt's index on a host whose files are under `root`: the
+// age of the newest of the stamp apt's hook touches after a successful update (where a package
+// installs the hook), `lists/partial`, which every `apt-get update` touches, and `lists`. The
+// index files keep their servers' times, and `lists` changes only when an update adds or drops
+// one, so an update that found nothing new leaves both old.
 aptIndexAge(root: string) -> string =
-  s"f=$root/var/lib/apt/periodic/update-success-stamp\n" + s"[ -e \"$$f\" ] || f=$root/var/lib/apt/lists\n"
-    + indexAgeLine("$f")
+  "m=0\n"
+    + s"for f in $root/var/lib/apt/periodic/update-success-stamp $root/var/lib/apt/lists/partial $root/var/lib/apt/lists; do\n"
+    + "  if [ -e \"$f\" ]; then t=$(stat -c %Y \"$f\" 2>/dev/null || stat -f %m \"$f\"); "
+    + "if [ \"$t\" -gt \"$m\" ]; then m=$t; fi; fi\n"
+    + "done\n"
+    + "if [ \"$m\" -gt 0 ]; then echo \"index-age=$(( $(date +%s) - m ))\"; fi\n"
 
 // The lines that print `index-age=` for apk's index on a host whose files are under `root`: the age
 // of its newest cached `APKINDEX`.
@@ -110,19 +136,29 @@ aptProbe(words: string, root: string) -> string =
     + "command -v dpkg-query >/dev/null 2>&1 || { echo 'dpkg-query is not on this host' >&2; exit 1; }\n"
     + aptIndexAge(root)
     + s"dpkg-query -W -f 'installed:$${Package}=$${db:Status-Status} $${Version}\\n' $words 2>/dev/null\n"
-    + s"apt-cache policy $words 2>/dev/null | awk '/^[^ ]/ { p = $$1; sub(/:$$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $$2 }'\n"
+    + s"apt-cache policy $words 2>/dev/null | awk '/^[^ ]/ { p = $$1; sub(/:$$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $$2 } "
+    + "/^     [^ ]/ { print \"version:\" p \"=\" $1 } $1 == \"***\" { print \"version:\" p \"=\" $2 }'\n"
     + "exit 0"
 
-// The probe of `words` on a dnf host. dnf keeps its own metadata fresh, so it prints no index age.
-dnfProbe(words: string) -> string =
+// The probe of `words` on a dnf host, listing every version of the `pinned` ones (shell words, or
+// empty). A name counts as the package that provides it (every package provides its own name), so
+// each word is asked of `--whatprovides` and the lines are printed under the word asked, with
+// `provider:` naming the package found. dnf keeps its own metadata fresh, so it prints no index age.
+dnfProbe(words: string, pinned: string = "") -> string =
   "export LC_ALL=C\n"
     + "command -v rpm >/dev/null 2>&1 || { echo 'rpm is not on this host' >&2; exit 1; }\n"
-    + s"rpm -q --qf 'installed:%{NAME}=installed %{VERSION}-%{RELEASE}\\n' $words 2>/dev/null\n"
-    + s"dnf -q repoquery --latest-limit 1 --qf 'candidate:%{name}=%{version}-%{release}\\n' $words 2>/dev/null\n"
+    + s"for w in $words; do rpm -q --whatprovides --qf \"installed:$$w=installed %{VERSION}-%{RELEASE}\\nprovider:$$w=%{NAME}\\n\" \"$$w\" 2>/dev/null | head -n 2; done\n"
+    + s"for w in $words; do dnf -q repoquery --whatprovides \"$$w\" --latest-limit 1 --qf \"candidate:$$w=%{version}-%{release}\\n\" 2>/dev/null | head -n 1; done\n"
+    + (
+      if pinned.isEmpty then ""
+      else
+        s"for w in $pinned; do dnf -q repoquery --whatprovides \"$$w\" --qf \"version:$$w=%{version}-%{release}\\n\" 2>/dev/null; done\n"
+    )
     + "exit 0"
 
 // The probe of `words` on an apk host whose files are under `root`: the installed versions from
-// apk's database, and `apk version`'s list of the installed packages with a newer version.
+// apk's database, `apk version`'s list of the installed packages with a newer version, and
+// `apk policy`'s versions that a repository holds.
 apkProbe(words: string, root: string) -> string =
   "export LC_ALL=C\n"
     + s"db=$root/lib/apk/db/installed\n"
@@ -132,6 +168,8 @@ apkProbe(words: string, root: string) -> string =
     + "/^$/ { if (p != \"\" && index(want, \" \" p \" \")) print \"installed:\" p \"=installed \" v; p = \"\" } "
     + "END { if (p != \"\" && index(want, \" \" p \" \")) print \"installed:\" p \"=installed \" v }' \"$db\"\n"
     + s"apk version -l '<' $words 2>/dev/null | awk 'NR > 1 { print \"upgrade:\" $$1 \"=\" $$3 }'\n"
+    + s"apk policy $words 2>/dev/null | awk '/^[^ ]/ { p = $$1; v = \"\" } /^  [^ ]/ { v = $$1; sub(/:$$/, \"\", v) } "
+    + "/^    [^ ]/ && v != \"\" && $1 != \"lib/apk/db/installed\" { print \"version:\" p \"=\" v; v = \"\" }'\n"
     + "exit 0"
 
 // What the probe found of one package: its installed version, if it is installed, and the version
@@ -158,36 +196,91 @@ packageState(m: Manager, name: string, p: Probed) -> PackageState
 private sameVersion(m: Manager, installed: string, wanted: string) -> bool =
   installed == wanted || (m == Dnf && installed.startsWith(wanted + "-"))
 
+// The versions of `name` the repositories hold, as the probe `p` listed them.
+private versionsOf(name: string, p: Probed) -> Vector[string] =
+  p.entries.filter((k, _) -> k == s"version:$name").map((_, v) -> v)
+
+// Why the repositories, as the probe `p` read them, cannot give the package `name` that is not
+// installed or is installed at another version than it pins, if they cannot: no package of that
+// name, none that can be installed by it (an apt virtual package), or not the exact version
+// `wanted` pins (decision 232).
+private unavailable(m: Manager, name: string, wanted: Option[string], state: PackageState, p: Probed) -> Option[string]
+  if state.installed.isDefined && (wanted.isEmpty || wanted == Some("latest")) then return None
+  val versions = versionsOf(name, p)
+  val listed = state.candidate.isDefined || (m == Apk && !versions.isEmpty)
+  val noPackage =
+    if m == Apt && p.get(s"candidate:$name").isDefined then
+      s"package `$name` has no version to install in the host's repositories (a virtual package is installed by the name of a package that provides it)"
+    else s"there is no package `$name` in the host's repositories"
+  wanted match
+    Some(v) if v != "latest" ->
+      if versions.exists(x -> sameVersion(m, x, v)) || state.candidate.exists(c -> sameVersion(m, c, v)) then None
+      else if listed || !versions.isEmpty then Some(
+        s"there is no version `$v` of package `$name` in the host's repositories"
+      )
+      else Some(noPackage)
+    _ -> if listed then None else Some(noPackage)
+
+// Whether applying a resource of kind `kind` titled `title` may add a package to the host's
+// repositories: an `aptRepository`; a `package`, as one such as `epel-release` adds a repository; a
+// `command`; or a file written under the files a manager reads its repositories from (decision 232).
+addsRepositories(kind: string, title: string) -> bool = kind match
+  "aptRepository" | "package" | "command" -> true
+  "file" | "download" | "lineInFile" | "blockInFile" ->
+    title.startsWith("/etc/apt/") || title.startsWith("/etc/yum.repos.d/") || title.startsWith("/etc/apk/repositories")
+  _ -> false
+
+// Whether, while a plan is applied, a resource that may add a package to the repositories changed
+// since the index was last refreshed (or at all, before any refresh), so that apt's or apk's index may
+// not list it yet. A changed `aptRepository` refreshes the index itself.
+private repositoriesChanged(ctx: Context) -> bool =
+  ctx.changedSince("index", id -> id.kind != "aptRepository" && addsRepositories(id.kind, id.title))
+
 // The word that installs `name` at the exact version `v`.
 private versioned(m: Manager, name: string, v: string) -> string = m match
   Dnf -> s"$name-$v"
   _ -> s"$name=$v"
 
+// How long a manager's command waits for the manager's lock, in seconds, when the resources it
+// changes may take `timeout` milliseconds: half of that (five minutes under the default ten), at
+// least one second, so a lock still held fails with the manager's own message before the timeout
+// ends and the other half is left for the change itself.
+lockWait(timeout: long) -> long
+  val s = timeout / 2000
+  if s < 1 then 1 else s
+
+// The start of the command line that runs the manager `m`'s subcommand `sub` (with its own
+// options), waiting up to `wait` seconds for the manager's lock: apt's `DPkg::Lock::Timeout`
+// (apt 1.9.11 on), apk's `--wait`. dnf waits for its lock itself. Every command that takes the lock
+// starts here.
+managerCommand(m: Manager, sub: string, wait: long) -> string = m match
+  Apt -> s"DEBIAN_FRONTEND=noninteractive apt-get $sub -o DPkg::Lock::Timeout=$wait"
+  Dnf -> s"dnf $sub"
+  Apk -> s"apk $sub --wait $wait"
+
 // The command that refreshes the index, for apt and apk.
-private refreshLine(m: Manager) -> string = m match
-  Apk -> "apk update"
-  _ -> "apt-get update"
+private refreshLine(m: Manager, wait: long) -> string = managerCommand(m, "update", wait)
 
 // The line that installs `words`; `downgrade` lets apt go to an older exact version.
-private installLine(m: Manager, words: string, downgrade: bool) -> string = m match
+private installLine(m: Manager, words: string, downgrade: bool, wait: long) -> string = m match
   Apt ->
     val down = if downgrade then " --allow-downgrades" else ""
-    s"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold$down $words"
-  Dnf -> s"dnf install -y $words"
-  Apk -> s"apk add $words"
+    val apt = managerCommand(m, "install -y", wait)
+    s"$apt --no-install-recommends -o Dpkg::Options::=--force-confold$down $words"
+  Dnf -> s"${managerCommand(m, "install -y", wait)} $words"
+  Apk -> s"${managerCommand(m, "add", wait)} $words"
 
 // The line that upgrades the installed `words` to their newest version.
-private upgradeLine(m: Manager, words: string) -> string = m match
-  Apt ->
-    s"DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold $words"
-  Dnf -> s"dnf upgrade -y $words"
-  Apk -> s"apk add -u $words"
+private upgradeLine(m: Manager, words: string, wait: long) -> string = m match
+  Apt -> installLine(m, words, false, wait)
+  Dnf -> s"${managerCommand(m, "upgrade -y", wait)} $words"
+  Apk -> s"${managerCommand(m, "add -u", wait)} $words"
 
 // The line that removes `words`.
-private removeLine(m: Manager, words: string) -> string = m match
-  Apt -> s"DEBIAN_FRONTEND=noninteractive apt-get remove -y $words"
-  Dnf -> s"dnf remove -y $words"
-  Apk -> s"apk del $words"
+private removeLine(m: Manager, words: string, wait: long) -> string = m match
+  Apt -> s"${managerCommand(m, "remove -y", wait)} $words"
+  Dnf -> s"${managerCommand(m, "remove -y", wait)} $words"
+  Apk -> s"${managerCommand(m, "del", wait)} $words"
 
 // `items` as shell words, one each.
 private wordsOf(items: Vector[string]) -> Result[string, string]
@@ -209,7 +302,7 @@ class PackageProvider(val root: string = ""): Provider
     val words = wordsOf(packageNames(node, ctx))?
     val text = m match
       Apt -> aptProbe(words, root)
-      Dnf -> dnfProbe(words)
+      Dnf -> dnfProbe(words, wordsOf(pinnedNames(node, ctx))?)
       Apk -> apkProbe(words, root)
     Ok([Shell(text)])
 
@@ -223,7 +316,12 @@ class PackageProvider(val root: string = ""): Provider
     val state = packageState(m, name, p)
     if !wantsPackage(node)
       return state.installed match
-        Some(v) -> Ok(Delta(Remove, s"remove $v", [FieldChange("present", "true", "false")], None, p))
+        Some(v) ->
+          val provider = p.get(s"provider:$name").filter(r -> m == Dnf && r.nonEmpty && r != name)
+          val summary = provider match
+            Some(r) -> s"remove $v (`$name` is provided by `$r`, which is removed)"
+            None -> s"remove $v"
+          Ok(Delta(Remove, summary, [FieldChange("present", "true", "false")], None, p))
         None -> Ok(Delta(InSync, "", [], None, p))
     val wanted = declaredVersion(node)?
     val installed = state.installed match
@@ -232,7 +330,7 @@ class PackageProvider(val root: string = ""): Provider
         val to = wanted match
           Some(v) if v != "latest" -> s"install $v"
           _ -> state.candidate.map(c -> s"install $c").getOrElse("install")
-        return Ok(Delta(Create, to, [], None, p))
+        return offered(node, m, wanted, state, Delta(Create, to, [], None, p), ctx)
     wanted match
       None -> Ok(Delta(InSync, "", [], None, p))
       Some("latest") -> state.candidate match
@@ -244,7 +342,35 @@ class PackageProvider(val root: string = ""): Provider
           Ok(Delta(Modify, why, [FieldChange("index", "stale", "fresh")], None, p))
         _ -> Ok(Delta(InSync, "", [], None, p))
       Some(v) if sameVersion(m, installed, v) -> Ok(Delta(InSync, "", [], None, p))
-      Some(v) -> Ok(Delta(Modify, s"$installed -> $v", [FieldChange("version", installed, v)], None, p))
+      Some(v) -> offered(
+        node,
+        m,
+        wanted,
+        state,
+        Delta(Modify, s"$installed -> $v", [FieldChange("version", installed, v)], None, p),
+        ctx
+      )
+
+  // `d`, what the package `node` needs, when the repositories hold what it installs. When they do
+  // not, it waits, noted, for what before it may still add the package (`(not in the repositories
+  // yet)`), or for the refresh its install starts with (`(not in the index yet; it is refreshed
+  // first)`), and otherwise cannot be planned (decision 232).
+  private offered(
+      node: Node,
+      m: Manager,
+      wanted: Option[string],
+      state: PackageState,
+      d: Delta,
+      ctx: Context
+  ) -> Result[Delta, string]
+    val why = unavailable(m, node.id.title, wanted, state, d.current) match
+      Some(w) -> w
+      None -> return Ok(d)
+    if appliesBefore(node, ctx, n -> !removal(n) && addsRepositories(n.id.kind, n.id.title))
+      return Ok(Delta(d.op, s"${d.summary} (not in the repositories yet)", d.changes, None, d.current, [], true))
+    if m != Dnf && (!ctx.marked("index") && indexStale(d.current, refreshOf(node)) || repositoriesChanged(ctx))
+      return Ok(Delta(d.op, s"${d.summary} (not in the index yet; it is refreshed first)", d.changes, None, d.current))
+    Err(why)
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = together(
     [(node, delta)],
@@ -253,8 +379,9 @@ class PackageProvider(val root: string = ""): Provider
 
   override batches -> bool = true
 
-  // One refresh of the index when something is installed or upgraded and the index is stale, then
-  // one removal, one installation and one upgrade, each of every package that needs it.
+  // One refresh of the index when something is installed or upgraded and the index is stale, or a
+  // package to install is not in it and the repositories may have changed in this run, then one
+  // removal, one installation and one upgrade, each of every package that needs it.
   override together(items: Vector[(Node, Delta)], ctx: Context) -> Result[Vector[Step], string]
     val m = managerOf(ctx)?
     val installs = Buffer[string]()
@@ -262,14 +389,19 @@ class PackageProvider(val root: string = ""): Provider
     val removes = Buffer[string]()
     var downgrade = false
     var limit = long.MaxValue
+    var timeout: long = 0
     var probe: Option[Probed] = None
+    var unlisted = false
     for (node, d) in items
       val name = node.id.title
       probe = Some(d.current)
+      if resourceTimeout(node) > timeout then timeout = resourceTimeout(node)
       if d.op == Remove then removes += name
       else if d.op != InSync
         val state = packageState(m, name, d.current)
-        declaredVersion(node)? match
+        val wanted = declaredVersion(node)?
+        if unavailable(m, name, wanted, state, d.current).isDefined then unlisted = true
+        wanted match
           // apt upgrades a package it is asked to install, in the same transaction.
           Some("latest") -> if state.installed.isDefined && m != Apt then upgrades += name else installs += name
           Some(v) ->
@@ -280,12 +412,14 @@ class PackageProvider(val root: string = ""): Provider
     val out = Buffer[Step]()
     val installing = !installs.isEmpty || !upgrades.isEmpty
     val stale = probe.map(p -> indexStale(p, limit)).getOrElse(false)
-    if installing && m != Dnf && stale && !ctx.marked("index")
-      out += lineStep(refreshLine(m))
+    // The engine gives the group its largest timeout.
+    val wait = lockWait(timeout)
+    if installing && m != Dnf && (stale && !ctx.marked("index") || unlisted && repositoriesChanged(ctx))
+      out += lineStep(refreshLine(m, wait))
       ctx.mark("index")
-    if !removes.isEmpty then out += lineStep(removeLine(m, wordsOf(removes.toVector)?))
-    if !installs.isEmpty then out += lineStep(installLine(m, wordsOf(installs.toVector)?, downgrade))
-    if !upgrades.isEmpty then out += lineStep(upgradeLine(m, wordsOf(upgrades.toVector)?))
+    if !removes.isEmpty then out += lineStep(removeLine(m, wordsOf(removes.toVector)?, wait))
+    if !installs.isEmpty then out += lineStep(installLine(m, wordsOf(installs.toVector)?, downgrade, wait))
+    if !upgrades.isEmpty then out += lineStep(upgradeLine(m, wordsOf(upgrades.toVector)?, wait))
     Ok(out.toVector)
 
 // --- aptRepository ---------------------------------------------------------------------------------
@@ -454,11 +588,13 @@ class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
   override together(items: Vector[(Node, Delta)], ctx: Context) -> Result[Vector[Step], string]
     val out = Buffer[Step]()
     var wrote = false
+    var timeout: long = 0
     for (node, delta) in items
       out += repoStep(node, delta)?
       if delta.op != Remove then wrote = true
+      if resourceTimeout(node) > timeout then timeout = resourceTimeout(node)
     if wrote
-      out += lineStep("apt-get update")
+      out += lineStep(refreshLine(Apt, lockWait(timeout)))
       ctx.mark("index")
     Ok(out.toVector)
 

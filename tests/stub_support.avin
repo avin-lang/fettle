@@ -18,7 +18,11 @@ import dev.avinlang.fettle.transport.{LocalTransport, Ran, Transport, TransportE
 // state as the real one would, and appends each changing command to `log`.
 
 // The host's state: `dpkg/<name>` (`<status> <version>`), `repo/<name>` (the candidate version),
-// `next/<name>` (the candidate once the index is refreshed), `units/<unit>.load|enabled|active|reload`,
+// `older/<name>` (the other versions the repositories hold, one a line), `virtual/<name>` (an apt
+// virtual package, which no version installs), `next/<name>` (the candidate once the index is
+// refreshed), `adds/<name>/<other>` (the repository installing `name` adds: `other`'s candidate, in
+// `repo/` at once for dnf and in `next/` for apt and apk, whose index must be refreshed to see it),
+// `units/<unit>.load|enabled|active|reload`,
 // `initd/<name>`, `runlevel/<name>`, `started/<name>`, `dist/<name>` and `obsolete/<name>` (what a
 // full upgrade installs and removes), `sim` (a manager's simulated upgrade, printed as it is),
 // `reboot` (`needs-restarting -r` asks for one), and `fail` (every changing apt-get command fails).
@@ -44,11 +48,13 @@ val aptCacheStub: string = "#!/bin/sh\n"
   + "for n in \"$@\"; do\n"
   + "  i='(none)'\n"
   + "  if [ -f \"$STUB/dpkg/$n\" ]; then read -r st ver <\"$STUB/dpkg/$n\"; [ \"$st\" = installed ] && i=$ver; fi\n"
+  + "  if [ -f \"$STUB/virtual/$n\" ]; then printf '%s:\\n  Installed: (none)\\n  Candidate: (none)\\n  Version table:\\n' \"$n\"; continue; fi\n"
   + "  if [ -f \"$STUB/repo/$n\" ]; then c=$(cat \"$STUB/repo/$n\")\n"
   + "  elif [ \"$i\" != '(none)' ]; then c=$i\n"
   + "  else echo \"N: Unable to locate package $n\" >&2; continue; fi\n"
   + "  printf '%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n' \"$n\" \"$i\" \"$c\"\n"
   + "  printf '     %s 500\\n        500 http://deb.debian.org/debian bookworm/main amd64 Packages\\n' \"$c\"\n"
+  + "  if [ -f \"$STUB/older/$n\" ]; then while read -r o; do printf '     %s 500\\n        500 http://deb.debian.org/debian bookworm/main amd64 Packages\\n' \"$o\"; done <\"$STUB/older/$n\"; fi\n"
   + "  if [ \"$i\" != '(none)' ] && [ \"$i\" != \"$c\" ]; then printf ' *** %s 100\\n        100 /var/lib/dpkg/status\\n' \"$i\"; fi\n"
   + "done\n"
 
@@ -78,14 +84,15 @@ private val installLogic: string = pendingLogic
   + "for a in \"$@\"; do\n"
   + "  if [ $skip = 1 ]; then skip=0; continue; fi\n"
   + "  case \"$a\" in\n"
-  + "    -o) skip=1 ;;\n"
+  + "    -o|--wait) skip=1 ;;\n"
   + "    --allowerasing|--available) full=1 ;;\n"
   + "    -*) ;;\n"
   + "    *)\n"
   + "      words=$((words + 1))\n"
   + "      n=${a%%=*}; v=${a#*=}; [ \"$v\" = \"$a\" ] && v=$(cat \"$STUB/repo/$n\" 2>/dev/null)\n"
   + "      case \"$cmd\" in\n"
-  + "        install|add|upgrade) [ -n \"$v\" ] || { echo \"E: Unable to locate package $n\" >&2; exit 100; }; echo \"installed $v\" >\"$STUB/dpkg/$n\" ;;\n"
+  + "        install|add|upgrade) [ -n \"$v\" ] || { echo \"E: Unable to locate package $n\" >&2; exit 100; }; echo \"installed $v\" >\"$STUB/dpkg/$n\"\n"
+  + "          if [ -d \"$STUB/adds/$n\" ]; then to=next; [ -n \"$live\" ] && to=repo; mkdir -p \"$STUB/$to\"; cp \"$STUB/adds/$n/\"* \"$STUB/$to/\"; fi ;;\n"
   + "        remove|del) rm -f \"$STUB/dpkg/$n\" ;;\n"
   + "      esac ;;\n"
   + "  esac\n"
@@ -155,6 +162,19 @@ val apkStub: string = "#!/bin/sh\n"
   + "  done\n"
   + "  exit 0\n"
   + "fi\n"
+  + "if [ \"$1\" = policy ]; then\n"
+  + "  shift\n"
+  + "  url=https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n"
+  + "  for n in \"$@\"; do\n"
+  + "    i=; c=; [ -f \"$STUB/dpkg/$n\" ] && read -r st i <\"$STUB/dpkg/$n\"; [ -f \"$STUB/repo/$n\" ] && c=$(cat \"$STUB/repo/$n\")\n"
+  + "    [ -n \"$i$c\" ] || [ -f \"$STUB/older/$n\" ] || continue\n"
+  + "    printf '%s policy:\\n' \"$n\"\n"
+  + "    if [ -f \"$STUB/older/$n\" ]; then while read -r o; do printf '  %s:\\n    %s\\n' \"$o\" \"$url\"; done <\"$STUB/older/$n\"; fi\n"
+  + "    if [ -n \"$i\" ]; then printf '  %s:\\n    lib/apk/db/installed\\n' \"$i\"; [ \"$i\" = \"$c\" ] && printf '    %s\\n' \"$url\"; fi\n"
+  + "    if [ -n \"$c\" ] && [ \"$c\" != \"$i\" ]; then printf '  %s:\\n    %s\\n' \"$c\" \"$url\"; fi\n"
+  + "  done\n"
+  + "  exit 0\n"
+  + "fi\n"
   + "echo \"apk $*\" >>\"$STUB/log\"\n"
   + "cmd=$1; shift\n"
   + installLogic
@@ -168,12 +188,13 @@ val rpmStub: string = "#!/bin/sh\n"
   + "  for f in \"$STUB\"/dpkg/*; do if [ -e \"$f\" ]; then read -r st ver <\"$f\"; printf 'have %s.x86_64 %s\\n' \"${f##*/}\" \"$ver\"; fi; done\n"
   + "  exit 0\n"
   + "fi\n"
-  + "[ \"$1\" = -q ] || exit 1\n"
-  + "shift 3\n"
+  + "[ \"$1\" = -q ] && [ \"$2\" = --whatprovides ] || exit 1\n"
+  + "shift 4\n"
   + "code=0\n"
   + "for n in \"$@\"; do\n"
-  + "  if [ -f \"$STUB/dpkg/$n\" ]; then read -r st ver <\"$STUB/dpkg/$n\"; printf 'installed:%s=installed %s\\n' \"$n\" \"$ver\"\n"
-  + "  else echo \"package $n is not installed\"; code=1; fi\n"
+  + "  p=$n; [ -f \"$STUB/provides/$n\" ] && p=$(cat \"$STUB/provides/$n\")\n"
+  + "  if [ -f \"$STUB/dpkg/$p\" ]; then read -r st ver <\"$STUB/dpkg/$p\"; printf 'installed:%s=installed %s\\nprovider:%s=%s\\n' \"$n\" \"$ver\" \"$n\" \"$p\"\n"
+  + "  else echo \"no package provides $n\"; code=1; fi\n"
   + "done\n"
   + "exit $code\n"
 
@@ -194,11 +215,14 @@ val dnfStub: string = "#!/bin/sh\n"
   + "  fi\n"
   + "  exit 100\n"
   + "fi\n"
-  + "if [ \"$1\" = -q ] && [ \"$2\" = repoquery ]; then\n"
-  + "  shift 6\n"
-  + "  for n in \"$@\"; do\n"
-  + "    [ -f \"$STUB/repo/$n\" ] && printf 'candidate:%s=%s\\n\\n' \"$n\" \"$(cat \"$STUB/repo/$n\")\"\n"
-  + "  done\n"
+  + "if [ \"$1\" = -q ] && [ \"$2\" = repoquery ] && [ \"$3\" = --whatprovides ]; then\n"
+  + "  w=$4; n=$w; [ -f \"$STUB/provides/$w\" ] && n=$(cat \"$STUB/provides/$w\")\n"
+  + "  if [ \"$5\" = --latest-limit ]; then\n"
+  + "    [ -f \"$STUB/repo/$n\" ] && printf 'candidate:%s=%s\\n\\n' \"$w\" \"$(cat \"$STUB/repo/$n\")\"\n"
+  + "    exit 0\n"
+  + "  fi\n"
+  + "  [ -f \"$STUB/repo/$n\" ] && printf 'version:%s=%s\\n' \"$w\" \"$(cat \"$STUB/repo/$n\")\"\n"
+  + "  if [ -f \"$STUB/older/$n\" ]; then while read -r o; do printf 'version:%s=%s\\n' \"$w\" \"$o\"; done <\"$STUB/older/$n\"; fi\n"
   + "  exit 0\n"
   + "fi\n"
   + "echo \"dnf $*\" >>\"$STUB/log\"\n"
@@ -206,6 +230,7 @@ val dnfStub: string = "#!/bin/sh\n"
   + "spec() {\n"
   + "  for a in \"$@\"; do\n"
   + "    n=$a\n"
+  + "    [ -f \"$STUB/provides/$a\" ] && n=$(cat \"$STUB/provides/$a\")\n"
   + "    for p in \"$STUB\"/repo/*; do\n"
   + "      b=${p##*/}\n"
   + "      case \"$a\" in\n"
@@ -216,6 +241,7 @@ val dnfStub: string = "#!/bin/sh\n"
   + "  done\n"
   + "}\n"
   + "set -- $(spec \"$@\")\n"
+  + "live=1\n"
   + installLogic
 
 // `needs-restarting -r` exits 1, saying a reboot is required, when the host has `reboot`.
@@ -305,9 +331,11 @@ stubHost(name: string) -> string
   _ = shOut(s"chmod +x ${sq(dir)}/bin/*")
   dir
 
-// Writes `text` to the state file `rel` of the stub host `dir`.
+// Writes `text` to the state file `rel` of the stub host `dir`, making the directories it is in.
 put(dir: string, rel: string, text: string)
-  _ = fs.writeText(s"$dir/$rel", text + "\n")
+  val file = s"$dir/$rel"
+  _ = fs.createDirAll(file.slice(0, file.lastIndexOf("/")))
+  _ = fs.writeText(file, text + "\n")
 
 // The apk database of the stub host `dir`, written from its `dpkg/` state as Alpine writes it.
 apkDb(dir: string)

@@ -659,8 +659,10 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
 5. **Removals run in reverse.** A resource declared `present = false` is removed after everything that
    is created or changed, and the removals run in the reverse of the order above: whatever must exist
    before X to create it is removed after X (a user before its groups, a file before its directory, a
-   cron job before its user, a service stopped before its package goes). The one exception is a
-   trigger: a removed source still goes before the resource it triggers (decision 135).
+   cron job before its user, a service stopped before its package goes) (decision 135).
+
+A trigger is no ordering: it orders only its action, never the resource the action runs on (4.6,
+decision 233).
 
 A cycle is a checker error (or an evaluation error when it depends on host values) printing each edge
 with its source span and why it exists.
@@ -677,11 +679,37 @@ are an error that shows both positions and the differing fields.
 
 `on a, b -> action` adds a trigger edge, naming an action of the resource whose block holds it: a
 built-in kind's (a service's `reload` or `restart`, a command's `run`) or one a declared kind declares
-with `action name = …` (2.6). The action runs at most once per run, after every source it
-names and before anything that depends on the triggered resource; it runs only if a source changed.
-Ansible's handlers have a known hole: a run that changes the config and then fails before the handler
-leaves the service on the old config, and the next run sees no change. Fettle closes it: before applying
-a change that triggers an action, the engine records the pending action on the host
+with `action name = …` (2.6). The action runs at most once per run, right after the last of its
+sources and the resource it runs on, and only if a source changed; a source that failed or was
+skipped leaves it pending. The trigger orders nothing else: the resource's own state (`running`,
+`enabled`, its fields) applies where 4.4 puts it, as Ansible's handler leaves its task where it
+stands (decision 233). So a service a role installs and starts early, whose site configuration is
+written later, starts before it and reloads after it:
+
+```
+role site()
+  // `server()` installs nginx and starts it.
+  server()
+  val root = "/usr/share/nginx/html"
+  val cert = command "cert"
+    run = cmd"certbot certonly --webroot -w $root -d a.example.com"
+    creates = "/etc/letsencrypt/live/a.example.com/fullchain.pem"
+  val conf = file "/etc/nginx/conf.d/a.conf"
+    content = "server {}\n"
+    after cert
+  service "nginx"
+    running = true
+    on conf -> reload
+```
+
+`server()` declares the service first, so nginx is running when certbot asks it to serve the
+challenge, and the reload follows the site's file. A source of `on` may also be a value its role
+binds later, in the block that holds the resource or one around it, so the service could be
+declared with its trigger before `val conf`.
+
+Ansible's handlers have a known hole: a run that changes the config and then fails before the
+handler leaves the service on the old config, and the next run sees no change. Fettle closes it:
+before applying a change that triggers an action, the engine records the pending action on the host
 (`/var/lib/fettle/pending`, or `~/.local/state/fettle/pending` for a non-root login), and clears it when
 the action has run. The next run starts by running anything still pending, which the plan shows.
 
@@ -701,7 +729,9 @@ Chosen from facts per host; a program can force one (`package "x"` with `provide
 
 Adjacent `package` resources with no ordering edge between them install in one command. A provider's
 index refresh (`apt-get update`) happens once per run, only when something will be installed or
-upgraded (by a `package` or an `upgrade`), and only if older than `refresh` (1 h by default).
+upgraded (by a `package` or an `upgrade`), and only if older than `refresh` (1 h by default). Every
+command that takes the package manager's lock waits for it for half the resource's `timeout`
+(decision 231).
 
 ---
 
@@ -1126,8 +1156,9 @@ user.
     beside the value `none`. Review with the user.
 11. **A computed `string` may stand where a `path` is wanted**; the checker checks literals (absolute)
     and evaluation checks computed values, normalising `//`, `.` and `..`. Review with the user.
-12. **A trigger's target is ordered after its sources**, as the trigger edge itself; `on` names
-    references only, and a name that is not bound is an unknown name, so a trigger on an undeclared
+12. **A trigger orders its action, not its target** (decision 233): the action runs after its
+    sources, the target's state applies where the order puts it. `on` names references only, and a
+    name bound nowhere in its role (233's scope) is an unknown name, so a trigger on an undeclared
     resource is refused at `fettle check`. Review with the user.
 13. **Diagnostic codes**: `E01xx` lexical and syntax (`E0150` a syntax error, `E0151` a `module`
     line naming another directory's module, `E0152` a name written with `-`, `E0153`–`E0155` a
@@ -1256,12 +1287,13 @@ user.
     line diff with no context lines (as 2.7 prints it), or `content changed (a -> b)` past 256 KiB or
     for binary content, or `content: (secret) changed`. A resource that cannot be planned is an `x`
     line, and makes `plan` exit 1. Review with the user.
-39. **Pending actions run where their resource stands in the order**, after its sources and before
-    what depends on it, together with any trigger of this run so the action runs once; a run with
-    pending actions still begins with them in the plan. The record is JSON lines of kind, title and
-    action; one whose resource is no longer declared is shown, dropped and cleared. A change whose
-    steps fail leaves its actions pending, since it may have changed part of the file. A failed
-    action fails its resource, so its dependents are skipped. Review with the user.
+39. **Pending actions run where the action stands in the order** (233): right after the last of its
+    resource and its trigger's sources, or right after the resource when no trigger names it,
+    together with any trigger of this run so the action runs once; the plan shows a pending action
+    there though nothing changes. The record is JSON lines of kind, title and action; one whose
+    resource is no longer declared is shown, dropped and cleared. A change whose steps fail leaves
+    its actions pending, since it may have changed part of the file. A failed action fails its
+    resource, so its dependents not yet applied are skipped. Review with the user.
 40. **Secrets are read when a run needs them**, not at evaluation: a `SecretV` keeps its source
     (`env NAME`, `file PATH`, `command TEXT`, `vault FILE NAME`), or for `literal` and `concat` the
     values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`.
@@ -1328,9 +1360,11 @@ user.
     `Context`. Review with the user.
 51. **The package index is refreshed at most once a run**, by the first step that installs or
     upgrades something when the index is older than the smallest `refresh` of those packages (one
-    hour by default) or of unknown age: `apt-get update` (age from
-    `/var/lib/apt/periodic/update-success-stamp`, which apt's own hook touches, else
-    `/var/lib/apt/lists`), `apk update` (the newest `/var/cache/apk/APKINDEX.*`). dnf keeps its
+    hour by default) or of unknown age: `apt-get update` (age from the newest of
+    `/var/lib/apt/periodic/update-success-stamp`, which a hook some images install touches,
+    `/var/lib/apt/lists/partial`, which every update touches, and `/var/lib/apt/lists`; the index
+    files keep their servers' times, so an update that found nothing new changes no other file),
+    `apk update` (the newest `/var/cache/apk/APKINDEX.*`). dnf keeps its
     metadata fresh itself, so it is never refreshed and `refresh` does nothing there. `latest` is the
     candidate in the host's index; a `latest` package that is current in an index older than
     `refresh` plans as a change (`2.8.4; refresh the index (older than 1h) for a newer version`), so
@@ -1879,14 +1913,13 @@ user.
     between them are removed in the reverse of the order that would create them, so a unit file
     declared after its package goes first. Creations and changes come first in their own order, then
     the removals: a service stopped (a change) therefore goes before the package it comes from is
-    removed, with or without an `after` between them. The exception is a trigger: a removed source of
-    `on a -> action` still goes before the resource the action runs on, so the action runs after its
-    source changed, as 4.6 says; a removal that such a source must follow (the file inside a removed
-    directory that triggers a reload) goes early with it. A resource that fails skips the resources
-    that run after it because of an edge, in the run's direction (a user that cannot be removed skips
-    its group's removal). An ordering that only the reversal makes circular is E0402 like any cycle,
-    each reversed edge shown as `removed after`, and the graph keeps the creating order. `fettle
-    graph` marks a reversed edge (`; removed, so <a> goes after <b>`). The lines of one path (133)
+    removed, with or without an `after` between them. A trigger is no edge (233): the action of
+    `on a -> action` whose source `a` is removed runs right after that removal, wherever the removals
+    put it. A resource that fails skips the resources that run after it because of an edge, in the
+    run's direction (a user that cannot be removed skips its group's removal). The reversal never
+    makes an ordering circular: nothing that is not removed waits for a removal, and the removals wait
+    for each other in the reverse of the creating order, which has no cycle. `fettle graph` marks a
+    reversed edge (`; removed, so <a> goes after <b>`). The lines of one path (133)
     are no exception, their edge between each line and the next being one like any other: the
     present ones apply in the order declared, then those declared absent in the reverse of it, and
     each one's probe reads the file as the lines before it in that run order leave it. A line's
@@ -2242,8 +2275,7 @@ user.
     ones go. It counts as one resource to remove in the plan's summary however many entries
     it removes, applies as one `rm -rf -- <entries>` step, and probes again after it to verify that
     nothing undeclared is left. It is a source of every trigger on its directory, so a purge that
-    removed something runs `on site -> reload`, and, as 135's exception says, it then goes before
-    the resource the action runs on. It is never a kind the program can write. Review with the
+    removed something runs `on site -> reload`, the action following the purge (233). It is never a kind the program can write. Review with the
     user.
 169. **`gitCheckout`: a git working tree pinned to one commit**, Ansible's `git` without a moving
     target. Its title is the checkout's path; `repo` (a URL or path git reads: `https://`, `ssh://`,
@@ -3139,3 +3171,107 @@ user.
     installed, and on Alpine a running kernel whose `/lib/modules` directory is gone. A reboot is
     left to the operator (a `command` with a trigger, or a maintenance window), as an unattended
     reboot in the middle of a run would cut the run's own session.
+231. **A package manager's lock held by another process is waited for, for half the resource's
+    `timeout`** (2026-12-14; Ansible's `lock_timeout`). On a freshly booted Ubuntu,
+    unattended-upgrades holds the dpkg lock for minutes, and an install that does not wait fails at
+    once (`Could not get lock /var/lib/dpkg/lock-frontend`). Every command that takes the lock is
+    built in one place (`managerCommand`) with the wait: apt's `-o DPkg::Lock::Timeout=<s>` on
+    `install`, `remove` and `update` (apt 2.x's `update` takes the frontend lock too; older apt
+    ignores the option, and apt 1.9.11 and later — Debian 11, Ubuntu 20.04 — honour it), apk's
+    `--wait <s>` on `add`, `del` and `update` (apk 2 and 3), and nothing for dnf, which waits for
+    its own lock without a limit. The probes take no lock (`dpkg-query`, `apt-cache policy`,
+    `apk version`, `rpm -q`). The wait is half the resource's `timeout` in seconds, at least one:
+    five minutes under the default ten, longer than Ansible's 60 s because a first boot's upgrades
+    take minutes, and short enough that a lock still held fails with the manager's own message
+    before the timeout ends, with the other half left for the change. No field of its own: the
+    frequent form writes nothing, and `timeout = 30m` waits 15 minutes. Packages that install
+    together wait for half their largest `timeout`, the one the engine gives the batch; an
+    `aptRepository`'s refresh waits for half its own. An `upgrade`'s refresh and its upgrade wait for
+    half its `timeout` too, which defaults to an hour: 30 minutes, the time an upgrade of a freshly
+    booted host may queue behind unattended-upgrades. `--host-timeout` still bounds the whole host,
+    the wait included.
+232. **A package the host's repositories do not hold cannot be planned, unless something before it
+    may still add it** (found 2026-12-14: on Fedora 44, `package "epel-release"` planned as an
+    install and failed at apply with dnf's "No match for argument"). (a) The probe, still POSIX `sh`
+    and `awk` taking no lock, lists the versions the repositories hold as `version:<name>=<v>`: apt
+    from `apt-cache policy`'s version table, apk from `apk policy` (a version whose only source is
+    `lib/apk/db/installed` is not held), dnf from a second `repoquery` run only when a package of
+    the host pins an exact version. (b) A package to install, by name or `latest`, with no candidate
+    (apt, dnf) or no version held (apk) is `x` with ``there is no package `epel-release` in the
+    host's repositories``; on apt a name with a `Candidate: (none)`, a virtual package, says ``package
+    `mta` has no version to install in the host's repositories (a virtual package is installed by
+    the name of a package that provides it)``, since apt installs no version of it. (c) An exact
+    `version` none of whose held versions matches — equal, or for dnf the version without its
+    release, as `sameVersion` matches an installed one — is ``there is no version `2.6.0` of package
+    `caddy` in the host's repositories``, whether the package is installed (no downgrade to it) or
+    not; the candidate counts as held where no list was printed. (d) The exception is 229's order
+    rule: where an `aptRepository`, a `package` or a `command`, none declared absent, or a `file`,
+    `download`, `lineInFile` or `blockInFile` whose path is under `/etc/apt/`, `/etc/yum.repos.d/`
+    or `/etc/apk/repositories` comes before the package in the order apply follows and the plan
+    found it still to apply or could not plan it, the package plans its change with `(not in the
+    repositories yet)`. Such a plan waits (`Delta.waits`): the engine ends a batch of packages before
+    it, so it never installs in one transaction with the `epel-release` that adds its repository,
+    and is probed again once what came before it has applied, as every resource is; it is then
+    judged as any other, so a package still missing fails with (b)'s or (c)'s words. (e) The probe of
+    apt and apk reads the local index. When the install will refresh it first — older than
+    `refresh` and not yet refreshed this run — a package it lacks plans with `(not in the index
+    yet; it is refreshed first)` and joins its batch, and the manager has the last word after the
+    refresh; a fresh index, or one this run refreshed already, is trusted. dnf fetches its own
+    metadata and is always trusted. (f) At apply, once a resource of (d)'s kinds other than an
+    `aptRepository` (which refreshes the index itself) has changed since the index was last
+    refreshed, a package apt or apk lacks plans as (e) says and its install refreshes the index
+    first, so a package such as a vendor's `*-archive-keyring`, whose sources file needs a refresh,
+    is followed by one. (g) A package declared absent is never looked for. No diagnostic code: these
+    are plan outcomes, as 148's and 229's.
+233. **A trigger orders only its action, not the resource's state** (user, 2026-12-14, found writing
+    a RHEL example: packages there do not start their services, so nginx must run before `certbot
+    --webroot`, and reload once the site's configuration written after the certificate changes).
+    (a) `on a, b -> action` adds no ordering edge. The resource's declared state (`running`,
+    `enabled`, its fields) applies where 4.4 puts it, and the action runs once, right after the last
+    of its sources and the resource itself in that order, only if a source changed, as an Ansible
+    handler runs. A source that failed or was skipped skips the action (`skipped` with the source
+    named, and the ending's `skipped: web1 service nginx: reload: `file …` did not apply; it stays
+    pending`); its pending record, written before the source's change, keeps it for the next run. A
+    resource that failed, or a run stopped (a timeout, `--stop-on-failure`), runs no action. A failed
+    action fails its resource, which skips what depends on it and is still to apply. (b) Actions of
+    one resource one of which does the other's work (a `restart` and a `reload`, a `restart` and a
+    `start`) run as one, after the last source of any of them; a pending action no trigger names runs
+    right after its resource (39). (c) The plan shows each action at that place, in today's words,
+    `> service nginx  reload (file /etc/nginx/conf.d/a.conf)`, so a deferred one follows its last
+    source's line. `fettle graph` lists no edge for a trigger; its `triggers:` line names where the
+    action runs when that is not its resource: `file /etc/nginx/conf.d/a.conf -> service nginx
+    reload; runs after `file /etc/nginx/conf.d/a.conf``. `--parallel` is unchanged: it spreads
+    hosts, and one host's resources and actions run in this one order. (d) A source of `on` may be a
+    value bound after the `on`: a bare name that means nothing where it stands is looked for among
+    the values the block holding the resource binds after it, then those of each block around it,
+    out to the role's (or kind's) body; the first block that binds it gives it its meaning, which the
+    checker then checks as a source (`E0213` for one that is not a resource). A name bound nowhere
+    on that path — in another role, inside a later `if` or `for` block, or nowhere — is `E0201`,
+    its help the names in scope at the `on`. An expression other than a bare name (a field
+    of a record) is evaluated where it stands. A value used only by such a trigger is used, so no
+    `W0216`. (e) A trigger whose sources hold the resource it runs on, which a later name makes
+    writable (`val web = service "nginx"` with `on web -> reload`, or a second declaration of the
+    same identity naming the first), is `E0405`, ``service nginx` triggers its own `reload``. (f) No
+    ordering cycle runs through a trigger, so `after web` on the certificate above, where `web` is
+    the triggered service, orders it after the service with no `E0402`; an `after` cycle among the
+    sources is `E0402`, the trigger no part of it. A removed source is removed with the other
+    removals (135) and its action follows it. Sections 4.4 and 4.6 and decisions 12, 39, 135 and 168
+    say the same.
+234. **On dnf a name another package provides is that package** (found 2026-12-14: on Fedora 41,
+    `dnf install dnf-automatic` installs `dnf5-plugin-automatic`, which provides the name, and
+    `rpm -q dnf-automatic` kept saying "not installed", so the apply ended "did not converge").
+    (a) The dnf probe asks `rpm -q --whatprovides <name>` of each name, one at a time: a package
+    provides its own name, so the one query answers plain and provided names alike. It prints
+    `installed:<name>=installed <version>` under the name asked, and `provider:<name>=<package>`
+    for the package found (the first, where several provide it). The candidate and the held
+    versions (232) are likewise `dnf repoquery --whatprovides <name>`, printed under the name asked,
+    so a provided name is never planned as missing. (b) `version = "latest"` compares the providing
+    package's installed version with its candidate, and `dnf upgrade <name>` is handed the name as
+    declared. An exact `version` is compared with the providing package's installed version; an
+    install of a provided name at an exact version is passed to dnf as `name-version`, which dnf
+    resolves only for a real package name, so dnf's own error is the outcome there. (c) `present =
+    false` on a provided name hands the name to `dnf remove`, which removes the package that
+    provides it; the plan's summary names that package (``remove 5.2.1-1.fc41 (`dnf-automatic` is
+    provided by `dnf5-plugin-automatic`, which is removed)``), so the removal of a package under
+    another name is never a surprise. A plain name's summary is unchanged. apt and apk are as
+    before: apt's virtual packages keep 232's message.

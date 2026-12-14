@@ -941,6 +941,106 @@ applyAlpine() = appliesTo("fettle-alpine3")
 @test("ssh target: plan and apply a package, directory, files, service and triggers on ubuntu2604")
 applyUbuntu2604() = appliesTo("fettle-ubuntu2604")
 
+// A package installed on the target `alias` while another process holds the package manager's
+// lock for eight seconds, as unattended-upgrades does on a fresh host: the install waits for it
+// and succeeds. `holder` takes the lock and creates the file `$1` once it holds it.
+private waitsForLock(alias: string, holder: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val held = named("/tmp/fettle-held")
+  val fresh = [
+    s"rm -f $held",
+    "if command -v apk >/dev/null; then apk del tree >/dev/null 2>&1; apk update >/dev/null 2>&1",
+    "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
+  ].mkString("\n")
+  if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
+    _ = t.close()
+    _ = fs.removeDirAll(dir)
+    skipping(s"$alias has no package index (no network?)")
+    return
+  writeProject(dir, target, "Sudo", ["package \"tree\""])
+  val hold = [
+    s"setsid sh -c ${sq(holder)} holder $held >/dev/null 2>&1 </dev/null &",
+    "i=0",
+    s"while [ ! -e $held ] && [ $$i -lt 100 ]; do sleep 0.1; i=$$((i + 1)); done",
+    s"test -e $held"
+  ].mkString("\n")
+  assertEq(root.run(hold, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+  val began = now().epochMillis
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  // The install could only finish once the holder let go, eight seconds after it took the lock.
+  assertEq(now().epochMillis - began >= 7000, true)
+  assertEq(outOf(root, "command -v tree >/dev/null && echo installed || echo missing"), "installed\n")
+  _ = root.run(
+    s"rm -f $held; if command -v apk >/dev/null; then apk del tree; else apt-get remove -y tree; fi >/dev/null 2>&1",
+    Array.empty[byte]()
+  )
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+// The plan on the target `alias`, its index just refreshed, of a package its repositories hold, of
+// one they do not hold, and of a version they do not hold: the first is to install, the others
+// cannot be planned (decision 232).
+private missingPackages(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val fresh = "if command -v apk >/dev/null; then apk del tree >/dev/null 2>&1; apk update >/dev/null 2>&1\n"
+    + "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
+  if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
+    _ = t.close()
+    _ = fs.removeDirAll(dir)
+    skipping(s"$alias has no package index (no network?)")
+    return
+  writeProject(dir, target, "Sudo", ["package \"tree\""])
+  assertEq(planCommand(args), 2)
+  writeProject(dir, target, "Sudo", ["package \"fettle-no-such-package\""])
+  assertEq(planCommand(args), 1)
+  writeProject(dir, target, "Sudo", ["package \"tree\"", "  version = \"0.0.0-fettle\""])
+  assertEq(planCommand(args), 1)
+  // After a `command` that may add a repository, the missing package waits for it.
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      "command \"repo\"",
+      "  run = cmd\"true\"",
+      "  always = true",
+      "package \"fettle-no-such-package\""
+    ]
+  )
+  assertEq(planCommand(args), 2)
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a package no repository holds cannot be planned on debian12", timeout: 240)
+missingDebian() = missingPackages("fettle-debian12")
+
+@test("ssh target: a package no repository holds cannot be planned on alpine3", timeout: 240)
+missingAlpine() = missingPackages("fettle-alpine3")
+
+@test("ssh target: a package waits for the dpkg lock another process holds on debian12", timeout: 240)
+lockDebian() = waitsForLock(
+  "fettle-debian12",
+  "python3 -c 'import fcntl, sys, time\n" + "fs = [open(f, \"a\") for f in (\"/var/lib/dpkg/lock-frontend\", \"/var/lib/dpkg/lock\")]\n"
+    + "[fcntl.lockf(f, fcntl.LOCK_EX) for f in fs]\n"
+    + "open(sys.argv[1], \"w\").close()\n"
+    + "time.sleep(8)' \"$1\""
+)
+
+@test("ssh target: a package waits for the apk lock another process holds on alpine3", timeout: 240)
+lockAlpine() = waitsForLock("fettle-alpine3", "exec 9>>/lib/apk/db/lock; flock -x 9; touch \"$1\"; sleep 8")
+
 // A kind the program declares, run on the target `alias` through the commands: section 2.6's
 // `sysctl`, setting the container's own `net.ipv4.ip_default_ttl` (a setting of its network
 // namespace, which nothing else on the target reads) away from what it is, and back at the end.

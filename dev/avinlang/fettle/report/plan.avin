@@ -88,8 +88,8 @@ showHostPlan(p: Plan) -> string
         lines += 1
       _ -> ()
     for a in p.actions
-      if a.target == i
-        out.write(planLine(">", e.node.id, actionText(p, a)))
+      if a.after == i
+        out.write(planLine(">", p.graph.nodes(a.target).id, actionText(p, a)))
         lines += 1
     i += 1
   for d in p.dropped
@@ -214,7 +214,10 @@ private progress(a: Applied) -> (int, int)
         _ -> done += 1
     i += 1
   total += a.plan.actions.length
-  done += a.actions.length
+  done += a.actions.count(r -> r.outcome match
+    Skipped(_) -> false
+    _ -> true
+  )
   (done, total)
 
 // Where a resource is declared: `site.fettle:12:3`.
@@ -222,8 +225,9 @@ private declaredAt(n: Node) -> string = s"${n.span.file}:${n.span.start.line}:${
 
 // The apply's ending: one line per host, in the order given, with its counts, or saying that it was
 // not reached or not applied; the summary line, naming every host; then each failure with where the
-// resource is declared, the command, how it ended and its error output, and each resource skipped
-// because of one; last, each note of a resource that ended as declared (a reboot an upgrade needs).
+// resource is declared, the command, how it ended and its error output, and each resource and
+// action skipped because of one; last, each note of a resource that ended as declared (a reboot
+// an upgrade needs).
 showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> string
   val out = StringWriter()
   val nameOf = (h: Result[Applied, Unplanned]) -> h match
@@ -273,6 +277,13 @@ showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> stri
           )
         _ -> ()
       i += 1
+    for r in a.actions
+      r.outcome match
+        Skipped(k) ->
+          val on = resourceLabel(a.plan.graph.nodes(r.target).id)
+          val source = resourceLabel(a.plan.graph.nodes(k).id)
+          out.write(s"\nskipped: ${a.plan.host} $on: ${r.action}: `$source` did not apply; it stays pending\n")
+        _ -> ()
   for a in results
     for (k, n) in a.notes
       out.write(s"\nnote: ${a.plan.host} ${resourceLabel(a.plan.graph.nodes(k).id)}: $n\n")
