@@ -29,7 +29,7 @@ import dev.avinlang.fettle.vault.{Sources}
 import dev.avinlang.fettle.facts.{factsScript, gather, parseFacts}
 
 import dev.avinlang.fettle.transport.{
-  BecomeRefused, BecomeTransport, Broken, ChangedKey, Doas, ExitCode, HostKeyRefused, KilledBy, KnownKey,
+  BecomeRefused, BecomeTransport, Broken, ChangedKey, Doas, ExitCode, HostKeyRefused, HostKeyState, KilledBy, KnownKey,
   LocalTransport, LoginRefused, PinnedKey, TransportError, Sudo, SudoPassword, SshTarget, SshTransport, Transport,
   UnknownKey, Unreachable, connectSsh, hostKeyOf, trustHostKey
 }
@@ -559,6 +559,58 @@ unknownAndTrusted()
   _ = fs.removeDirAll(dir)
   _ = fs.removeDirAll(dir2)
 
+// The known-hosts line `ssh-keyscan` writes for `target`'s host key of type `kind`, as OpenSSH records
+// it; `None` where it writes none.
+private scanned(target: SshTarget, kind: string) -> Option[string] =
+  process.Command("ssh-keyscan", "-t", kind, "-p", s"${target.port.getOrElse(22)}", target.host).output() match
+    Ok(out) if out.contains(" ") -> Some(out)
+    _ -> None
+
+// Where the host `target` names stands against a known-hosts file holding `text`.
+private stateWith(target: SshTarget, text: string) -> Result[HostKeyState, string]
+  _ = fs.writeText(target.knownHosts.get, text)
+  hostKeyOf(target, emptyConfig()).mapErr(e -> e.reason)
+
+@test("ssh target: the host key checked is of the type the file records, as OpenSSH checks it")
+recordedKeyType()
+  val (dir, kh) = scratchKnownHosts()
+  defer _ = fs.removeDirAll(dir)
+  val target = direct("fettle-alpine3", kh) match
+    Some(x) -> x
+    None -> return
+  val (ed25519, ecdsa) = (scanned(target, "ed25519"), scanned(target, "ecdsa")) match
+    (Some(a), Some(b)) -> (a, b)
+    _ ->
+      skipping("alpine3 does not answer ssh-keyscan")
+      return
+  // The host holds Ed25519, ECDSA and RSA keys. Recorded by its Ed25519 key alone, as `ssh` records it,
+  // the Ed25519 key is the one checked, and the session connects.
+  val edFp = stateWith(target, ed25519) match
+    Ok(KnownKey(fp)) -> fp
+    other ->
+      assertEq(s"$other", "KnownKey")
+      return
+  val t = connectSsh(target, emptyConfig()).ok.get
+  assertEq(outOf(t, "echo recorded"), "recorded\n")
+  _ = t.close()
+  // Recorded by its ECDSA key alone, that key is checked.
+  val ecFp = stateWith(target, ecdsa) match
+    Ok(KnownKey(fp)) -> fp
+    other ->
+      assertEq(s"$other", "KnownKey")
+      return
+  assertEq(edFp == ecFp, false)
+  // Both recorded: Ed25519, first in OpenSSH's order, whichever line comes first.
+  assertEq(stateWith(target, ecdsa + ed25519), Ok(KnownKey(edFp)))
+  assertEq(stateWith(target, ed25519 + ecdsa), Ok(KnownKey(edFp)))
+  // Not recorded: the Ed25519 key is shown, and trust records it as `ssh-ed25519`, as `ssh` would.
+  assertEq(stateWith(target, ""), Ok(UnknownKey(edFp, kh)))
+  assertEq(trustHostKey(target, emptyConfig(), edFp), Ok(()))
+  val text = fs.readText(kh).getOrElse("")
+  assertEq(text.contains(" ssh-ed25519 "), true)
+  assertEq(text.contains("ecdsa"), false)
+  assertEq(hostKeyOf(target, emptyConfig()).mapErr(e -> e.reason), Ok(KnownKey(edFp)))
+
 @test("ssh target: fettle trust --yes records the key; asked again it is already known")
 trustCommand()
   val (dir, kh) = scratchKnownHosts()
@@ -570,10 +622,8 @@ trustCommand()
   if trust(args) == 1 && fs.readText(kh) == Ok("")
     skipping("alpine3 does not answer")
     return
-  assertEq(
-    fs.readText(kh).map(t -> t.contains("ssh-ed25519") || t.contains("ecdsa") || t.contains("ssh-rsa")),
-    Ok(true)
-  )
+  // The key recorded is the Ed25519 one, the type `ssh` asks for first.
+  assertEq(fs.readText(kh).map(t -> t.contains(" ssh-ed25519 ") && !t.contains("ecdsa")), Ok(true))
   assertEq(trust(args), 0)
   assertEq(trust([name, "--bogus"]), 2)
   assertEq(trust([]), 2)

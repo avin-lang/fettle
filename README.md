@@ -335,7 +335,10 @@ with its OpenSSL, so running `fettle` needs neither; building needs them (`brew 
 - **Host keys are strict** against `~/.ssh/known_hosts` (or the configuration's `UserKnownHostsFile`,
   or `--known-hosts`). An inventory `hostKey = "SHA256:…"` pins the key and reads no file;
   `--accept-new`, or `StrictHostKeyChecking accept-new` in the configuration, records a new host's
-  key and still refuses a changed one.
+  key and still refuses a changed one. As `ssh` does, fettle asks the host first for a key of the
+  types the file records for it, so a host `ssh` recorded by its Ed25519 key is checked by that key;
+  a new host's key (what `fettle trust` records) is Ed25519 where the host has one, then ECDSA, then
+  RSA.
 - **Logging in**: the SSH agent first (unless `IdentitiesOnly yes`), then the inventory's `key`, then
   the configuration's `IdentityFile`s (else `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`), a key under a
   passphrase tried again with `FETTLE_SSH_PASSPHRASE` or one typed at the terminal, then `password`.
