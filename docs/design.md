@@ -416,6 +416,7 @@ expr      = literal | name | expr "." name | call | "if" … "then" … "else" �
           | "[" … "]" | "{" key ":" expr … "}" | "(" exprs ")" | operator forms
 string    = "…" with $name and ${expr} interpolation, $$ a $; """…""" over lines  // 227
           | sh"…" | sh"""…""" | cmd"…" | cmd"""…"""     // decisions 213, 217
+          | re"…"                                       // a regex: decision 238
 ```
 
 `val x = <resource>` binds a reference to the resource (its fields are readable: `tls.path`). A role
@@ -446,6 +447,8 @@ call in statement position adds its resources; in `val` position it binds the gr
   one string, its literal text split into words at white space and each interpolation one word, no
   shell run (decision 213); or by the `sh"…"` form, whose literal text is shell (pipes,
   redirections) and whose interpolations are each quoted as one word. Never a string.
+- **`regex`**: made by `re"…"`, a pattern the regex functions take (section 3.6), with the number
+  of its groups known to the checker. Never a string, and never interpolated (decision 238).
   `.stdin(text)` gives it input, a `string` or a `secret`; standard input is the only way a secret
   reaches a command.
 - **No user-defined generics, classes, traits or subtyping** beyond resources. Built-in generic
@@ -539,6 +542,10 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `pathJoin(a, b, …)` | free | `path` | The parts joined by `/` as Go's `path.Join` does and normalised; the first absolute (183) |
 | `version(s)` | free | `version` | A Debian package version, `[epoch:]upstream[-revision]`, which `<`, `<=`, `>`, `>=`, `==` and `!=` compare as dpkg does; anything else is E0292 (219) |
 | `basename()`, `dirname()` | `string`, `path` | `string`, same type | As the shell's `basename` and `dirname` (184) |
+| `matches(p)` | `string` | `bool` | Whether the pattern `p`, a `re"…"` or a `string`, matches anywhere; `^…$` asks for the whole (238) |
+| `find(p)`, `findAll(p)` | `string` | `string?`, `[string]` | The first match, or `none`; every match, left to right, not overlapping (238) |
+| `groups(p)` | `string` | `string?`, `(string, …)?` | The first match's one group, or a tuple of its groups; a group that took no part is `""`; a pattern with none is E0327, one in a `string` E0326 (238) |
+| `replaceAll(p, r)` | `string` | `string` | Every match replaced by the string `r` as it is, or by what the function `r` answers given the match's groups, or the match where there are none (E0328 on a wrong count) (238) |
 
 **Encoders** write typed data as a config file's text, so a `file`'s `content` or a template's
 `${…}` can be a structured file built from records, maps and lists (decisions 188–195). They take no
@@ -3421,3 +3428,58 @@ user.
     a map, a call) follows its closing bracket, `].flatten()`, not a line of its own. A comparison
     whose left operand is a comparison keeps its parentheses (`(probe.exit == 0) == allowed`), as
     it reads as a chain otherwise.
+
+238. **Regular expressions: `re"…"`, and the string functions `matches`, `find`, `findAll`,
+    `groups` and `replaceAll`** (2026-12-14; Jinja's `regex_replace`, `regex_search`,
+    `regex_findall` and the `match` and `search` tests, which roles use to trim a `v` off a
+    version or take its major number out). (a) **The dialect is Avin's `avin.regex`**, run where
+    evaluation runs, on the control machine: backtracking, leftmost-first, Java's syntax (`\d`,
+    `\w`, `\s`, `\b`, classes and their intersections, lazy and possessive repetition, lookaround,
+    back references, named groups, inline flags such as `(?i)`), matching characters, not bytes;
+    `\w` and `\d` are ASCII unless `(?U)` makes them Unicode's, and `\p{L}` is a Unicode
+    category. (b) **`re"…"` writes a pattern as the regex reads it.** In a plain string a regex
+    needs every backslash doubled and every end anchor written `$$` (`"^v\\d+$$"`, as `\d` is not
+    a string escape and `$` begins an interpolation), which is the commonest form made the most
+    awkward to type. In `re"…"` a backslash and the character after it are kept as written, `\"`
+    among them, so `re"^v\d+\.\d+$"` is the pattern; `$name`, `${expr}` and `$$` are as in every
+    string, and any other `$` is the regex's own. An interpolation is matched literally, whatever
+    characters its value holds (`re"^$user:"` finds the name `a.b` and not `axb`), as a value
+    spliced into a pattern unquoted is a classic mistake; it adds no group. A `re"…"` holds one
+    line (`re"""` is `E0119`). (c) **A `re"…"` is a `regex`, a type of its own**, not a `string`:
+    it cannot be interpolated or passed where a string is wanted, so `s.contains(re"\d")` is
+    refused instead of looking for the text `\d`, and the checker knows its number of groups, a
+    `val` holding one included. Where the pattern is only known at evaluation (a role's
+    parameter, a var), a function takes a `string` as its pattern too; a string literal there is
+    compiled at `check` all the same. (d) **The functions are methods of the searched string**,
+    beside `contains` and `replace`: `s.matches(p)` is true where `p` matches **anywhere** in `s`,
+    as grep, awk, Python's `re.search`, Ansible's `search` test and `lineInFile`'s `replaces` all
+    read a pattern, so one rule covers every pattern of a program and `^…$` asks for the whole
+    string (Jinja's `match`, anchored at the start, is `^…`). `s.find(p)` answers the first match
+    as a `string?`; `s.findAll(p)` every match, left to right, not overlapping, as a `[string]`,
+    an empty match counting between characters. (e) **`s.groups(p)` takes groups out**, typed by
+    the pattern: with one group it answers that group's `string?`, with several a tuple
+    `(string, …)?` taken apart by `match` (`(major, minor) -> …`), since fettle has no indexing to
+    take the n-th element of a list; a group that took no part is `""`. A pattern with no group is
+    `E0327` (`find` answers the whole match), and one in a `string`, whose groups `check` cannot
+    count, is `E0326`. (f) **`s.replaceAll(p, r)` with `r` a string writes `r` as it is**: no
+    `$1` references, since `$` already interpolates in fettle text and `"$$1"` would be the only
+    way to write one, the doubled `$` meaning two different things a line apart. Groups reach the
+    replacement as the parameters of a function written in place, the same lambda the collection
+    functions take: `v.replaceAll(re"(\d+)\.(\d+)", (major, minor) -> "$minor.$major")`, one
+    parameter for each group, in order, or one for the whole match where the pattern has no group
+    (`d -> "<$d>"`); any other count is `E0328`, and a pattern in a `string` is `E0326` here too.
+    A named group `(?<n>…)` is a group like any other: the parameter names it. There is no
+    `replaceFirst`; an anchored or more specific pattern says which match. (g) A pattern that is
+    not a regex is `E0325`, naming it as written with the regex library's reason (`` `(ab` is not
+    a valid regex: Unclosed group near index 3 ``): at `check` for a `re"…"` and for a string
+    literal, at evaluation for a computed pattern, an error for that host at the call. A search
+    that backtracks past Avin's step budget (exponential patterns such as `(a|aa)+c\1`) is
+    `E0329` at evaluation, never a hang. A wrong argument is `E0267`, and `regex_replace`,
+    `regex_search`, `regex_findall`, `match` and `search` are named in `E0202`'s hint. (h)
+    **`lineInFile`'s `replaces` is POSIX ERE, run by `awk` on the host**, a different engine
+    (item 7 of the Ansible gaps decides whether it moves to the control machine). The two agree
+    on the everyday core: literal text, `.`, `*`, `+`, `?`, `{n,m}`, bracket classes, `^`, `$`,
+    `|` and groups. Only `re"…"` has `\d`, `\w`, `\s`, `\b`, lazy repetition, lookaround and back
+    references; only ERE has `[[:digit:]]` (Avin writes `\p{Digit}`); and ERE takes the
+    leftmost-longest match where Avin takes the leftmost-first, which differs only for
+    alternatives one of which is a prefix of another.

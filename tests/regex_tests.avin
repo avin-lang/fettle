@@ -1,0 +1,333 @@
+module tests
+
+// The regex functions and `re"…"` (design decision 238): what each function gives on a match, on
+// none and on the empty string; groups; replacements; Unicode; interpolation; every diagnostic.
+
+// A function `f(v)` answering the groups `groups` gives for `v` with `pattern` (two groups), joined
+// by `|`, or `none`.
+private twoGroups(pattern: string) -> string =
+  s"f(v: string) -> string = match v.groups($pattern)\n  none -> \"none\"\n  (a, b) -> \"$$a|$$b\"\n\n"
+
+// --- The literal -----------------------------------------------------------------------------
+
+@test("`re\"…\"` keeps its text as written: a backslash and the character after it, `\\\"` among them")
+regexLexes()
+  assertEq(toks("re\"^v\\d+\\.\\d+$\""), "re\"^v\\d+\\.\\d+$\" NEWLINE")
+  assertEq(toks("re\"a\\\"b\""), "re\"a\\\"b\" NEWLINE")
+  assertEq(toks("re\"\\\\\""), "re\"\\\\\" NEWLINE")
+  assertEq(toks("re\"\""), "re\"\" NEWLINE")
+  assertEq(errs("re\"^v\\d+\\.\\d+$\""), "")
+
+@test("in `re\"…\"`, `$name` and `${…}` interpolate, `$$` is a `$`, and any other `$` is the regex's own")
+regexDollars()
+  assertEq(toks("re\"^$v-${w}$\""), "re\"^${v}-${w}$\" NEWLINE")
+  assertEq(toks("re\"a$|b$)\""), "re\"a$|b$)\" NEWLINE")
+  assertEq(toks("re\"a$$\""), "re\"a$\" NEWLINE")
+  assertEq(toks("re\"$$x\""), "re\"$$x\" NEWLINE")
+  assertEq(toks("re\"\\$x\""), "re\"\\$x\" NEWLINE")
+
+@test("`re` is a prefix only directly before a quote")
+regexPrefix()
+  assertEq(toks("re x re \"a\" pre\"b\""), "re x re \"a\" pre \"b\" NEWLINE")
+
+@test("a `re\"…\"` not closed on its line is E0111; `re\"\"\"` is E0119")
+regexLexErrors()
+  assertEq(errs("re\"a"), "1:1 E0111 this regex is not closed on its line")
+  assertEq(errs("re\"a\\\""), "1:1 E0111 this regex is not closed on its line")
+  assertEq(errs("re\"\"\"a\"\"\""), "1:1 E0119 a regex is written on one line, as `re\"…\"`")
+  assertEq(errs("re\"\"\"\n  \\d\n  \"\"\"\nval x = 1\n"), "1:1 E0119 a regex is written on one line, as `re\"…\"`")
+
+@test("`fmt` writes a `re\"…\"` as it was written, doubling only a `$` that would begin an interpolation")
+regexFormats()
+  assertEq(reformat("val r = re\"^v(\\d+)\\.\\\"$\"\n"), "val r = re\"^v(\\d+)\\.\\\"$\"\n")
+  assertEq(reformat("val r = re\"^${v}x$$|$w\"\n"), "val r = re\"^${v}x$|$w\"\n")
+  assertEq(reformat("val r = re\"$$a$$$$${v}\"\n"), "val r = re\"$$a$$$$$v\"\n")
+  assertEq(reformat("val r = re\"\\$x\"\n"), "val r = re\"\\$x\"\n")
+
+// --- matches -----------------------------------------------------------------------------------
+
+@test("`matches` is true where the pattern matches anywhere in the string; `^…$` asks for all of it")
+matchesSearches()
+  assertEq(valueOf("\"v1.2\".matches(re\"\\d\").toString()"), "true")
+  assertEq(valueOf("\"xabcx\".matches(re\"abc\").toString()"), "true")
+  assertEq(valueOf("\"abc\".matches(re\"\\d\").toString()"), "false")
+  assertEq(valueOf("\"v1.2\".matches(re\"^\\d+$\").toString()"), "false")
+  assertEq(valueOf("\"12\".matches(re\"^\\d+$\").toString()"), "true")
+
+@test("`matches` on the empty string: only a pattern that matches nothing is there")
+matchesEmpty()
+  assertEq(valueOf("\"\".matches(re\"\\d\").toString()"), "false")
+  assertEq(valueOf("\"\".matches(re\"^$\").toString()"), "true")
+  assertEq(valueOf("\"abc\".matches(re\"\").toString()"), "true")
+
+// --- find and findAll --------------------------------------------------------------------------
+
+@test("`find` answers the first match, `none` where there is none")
+findFirst()
+  assertEq(valueOf("\"v1.25 and 3\".find(re\"\\d+\").orElse(\"none\")"), "1")
+  assertEq(valueOf("\"abc\".find(re\"\\d+\").orElse(\"none\")"), "none")
+  assertEq(valueOf("\"\".find(re\"\\d+\").orElse(\"none\")"), "none")
+  assertEq(valueOf("\"\".find(re\"x*\").orElse(\"none\")"), "")
+
+@test("`findAll` answers every match, left to right, not overlapping; none is the empty list")
+findEvery()
+  assertEq(valueOf("\"a1b22c333\".findAll(re\"\\d+\").mkString(\",\")"), "1,22,333")
+  assertEq(valueOf("\"aaaa\".findAll(re\"aa\").mkString(\",\")"), "aa,aa")
+  assertEq(valueOf("\"abc\".findAll(re\"\\d\").length().toString()"), "0")
+  assertEq(valueOf("\"\".findAll(re\"\\d\").length().toString()"), "0")
+
+@test("an empty match is found between each pair of characters, and at both ends")
+findAllEmptyMatches()
+  assertEq(valueOf("\"ab\".findAll(re\"x*\").length().toString()"), "3")
+  assertEq(valueOf("\"\".findAll(re\"x*\").length().toString()"), "1")
+
+// --- groups ------------------------------------------------------------------------------------
+
+@test("`groups` of a pattern with one group answers that group's text, `none` without a match")
+groupsOne()
+  assertEq(valueOf("\"v1.2.3\".groups(re\"^v(\\d+)\").orElse(\"none\")"), "1")
+  assertEq(valueOf("\"1.2.3\".groups(re\"^v(\\d+)\").orElse(\"none\")"), "none")
+  assertEq(valueOf("\"\".groups(re\"^v(\\d+)\").orElse(\"none\")"), "none")
+
+@test("`groups` of a pattern with several groups answers a tuple, taken apart with `match`")
+groupsSeveral()
+  assertEq(valueOf("f(\"v10.25\")", twoGroups("re\"^v(\\d+)\\.(\\d+)\"")), "10|25")
+  assertEq(valueOf("f(\"v10\")", twoGroups("re\"^v(\\d+)\\.(\\d+)\"")), "none")
+  assertEq(valueOf("f(\"\")", twoGroups("re\"^v(\\d+)\\.(\\d+)\"")), "none")
+
+@test("the README's example: a version's major number taken out with `groups` and `match`")
+groupsMajorVersion()
+  val decls =
+    "f(release: string) -> int = match release.groups(re\"^v?(\\d+)\\.(\\d+)\")\n  none -> fail \"not a version: $release\"\n  (major, _) -> major.toInt()\n\n"
+  assertEq(valueOf("(f(\"v12.4\") + 1).toString()", decls), "13")
+  assertEq(valueOf("f(\"2.0\").toString()", decls), "2")
+  assertEq(valueOf("f(\"latest\").toString()", decls), "eval E0315 not a version: latest")
+
+@test("a group that took no part is the empty string; a group inside `(?:…)` still counts, a named one too")
+groupsAbsent()
+  assertEq(valueOf("f(\"ab\")", twoGroups("re\"(a)(x)?b\"")), "a|")
+  assertEq(valueOf("f(\"k=v\")", twoGroups("re\"(?<key>\\w+)(?:=(\\w+))\"")), "k|v")
+
+@test("a `val` holding a regex keeps its groups")
+groupsThroughVal()
+  assertEq(
+    valueOf("f(\"3x4\")", "val size = re\"(\\d+)x(\\d+)\"\n\n" + twoGroups("size")),
+    "3|4"
+  )
+
+@test("`groups` of a pattern with no groups is E0327")
+groupsNone()
+  assertEq(
+    valueOf("\"a\".groups(re\"a\").orElse(\"\")"),
+    "E0327 `groups` answers a pattern's groups, and this pattern has none | group what to take out, as `re\"^v(\\d+)\"`; `find` answers the whole match"
+  )
+
+@test("`groups` of a pattern in a string is E0326: its groups are known only at evaluation")
+groupsComputed()
+  assertEq(
+    valueOf("\"a\".groups(\"(a)\").orElse(\"\")"),
+    "E0326 `groups` needs the pattern's groups, and a pattern in a `string` has them only at evaluation | write the pattern as `re\"…\"`, whose groups `check` counts"
+  )
+
+// --- replaceAll --------------------------------------------------------------------------------
+
+@test("`replaceAll` with a string puts the string, as it is, in place of every match")
+replaceAllLiteral()
+  assertEq(valueOf("\"v1.2\".replaceAll(re\"^v\", \"\")"), "1.2")
+  assertEq(valueOf("\"a1b22\".replaceAll(re\"\\d+\", \"#\")"), "a#b#")
+  assertEq(valueOf("\"abc\".replaceAll(re\"\\d\", \"#\")"), "abc")
+  assertEq(valueOf("\"\".replaceAll(re\"\\d\", \"#\")"), "")
+  assertEq(valueOf("\"ab\".replaceAll(re\"\", \"-\")"), "-a-b-")
+
+@test("a replacement string has no group references: `$$1` and a backslash are text")
+replaceAllNoReferences()
+  assertEq(valueOf("\"a1\".replaceAll(re\"(\\d)\", \"$$1\")"), "a$1")
+  assertEq(valueOf("\"a1\".replaceAll(re\"(\\d)\", \"\\\\\")"), "a\\")
+  assertEq(valueOf("\"a1\".replaceAll(re\"(\\d)\", \"$${x}\")"), "a${x}")
+
+@test("`replaceAll` with a function gives it each match's groups, in order, and puts its answer in place")
+replaceAllFunction()
+  assertEq(valueOf("\"1.2 and 3.4\".replaceAll(re\"(\\d+)\\.(\\d+)\", (a, b) -> \"$b.$a\")"), "2.1 and 4.3")
+  assertEq(valueOf("\"v1\".replaceAll(re\"v(\\d+)\", n -> \"version $n\")"), "version 1")
+  assertEq(valueOf("\"a\".replaceAll(re\"(a)(x)?\", (a, x) -> \"[$a$x]\")"), "[a]")
+  assertEq(valueOf("\"abc\".replaceAll(re\"(\\d)\", d -> \"#\")"), "abc")
+
+@test("a pattern without groups gives the function the whole match")
+replaceAllFunctionWhole()
+  assertEq(valueOf("\"a1b22\".replaceAll(re\"\\d+\", d -> \"<$d>\")"), "a<1>b<22>")
+  assertEq(valueOf("\"a1\".replaceAll(re\"\\d\", d -> d + \"$$\" + d.toUpper())"), "a1$1")
+
+@test("a function's answer is text: a `$` or a backslash in it is written as it is")
+replaceAllFunctionText()
+  assertEq(valueOf("\"a1\".replaceAll(re\"(\\d)\", d -> \"$$$d\\\\\")"), "a$1\\")
+
+@test("a function whose parameters do not match the pattern's groups is E0328")
+replaceAllArity()
+  assertEq(
+    valueOf("\"1.2\".replaceAll(re\"(\\d+)\\.(\\d+)\", a -> a)"),
+    "E0328 this pattern gives the function two strings, its two groups, and the function takes one | write one parameter for each group, in order: `(major, minor) -> \"$minor.$major\"`"
+  )
+  assertEq(
+    valueOf("\"1\".replaceAll(re\"\\d\", (a, b) -> a)"),
+    "E0328 this pattern gives the function one string, the whole match, as there are no groups, and the function takes two | write one parameter for each group, in order: `(major, minor) -> \"$minor.$major\"`"
+  )
+
+@test("a function with a pattern in a string is E0326")
+replaceAllFunctionComputed()
+  assertEq(
+    valueOf("\"1\".replaceAll(\"(\\\\d)\", d -> d)"),
+    "E0326 `replaceAll` given a function needs the pattern's groups, and a pattern in a `string` has them only at evaluation | write the pattern as `re\"…\"`, whose groups `check` counts"
+  )
+
+@test("a function that does not answer a string is E0267")
+replaceAllFunctionType()
+  assertEq(
+    valueOf("\"1\".replaceAll(re\"\\d\", d -> 1)"),
+    "E0267 `replaceAll`'s function answers the replacement, a `string`, but this is an `int`"
+  )
+
+// --- Unicode -----------------------------------------------------------------------------------
+
+@test("a regex matches characters, not bytes; `\\w` is ASCII unless `(?U)` makes it Unicode's")
+unicode()
+  assertEq(valueOf("\"é😀\".findAll(re\".\").length().toString()"), "2")
+  assertEq(valueOf("\"héllo wörld\".findAll(re\"\\w+\").mkString(\",\")"), "h,llo,w,rld")
+  assertEq(valueOf("\"héllo wörld\".findAll(re\"(?U)\\w+\").mkString(\",\")"), "héllo,wörld")
+  assertEq(valueOf("\"naïve café\".replaceAll(re\"\\p{L}+\", w -> w.toUpper())"), "NAÏVE CAFÉ")
+  assertEq(valueOf("\"日本語\".find(re\"本.\").orElse(\"none\")"), "本語")
+
+// --- Interpolation -----------------------------------------------------------------------------
+
+@test("an interpolation in `re\"…\"` matches its value literally, whatever characters it holds")
+interpolationIsLiteral()
+  assertEq(valueOf("\"x1a2y1.2\".findAll(re\"$v\").mkString(\",\")", "val v = \"1.2\"\n\n"), "1.2")
+  assertEq(valueOf("\"a+b\".matches(re\"^${v}$\").toString()", "val v = \"a+b\"\n\n"), "true")
+  assertEq(valueOf("\"aab\".matches(re\"^${v}$\").toString()", "val v = \"a+b\"\n\n"), "false")
+  assertEq(valueOf("\"x\\\\Ey\".matches(re\"x${v}y\").toString()", "val v = \"\\\\E\"\n\n"), "true")
+  assertEq(valueOf("\"port 80\".matches(re\"port $p$\").toString()", "val p = 80\n\n"), "true")
+
+@test("an interpolation adds no group: `groups` counts the pattern's own")
+interpolationNoGroups()
+  assertEq(valueOf("\"(a)b\".groups(re\"${v}(b)\").orElse(\"none\")", "val v = \"(a)\"\n\n"), "b")
+
+@test("a pattern in a string is a pattern too: computed, or a literal, which `check` compiles")
+stringPatterns()
+  assertEq(valueOf("\"a1\".matches(p).toString()", "val p = \"\\\\d\"\n\n"), "true")
+  assertEq(valueOf("\"a1\".replaceAll(\"[0-9]\", \"#\")"), "a#")
+  assertEq(valueOf("\"a1b2\".findAll(\"[a-z]\" + \"\\\\d\").mkString(\",\")"), "a1,b2")
+
+@test("a regex cannot be interpolated into a string, nor stand where a string is wanted")
+regexIsNotText()
+  assertEq(valueOf("\"${re\"a\"}\""), "E0203 a `regex` cannot be interpolated into a string")
+  assertEq(
+    valueOf("\"a\".contains(re\"a\").toString()"),
+    "E0267 `contains`'s text to find is a `string`, but this is a `regex`"
+  )
+
+@test("a secret cannot be interpolated into a regex")
+regexSecret()
+  assertEq(
+    valueOf("\"a\".matches(re\"${secret.env(\"X\")}\").toString()"),
+    "E0210 a secret cannot be interpolated into a string | pass it as a field that takes a secret, or on a command's standard input with `.stdin(…)`; `secret.concat` joins text to a secret"
+  )
+
+// --- The site's example ------------------------------------------------------------------------
+
+// The example of fettleops.sh's functions page, section "Regular expressions", as it is written.
+private val siteExample: Vector[string] = [
+  "role app(release: string)",
+  "  // \"v1.24.0-rc2\" without its \"v\"",
+  "  val bare = release.replaceAll(re\"^v\", \"\")",
+  "",
+  "  // The major number, or the plan stops",
+  "  val major = match release.groups(re\"^v?(\\d+)\\.(\\d+)\")",
+  "    none -> fail \"not a version: $release\"",
+  "    (n, _) -> n.toInt()",
+  "",
+  "  // \"1.24.0-rc2\" written \"24.1.0-rc2\"",
+  "  val swapped = bare.replaceAll(re\"^(\\d+)\\.(\\d+)\", (a, b) -> \"$b.$a\")",
+  "",
+  "  file \"/etc/app/release\"",
+  "    content = \"$bare $major $swapped\\n\"",
+  "",
+  "  if release.matches(re\"-rc\\d+$\")",
+  "    file \"/etc/app/prerelease\"",
+  "      content = release.findAll(re\"\\d+\").mkString(\".\")",
+  ""
+]
+
+@test("the site's example checks without a warning and writes what the page says")
+siteExampleRuns()
+  val lines = siteExample ++ ["role r()", "  app(\"v1.24.0-rc2\")"]
+  assertEq(diagsOf(lines ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]), "")
+  val g = graphText(lines)
+  assert(g.contains("\"1.24.0-rc2 1 24.1.0-rc2\\n\""))
+  assert(g.contains("\"1.24.0.2\""))
+
+// --- Refusals ----------------------------------------------------------------------------------
+
+@test("a `re\"…\"` that is not a valid regex is E0325 at `check`, naming the pattern as written")
+invalidRegexLiteral()
+  assertEq(
+    valueOf("\"a\".matches(re\"(ab\").toString()"),
+    "E0325 `(ab` is not a valid regex: Unclosed group near index 3"
+  )
+  assertEq(
+    valueOf("\"a\".matches(re\"*a\").toString()"),
+    "E0325 `*a` is not a valid regex: Dangling meta character '*' near index 0"
+  )
+  assertEq(
+    valueOf("\"a\".matches(re\"(${v}\").toString()", "val v = \"a\"\n\n"),
+    "E0325 `(${v}` is not a valid regex: Unclosed group"
+  )
+
+@test("a string literal that is not a valid regex is E0325 at `check` too")
+invalidStringLiteral()
+  assertEq(
+    valueOf("\"a\".find(\"[a\").orElse(\"\")"),
+    "E0325 `[a` is not a valid regex: Unclosed character class near index 1"
+  )
+
+@test("a computed pattern that is not a valid regex is E0325 at evaluation, naming the pattern")
+invalidComputed()
+  assertEq(
+    valueOf("\"a\".matches(\"(\" + \"ab\").toString()"),
+    "eval E0325 `(ab` is not a valid regex: Unclosed group near index 3"
+  )
+
+@test("a search that backtracks past its budget is E0329 at evaluation")
+budgetSpent()
+  assertEq(
+    valueOf("\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\".matches(re\"(a|aa)+c\\1\").toString()"),
+    "eval E0329 pattern `(a|aa)+c\\1` backtracked too far on a 44-character input, past its budget of 10000000 steps; make a repetition possessive (`a++`) or a group atomic (`(?>…)`)"
+  )
+
+@test("a pattern that is neither a regex nor a string, or a wrong number of arguments, is E0267")
+regexArgumentsRefused()
+  assertEq(
+    valueOf("\"a\".matches(1).toString()"),
+    "E0267 `matches`'s pattern is a `regex` or a `string`, but this is an `int`"
+  )
+  assertEq(
+    valueOf("\"a\".find().orElse(\"\")"),
+    "E0267 `find` takes one argument, its pattern (a `regex`), and this call gives none"
+  )
+  assertEq(
+    valueOf("\"a\".replaceAll(re\"a\")"),
+    "E0267 `replaceAll` takes two arguments, its pattern and replacement, and this call gives one"
+  )
+  assertEq(
+    valueOf("\"a\".replaceAll(re\"a\", 1)"),
+    "E0267 `replaceAll`'s replacement is a `string`, but this is an `int`"
+  )
+
+@test("Jinja's regex filters' names point at fettle's")
+jinjaNames()
+  assertEq(
+    valueOf("\"a\".regex_replace(re\"a\", \"b\")"),
+    "E0202 a `string` has no function `regex_replace` | fettle calls it `replaceAll`"
+  )
+  assertEq(
+    valueOf("\"a\".regex_findall(re\"a\").mkString(\"\")"),
+    "E0202 a `string` has no function `regex_findall` | fettle calls it `findAll`"
+  )

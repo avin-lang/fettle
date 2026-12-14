@@ -93,7 +93,8 @@ fettle --version
   expression (`"${site.domain}"`, `"${x}y"`), and `$$` writes a `$`. Any other `$` — `$1`, `$?`,
   `$(`, a `$` at the end — is E0118, its help `$$`, so a shell's or nginx's `$` written by habit
   is caught rather than lost; `\$` is no escape. `fmt` writes `${name}` as `$name` wherever no name
-  character follows it.
+  character follows it. A regex, `re"…"`, is the exception: there any other `$` is the regex's end
+  anchor and a backslash is the regex's own (see Built-in functions).
 - A template (`*.tmpl`, made a `file`'s content by `render("name.tmpl", arg = …)`) begins with
   `@params(name: Type, …)`; the rest is text in which `$name` and `${expr}` interpolate and `$$`
   writes `$` (`proxy_set_header Host $$host;`).
@@ -282,6 +283,10 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 | `s.split(sep)` | The pieces between each `sep`, empty ones kept; `""` splits into characters |
 | `s.replace(old, new)` | Every occurrence of the literal `old`; an empty `old` changes nothing |
 | `s.startsWith(p)`, `s.endsWith(p)`, `s.contains(t)` | Literal text tests |
+| `s.matches(re)` | Whether the regex matches anywhere in `s` (Jinja's `search` test); `^…$` asks for the whole string |
+| `s.find(re)`, `s.findAll(re)` | The first match, or `none` (Jinja's `regex_search`); every match, as a list (`regex_findall`) |
+| `s.groups(re)` | The first match's group, or a tuple of its groups: `v.groups(re"^v(\d+)")` is `"1"` for `v1.2`; `none` without a match |
+| `s.replaceAll(re, with)` | Jinja's `regex_replace`: every match replaced by the string `with`, as it is, or by what a function of the match's groups answers: `v.replaceAll(re"(\d+)\.(\d+)", (a, b) -> "$b.$a")` |
 | `s.trim()`, `s.toLower()`, `s.toUpper()`, `s.length()` | Jinja's `trim`, `lower`, `upper`, `length` |
 | `s.toInt()` | Sign and decimal digits in 64 bits; anything else is an error (at `check` for a literal) |
 | `x.toString()` | A scalar as `${x}` writes it |
@@ -298,6 +303,21 @@ argument (E0267) or a function the type does not have, naming fettle's name for 
 
 They work wherever an expression does: a resource's fields, `render(…)`'s arguments and a
 template's `${…}`, `@for` and `@if` lines.
+
+A regex is written `re"…"`, its text exactly as the regex reads it: a backslash needs no doubling,
+and a `$` that begins no interpolation is the end anchor. The dialect is Java's (`\d`, `\w`,
+`\b`, lookaround, `(?i)`), matching characters, not bytes. An interpolation matches its value
+literally, so `re"^$user:"` finds the name `a.b` and not `axb`. A pattern known only when the
+program runs is a `string`, and `check` compiles a string literal too. A pattern that is not a
+regex is E0325 (at `check` where it is written out), and `groups` and a replacement function need a
+`re"…"`, whose groups `check` counts. The replacement string has no `$1`: a function takes the
+groups instead. Details in `docs/design.md` decision 238.
+
+```
+val major = match release.groups(re"^v?(\d+)\.(\d+)")
+  none -> fail "not a version: $release"
+  (n, _) -> n.toInt()
+```
 
 A command too long for one line is written over several, the closing quotes setting the margin:
 

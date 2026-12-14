@@ -7,8 +7,10 @@ import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
   Names, Unopened, Unreadable, VaultNames, base64Of, base64Text, baseName, builtinData, connectionFields, dirName,
-  intOf, joinPaths, leavesPackage, packageOf, sha256Hex, splitText, templatePath, vaultPath
+  intOf, joinPaths, leavesPackage, packageOf, quotedPattern, regexOf, sha256Hex, splitText, templatePath, vaultPath
 }
+
+import avin.regex.{Match, MatchError, Regex}
 
 import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
 import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
@@ -23,7 +25,7 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
   FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
-  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ResourceDecl,
+  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
   ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
   TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, patternNames
 }
@@ -85,6 +87,8 @@ class Evaluator(
   private val variants = Table[string, (string, Variant)]()
   private val vals = Table[string, ValDecl]()
   private val valCache = Table[string, Value]()
+  // Each pattern a regex function has compiled, by its text.
+  private val regexes = Table[string, Regex]()
   private val groups = Buffer[GroupDecl]()
   private var stopped = false
   private var steps = 0
@@ -655,6 +659,12 @@ class Evaluator(
       StrE(parts, _, _) -> StrV(interpolate(parts, env))
       ShE(parts, _, s) -> CommandV(shellText(parts, env, s), [], None, true)
       CmdE(parts, _, _) -> commandString(parts, env)
+      // A regex is its pattern's text, each interpolation quoted so that it matches literally.
+      ReE(parts, _) -> StrV(
+        parts.map(p -> p match
+          TextP(t) -> t
+          ExprP(x) -> quotedPattern(text(expr(x, env)))).mkString("")
+      )
       NameE(n, s) -> name(n, s, env)
       FieldE(t, f, s) -> fieldOf(expr(t, env), f, s)
       CallE(callee, args, s) -> call(callee, args, s, env)
@@ -967,6 +977,40 @@ class Evaluator(
     (StrV(t), "startsWith") -> BoolV(t.startsWith(argText(args, 0, env)))
     (StrV(t), "endsWith") -> BoolV(t.endsWith(argText(args, 0, env)))
     (StrV(t), "contains") -> BoolV(t.contains(argText(args, 0, env)))
+    (StrV(t), "matches") -> searching(args, s, env, r -> r.tryFindFirstIn(t).map(m -> BoolV(m.isDefined)))
+    (StrV(t), "find") -> searching(
+      args,
+      s,
+      env,
+      r -> r.tryFindFirstIn(t).map(m -> m.map(x -> StrV(x)).getOrElse(NoneV))
+    )
+    (StrV(t), "findAll") -> searching(
+      args,
+      s,
+      env,
+      r -> r.tryFindAllIn(t).map(xs -> ListV(xs.toList.map(x -> StrV(x))))
+    )
+    (StrV(t), "groups") -> searching(
+      args,
+      s,
+      env,
+      r -> r.tryFindFirstMatchIn(t).map(m -> m.map(x -> groupsOf(x)).getOrElse(NoneV))
+    )
+    (StrV(t), "replaceAll") -> args match
+      [_, Arg(_, LambdaE(ps, body, _), _)] -> searching(
+        args,
+        s,
+        env,
+        r -> r.tryReplaceAllIn(t, m -> Regex.quoteReplacement(text(expr(body, matchBindings(ps, m) ++ env)))).map(
+          x -> StrV(x)
+        )
+      )
+      _ -> searching(
+        args,
+        s,
+        env,
+        r -> r.tryReplaceAllIn(t, Regex.quoteReplacement(argText(args, 1, env))).map(x -> StrV(x))
+      )
     (StrV(t), "toInt") -> intOf(t) match
       Ok(n) -> IntV(n)
       Err(why) ->
@@ -1026,6 +1070,51 @@ class Evaluator(
     Err(Refusal(code, message)) ->
       error(code, message, s, "no encoding")
       NoneV
+
+  // What `search` answers with the regex of a regex function's pattern, its first argument: E0325
+  // where the pattern is not a regex, and E0329 where a search backtracks past its budget, each an
+  // error for this host at the call.
+  private searching(
+      args: List[Arg],
+      s: Span,
+      env: List[(string, Value)],
+      search: (Regex) -> Result[Value, MatchError]
+  ) -> Value
+    val pattern = argText(args, 0, env)
+    val r = regexes.get(pattern) match
+      Some(r) -> r
+      None -> regexOf(pattern, pattern) match
+        Ok(r) ->
+          regexes(pattern) = r
+          r
+        Err(why) ->
+          error("E0325", why, s, "not a regex")
+          return NoneV
+    search(r) match
+      Ok(v) -> v
+      Err(e) ->
+        error(
+          "E0329",
+          s"${e.message}; make a repetition possessive (`a++`) or a group atomic (`(?>…)`)",
+          s,
+          "too much backtracking"
+        )
+        NoneV
+
+  // What `groups` answers for a match: its one group's text, or a tuple of its groups' texts; a group
+  // that took no part is the empty string.
+  private groupsOf(m: Match) -> Value
+    val texts = (1 .. m.groupCount).map(i -> StrV(m.group(i).getOrElse(""))).toList
+    texts match
+      [] -> StrV(m.matched)
+      [one] -> one
+      _ -> RecordV("", texts.map(x -> ("", x)))
+
+  // The names a `replaceAll` function binds for a match: each parameter a group's text, in order, or
+  // the whole match where the pattern has no groups.
+  private matchBindings(ps: List[string], m: Match) -> List[(string, Value)] =
+    if m.groupCount == 0 then ps.map(p -> (p, StrV(m.matched)))
+    else ps.zipWithIndex.map((p, i) -> (p, StrV(m.group(i + 1).getOrElse("")))).toList
 
   private arg(args: List[Arg], i: int, env: List[(string, Value)]) -> Value =
     if i < args.length then expr(args(i).value, env) else NoneV

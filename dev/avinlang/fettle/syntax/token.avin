@@ -20,6 +20,9 @@ data Token
   // `cmd"…"` and `cmd"""…"""`: a command's words split at white space, each interpolation one word
   // or part of one.
   CmdLit(parts: List[Piece], multiline: bool, span: Span)
+  // `re"…"`: a regular expression, its text as written (backslashes and all) and its interpolations,
+  // each matched as literal text.
+  RegexLit(parts: List[Piece], span: Span)
   // An operator or a piece of punctuation: `->`, `==`, `(`, `,`.
   Symbol(text: string, span: Span)
   Newline(span: Span)
@@ -44,6 +47,7 @@ impl Token
     StringLit(_, _, s) -> s
     ShellLit(_, _, s) -> s
     CmdLit(_, _, s) -> s
+    RegexLit(_, s) -> s
     Symbol(_, s) -> s
     Newline(s) -> s
     Indent(s) -> s
@@ -63,6 +67,7 @@ impl Token
     ShellLit(ps, false, _) -> s"sh\"${showParts(ps)}\""
     CmdLit(ps, true, _) -> s"cmd\"\"\"${showParts(ps)}\"\"\""
     CmdLit(ps, false, _) -> s"cmd\"${showParts(ps)}\""
+    RegexLit(ps, _) -> s"re\"${showRawParts(ps)}\""
     Symbol(t, _) -> t
     Newline(_) -> "NEWLINE"
     Indent(_) -> "INDENT"
@@ -76,6 +81,39 @@ showParts(parts: List[Piece]) -> string
     p match
       Chunk(t, _) -> out.write(escaped(t))
       Hole(ts, _) -> out.write(s"$${${ts.map(t -> t.shown).mkString(" ")}}")
+  out.text
+
+// The pieces of a `re"…"` as `shown` writes them: text as written, each hole as `${tokens}`.
+showRawParts(parts: List[Piece]) -> string
+  val out = StringWriter()
+  for (p, i) in parts.zipWithIndex
+    p match
+      Chunk(t, _) -> out.write(rawText(t, i + 1 < parts.length))
+      Hole(ts, _) -> out.write(s"$${${ts.map(t -> t.shown).mkString(" ")}}")
+  out.text
+
+// The text of a `re"…"` as written: as it is, but for a `$` that would read as the start of an
+// interpolation, `$$` or `$` and the end of the text (where `holeFollows`, an interpolation), which
+// is doubled. A character after a backslash is the backslash's, never the start of anything.
+rawText(text: string, holeFollows: bool) -> string
+  val out = StringWriter()
+  val chars = text.charIterator().toVector
+  var escaped = false
+  for (c, i) in chars.zipWithIndex
+    if escaped
+      out.writeChar(c)
+      escaped = false
+    else if c == '\\'
+      out.writeChar(c)
+      escaped = true
+    else if c == '$'
+      val next = if i + 1 < chars.length then Some(chars(i + 1)) else None
+      val starts = next match
+        Some(n) -> n == '$' || n == '{' || n.isLetter || n == '_'
+        None -> holeFollows
+      out.write(if starts then "$$" else "$")
+    else
+      out.writeChar(c)
   out.text
 
 // `text` with its line ends, tabs, quotes and backslashes escaped, and each `$` doubled.
