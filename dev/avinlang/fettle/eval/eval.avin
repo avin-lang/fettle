@@ -27,7 +27,7 @@ import dev.avinlang.fettle.syntax.{
   FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
   ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
-  TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, patternNames
+  TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -533,7 +533,9 @@ class Evaluator(
         FieldS(n, v, sp) ->
           touched.clear()
           val inner = if n == "validate" then ("staged", PathV("${staged}")) :: env else env
-          var value = expr(v, inner)
+          var value = v match
+            LambdaE(ps, body, _) -> replacementText(ps, body, env)
+            _ -> expr(v, inner)
           spec.field(n) match
             Some(f) if n == "source" && f.kind == PathT && mountOf(v.extent.file).isDefined ->
               value = packageSource(text(value), mountOf(v.extent.file).get, v.extent)
@@ -559,6 +561,34 @@ class Evaluator(
       for t in refs
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
     id
+
+  // The text a `replacement` function makes (decision 239), as its parts in order: a `string` for its
+  // own text and an `int` for the place of its parameter at that position (1 for the first), which
+  // the provider fills with that group's text for each match. The checker has made sure that each
+  // parameter is only put into the text (`E0330`), so the text is made once for every match.
+  private replacementText(ps: List[string], body: Expr, env: List[(string, Value)]) -> Value
+    val out = Buffer[Value]()
+    replacementParts(body, ps, env, out)
+    ListV(out.toList)
+
+  private replacementParts(e: Expr, ps: List[string], env: List[(string, Value)], out: Buffer[Value])
+    if !mentions(e, ps)
+      out += StrV(text(expr(e, env)))
+      return
+    e match
+      NameE(n, _) ->
+        var i: long = 0
+        for p in ps
+          i += 1
+          if p == n then out += IntV(i)
+      StrE(parts, _, _) -> for p in parts
+        p match
+          TextP(t) -> out += StrV(t)
+          ExprP(x) -> if mentions(x, ps) then replacementParts(x, ps, env, out) else out += StrV(interpolate([p], env))
+      BinaryE(_, l, r, _) ->
+        replacementParts(l, ps, env, out)
+        replacementParts(r, ps, env, out)
+      _ -> out += StrV(text(expr(e, env)))
 
   // Declares a resource of `k`, a kind the program declares: its title is its first parameter's value
   // and its fields every parameter's, the title's among them, a parameter not set taking its

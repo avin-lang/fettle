@@ -1,0 +1,171 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.engine.{LineInFileProvider}
+import dev.avinlang.fettle.graph.{BoolV, Node, StrV, Value}
+
+// Where a `lineInFile` puts a line it adds (decision 239): after the last line matching
+// `insertAfter`, before the last line matching `insertBefore`, at the start with `atStart`, and at
+// the end otherwise or when no line matches, as a `blockInFile` places a block; a line already in
+// the file is never moved.
+
+// A `lineInFile` of `file` declaring `line`, placed by `more`.
+placed(file: string, line: string, more: Vector[(string, Value)], at: int = 1) -> Node =
+  lif(file, line, at, more.toList)
+
+@test("insertAfter puts a new line after the last line it matches, and at the end when none does")
+lineInsertAfter()
+  val text = linesOf(["[a]", "x = 1", "[b]", "y = 2", "[b]", "z = 3"])
+  val (dir, f) = lineHost("line-after", text)
+  val after: Vector[(string, Value)] = [("insertAfter", StrV("\\[b\\]"))]
+  assertEq(
+    lineShown(dir, graphOf([placed(f, "k = 1", after)])),
+    " ~ lineInFile /T/etc/conf \"k = 1\" 1 line added\n @@ -5,0 +6 @@\n +k = 1"
+  )
+  assertEq(
+    edited(dir, f, [placed(f, "k = 1", after)]),
+    linesOf(["[a]", "x = 1", "[b]", "y = 2", "[b]", "k = 1", "z = 3"])
+  )
+  // The pattern is matched against whole lines, so `b` matches none of them: the end.
+  _ = fs.writeText(f, text)
+  assertEq(edited(dir, f, [placed(f, "k = 1", [("insertAfter", StrV("b"))])]), text + "k = 1\n")
+  // After the last line is the end.
+  _ = fs.writeText(f, text)
+  assertEq(edited(dir, f, [placed(f, "k = 1", [("insertAfter", StrV("z = 3"))])]), text + "k = 1\n")
+  _ = fs.removeDirAll(dir)
+
+@test("insertBefore puts a new line before the last line it matches, atStart at the file's start")
+lineInsertBefore()
+  val text = linesOf(["Match User a", "x", "Match User b", "y"])
+  val (dir, f) = lineHost("line-before", text)
+  assertEq(
+    edited(dir, f, [placed(f, "k", [("insertBefore", StrV("Match .*"))])]),
+    linesOf(["Match User a", "x", "k", "Match User b", "y"])
+  )
+  _ = fs.writeText(f, text)
+  assertEq(
+    lineShown(dir, graphOf([placed(f, "k", [("insertBefore", StrV("Match User a"))])])),
+    " ~ lineInFile /T/etc/conf \"k\" 1 line added\n @@ -0,0 +1 @@\n +k"
+  )
+  assertEq(edited(dir, f, [placed(f, "k", [("atStart", BoolV(true))])]), "k\n" + text)
+  // No line matching puts it at the end, and `atStart = false` is the end.
+  for more in [[("insertBefore", StrV("Nothing"))], [("atStart", BoolV(false))]]
+    _ = fs.writeText(f, text)
+    assertEq(edited(dir, f, [placed(f, "k", more)]), text + "k\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a line already in the file is never moved, and a line matching `replaces` is replaced where it is")
+linePlacedNotMoved()
+  val text = linesOf(["a", "k", "b"])
+  val (dir, f) = lineHost("line-not-moved", text)
+  for more in [[("atStart", BoolV(true))], [("insertAfter", StrV("b"))], [("insertBefore", StrV("a"))]]
+    assertEq(linePlan(dir, graphOf([placed(f, "k", more)])).hasWork, false)
+  // `replaces` matching: replaced in place, not moved to the placement.
+  _ = fs.writeText(f, linesOf(["a", "k = 0", "b"]))
+  assertEq(
+    edited(dir, f, [placed(f, "k = 1", [("replaces", StrV("k = .*")), ("atStart", BoolV(true))])]),
+    linesOf(["a", "k = 1", "b"])
+  )
+  // Absent, a placement changes nothing: every matching line goes.
+  _ = fs.writeText(f, linesOf(["k", "a", "k"]))
+  assertEq(
+    edited(dir, f, [placed(f, "k", [("present", BoolV(false)), ("insertAfter", StrV("a"))])]),
+    "a\n"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("an empty file, a last line with no end and a CRLF file each take a placed line as a line")
+linePlacedEdges()
+  val (dir, f) = lineHost("line-placed-edges", "")
+  for more in [[("atStart", BoolV(true))], [("insertAfter", StrV("a"))], [("insertBefore", StrV("a"))]]
+    _ = fs.writeText(f, "")
+    assertEq(edited(dir, f, [placed(f, "k", more)]), "k\n")
+  // A last line with no end gets one when the file is rewritten.
+  _ = fs.writeText(f, "a\nb")
+  assertEq(edited(dir, f, [placed(f, "k", [("insertAfter", StrV("b"))])]), "a\nb\nk\n")
+  _ = fs.writeText(f, "a\nb")
+  assertEq(edited(dir, f, [placed(f, "k", [("atStart", BoolV(true))])]), "k\na\nb\n")
+  _ = fs.writeText(f, "a\nb")
+  assertEq(edited(dir, f, [placed(f, "k", [("insertBefore", StrV("b"))])]), "a\nk\nb\n")
+  // A CRLF file's lines match without their carriage return, and the new line ends as its last does.
+  _ = fs.writeText(f, "a\r\nb\r\n")
+  assertEq(edited(dir, f, [placed(f, "k", [("insertAfter", StrV("a"))])]), "a\r\nk\r\nb\r\n")
+  _ = fs.removeDirAll(dir)
+
+@test("the lines of one path are each placed in the file the ones before them leave")
+linePlacedChain()
+  val (dir, f) = lineHost("line-placed-chain", linesOf(["[main]", "x = 1"]))
+  val nodes = [
+    placed(f, "[extra]", [("atStart", BoolV(true))], 1),
+    placed(f, "y = 2", [("insertAfter", StrV("\\[extra\\]"))], 2)
+  ]
+  assertEq(
+    lineShown(dir, graphOf(nodes)),
+    " ~ lineInFile /T/etc/conf \"[extra]\" 1 line added\n @@ -0,0 +1 @@\n +[extra]\n ~ lineInFile /T/etc/conf \"y = 2\" 1 line added\n @@ -1,0 +2 @@\n +y = 2"
+  )
+  assertEq(edited(dir, f, nodes), linesOf(["[extra]", "y = 2", "[main]", "x = 1"]))
+  _ = fs.removeDirAll(dir)
+
+@test("a line placed twice, or by a pattern the host's awk refuses, cannot be planned")
+linePlacedRefused()
+  val (dir, f) = lineHost("line-placed-refused", "a\n")
+  val twice = graphOf([placed(f, "k", [("insertAfter", StrV("a")), ("atStart", BoolV(true))])])
+  assertEq(
+    lineShown(dir, twice),
+    " x lineInFile /T/etc/conf \"k\" cannot be planned: a `lineInFile` is placed by one of `insertAfter`, `insertBefore` and `atStart`, not several"
+  )
+  val unclosed = graphOf([placed(f, "k", [("insertBefore", StrV("(a"))])])
+  assertEq(
+    lineShown(dir, unclosed),
+    " x lineInFile /T/etc/conf \"k\" cannot be planned: a `(` of `insertBefore` is never closed"
+  )
+  val refused = graphOf([placed(f, "k", [("insertAfter", StrV("a{1"))])])
+  assertEq(
+    lineShown(dir, refused).startsWith(
+      " x lineInFile /T/etc/conf \"k\" cannot be planned: the host's `awk` refuses the pattern of `insertAfter`: awk: "
+    ),
+    true
+  )
+  assertEq(textAt(f), "a\n")
+  // The probe names the field of the pattern `awk` refused.
+  val n = resourceOf("lineInFile", "/etc/conf", [("line", StrV("k")), ("insertBefore", StrV("a{1"))])
+  assertEq(
+    planned(deltaOf(LineInFileProvider(), n, [printed("type=pattern\nfield=insertBefore\n--\nawk: bad\n")])),
+    "error: the host's `awk` refuses the pattern of `insertBefore`: awk: bad"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("what the checker refuses of a `lineInFile`'s placement")
+linePlacedRejected()
+  val cases = [
+    [
+      "role r()", "  lineInFile \"/etc/conf\"", "    line = \"k\"", "    insertAfter = \"a\"",
+      "    insertBefore = \"b\""
+    ],
+    ["role r()", "  lineInFile \"/etc/conf\"", "    line = \"k\"", "    insertBefore = \"b\"", "    atStart = true"],
+    ["role r()", "  lineInFile \"/etc/conf\"", "    line = \"k\"", "    insertAfter = \"(a\""],
+    ["role r()", "  lineInFile \"/etc/conf\"", "    line = \"k\"", "    insertBefore = \"\""],
+    ["role r()", "  lineInFile \"/etc/conf\"", "    line = \"k\"", "    atStart = \"yes\""]
+  ]
+  assertEq(
+    cases.map(c -> errorsIn(c)),
+    [
+      "main.fettle:5:5 E0262 a `lineInFile` is placed by one of `insertAfter`, `insertBefore` and `atStart`, and this is a second",
+      "main.fettle:5:5 E0262 a `lineInFile` is placed by one of `insertAfter`, `insertBefore` and `atStart`, and this is a second",
+      "main.fettle:4:19 E0256 a `(` of `insertAfter` is never closed",
+      "main.fettle:4:20 E0256 `insertBefore` is empty, and an empty pattern matches only an empty line",
+      "main.fettle:4:15 E0207 the field `atStart` of `lineInFile` is a `bool`, but this is a `string`"
+    ]
+  )
+  // Every placement alone, `replaces` beside one, and a computed `atStart` beside a pattern.
+  assertEq(
+    errorsIn(
+      [
+        "role r(top: bool)", "  lineInFile \"/etc/a\"", "    line = \"k\"", "    insertAfter = \"a\"",
+        "  lineInFile \"/etc/b\"", "    line = \"k\"", "    replaces = \"k .*\"", "    insertBefore = \"b\"",
+        "  lineInFile \"/etc/c\"", "    line = \"k\"", "    atStart = true", "  lineInFile \"/etc/d\"",
+        "    line = \"k\"", "    insertAfter = \"a\"", "    atStart = top"
+      ]
+    ),
+    ""
+  )

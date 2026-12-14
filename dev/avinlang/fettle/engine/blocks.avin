@@ -94,8 +94,9 @@ private blockOf(node: Node, markers: (string, string)) -> Result[Vector[string],
     if l == begin || l == end then return Err(s"line $i of `block` is the block's own marker `$l`")
   Ok(lines)
 
-// Where `node` puts a block the file does not hold: the patterns of `insertAfter` and
-// `insertBefore`, each empty when unset, and whether `atStart`; at most one of them is given.
+// Where `node`, a `blockInFile` or a `lineInFile`, puts a block or a line the file does not hold: the
+// patterns of `insertAfter` and `insertBefore`, each empty when unset, and whether `atStart`; at
+// most one of them is given (decisions 159 and 239).
 private placementOf(node: Node) -> Result[(string, string, bool), string]
   val after = text(node, "insertAfter").getOrElse("")
   val before = text(node, "insertBefore").getOrElse("")
@@ -107,7 +108,7 @@ private placementOf(node: Node) -> Result[(string, string, bool), string]
         None -> ()
   val given = [node.field("insertAfter").isDefined, node.field("insertBefore").isDefined, top].count(g -> g)
   if given > 1 then return Err(
-    "a `blockInFile` is placed by one of `insertAfter`, `insertBefore` and `atStart`, not several"
+    s"a `${node.id.kind}` is placed by one of `insertAfter`, `insertBefore` and `atStart`, not several"
   )
   Ok((after, before, top))
 
@@ -231,8 +232,8 @@ private removedWords(n: int, present: bool) -> string =
 
 class BlockInFileProvider(): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
-    val (pattern, _) = placementPattern(node)?
-    editProbe(node, ctx, pattern)
+    val (pattern, field) = placementPattern(node)?
+    editProbe(node, ctx, if pattern.isEmpty then [] else [(pattern, field)])
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     if outputs.length != 1 then return Err("the probe gave no output")
@@ -241,7 +242,7 @@ class BlockInFileProvider(): Provider
     val probed = readProbed(o.stdout)
     val markers = markersOf(node)?
     val lines = blockOf(node, markers)?
-    val (_, field) = placementPattern(node)?
+    _ = placementPattern(node)?
     _ = validateLine(node)?
     val block = lines.mkString("\n")
     probed.value("type") match
@@ -259,7 +260,7 @@ class BlockInFileProvider(): Provider
             Put(_, t) -> t
         ).mkString("\n")
         Ok(Delta(Modify, words.mkString(", "), [FieldChange("block", was, block)], None, probed, blockHunks(edits)))
-      _ -> editTrouble(node, ctx, probed, field, "block added (no such file yet)", [FieldChange("block", "", block)])
+      _ -> editTrouble(node, ctx, probed, "block added (no such file yet)", [FieldChange("block", "", block)])
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = editStep(node, ctx)
 

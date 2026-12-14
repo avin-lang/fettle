@@ -1,0 +1,257 @@
+module dev.avinlang.fettle.engine
+
+import avin.regex.{Match, MatchError, Regex}
+import dev.avinlang.fettle.check.{regexOf}
+import dev.avinlang.fettle.graph.{IntV, ListV, Node, StrV, Value}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `replaceInFile`, Ansible's `replace` (decision 239): every match of `pattern` in a
+// file whose text is not otherwise the program's, replaced by `replacement`. The patterns are Avin's
+// regex, as `re"…"` and `replaceAll` read them (decision 238), so the match runs on the control
+// machine: the probe sends the file's text, which this provider replaces in, shows as hunks, and the
+// step sends back. `^` and `$` match at each line's edges, as Ansible's do, and `.` matches no line
+// break. `onlyAfter` and `onlyBefore` bound the text searched: what follows the first match of
+// `onlyAfter` and precedes the first match of `onlyBefore` after it; a bound that matches nothing
+// leaves the file as it is, as a file where `pattern` matches nothing is.
+//
+// A `replaceInFile` follows the `lineInFile`s and `blockInFile`s of its path (the graph refuses one
+// of those declared after it, `E0331`), so the probe sends the file as their writing `awk` programs
+// leave it, and several `replaceInFile`s of one path replace, here, in the order declared. The
+// file is never created, a symlink is not edited through, and a file of more than `replaceLimit`
+// bytes, or whose bytes are not UTF-8 text, cannot be planned. The step writes the text only while
+// the file still has the checksum the probe read (`cksum`), so what it writes is what the plan showed.
+//
+// The probe prints `type=` as a `lineInFile`'s does and, for a regular file, `sum=` (the file's
+// `cksum`), `size=` and, when the size is within the limit, `--` and the text.
+
+// The largest file, in bytes, whose text is sent to the control machine.
+val replaceLimit: long = 16777216
+
+// The compiled pattern of `node`'s field `field`, with `^` and `$` at each line's edges, if it is
+// set.
+private regexField(node: Node, field: string) -> Result[Option[Regex], string] = text(node, field) match
+  None -> Ok(None)
+  Some(p) ->
+    regexOf(p, p).mapErr(why -> s"`$field`: $why")?
+    regexOf("(?m)" + p, p).map(r -> Some(r)).mapErr(why -> s"`$field`: $why")
+
+// The parts of `node`'s `replacement`: text, and the number of the group (counting from 1) that
+// fills a place, the whole match where the pattern has no group.
+private replacementOf(node: Node) -> Result[Vector[Value], string] = node.field("replacement") match
+  Some(StrV(t)) -> Ok([StrV(t)])
+  Some(ListV(parts)) -> Ok(parts.toVector)
+  Some(other) -> Err(s"`replacement` is a string or a function, not `${other.shown}`")
+  None -> Err("a `replaceInFile` needs the field `replacement`")
+
+// What `parts` make for the match `m`; a group that took no part is the empty string.
+private expanded(parts: Vector[Value], m: Match) -> string
+  val out = StringWriter()
+  for p in parts
+    p match
+      StrV(t) -> out.write(t)
+      IntV(i) -> out.write(if m.groupCount == 0 then m.matched else m.group(int(i)).getOrElse(""))
+      _ -> ()
+  out.text
+
+// One match replaced: its start and end in the text, as byte offsets, and what takes its place.
+private data Swap(start: int, end: int, by: string)
+
+// Why the search with the pattern of `field` stopped: it backtracked past its budget.
+private budgetError(field: string, e: MatchError) -> string =
+  s"`$field`: ${e.message}; make a repetition possessive (`a++`) or a group atomic (`(?>…)`)"
+
+// The first match of the pattern of `node`'s `field` in `text`, if it is set (`Some(None)` for no
+// match).
+private firstMatch(node: Node, field: string, text: string) -> Result[Option[Option[Match]], string] =
+  regexField(node, field)? match
+    None -> Ok(None)
+    Some(r) -> r.tryFindFirstMatchIn(text) match
+      Ok(m) -> Ok(Some(m))
+      Err(e) -> Err(budgetError(field, e))
+
+// The swaps `node` makes in `text`: each match of `pattern` within the bounds whose replacement is
+// not the matched text itself.
+private swapsOf(node: Node, text: string) -> Result[Vector[Swap], string]
+  val pattern = regexField(node, "pattern")? match
+    Some(r) -> r
+    None -> return Err("a `replaceInFile` needs the field `pattern`")
+  val parts = replacementOf(node)?
+  var from = 0
+  var to = text.byteLength
+  firstMatch(node, "onlyAfter", text)? match
+    Some(Some(m)) -> from = m.end()
+    Some(None) -> return Ok([])
+    None -> ()
+  firstMatch(node, "onlyBefore", text.slice(from, to))? match
+    Some(Some(m)) -> to = from + m.start()
+    Some(None) -> return Ok([])
+    None -> ()
+  val found = pattern.tryFindAllMatchIn(text.slice(from, to)) match
+    Ok(ms) -> ms
+    Err(e) -> return Err(budgetError("pattern", e))
+  val out = Buffer[Swap]()
+  for m in found
+    val by = expanded(parts, m)
+    if by != m.matched then out += Swap(from + m.start(), from + m.end(), by)
+  Ok(out.toVector)
+
+// `text` with `swaps`, in order and apart, made.
+private swapped(text: string, swaps: Vector[Swap]) -> string
+  val out = StringWriter()
+  var at = 0
+  for s in swaps
+    out.write(text.slice(at, s.start))
+    out.write(s.by)
+    at = s.end
+  out.write(text.slice(at, text.byteLength))
+  out.text
+
+// The text the `replaceInFile`s of `node`'s path before it, then `node`, make of `text`, and the
+// swaps `node` makes in the text they leave.
+private replacedText(node: Node, ctx: Context, text: string) -> Result[(string, Vector[Swap]), string]
+  var t = text
+  for e in earlierEdits(node, ctx)
+    if e.id.kind == "replaceInFile"
+      swapsOf(e, t) match
+        Ok(s) -> t = swapped(t, s)
+        Err(_) -> return Err(s"`${e.id.shown}`, before it on this path, cannot be planned")
+  val swaps = swapsOf(node, t)?
+  Ok((t, swaps))
+
+// The lines of `text`, a run of whole lines: none for the empty text, and a line break at its very
+// end ending the last line rather than beginning another; each without a carriage return at its end.
+private linesOf(text: string) -> Vector[string]
+  if text.isEmpty then return []
+  val body = if text.endsWith("\n") then text.slice(0, text.byteLength - 1) else text
+  body.split('\n').toVector.map(l -> if l.endsWith("\r") then l.slice(0, l.byteLength - 1) else l)
+
+// The swaps as the hunks of a unified diff with no context lines: the lines that swaps on one line,
+// or on lines a swap joins, touch are one hunk, its old lines removed and its new lines put in their
+// place. Also answers the old and new lines of each hunk.
+private swapHunks(text: string, swaps: Vector[Swap]) -> (Vector[string], Vector[(string, string)])
+  // Where each line begins; a text ending with a line break has one more, empty, at its end.
+  val starts = Buffer[int]()
+  starts += 0
+  var eol = text.indexOf("\n")
+  while eol >= 0
+    starts += eol + 1
+    eol = text.indexOf("\n", eol + 1)
+  val lines = starts.toVector
+  val bytes = text.utf8
+  val hunks = Buffer[string]()
+  val changes = Buffer[(string, string)]()
+  var shift = 0
+  var k = 0
+  while k < swaps.length
+    val first = lineAt(lines, swaps(k).start)
+    var last = first
+    var j = k
+    while j < swaps.length && lineAt(lines, swaps(j).start) <= last
+      val s = swaps(j)
+      // A swap that takes a line break joins the next line to its own.
+      val through = if s.end > s.start then lineAt(lines, s.end - 1) else first
+      val joins = s.end > s.start && s.end < bytes.length && bytes(s.end - 1) == byte(10)
+      last = max(last, if joins then through + 1 else through)
+      j += 1
+    val from = lines(first)
+    val to = if last + 1 < lines.length then lines(last + 1) else text.byteLength
+    val old = text.slice(from, to)
+    val made = swapped(old, swaps.slice(k, j).map(s -> Swap(s.start - from, s.end - from, s.by)))
+    val gone = linesOf(old)
+    val put = linesOf(made)
+    val oldStart = if gone.isEmpty then first else first + 1
+    val newStart = if put.isEmpty then first + shift else first + 1 + shift
+    hunks += s"@@ -${hunkRange(oldStart, gone.length)} +${hunkRange(newStart, put.length)} @@"
+    for g in gone
+      hunks += s"-$g"
+    for p in put
+      hunks += s"+$p"
+    changes += (gone.mkString("\n"), put.mkString("\n"))
+    shift += put.length - gone.length
+    k = j
+  (hunks.toVector, changes.toVector)
+
+// The line, counting from 0, that holds the byte offset `at`, of the lines beginning at `starts`.
+private lineAt(starts: Vector[int], at: int) -> int
+  var lo = 0
+  var hi = starts.length - 1
+  while lo < hi
+    val mid = (lo + hi + 1) / 2
+    if starts(mid) <= at then lo = mid else hi = mid - 1
+  lo
+
+// The command that prints the file at `"$p"` as the `lineInFile`s and `blockInFile`s of its path
+// before `node` leave it.
+private textCommand(node: Node, ctx: Context) -> Result[string, string]
+  val stages = Buffer[string]()
+  for e in earlierEdits(node, ctx)
+    if e.id.kind != "replaceInFile"
+      editCommand(e, true, if stages.isEmpty then "\"$p\"" else "") match
+        Ok(c) -> stages += c
+        Err(_) -> return Err(s"`${e.id.shown}`, before it on this path, cannot be planned")
+  Ok(if stages.isEmpty then "cat \"$p\"" else stages.mkString(" | "))
+
+// The text the probe sent: none unless the path is a regular file within the limit; an error where
+// its bytes are not UTF-8 text.
+private probedText(probed: Probed) -> Result[string, string]
+  val t = probed.rest.getOrElse("")
+  if t.exists(c -> c == '\u{FFFD}') then return Err("the file holds bytes that are not UTF-8 text")
+  Ok(t)
+
+class ReplaceInFileProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val p = quote(node.id.title)?
+    val read = textCommand(node, ctx)?
+    Ok(
+      [
+        Shell(
+          s"p=$p\n" + "if [ -L \"$p\" ]; then\n"
+            + "  echo type=link\n"
+            + "elif [ -d \"$p\" ]; then\n"
+            + "  echo type=dir\n"
+            + "elif [ -f \"$p\" ]; then\n"
+            + "  echo type=file\n"
+            + "  echo \"sum=$(cksum <\"$p\")\"\n"
+            + "  s=$(wc -c <\"$p\")\n"
+            + "  echo size=$s\n"
+            + s"  if [ $$s -le $replaceLimit ]; then\n"
+            + "    echo --\n"
+            + s"    $read\n"
+            + "  fi\n"
+            + "elif [ -e \"$p\" ]; then\n"
+            + "  echo type=other\n"
+            + "else\n"
+            + "  echo type=absent\n"
+            + "fi"
+        )
+      ]
+    )
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the file cannot be read (status ${o.code}): ${o.stderr.trim}")
+    val probed = readProbed(o.stdout)
+    _ = regexField(node, "pattern")?
+    _ = regexField(node, "onlyAfter")?
+    _ = regexField(node, "onlyBefore")?
+    _ = replacementOf(node)?
+    _ = validateLine(node)?
+    probed.value("type") match
+      "file" ->
+        if probed.rest.isEmpty
+          return Err(
+            s"the file is ${probed.value("size").trim} bytes, and a `replaceInFile` reads at most $replaceLimit"
+          )
+        val (text, swaps) = replacedText(node, ctx, probedText(probed)?)?
+        if swaps.isEmpty then return Ok(Delta(InSync, "", [], None, probed))
+        val (hunks, changes) = swapHunks(text, swaps)
+        val words = if swaps.length == 1 then "1 match replaced" else s"${swaps.length} matches replaced"
+        Ok(Delta(Modify, words, changes.map((was, now) -> FieldChange("text", was, now)), None, probed, hunks))
+      _ -> editTrouble(node, ctx, probed, "text replaced (no such file yet)", [])
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val (text, swaps) = replacedText(node, ctx, probedText(delta.current)?)?
+    val guard =
+      s"if [ \"$$(cksum <\"$$p\")\" != ${quote(delta.current.value("sum"))?} ]; then echo 'replaceInFile: the file changed after it was read' >&2; exit 1; fi\n"
+    writeStep(node, ctx, guard, "cat", swapped(text, swaps).utf8)

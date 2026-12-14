@@ -6,9 +6,9 @@ import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
   cronVariableValueError, failTextEmpty, gitRevisionError, hostnameError, kindNamed, linePatternError, localeBuiltin,
   localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError, mountPointError, mountWordError,
-  mountedAbsent, normalAbsolute, okStatusError, PathWait, refusedPurge, retriesError, sha256Error, sysctlKeyError,
-  sysctlValueError, timezoneError, upgradeModeError, waitAddressError, waitContainsError, waitFieldError,
-  waitStatusError, waitTargetOf
+  mountedAbsent, normalAbsolute, okStatusError, PathWait, refusedPurge, RegexT, ReplacementT, retriesError, sha256Error,
+  sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError, waitAddressError, waitContainsError,
+  waitFieldError, waitStatusError, waitTargetOf
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -20,8 +20,8 @@ import dev.avinlang.fettle.syntax.{
   DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE,
   FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, ResourceDecl,
-  ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP, TypeExpr,
-  UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
+  ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE, TupleP,
+  TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -1022,6 +1022,8 @@ class Checker(
             )
             Some(f) if name == "source" && fieldTy(f.kind) == PathTy && packageOf(currentFile, packages).isDefined ->
               packageSource(value, env)
+            // `replaceFields` checks a pattern and a replacement, which read each other.
+            Some(f) if f.kind == RegexT || f.kind == ReplacementT -> ()
             Some(f) ->
               val wanted = fieldTy(f.kind)
               val inner = if name == "validate" then Local("staged", PathTy, sp, false) :: env else env
@@ -1069,8 +1071,11 @@ class Checker(
       if f.required && !set.contains(f.name)
         error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `${f.name}`", r.span, s"no `${f.name}`")
     if r.kind == "cron" then cronJob(r, set.toVector)
-    if r.kind == "lineInFile" || r.kind == "blockInFile" then linePattern(r)
+    if r.kind == "lineInFile" || r.kind == "blockInFile"
+      linePattern(r)
+      placements(r)
     if r.kind == "blockInFile" then blockFields(r, set.toVector)
+    if r.kind == "replaceInFile" then replaceFields(r, env)
     if r.kind == "archive" && !set.contains("url") && !set.contains("source")
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
@@ -1368,19 +1373,10 @@ class Checker(
           )
         _ -> ()
 
-  // A `blockInFile`'s marker parts as written out (`E0261`, decision 158), its placements, of which
-  // one at most is given (`E0262`, decision 159), and its `block`, which a block not declared absent
-  // needs. Computed ones are the provider's to check.
-  private blockFields(r: ResourceDecl, set: Vector[string])
+  // The placements of a `lineInFile` or a `blockInFile`, of which one at most is given (`E0262`,
+  // decisions 159 and 239); a computed `atStart` is counted when the host is planned.
+  private placements(r: ResourceDecl)
     var placed = 0
-    for s in r.body
-      s match
-        FieldS(name, StrE(parts, _, sp), _) if name == "name" || name == "comment" || name == "commentEnd" ->
-          literalText(parts).flatMap(t -> blockMarkerError(name, t)).foreach(
-            e -> error("E0261", e, sp, "not part of a marker line")
-          )
-        _ -> ()
-    // A computed `atStart` is counted when the host is planned.
     for s in r.body
       s match
         FieldS(name, value, sp) if name == "insertAfter" || name == "insertBefore" || name == "atStart" ->
@@ -1390,14 +1386,115 @@ class Checker(
             if placed > 1
               error(
                 "E0262",
-                "a `blockInFile` is placed by one of `insertAfter`, `insertBefore` and `atStart`, and this is a second",
+                s"${article(r.kind)} `${r.kind}` is placed by one of `insertAfter`, `insertBefore` and `atStart`, and this is a second",
                 sp,
                 "a second placement",
                 "keep one of them"
               )
         _ -> ()
+
+  // A `blockInFile`'s marker parts as written out (`E0261`, decision 158) and its `block`, which a
+  // block not declared absent needs. Computed ones are the provider's to check.
+  private blockFields(r: ResourceDecl, set: Vector[string])
+    for s in r.body
+      s match
+        FieldS(name, StrE(parts, _, sp), _) if name == "name" || name == "comment" || name == "commentEnd" ->
+          literalText(parts).flatMap(t -> blockMarkerError(name, t)).foreach(
+            e -> error("E0261", e, sp, "not part of a marker line")
+          )
+        _ -> ()
     if !set.contains("present") && !set.contains("block")
       error("E0245", "a `blockInFile` needs the field `block`", r.span, "no `block`")
+
+  // A `replaceInFile`'s patterns and its `replacement` (decision 239). Each pattern is a `regex` or a
+  // `string`, a string literal compiled here (`E0325`). The replacement is a `string`, or a function
+  // of the groups of `pattern`, one parameter for each group in order or one for the whole match
+  // where it has none (`E0328`), which needs a pattern whose groups `check` counts (`E0326`), and
+  // whose parameters are only put into its text (`E0330`).
+  private replaceFields(r: ResourceDecl, env: List[Local])
+    var groups = refusedPattern
+    var pattern: Option[Expr] = None
+    for s in r.body
+      s match
+        FieldS(name, value, _) if name == "pattern" || name == "onlyAfter" || name == "onlyBefore" ->
+          val n = patternField(r.kind, name, value, env)
+          if name == "pattern"
+            groups = n
+            pattern = Some(value)
+        _ -> ()
+    for s in r.body
+      s match
+        FieldS("replacement", LambdaE(ps, body, ls), _) ->
+          val wanted = max(groups, 1)
+          if groups == unknownGroups
+            error(
+              "E0326",
+              "a `replacement` function needs the groups of `pattern`, and a pattern in a `string` has them only at evaluation",
+              pattern.map(p -> p.extent).getOrElse(ls),
+              "a string",
+              "write the pattern as `re\"…\"`, whose groups `check` counts"
+            )
+          else if groups >= 0 && ps.length != wanted
+            val what = if groups == 0 then "the whole match, as there are no groups" else s"its ${count(groups)} groups"
+            error(
+              "E0328",
+              s"`pattern` gives the function ${count(wanted)} ${if wanted == 1 then "string" else "strings"}, $what, and the function takes ${count(ps.length)}",
+              ls,
+              s"${count(ps.length)} ${if ps.length == 1 then "parameter" else "parameters"}",
+              "write one parameter for each group, in order: `(key, value) -> \"$key = $value\"`"
+            )
+          val inner = scoped(ps.map(p -> Local(p, StrTy, ls, false)), env)
+          fieldMismatch(expr(body, inner, Some(StrTy)), StrTy, body, r.kind, "replacement")
+          splicedOnly(body, ps, true)
+        FieldS("replacement", value, _) ->
+          fieldMismatch(expr(value, env, Some(StrTy)), StrTy, value, r.kind, "replacement")
+        _ -> ()
+
+  // Checks the pattern field `name` of `kind`, answering the groups of a `regex`, `unknownGroups` for
+  // a `string` and `refusedPattern` for anything else.
+  private patternField(kind: string, name: string, value: Expr, env: List[Local]) -> int =
+    expr(value, env, None) match
+      RegexTy(n) -> n
+      StrTy ->
+        value match
+          StrE(parts, _, ps) -> literalText(parts).foreach(p -> regexOf(p, p) match
+            Err(why) -> error("E0325", why, ps, "not a regex")
+            Ok(_) -> ())
+          _ -> ()
+        unknownGroups
+      ErrTy -> refusedPattern
+      other ->
+        error(
+          "E0207",
+          s"the field `$name` of `$kind` is a `regex` or a `string`, but this is ${quotedWithArticle(other.shown)}",
+          value.extent,
+          s"${article(other.shown)} ${other.shown}"
+        )
+        refusedPattern
+
+  // Refuses each use in `e` of a parameter of a `replacement` function, `ps`, other than being put
+  // into its text (`E0330`): the whole body, an interpolation of a string that is, or a side of a
+  // `+` that is. The text is made once, with a place for each group, and filled for each match.
+  private splicedOnly(e: Expr, ps: List[string], spliced: bool)
+    e match
+      NameE(n, s) ->
+        if !spliced && ps.contains(n)
+          error(
+            "E0330",
+            s"`$n` is a group of `pattern`, and a `replacement` function only puts its groups into its text",
+            s,
+            "used as a value",
+            s"write it as `$$$n` in a string, or join it with `+`"
+          )
+      StrE(parts, _, _) -> for p in parts
+        p match
+          ExprP(x) -> splicedOnly(x, ps, spliced)
+          TextP(_) -> ()
+      BinaryE("+", l, r, _) ->
+        splicedOnly(l, ps, spliced)
+        splicedOnly(r, ps, spliced)
+      other -> for c in subExprs(other)
+        splicedOnly(c, ps, false)
 
   // An archive's `stripComponents` written out as a negative number, which strips nothing: it is
   // 0 or more. A computed one is checked when the host is planned.

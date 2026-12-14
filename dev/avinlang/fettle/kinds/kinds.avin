@@ -18,6 +18,11 @@ data FieldType
   CommandT
   // The text of a file: a `string`, or a `secret` where the field is secret-capable.
   ContentT
+  // A regular expression of Avin's dialect (decision 238): a `regex` (`re"…"`) or a `string`.
+  RegexT
+  // What a match is replaced by (decision 239): a `string`, or a function of the groups of the
+  // resource's `pattern` that splices them into text.
+  ReplacementT
 
 // One field: its name, its type, whether a secret may stand in it, its default as written in the
 // design (empty where the field is unset unless given), and whether every resource must set it.
@@ -417,7 +422,8 @@ val aptRepositoryKind: KindSpec = KindSpec(
 )
 
 // One line of a file whose other lines are not the program's: present anywhere in it, or in none of
-// its lines, the lines matching `replaces` replaced by it (section 10, decisions 79 and 130).
+// its lines, the lines matching `replaces` replaced by it (section 10, decisions 79 and 130); a line
+// added goes where `insertAfter`, `insertBefore` or `atStart` places it (decision 239).
 val lineInFileKind: KindSpec = KindSpec(
   "lineInFile",
   PathT,
@@ -425,6 +431,9 @@ val lineInFileKind: KindSpec = KindSpec(
   [
     FieldSpec("line", StringT, required = true),
     FieldSpec("replaces", StringT),
+    FieldSpec("insertAfter", StringT),
+    FieldSpec("insertBefore", StringT),
+    FieldSpec("atStart", BoolT, false, "false"),
     FieldSpec("validate", CommandT),
     FieldSpec("present", BoolT, false, "true")
   ]
@@ -449,6 +458,23 @@ val blockInFileKind: KindSpec = KindSpec(
     FieldSpec("atStart", BoolT, false, "false"),
     FieldSpec("validate", CommandT),
     FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// Every match of `pattern` in a file whose text is not otherwise the program's, replaced by
+// `replacement`, Ansible's `replace` (decision 239): the pattern is Avin's regex, run on the control
+// machine over the whole file with `^` and `$` at each line's edges; `onlyAfter` and `onlyBefore`
+// bound the text searched. A path holds several, one a pattern.
+val replaceInFileKind: KindSpec = KindSpec(
+  "replaceInFile",
+  PathT,
+  "ReplaceInFile",
+  [
+    FieldSpec("pattern", RegexT, required = true),
+    FieldSpec("replacement", ReplacementT, required = true),
+    FieldSpec("onlyAfter", RegexT),
+    FieldSpec("onlyBefore", RegexT),
+    FieldSpec("validate", CommandT)
   ]
 )
 
@@ -582,8 +608,8 @@ val failTextEmpty: string = "`failIfOutputHas` is empty, and every output holds 
 // Every built-in kind, in the order the design lists them.
 val builtinKinds: List[KindSpec] = [
   packageKind, upgradeKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind,
-  blockInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind, waitForKind,
-  sysctlKind, hostnameKind, timezoneKind, mountKind, localeKind
+  blockInFileKind, replaceInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind,
+  gitCheckoutKind, waitForKind, sysctlKind, hostnameKind, timezoneKind, mountKind, localeKind
 ]
 
 // The built-in kind named `name`.

@@ -1,6 +1,7 @@
 p=/etc/conf
 if ! e=$(R='a{1' LC_ALL=C awk 'BEGIN { if ("" ~ ("^(" ENVIRON["R"] ")$")) { } }' 2>&1 </dev/null); then
   echo type=pattern
+  echo field=replaces
   echo --
   printf '%s\n' "$e"
 elif [ -L "$p" ]; then
@@ -10,18 +11,27 @@ elif [ -d "$p" ]; then
 elif [ -f "$p" ]; then
   echo type=file
   echo --
-  L=a R='a{1' P=1 W=0 LC_ALL=C awk 'BEGIN { l = ENVIRON["L"] ""; r = ENVIRON["R"] ""; want = ENVIRON["P"] == "1"; out = ENVIRON["W"] == "1"; same = 0; cr = ""; re = "^(" r ")$" }
+  L=a R='a{1' A='' F='' S=0 P=1 W=0 LC_ALL=C awk 'BEGIN { l = ENVIRON["L"] ""; r = ENVIRON["R"] ""; a = ENVIRON["A"] ""; f = ENVIRON["F"] ""; top = ENVIRON["S"] == "1"; want = ENVIRON["P"] == "1"; out = ENVIRON["W"] == "1"; same = 0; cr = ""; re = "^(" r ")$"; ra = "^(" a ")$"; rf = "^(" f ")$"; h = -1; hold = out && want && (a != "" || f != "" || top); n = 0 }
 {
   t = $0 ""; cr = ""
   if (t ~ /\r$/) { t = substr(t, 1, length(t) - 1); cr = "\r" }
+  if (a != "" && t ~ ra) h = NR
+  if (f != "" && t ~ rf) h = NR - 1
   if (t == l || (r != "" && t ~ re)) {
     same++
     if (!want || (r != "" && same > 1)) { if (!out) print "-" NR ":" t; next }
-    if (t != l) { if (out) print l cr; else print "~" NR ":" t; next }
+    if (t != l) { if (out) { if (hold) b[++n] = l cr; else print l cr } else print "~" NR ":" t; next }
   }
-  if (out) print
+  if (hold) b[++n] = $0; else if (out) print
 }
-END { if (want && same == 0) { if (out) print l cr; else print "+" NR } }' "$p"
+END {
+  at = NR; if (top) at = 0; else if (h >= 0) at = h
+  add = want && same == 0
+  if (!out) { if (add) print "+" at; exit 0 }
+  if (!hold) { if (add) print l cr; exit 0 }
+  if (add && at == 0) print l cr
+  for (i = 1; i <= n; i++) { print b[i]; if (add && i == at) print l cr }
+}' "$p"
 elif [ -e "$p" ]; then
   echo type=other
 else
