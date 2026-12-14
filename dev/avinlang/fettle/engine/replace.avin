@@ -2,7 +2,7 @@ module dev.avinlang.fettle.engine
 
 import avin.regex.{Match, MatchError, Regex}
 import dev.avinlang.fettle.check.{regexOf}
-import dev.avinlang.fettle.graph.{IntV, ListV, Node, StrV, Value}
+import dev.avinlang.fettle.graph.{IntV, ListV, Node, StrV, Value, editsOnControl}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The provider of `replaceInFile`, Ansible's `replace` (decision 239): every match of `pattern` in a
@@ -16,7 +16,8 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 //
 // A `replaceInFile` follows the `lineInFile`s and `blockInFile`s of its path (the graph refuses one
 // of those declared after it, `E0331`), so the probe sends the file as their writing `awk` programs
-// leave it, and several `replaceInFile`s of one path replace, here, in the order declared. The
+// leave it, and the `replaceInFile`s and `iniSetting`s (decision 242) of one path edit, here, in the
+// order declared; the probe, the plan and the step below are both kinds'. The
 // file is never created, a symlink is not edited through, and a file of more than `replaceLimit`
 // bytes, or whose bytes are not UTF-8 text, cannot be planned. The step writes the text only while
 // the file still has the checksum the probe read (`cksum`), so what it writes is what the plan showed.
@@ -106,16 +107,21 @@ private swapped(text: string, swaps: Vector[Swap]) -> string
   out.write(text.slice(at, text.byteLength))
   out.text
 
-// The text the `replaceInFile`s of `node`'s path before it, then `node`, make of `text`, and the
-// swaps `node` makes in the text they leave.
+// The swaps `node`, a `replaceInFile` or an `iniSetting`, makes in `text`.
+private controlSwaps(node: Node, text: string) -> Result[Vector[Swap], string] = node.id.kind match
+  "iniSetting" -> iniSwaps(node, text)
+  _ -> swapsOf(node, text)
+
+// The text the `replaceInFile`s and `iniSetting`s of `node`'s path before it, then `node`, make of
+// `text`, and the swaps `node` makes in the text they leave.
 private replacedText(node: Node, ctx: Context, text: string) -> Result[(string, Vector[Swap]), string]
   var t = text
   for e in earlierEdits(node, ctx)
-    if e.id.kind == "replaceInFile"
-      swapsOf(e, t) match
+    if editsOnControl(e.id.kind)
+      controlSwaps(e, t) match
         Ok(s) -> t = swapped(t, s)
         Err(_) -> return Err(s"`${e.id.shown}`, before it on this path, cannot be planned")
-  val swaps = swapsOf(node, t)?
+  val swaps = controlSwaps(node, t)?
   Ok((t, swaps))
 
 // The lines of `text`, a run of whole lines: none for the empty text, and a line break at its very
@@ -154,7 +160,16 @@ private swapHunks(text: string, swaps: Vector[Swap]) -> (Vector[string], Vector[
       last = max(last, if joins then through + 1 else through)
       j += 1
     val from = lines(first)
-    val to = if last + 1 < lines.length then lines(last + 1) else text.byteLength
+    // A swap of whole lines for whole lines (either maybe none) shows only those: lines put in at a
+    // line's start are added lines alone, and whole lines taken out removed lines alone.
+    val one = swaps(k)
+    val whole =
+      j == k + 1 && one.start == from && (one.by.isEmpty || one.by.endsWith("\n")) && (
+        one.end == one.start || bytes(
+          one.end - 1
+        ) == byte(10)
+      )
+    val to = if whole then one.end else if last + 1 < lines.length then lines(last + 1) else text.byteLength
     val old = text.slice(from, to)
     val made = swapped(old, swaps.slice(k, j).map(s -> Swap(s.start - from, s.end - from, s.by)))
     val gone = linesOf(old)
@@ -185,7 +200,7 @@ private lineAt(starts: Vector[int], at: int) -> int
 private textCommand(node: Node, ctx: Context) -> Result[string, string]
   val stages = Buffer[string]()
   for e in earlierEdits(node, ctx)
-    if e.id.kind != "replaceInFile"
+    if !editsOnControl(e.id.kind)
       editCommand(e, true, if stages.isEmpty then "\"$p\"" else "") match
         Ok(c) -> stages += c
         Err(_) -> return Err(s"`${e.id.shown}`, before it on this path, cannot be planned")
@@ -198,60 +213,98 @@ private probedText(probed: Probed) -> Result[string, string]
   if t.exists(c -> c == '\u{FFFD}') then return Err("the file holds bytes that are not UTF-8 text")
   Ok(t)
 
-class ReplaceInFileProvider(): Provider
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
-    val p = quote(node.id.title)?
-    val read = textCommand(node, ctx)?
-    Ok(
-      [
-        Shell(
-          s"p=$p\n" + "if [ -L \"$p\" ]; then\n"
-            + "  echo type=link\n"
-            + "elif [ -d \"$p\" ]; then\n"
-            + "  echo type=dir\n"
-            + "elif [ -f \"$p\" ]; then\n"
-            + "  echo type=file\n"
-            + "  echo \"sum=$(cksum <\"$p\")\"\n"
-            + "  s=$(wc -c <\"$p\")\n"
-            + "  echo size=$s\n"
-            + s"  if [ $$s -le $replaceLimit ]; then\n"
-            + "    echo --\n"
-            + s"    $read\n"
-            + "  fi\n"
-            + "elif [ -e \"$p\" ]; then\n"
-            + "  echo type=other\n"
-            + "else\n"
-            + "  echo type=absent\n"
-            + "fi"
+// The probe of `node`, a `replaceInFile` or an `iniSetting`: the type of its path and, for a regular
+// file, its checksum, its size and, within the limit, its text as the lines and blocks of its path
+// before `node` leave it.
+private controlProbe(node: Node, ctx: Context) -> Result[Vector[Command], string]
+  val p = quote(node.id.title)?
+  val read = textCommand(node, ctx)?
+  Ok(
+    [
+      Shell(
+        s"p=$p\n" + "if [ -L \"$p\" ]; then\n"
+          + "  echo type=link\n"
+          + "elif [ -d \"$p\" ]; then\n"
+          + "  echo type=dir\n"
+          + "elif [ -f \"$p\" ]; then\n"
+          + "  echo type=file\n"
+          + "  echo \"sum=$(cksum <\"$p\")\"\n"
+          + "  s=$(wc -c <\"$p\")\n"
+          + "  echo size=$s\n"
+          + s"  if [ $$s -le $replaceLimit ]; then\n"
+          + "    echo --\n"
+          + s"    $read\n"
+          + "  fi\n"
+          + "elif [ -e \"$p\" ]; then\n"
+          + "  echo type=other\n"
+          + "else\n"
+          + "  echo type=absent\n"
+          + "fi"
+      )
+    ]
+  )
+
+// What the probe of `node`, a `replaceInFile` or an `iniSetting`, found: the swaps it makes in the
+// file's text, shown as hunks and described by `words` (of the text they are made in and the swaps),
+// or, with no regular file to edit, `deferred` where something before it may make one.
+private controlDelta(
+    node: Node,
+    outputs: Vector[Output],
+    ctx: Context,
+    deferred: string,
+    words: (string, Vector[Swap]) -> string
+) -> Result[Delta, string]
+  if outputs.length != 1 then return Err("the probe gave no output")
+  val o = outputs(0)
+  if !o.succeeded then return Err(s"the file cannot be read (status ${o.code}): ${o.stderr.trim}")
+  val probed = readProbed(o.stdout)
+  _ = validateLine(node)?
+  probed.value("type") match
+    "file" ->
+      if probed.rest.isEmpty
+        return Err(
+          s"the file is ${probed.value("size").trim} bytes, and ${kindArticle(node.id.kind)} `${node.id.kind}` reads at most $replaceLimit"
         )
-      ]
-    )
+      val (text, swaps) = replacedText(node, ctx, probedText(probed)?)?
+      if swaps.isEmpty then return Ok(Delta(InSync, "", [], None, probed))
+      val (hunks, changes) = swapHunks(text, swaps)
+      Ok(
+        Delta(
+          Modify,
+          words(text, swaps),
+          changes.map((was, now) -> FieldChange("text", was, now)),
+          None,
+          probed,
+          hunks
+        )
+      )
+    _ -> editTrouble(node, ctx, probed, deferred, [])
+
+// The step of `node`, a `replaceInFile` or an `iniSetting`: the text its swaps make written while the
+// file still has the checksum the probe read.
+private controlSteps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+  val (text, swaps) = replacedText(node, ctx, probedText(delta.current)?)?
+  val kind = node.id.kind
+  val guard =
+    s"if [ \"$$(cksum <\"$$p\")\" != ${quote(delta.current.value("sum"))?} ]; then echo '$kind: the file changed after it was read' >&2; exit 1; fi\n"
+  writeStep(node, ctx, guard, "cat", swapped(text, swaps).utf8)
+
+class ReplaceInFileProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = controlProbe(node, ctx)
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
-    if outputs.length != 1 then return Err("the probe gave no output")
-    val o = outputs(0)
-    if !o.succeeded then return Err(s"the file cannot be read (status ${o.code}): ${o.stderr.trim}")
-    val probed = readProbed(o.stdout)
-    _ = regexField(node, "pattern")?
-    _ = regexField(node, "onlyAfter")?
-    _ = regexField(node, "onlyBefore")?
-    _ = replacementOf(node)?
-    _ = validateLine(node)?
-    probed.value("type") match
-      "file" ->
-        if probed.rest.isEmpty
-          return Err(
-            s"the file is ${probed.value("size").trim} bytes, and a `replaceInFile` reads at most $replaceLimit"
-          )
-        val (text, swaps) = replacedText(node, ctx, probedText(probed)?)?
-        if swaps.isEmpty then return Ok(Delta(InSync, "", [], None, probed))
-        val (hunks, changes) = swapHunks(text, swaps)
-        val words = if swaps.length == 1 then "1 match replaced" else s"${swaps.length} matches replaced"
-        Ok(Delta(Modify, words, changes.map((was, now) -> FieldChange("text", was, now)), None, probed, hunks))
-      _ -> editTrouble(node, ctx, probed, "text replaced (no such file yet)", [])
+    if outputs.length == 1 && outputs(0).succeeded
+      _ = regexField(node, "pattern")?
+      _ = regexField(node, "onlyAfter")?
+      _ = regexField(node, "onlyBefore")?
+      _ = replacementOf(node)?
+    controlDelta(
+      node,
+      outputs,
+      ctx,
+      "text replaced (no such file yet)",
+      (_, swaps) -> if swaps.length == 1 then "1 match replaced" else s"${swaps.length} matches replaced"
+    )
 
-  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
-    val (text, swaps) = replacedText(node, ctx, probedText(delta.current)?)?
-    val guard =
-      s"if [ \"$$(cksum <\"$$p\")\" != ${quote(delta.current.value("sum"))?} ]; then echo 'replaceInFile: the file changed after it was read' >&2; exit 1; fi\n"
-    writeStep(node, ctx, guard, "cat", swapped(text, swaps).utf8)
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] =
+    controlSteps(node, delta, ctx)

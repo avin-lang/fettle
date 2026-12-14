@@ -1,0 +1,209 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node}
+import dev.avinlang.fettle.kinds.{iniFieldError, iniTrim}
+import dev.avinlang.fettle.shell.{Command, Output}
+
+// The provider of `iniSetting`, Ansible's `ini_file` (decision 242): one option of one section of an
+// INI file whose other lines are not the program's. It edits on the control machine, as a
+// `replaceInFile` does (decision 239), with the same probe, guard and step: the probe sends the file's
+// text, the setting is made in it here as swaps of whole lines, shown as hunks, and the step writes
+// the text back while the file still has the checksum the probe read.
+//
+// The file is read line by line, each line without its line break and a carriage return before it:
+// a line whose text, trimmed of spaces and tabs, begins with `[` and holds `]` is a section header
+// naming the trimmed text between them; one beginning with `;` or `#` is a comment, never edited;
+// any other line that is not blank is an option, named by its text up to its first `=`, trimmed, and
+// valued by the rest, trimmed (none where there is no `=`). The lines before the first header are
+// the options of no section; a section's lines run from each header naming it to the next header,
+// so a section written twice is one. Names are compared exactly, case and all.
+//
+// A setting present: the first line of its option in its section is the setting's, rewritten when its
+// value differs (or, with `separator`, when the line is not exactly as written), keeping its indent
+// and its own separator; every later line of the option in the section is removed. With no such line
+// the setting's line is added after the section's last option, or, in a section with none, after its
+// header and the lines directly below it up to the first blank one (before the file's first header,
+// at the top); a section the file does not hold is added at the end, after a blank line. A setting
+// absent removes every line of its option in its section and leaves the section's header. Lines added
+// end as the file's lines do (`\r\n` where its first line does), and a file whose last line has no
+// line break keeps having none.
+
+// One line of a file: where it starts, where the next starts, its text without the line break and a
+// carriage return before it, and whether a line break ends it.
+private data IniLine(start: int, next: int, text: string, ended: bool)
+
+// The lines of `text`.
+private iniLines(text: string) -> Vector[IniLine]
+  val out = Buffer[IniLine]()
+  var at = 0
+  while at < text.byteLength
+    val nl = text.indexOf("\n", at)
+    val end = if nl < 0 then text.byteLength else nl
+    val next = if nl < 0 then text.byteLength else nl + 1
+    val raw = text.slice(at, end)
+    out += IniLine(at, next, if raw.endsWith("\r") then raw.slice(0, raw.byteLength - 1) else raw, nl >= 0)
+    at = next
+  out.toVector
+
+// The section a header line names, if `line` is a header.
+private headerOf(line: string) -> Option[string]
+  val t = iniTrim(line)
+  if !t.startsWith("[") then return None
+  val close = t.indexOf("]")
+  if close < 0 then None else Some(iniTrim(t.slice(1, close)))
+
+// Whether `line` is blank, or a comment.
+private blankLine(line: string) -> bool = iniTrim(line).isEmpty
+
+private commentLine(line: string) -> bool
+  val t = iniTrim(line)
+  t.startsWith(";") || t.startsWith("#")
+
+// The option `line` names, if it is an option line: its text up to its first `=`, trimmed.
+private optionOf(line: string) -> Option[string] =
+  if blankLine(line) || commentLine(line) || headerOf(line).isDefined then None
+  else
+    val eq = line.indexOf("=")
+    Some(iniTrim(if eq < 0 then line else line.slice(0, eq)))
+
+// The spaces and tabs at the start of `line`.
+private indentOf(line: string) -> string
+  val from = line.indexWhere(c -> c != ' ' && c != '\t')
+  if from < 0 then line else line.slice(0, from)
+
+// The separator of an option line with `=`: the spaces and tabs around its first `=`, and the `=`.
+// A line with nothing after its `=` is given the spaces before it on both sides.
+private separatorOf(line: string) -> Option[string]
+  val eq = line.indexOf("=")
+  if eq < 0 then return None
+  val before = line.slice(0, eq)
+  val gap = before.slice(iniTrim(before).byteLength + indentOf(before).byteLength, before.byteLength)
+  val after = line.slice(eq + 1, line.byteLength)
+  val lead = indentOf(after)
+  Some(gap + "=" + (if iniTrim(after).isEmpty then gap else lead))
+
+// The value of an option line, if it has `=`: what follows its first `=`, trimmed.
+private valueOf(line: string) -> Option[string]
+  val eq = line.indexOf("=")
+  if eq < 0 then None else Some(iniTrim(line.slice(eq + 1, line.byteLength)))
+
+// What an `iniSetting` declares, its fields read and held to what reads back as written.
+private data IniWanted(
+    section: Option[string],
+    option: string,
+    value: Option[string],
+    separator: Option[string],
+    present: bool
+)
+
+private iniWanted(node: Node) -> Result[IniWanted, string]
+  for f in ["section", "option", "value", "separator"]
+    text(node, f).flatMap(t -> iniFieldError(f, t)) match
+      Some(e) -> return Err(e)
+      None -> ()
+  val option = text(node, "option") match
+    Some(o) -> o
+    None -> return Err("an `iniSetting` needs the field `option`")
+  Ok(IniWanted(text(node, "section"), option, text(node, "value"), text(node, "separator"), present(node)))
+
+// The line `w` makes of `line`, its option's line, or of a line it adds when `line` is empty: the
+// line's indent, the option and, for a value, the separator (`w`'s, else the line's own, else ` = `)
+// and the value.
+private settingLine(w: IniWanted, line: string, indent: string) -> string = w.value match
+  None -> indent + w.option
+  Some(v) -> indent + w.option + w.separator.orElse(separatorOf(line)).getOrElse(" = ") + v
+
+// Whether the option line `line` already reads as `w` declares.
+private settingHeld(w: IniWanted, line: string) -> bool = (w.value, w.separator) match
+  (Some(v), None) -> valueOf(line) == Some(v)
+  _ -> line == settingLine(w, line, indentOf(line))
+
+// The swaps an `iniSetting` (`w`) makes in `text`, and what they do in words; none when the file
+// already holds the setting as declared.
+private iniChange(w: IniWanted, text: string) -> (Vector[Swap], string)
+  val lines = iniLines(text)
+  val eol = if lines.nonEmpty && lines(0).ended && text.slice(
+    lines(0).start,
+    lines(0).next
+  ).endsWith("\r\n") then "\r\n" else "\n"
+  // Which lines are the option's in its section, and, in the section's first stretch, its last option
+  // line and the end of the lines directly below its header.
+  val found = Buffer[int]()
+  var inside = w.section.isEmpty
+  var stretches = if inside then 1 else 0
+  var lastOption = -1
+  var leading = -1
+  var open = inside
+  for i in 0 ..< lines.length
+    val l = lines(i).text
+    headerOf(l) match
+      Some(h) ->
+        inside = w.section == Some(h)
+        if inside
+          stretches += 1
+          if stretches == 1
+            leading = i
+            open = true
+      None if inside ->
+        if optionOf(l) == Some(w.option) then found += i
+        if stretches == 1
+          if optionOf(l).isDefined then lastOption = i
+          if blankLine(l) then open = false
+          else if open then leading = i
+      None -> ()
+  if !w.present
+    val gone = found.toVector.map(i -> Swap(lines(i).start, lines(i).next, ""))
+    if gone.isEmpty then return ([], "")
+    return (gone, if gone.length == 1 then "1 line removed" else s"${gone.length} lines removed")
+  if found.nonEmpty
+    val first = lines(found(0))
+    val out = Buffer[Swap]()
+    if !settingHeld(w, first.text)
+      out += Swap(first.start, first.start + first.text.byteLength, settingLine(w, first.text, indentOf(first.text)))
+    for i in found.toVector.drop(1)
+      out += Swap(lines(i).start, lines(i).next, "")
+    val extra = found.length - 1
+    val dropped = if extra == 1 then "1 duplicate removed" else s"$extra duplicates removed"
+    val words =
+      if out.isEmpty then ""
+      else if extra == 0 then "1 line changed"
+      else if settingHeld(w, first.text) then dropped
+      else s"1 line changed, $dropped"
+    return (out.toVector, words)
+  val indent = if lastOption >= 0 then indentOf(lines(lastOption).text) else ""
+  val added = settingLine(w, "", indent)
+  if stretches == 0
+    // The section is added at the end, after a blank line.
+    val header = s"[${w.section.getOrElse("")}]"
+    if lines.isEmpty then return ([Swap(0, 0, header + eol + added + eol)], "section and line added")
+    val last = lines(lines.length - 1)
+    val gap = if blankLine(last.text) then "" else eol
+    val by = if last.ended then gap + header + eol + added + eol else eol + gap + header + eol + added
+    return ([Swap(text.byteLength, text.byteLength, by)], "section and line added")
+  val after = if lastOption >= 0 then lastOption else leading
+  if after < 0 then return ([Swap(0, 0, added + eol)], "1 line added")
+  val l = lines(after)
+  ([Swap(l.next, l.next, if l.ended then added + eol else eol + added)], "1 line added")
+
+// The swaps `node`, an `iniSetting`, makes in `text`.
+private iniSwaps(node: Node, text: string) -> Result[Vector[Swap], string]
+  val (swaps, _) = iniChange(iniWanted(node)?, text)
+  Ok(swaps)
+
+class IniSettingProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = controlProbe(node, ctx)
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val w = iniWanted(node)?
+    controlDelta(
+      node,
+      outputs,
+      ctx,
+      "setting added (no such file yet)",
+      (t, _) ->
+        val (_, words) = iniChange(w, t)
+        words
+    )
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] =
+    controlSteps(node, delta, ctx)

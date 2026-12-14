@@ -4,14 +4,14 @@ import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
-  cronVariableValueError, failTextEmpty, gitRevisionError, hostnameError, kindNamed, linePatternError, mountNumberError,
-  mountPointError, mountWordError, mountedAbsent, normalAbsolute, okStatusError, PathWait, refusedPurge, RegexT,
-  ReplacementT, retriesError, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
-  waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
+  cronVariableValueError, failTextEmpty, gitRevisionError, hostnameError, iniFieldCode, iniFieldError, kindNamed,
+  linePatternError, mountNumberError, mountPointError, mountWordError, mountedAbsent, normalAbsolute, okStatusError,
+  PathWait, refusedPurge, RegexT, ReplacementT, retriesError, sha256Error, sysctlKeyError, sysctlValueError,
+  timezoneError, upgradeModeError, waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
-import dev.avinlang.fettle.graph.{ResourceId, identityField, versionError, versionHelp}
+import dev.avinlang.fettle.graph.{ResourceId, identityField, iniKey, versionError, versionHelp}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
@@ -1086,6 +1086,7 @@ class Checker(
       placements(r)
     if r.kind == "blockInFile" then blockFields(r, set.toVector)
     if r.kind == "replaceInFile" then replaceFields(r, env)
+    if r.kind == "iniSetting" then iniFields(r)
     if r.kind == "archive" && !set.contains("url") && !set.contains("source")
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
@@ -1374,6 +1375,22 @@ class Checker(
     if !set.contains("present") && !set.contains("block")
       error("E0245", "a `blockInFile` needs the field `block`", r.span, "no `block`")
 
+  // An `iniSetting`'s names, value and separator, where written out (decision 242): each must read
+  // back from the file as written (`E0390` to `E0393`).
+  private iniFields(r: ResourceDecl)
+    for s in r.body
+      s match
+        FieldS(name, StrE(parts, _, sp), _) ->
+          literalText(parts).flatMap(t -> iniFieldError(name, t)).foreach(
+            e -> error(
+              iniFieldCode(name),
+              e,
+              sp,
+              if name == "separator" then "not a separator" else "does not read back"
+            )
+          )
+        _ -> ()
+
   // A `replaceInFile`'s patterns and its `replacement` (decision 239). Each pattern is a `regex` or a
   // `string`, a string literal compiled here (`E0325`). The replacement is a `string`, or a function
   // of the groups of `pattern`, one parameter for each group in order or one for the whole match
@@ -1607,15 +1624,19 @@ class Checker(
             // A `lineInFile` is its path and its line (decision 133), a `blockInFile` its path and
             // its name (decision 157): one written differently is another resource here, and the
             // graph finds two that evaluate to one.
+            // An `iniSetting` is its path, its section and its option (decision 242).
             val line = identityField(r.kind).flatMap(f -> fieldWritten(r, f))
-            val written = line match
-              Some(StrE([TextP(l)], _, _)) -> Some(l)
-              Some(StrE([], _, _)) -> Some("")
-              _ -> None
+            val section = if r.kind == "iniSetting" then fieldWritten(r, "section") else None
+            val written = line.flatMap(e -> literalOf(e)) match
+              Some(l) if section.isEmpty -> Some(if r.kind == "iniSetting" then iniKey(None, l) else l)
+              Some(l) -> section.flatMap(e -> literalOf(e)).map(s -> iniKey(Some(s), l))
+              None -> None
+            val sectionShown = section.map(s -> s"${showExpr(s)} ").getOrElse("")
             // The text that tells two apart, and the name a message gives them.
             val (key, named) = (line, written) match
               (_, Some(l)) -> (s"${r.kind} $t\n$l", ResourceId(r.kind, t, Some(l)).shown)
-              (Some(v), None) -> (s"${r.kind} $t\n${showExpr(v)}", s"${r.kind} $t ${showExpr(v)}")
+              (Some(v), None) ->
+                (s"${r.kind} $t\n$sectionShown${showExpr(v)}", s"${r.kind} $t $sectionShown${showExpr(v)}")
               _ -> (s"${r.kind} $t", s"${r.kind} $t")
             seen.get(key) match
               Some(first) ->
@@ -1637,6 +1658,11 @@ class Checker(
   private kindActions(k: KindDecl) -> List[string] = k.body.flatMap(s -> s match
     ActionS(n, _, _) -> [n]
     _ -> []).distinct
+
+  // The text of `e`, a string with no interpolation in it, if it is one.
+  private literalOf(e: Expr) -> Option[string] = e match
+    StrE(parts, _, _) -> literalText(parts)
+    _ -> None
 
   // What the field `name` of `r` is written as, if `r` sets it.
   private fieldWritten(r: ResourceDecl, name: string) -> Option[Expr]

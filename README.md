@@ -514,6 +514,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `lineInFile` | path and line | `line` (required), `replaces`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `replaceInFile` | path and pattern | `pattern` and `replacement` (both required), `onlyAfter`, `onlyBefore`, `validate` | POSIX shell and `cksum` |
+| `iniSetting` | path, section and option | `option` (required), `section`, `value`, `separator`, `validate`, `present` | POSIX shell and `cksum` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
 | `command` | name | `run` (required), `creates`, `removes`, `unless`, `onlyIf`, `always`, `okStatus` (`[0]`), `failIfOutputHas`; action `run` | POSIX shell |
@@ -919,6 +920,41 @@ showed. A `replaceInFile` is its path and its pattern. It comes after the `lineI
 `blockInFile`s of its path, which the host's `awk` edits first, so one of those declared after it
 is an error (`E0331`). The rest is a line's: the file is never created, `validate` checks the
 staged file, and a path declared whole is `E0403`.
+
+An `iniSetting` is one option of one section of an INI file, Ansible's `ini_file`: `my.cnf`,
+`php.ini`, `dnf.conf`, a systemd unit's drop-in, a `.gitconfig`:
+
+```
+iniSetting "/etc/mysql/my.cnf"
+  section = "mysqld"
+  option = "bind-address"
+  value = "127.0.0.1"
+
+iniSetting "/etc/mysql/my.cnf"
+  section = "mysqld"
+  option = "skip-name-resolve"
+```
+
+With no `value` the option is written bare (`skip-name-resolve`); with no `section` it is one of
+the options before the file's first section header. The first line of the option in its section is
+the setting's: a different value is replaced in place, the line keeping its indent and its own
+spacing (`a=b` stays `a=b`), and any later line of the option in that section is removed. An option
+the section lacks goes after the section's last option, with that option's indent (after the header
+and the comments right below it in a section with none); a section the file lacks is added at its
+end after a blank line. `separator` (`"="`, `" = "`) writes the setting's line with it whatever the
+file has; a line added uses `" = "` without it. `present = false` removes every line of the option
+in its section and leaves the section, even emptied. Comments (`;` and `#` lines) are never edited,
+so `# port = 3306` is not uncommented: the setting's line is added beside it. Section and option
+names are compared exactly, case and all; an option's name ends at its line's first `=`, so a value
+may hold `=`; a value is read trimmed of spaces and tabs. A CRLF file gets CRLF lines and a last line
+with no line break keeps having none. `check` refuses a section, option or value that would not read
+back as written (`E0391` to `E0393`) and a separator that is not `=` with spaces or tabs around it
+(`E0390`). An `iniSetting` is its path, its section and its option (`iniSetting /etc/mysql/my.cnf
+"[mysqld] bind-address"`), so one option in two sections is two settings. It edits as a
+`replaceInFile` does, on the control machine with the file's `cksum` guarding the step, and joins
+the same chain: the settings and replacements of a path apply in the order declared, each planned on
+the text the ones before it leave, after its `lineInFile`s and `blockInFile`s (`E0331`). The file
+is never created: a `file` with only a `mode` before it makes an empty one, which the setting fills.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs

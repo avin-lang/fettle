@@ -606,6 +606,7 @@ preview, the per-resource probe is the truth.
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `insertAfter`/`insertBefore` or `atStart` (239), `validate`, `present` |
 | `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
 | `replaceInFile` | path and pattern | `pattern` (Avin regex), `replacement` (a string or a function of the groups), `onlyAfter`, `onlyBefore`, `validate` (239) |
+| `iniSetting` | path, section and option | `option`, `section` (none: before the first header), `value` (none: a bare option), `separator`, `validate`, `present` (242) |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key`, `keySha256`, `present`; a deb822 `.sources` file and its key (53) |
 | `rpmRepository` | id | `description`, `baseurl`/`metalink`/`mirrorlist`, `enabled`, `gpgcheck`, `repoGpgcheck`, `key`, `keySha256`, `present`; a `.repo` file and its imported key (241) |
@@ -3622,3 +3623,66 @@ user.
     Module streams (`dnf module`) are not part of the kind. A message names the kind with `an`,
     the article of the letter `r` read aloud, as for any name starting with an initialism read
     letter by letter.
+242. **One setting of an INI file: the kind `iniSetting`, Ansible's `ini_file`** (2026-12-14). (a)
+    **Shape**: the title is the path; `option` (required), `section` (unset: the options before
+    the file's first section header), `value` (unset: the option written bare, my.cnf's
+    `skip-name-resolve`, Ansible's `allow_no_value`), `separator`, `validate` and `present`. The
+    identity is the path, the section and the option, the key `[section] option` (or the option
+    alone), so the name is `iniSetting /etc/my.cnf "[mysqld] port"` and one option in two sections
+    is two resources; `check` compares a role's written ones by that key (`E0218`). The name
+    matches `lineInFile`, `blockInFile` and `replaceInFile`: the frequent form is a path and three
+    short fields. (b) **Reading the file**: line by line, each without its line break and a
+    carriage return before it. A line whose text, trimmed of spaces and tabs, begins with `[` and
+    holds `]` is a header naming the trimmed text between (a trailing `; comment` is allowed); one
+    beginning with `;` or `#` is a comment; any other line that is not blank is an option, named by
+    its text up to its first `=`, trimmed, its value the rest, trimmed (none without `=`), so a value
+    may hold `=`. A section is every stretch from a header naming it to the next header, so a section
+    written twice is one. Names are compared exactly, case and all, as my.cnf, systemd and
+    Ansible do; my.cnf's equivalence of `-` and `_` is not modelled. (c) **A present setting**: the
+    first line of the option in its section is the setting's. It changes only when its value differs
+    (or, with `separator`, when the line is not exactly `indent option separator value`), and is
+    rewritten keeping its indent and its own separator, the spaces around its `=` (`a=b` stays
+    `a=b`; a line with nothing after `=` takes the spaces before it on both sides). Every later line
+    of the option in the section is removed, as Ansible's default `exclusive` does; an option
+    listed several times with different values (pip's `extra-index-url`) is a `blockInFile`. With
+    no line of the option, the line is added after the section's last option line, with that line's
+    indent (a `.gitconfig`'s tab); in a section with no option, after its header and the
+    non-blank lines directly below it, so a comment introducing the section stays above and one
+    introducing the next stays below; before the first header, at the top of the file. A
+    section the file lacks is appended at the end after a blank line (none when the file ends with
+    one), with the option under it. A line added uses `" = "` unless `separator` says otherwise.
+    `separator` is `=` with spaces or tabs around it (`E0390`); `:`, which Python's configparser
+    also reads, is not read or written. (d) **Comments are never edited**: `# port = 3306` is a
+    comment, not uncommented, and the setting's line is added as for an absent option, as Ansible
+    does; uncommenting is a `replaceInFile` (`^#\s*port = .*$`). (e) **`present = false`** removes
+    every line of the option in its section; the header stays, even of a section left empty, since
+    it may hold comments and other programs' options, and removing a header is no setting's to do.
+    A missing file, section or option is in sync. (f) **What reads back**: `check` refuses, written
+    out, and the plan refuses, computed, a section that is empty (leave it unset), holds `]` or a
+    line break (`E0392`); an option that is empty, holds `=`, begins with `[`, `;` or `#`, or holds
+    a line break (`E0391`); a value holding a line break (`E0393`); and any of them beginning or
+    ending with a space or a tab (the reading trims them, so it would never converge). A value
+    is a `string`, as `sysctl`'s is (`value = "$port"`); a secret value is a `file`'s content.
+    (g) **Line ends**: lines added end as the file's first line does (`\r\n` or `\n`); a last line
+    with no line break keeps having none, a line added after it put after a line break of its own.
+    (h) **Where it edits**: on the control machine, with 239's probe, guard and step: the probe
+    sends the text as the lines and blocks before it leave it, the setting is made as swaps of
+    whole lines shown as hunks (`1 line changed`, `1 line added`, `section and line added`,
+    `2 lines removed`, `1 duplicate removed`), and the step writes only while the file's `cksum`
+    is the one the plan read; a file over 16 MiB or not UTF-8 cannot be planned, a symlink is not
+    edited through, and `validate` checks the staged file. A swap of whole lines for whole lines
+    (either maybe none) shows only those, for a `replaceInFile` too: lines put in at a line's
+    start are added lines alone (`@@ -6,0 +7 @@`), whole lines taken out removed lines alone
+    (`@@ -2 +1,0 @@`), not joined with the line after them.
+    (i) **Order on a path**: settings join 239's chain. The `replaceInFile`s and `iniSetting`s of a
+    path apply in the order declared, each planned on the text the ones before it leave, after its
+    `lineInFile`s and `blockInFile`s; a line or block declared after a setting is `E0331` (`an
+    iniSetting comes after the lines and blocks of its path`), and a path declared whole `E0403`
+    (`edits a setting of a path that … declares whole`). Several settings of one file are one
+    step and one write each, as several replacements are: merging them into one write would need
+    a provider that plans resources together, and the cost, one small file sent and written once a
+    setting, is a dnf.conf's or my.cnf's handful. (j) **The file is never created**, as a line's
+    is not (148): `create`, Ansible's default, would make a file with no owner or mode declared;
+    a `file` with only `mode` (and `owner`) before the setting makes the empty file it fills, and
+    plans the setting as `setting added (no such file yet)`. A file under `/etc/yum.repos.d/` or
+    `/etc/apt/` counts among what may add packages to the repositories (232).
