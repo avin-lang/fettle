@@ -850,5 +850,14 @@ target does not answer:
 tests/integration/run.zsh
 ```
 
+`scripts/release.sh <version> --out <dir>` builds the release tarball
+`fettle-<version>-darwin-arm64.tar.gz`. It refuses unless the tree is clean and both avin.hocon's
+package version and `val version` in `dev/avinlang/fettle/cli/cli.avin` are `<version>`; it checks
+that the built `fettle --version` prints `fettle <version>`, that `otool -L` lists only `/usr/lib/`
+libraries and that `fettle check examples/ubuntu-vps` passes, then prints the tarball's sha256 and,
+as text, the `gh release create` and Homebrew commands that come next. It tags, releases and edits
+nothing, and runs no marshal itself: run it under marshal. `sh scripts/release_test.sh` tests it with
+a stub in place of the compiler.
+
 fettle depends on [avin-lang/parsing](https://github.com/avin-lang/parsing) 0.6.0 for its parsing
 of token streams.
