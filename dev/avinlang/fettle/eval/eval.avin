@@ -2,7 +2,7 @@ module dev.avinlang.fettle.eval
 
 import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.facts.{Facts}
-import dev.avinlang.fettle.fmt.{showExpr}
+import dev.avinlang.fettle.fmt.{showExpr, showPattern}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
 import dev.avinlang.fettle.check.{
@@ -26,8 +26,8 @@ import dev.avinlang.fettle.syntax.{
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
   FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
-  ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE,
-  TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE
+  ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
+  TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -141,15 +141,16 @@ class Evaluator(
 
   override probe(node: Node) -> Result[Value, string]
     val k = kindOf(node)?
-    part(k, "probe", partScope(k, node))
+    part(k, "probe", node, None)
 
   override judge(node: Node, stdout: string, stderr: string, exit: int) -> Result[Judged, string]
     val k = kindOf(node)?
     val probed = RecordV("Probe", [("stdout", StrV(stdout)), ("stderr", StrV(stderr)), ("exit", IntV(long(exit)))])
-    val env = ("probe", probed) :: partScope(k, node)
-    part(k, "ok", env)? match
+    part(k, "ok", node, Some(probed))? match
       BoolV(true) -> Ok(Judged(true, NoneV, ""))
-      BoolV(false) -> Ok(Judged(false, part(k, "apply", env)?, text(part(k, "show", env)?)))
+      BoolV(false) ->
+        val change = part(k, "apply", node, Some(probed))?
+        Ok(Judged(false, change, text(part(k, "show", node, Some(probed))?)))
       other -> Err(s"its `ok` is `${other.shown}`, not a `bool`")
 
   override offers(kind: string, name: string) -> bool
@@ -160,13 +161,13 @@ class Evaluator(
 
   override action(node: Node, name: string) -> Result[Value, string]
     val k = kindOf(node)?
-    var found: Option[Expr] = None
-    for s in k.body
+    var found: Option[(Expr, int)] = None
+    for (s, i) in k.body.zipWithIndex
       s match
-        ActionS(n, x, _) if n == name && found.isEmpty -> found = Some(x)
+        ActionS(n, x, _) if n == name && found.isEmpty -> found = Some((x, i))
         _ -> ()
     found match
-      Some(e) -> evaluated(e, s"action `$name`", partScope(k, node))
+      Some((e, i)) -> evaluated(e, s"action `$name`", scopeAt(k, node, i, None)?)
       None -> Err(s"`${k.name}` has no action `$name`")
 
   override makes(node: Node) -> Result[Option[Vector[string]], string]
@@ -175,7 +176,7 @@ class Evaluator(
       FieldS(n, _, _) -> n == "makes"
       _ -> false)
     if !sets then return Ok(None)
-    val items = part(k, "makes", partScope(k, node))? match
+    val items = part(k, "makes", node, None)? match
       ListV(vs) -> vs
       other -> return Err(s"its `makes` is `${other.shown}`, not a list of paths")
     val out = Buffer[string]()
@@ -194,20 +195,38 @@ class Evaluator(
       Some(k) -> Ok(k)
       None -> Err(s"`${node.id.kind}` is not a declared kind")
 
-  // The scope of a kind's parts for `node`: each parameter bound to the resource's field.
-  private partScope(k: KindDecl, node: Node) -> List[(string, Value)] =
-    k.params.map(p -> (p.name, node.field(p.name).getOrElse(NoneV)))
-
-  // The value of the part `name` of `k` in `env`. An evaluation error in it (a `fail`, a step past
-  // the budget) is answered as the error and leaves the evaluator as it was.
-  private part(k: KindDecl, name: string, env: List[(string, Value)]) -> Result[Value, string]
-    var found: Option[Expr] = None
-    for s in k.body
+  // The scope of the line at `at` in the block of `k` for `node`: each parameter bound to the
+  // resource's field, the probe's result where there is one (`probed`), and the value of each `val`
+  // before the line, evaluated in order. Without a result the `val`s that read it are left out, as
+  // the lines that run without one never name them.
+  private scopeAt(k: KindDecl, node: Node, at: int, probed: Option[Value]) -> Result[List[(string, Value)], string]
+    var env: List[(string, Value)] = k.params.map(p -> (p.name, node.field(p.name).getOrElse(NoneV)))
+    val readers = probed match
+      Some(r) ->
+        env = ("probe", r) :: env
+        List[string]()
+      None -> k.probeNames
+    for s in k.body.take(at)
       s match
-        FieldS(n, x, _) if n == name -> found = Some(x)
+        ValS(p, x, _) if !patternNames(p).exists(n -> readers.contains(n)) ->
+          val v = evaluated(x, s"`val ${showPattern(p)}`", env)?
+          matchPattern(p, v) match
+            Some(bound) -> env = bound ++ env
+            None -> return Err(s"its `val ${showPattern(p)}` is `${v.shown}`, which does not match")
+        _ -> ()
+    Ok(env)
+
+  // The value of the part `name` of `k` for `node`, with the probe's result `probed` where there is
+  // one. An evaluation error in it (a `fail`, a step past the budget) is answered as the error and
+  // leaves the evaluator as it was.
+  private part(k: KindDecl, name: string, node: Node, probed: Option[Value]) -> Result[Value, string]
+    var found: Option[(Expr, int)] = None
+    for (s, i) in k.body.zipWithIndex
+      s match
+        FieldS(n, x, _) if n == name -> found = Some((x, i))
         _ -> ()
     found match
-      Some(e) -> evaluated(e, s"`$name`", env)
+      Some((e, i)) -> evaluated(e, s"`$name`", scopeAt(k, node, i, probed)?)
       None -> Err(s"`${k.name}` has no `$name`")
 
   // The value of `e`, the expression of a kind's part or action called `what`, in `env`, an
@@ -570,11 +589,6 @@ class Evaluator(
         replacementParts(l, ps, env, out)
         replacementParts(r, ps, env, out)
       _ -> out += StrV(text(expr(e, env)))
-
-  // Whether `e` names one of `ps` anywhere in it.
-  private mentions(e: Expr, ps: List[string]) -> bool = e match
-    NameE(n, _) -> ps.contains(n)
-    _ -> subExprs(e).exists(x -> mentions(x, ps))
 
   // Declares a resource of `k`, a kind the program declares: its title is its first parameter's value
   // and its fields every parameter's, the title's among them, a parameter not set taking its

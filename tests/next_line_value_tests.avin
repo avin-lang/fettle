@@ -1,0 +1,137 @@
+module tests
+
+import dev.avinlang.fettle.syntax.{FnD, IfE, ValD, parseSource}
+
+// A value on the line after `=` (decision 237): a line ending at its `=` takes the value alone in the
+// indented block under it, wherever a value follows `=`; and an `if` written over lines there.
+
+// A role holding a resource, a file whose fields take their values as `assign` writes them.
+private nextLineRole(assign: (string, string) -> Vector[string]) -> Vector[string] =
+  ["role r(owner: string = \"root\")"] ++ assign("val dir", "\"/srv\"").map(l -> "  " + l) ++ [
+    "  file \"$dir/a\""
+  ] ++ assign("content", "\"x\" + owner").map(l -> "    " + l) ++ assign("mode", "0o644").map(l -> "    " + l)
+
+private sameLine(head: string, value: string) -> Vector[string] = [s"$head = $value"]
+
+private nextLine(head: string, value: string) -> Vector[string] = [s"$head =", s"  $value"]
+
+@test("a field, a role's `val` and a top-level `val` take their value from the line after `=`")
+nextLineFields()
+  assertEq(syntaxOf(src(nextLineRole(nextLine))), "")
+  assertEq(graphText(nextLineRole(sameLine)).contains("content = \"xroot\""), true)
+  assertEq(graphText(nextLineRole(nextLine)), graphText(nextLineRole(sameLine)))
+  val top = ["val greeting =", "  \"hello\"", ""] ++ nextLineRole(sameLine).map(l -> l.replace("\"x\"", "greeting"))
+  assertEq(graphText(top), graphText(nextLineRole(sameLine).map(l -> l.replace("\"x\"", "\"hello\""))))
+  parseSource("t.fettle", src(["val greeting =", "  \"hello\""])).file.decls match
+    [ValD(v)] ->
+      assertEq(v.span.start.line, 1)
+      assertEq(v.span.end.line, 2)
+    other -> fail(s"parsed to ${other.length} declarations")
+
+@test("a function's body may start on the line after `=`")
+nextLineFnBody()
+  val f = parseSource("t.fettle", src(["twice(s: string) -> string =", "  s + s"]))
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [FnD(d)] -> assertEq(d.span.end.line, 2)
+    other -> fail(s"parsed to ${other.length} declarations")
+  val uses = ["role r()", "  file \"/srv/a\"", "    content = twice(\"ab\")"]
+  assertEq(graphText(["twice(s: string) -> string = s + s", ""] ++ uses).contains("\"abab\""), true)
+  assertEq(
+    graphText(["twice(s: string) -> string =", "  s + s", ""] ++ uses),
+    graphText(["twice(s: string) -> string = s + s", ""] ++ uses)
+  )
+  // A header broken over lines ends at its `=` too.
+  assertEq(syntaxOf(src(["twice(", "  s: string,", ") -> string =", "  s + s"])), "")
+
+@test("a kind's parts, `val`s and actions take their value from the line after `=`")
+nextLineKind()
+  val k = [
+    "kind k(name: string)", "  val word =", "    name.trim()", "  probe =", "    cmd(\"x\", word)", "  ok =",
+    "    probe.exit == 0", "  apply =", "    cmd(\"y\", word)", "  show =", "    \"make $word\"", "  action again =",
+    "    cmd(\"z\", word)"
+  ]
+  assertEq(syntaxOf(src(k)), "")
+  assertEq(kindErrors(k), "")
+
+@test("a group's and a host's settings, and a `connect`'s, take their value from the line after `=`")
+nextLineInventory()
+  val text = src(
+    [
+      "connect all", "  user =", "    \"deploy\"", "", "group web", "  port =", "    22", "  host web1 at \"10.0.0.1\"",
+      "    user =", "      \"admin\""
+    ]
+  )
+  assertEq(syntaxOf(text), "")
+
+@test("a parameter's default, inside its brackets, may be on the line after `=`")
+nextLineDefault()
+  assertEq(syntaxOf(src(["role r(", "  names: [string] =", "    [\"a\"],", ")", "  package \"x\""])), "")
+
+@test("a role's `val` bound to a role call with `after` takes it from the line after `=`")
+nextLineValCall()
+  assertEq(
+    syntaxOf(
+      src(["role a()", "  package \"x\"", "", "role r()", "  val p = package \"y\"", "  val g =", "    a() after p"])
+    ),
+    ""
+  )
+
+@test("a line ending at `=` with nothing indented under it is an error, and the lines after it still read")
+nextLineMissing()
+  assertEq(
+    syntaxOf(src(["val x =", "val y = 1"])),
+    "t.fettle:2:1 E0150 expected an indented block, found `val`"
+  )
+  assertEq(syntaxOf("val x =\n"), "t.fettle:2:1 E0150 expected an indented block, found the end of the file")
+  assertEq(
+    syntaxOf(src(["role r()", "  file \"/a\"", "    content =", "  package \"x\""])),
+    "t.fettle:4:1 E0150 expected an indented block, found the end of the block"
+  )
+  // Two values in the block are one too many.
+  assertEq(syntaxOf(src(["val x =", "  1", "  2"])).contains("E0150"), true)
+
+// The value `if` expressions written over lines evaluate to, against the same on one line.
+private ifValue(lines: Vector[string]) -> string =
+  graphText(lines ++ ["", "role r()", "  file \"/srv/a\"", "    content = pick(2) + pick(1) + pick(0)"])
+
+@test("an `if` written over lines: `else` on the line under it, or each branch in a block")
+nextLineIf()
+  val oneLine = ifValue(["pick(n: int) -> string = if n > 1 then \"many\" else if n == 1 then \"one\" else \"none\""])
+  assertEq(oneLine.contains("\"manyonenone\""), true)
+  assertEq(
+    ifValue(
+      ["pick(n: int) -> string =", "  if n > 1 then \"many\"", "  else if n == 1 then \"one\"", "  else \"none\""]
+    ),
+    oneLine
+  )
+  assertEq(
+    ifValue(
+      [
+        "pick(n: int) -> string =", "  if n > 1", "    \"many\"", "  else if n == 1", "    \"one\"", "  else",
+        "    \"none\""
+      ]
+    ),
+    oneLine
+  )
+  // Forms mix, and an `if` nests in a branch's block.
+  assertEq(
+    ifValue(
+      [
+        "pick(n: int) -> string =", "  if n >= 1", "    if n > 1 then \"many\"", "    else \"one\"", "  else \"none\""
+      ]
+    ),
+    oneLine
+  )
+  parseSource("t.fettle", src(["val v =", "  if true", "    1", "  else", "    2"])).file.decls match
+    [ValD(v)] -> v.value match
+      IfE(_, _, _, s) ->
+        assertEq(s.start.line, 2)
+        assertEq(s.end.line, 5)
+      _ -> fail("not an `if`")
+    other -> fail(s"parsed to ${other.length} declarations")
+
+@test("an `if` over lines needs its `else`, lined up with its `if`")
+nextLineIfErrors()
+  assertEq(syntaxOf(src(["val v =", "  if true", "    1"])).contains("E0150"), true)
+  assertEq(syntaxOf(src(["val v =", "  if true then 1", "    else 2"])).contains("E0150"), true)
