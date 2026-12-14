@@ -532,6 +532,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `hostname` | the host name | none | `hostnamectl` (systemd), else `/etc/hostname` and `hostname` |
 | `timezone` | the zone (`UTC`, `Europe/Paris`) | none | `timedatectl` (systemd), else the link `/etc/localtime`; zone data from `tzdata` |
 | `mount` | the mount point | `src`, `fstype` (both needed unless `present = false`), `options` (`defaults`), `dump` (`0`), `passno` (`0`), `mounted` (`true`), `present` | `/etc/fstab`, `mount`, `umount` |
+| `locale` | the locale (`en_CA.UTF-8`) | `default` (`false`; `true` makes it `LANG`), `present` | `/etc/locale.gen` and `locale-gen` (Debian, Ubuntu; the package `locales`), `glibc-langpack-<language>` (RHEL family), nothing (Alpine); `LANG` in `/etc/default/locale`, `/etc/locale.conf` or a profile.d file |
 
 Every kind also takes `timeout` (`10m`), `retries` (`0`) and `delay` (`5s`); see "Waiting and
 retrying" below.
@@ -1075,7 +1076,7 @@ timed out or not run.
 
 ### The host's base settings
 
-Four kinds set what every base role sets, each in its one-line form where it has one:
+Five kinds set what every base role sets, each in its one-line form where it has one:
 
 ```fettle
 sysctl "net.ipv4.ip_forward"
@@ -1084,6 +1085,9 @@ sysctl "net.ipv4.ip_forward"
 hostname "web1"
 
 timezone "Europe/Paris"
+
+locale "en_CA.UTF-8"
+  default = true
 
 mount "/data"
   src = "/dev/vdb"
@@ -1119,12 +1123,29 @@ mount "/data"
   false` keeps the line and unmounts it; `present = false` removes the line and unmounts it. What
   is on the mounted file system (a path below it, a directory at it, a mount below it) comes after
   the mount in the order. Swap has no mount point: its line is a `lineInFile "/etc/fstab"`.
+- `locale` makes a locale available, and with `default = true` makes it the host's `LANG`. It is
+  there when `locale -a` lists it (`en_CA.UTF-8` as `en_CA.utf8`). On Debian and Ubuntu it is
+  listed in `/etc/locale.gen`, with the character set `/usr/share/i18n/SUPPORTED` gives it, and
+  made by `locale-gen`; these come from the package `locales`, which the images lack, so
+  `package "locales"` comes before it and the locale plans `(locales is not installed yet)`. On
+  the RHEL family a locale comes with its language's package, `glibc-langpack-en` for every `en_*`
+  locale: a `package` declares it, and the locale before it plans `(glibc-langpack-en is not
+  installed yet)`. Alpine's musl needs no locale data and takes every name, so there the locale
+  has only its default to set. The default is the `LANG=` line of `/etc/default/locale` (Debian,
+  Ubuntu, where it links to `/etc/locale.conf`), of `/etc/locale.conf` (the RHEL family), or of
+  `/etc/profile.d/10-fettle-locale.sh` (Alpine, read before Alpine's own `20locale.sh`); the
+  file's other lines (`LC_TIME=`) stay. It takes effect at the next login. The plan shows `+
+  locale en_CA.UTF-8  LANG C.UTF-8 -> en_CA.UTF-8`. One locale of a host is its default.
+  `present = false` comments its line out of `/etc/locale.gen` and runs `locale-gen`; on the
+  RHEL family it cannot be planned while the langpack holds it, as removing the package removes
+  every locale of the language. The C library's own `C`, `POSIX` and `C.UTF-8` are always there.
 
 The checker refuses a key or a `value` the kernel cannot take (`E0299`), a host name that is not
 one (`E0300`), a zone's name that is not one (`E0301`), and a mount point or a word of the fstab
 line holding white space, a negative `dump` or `passno`, or `mounted = true` with `present =
-false` (`E0302`). A value computed by the program is checked when the host is planned, in the same
-words.
+false` (`E0302`); a locale's name that is not one (`E0350`), `default = true` with `present =
+false` (`E0351`), and `present = false` on `C`, `POSIX` or `C.UTF-8` (`E0352`). A value computed
+by the program is checked when the host is planned, in the same words.
 
 ### Waiting and retrying
 

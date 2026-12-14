@@ -1,0 +1,511 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{
+  Engine, LocaleProvider, Provider, langValue, localeFamilyFor, localeLanguage, localeListed, localeLoose
+}
+
+import dev.avinlang.fettle.graph.{BoolV, Node}
+
+import dev.avinlang.fettle.kinds.{BoolT, StringT, kindNamed, localeBuiltin, localeError}
+
+// The built-in kind `locale` (decision 240): its schema, the names it takes, the checker's errors,
+// and its provider on each family of hosts, on stub hosts whose scripts really run, every path of
+// the host in a scratch directory.
+
+// --- the stub host ---------------------------------------------------------------------------------
+
+// `locale -a`: the locales in `$STUB/locales`, and `<language>_CA.utf8` for each RHEL langpack the
+// stub's package manager installed.
+val localeStub: string = "#!/bin/sh\n"
+  + "[ \"$1\" = -a ] || exit 1\n"
+  + "cat \"$STUB/locales\"\n"
+  + "for f in \"$STUB\"/dpkg/glibc-langpack-*; do [ -e \"$f\" ] && echo \"${f##*-}_CA.utf8\"; done\n"
+  + "exit 0\n"
+
+// `locale-gen` as Debian's: the C library's own locales and each one `$STUB/locale.gen` lists, the
+// character set `UTF-8` written `utf8`; while `$STUB/broken` exists, only the C library's own.
+val localeGenStub: string = "#!/bin/sh\n"
+  + "echo locale-gen >>\"$STUB/log\"\n"
+  + "printf 'C\\nC.utf8\\nPOSIX\\n' >\"$STUB/locales\"\n"
+  + "[ -f \"$STUB/broken\" ] && exit 0\n"
+  + "[ -f \"$STUB/locale.gen\" ] || exit 0\n"
+  + "awk '$1 !~ /^#/ && NF { n = $1; sub(/[.]UTF-8$/, \".utf8\", n); print n }' \"$STUB/locale.gen\" >>\"$STUB/locales\"\n"
+
+// The lines of Debian's /etc/locale.gen the stub host starts with.
+val localeGenText: string = "# This file lists locales that you wish to have built.\n#\n# en_CA.UTF-8 UTF-8\n# en_US.UTF-8 UTF-8\n# fr_CA.UTF-8 UTF-8"
+
+// A stub host for locales: `locale` and `locale-gen`, the C library's own locales in `locales`, and,
+// with `data`, glibc's `SUPPORTED` and Debian's `locale.gen`.
+localeHost(name: string, data: bool = true) -> string
+  val dir = stubHost(name)
+  _ = fs.writeText(s"$dir/bin/locale", localeStub)
+  _ = fs.writeText(s"$dir/bin/locale-gen", localeGenStub)
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/*")
+  put(dir, "locales", "C\nC.utf8\nPOSIX")
+  if data
+    put(dir, "SUPPORTED", "C.UTF-8 UTF-8\nen_CA.UTF-8 UTF-8\nen_CA ISO-8859-1\nen_US.UTF-8 UTF-8\nfr_CA.UTF-8 UTF-8")
+    put(dir, "locale.gen", localeGenText)
+  dir
+
+// The provider of `locale` on the stub host `dir`.
+localeProviderIn(dir: string) -> LocaleProvider = LocaleProvider(
+  s"$dir/locale.gen",
+  s"$dir/SUPPORTED",
+  s"$dir/default-locale",
+  s"$dir/locale.conf",
+  s"$dir/profile.d/10-fettle-locale.sh"
+)
+
+private localeEngine(dir: string) -> Engine = Engine(
+  StubTransport(dir),
+  testContext(),
+  pendingIn(dir),
+  k -> if k == "locale" then Some(localeProviderIn(dir)) else stubProviders(dir)(k)
+)
+
+// The plan's lines for `nodes` on the stub host `dir` with the facts `fixture`, without its heading.
+localePlan(dir: string, fixture: string, nodes: Vector[Node]) -> Vector[string]
+  val lines = planText(stubPlan(localeEngine(dir), graphOf(nodes), fixture), dir).lines
+  var end = 1
+  while end < lines.length && lines(end).nonEmpty
+    end += 1
+  lines.slice(1, end).toVector
+
+// Applies `nodes` to the stub host `dir`: each resource's outcome.
+localeApply(dir: string, fixture: string, nodes: Vector[Node]) -> string
+  val e = localeEngine(dir)
+  outcomesOf(e.apply(stubPlan(e, graphOf(nodes), fixture)))
+
+// The error lines of the first resource `nodes` apply on the stub host `dir`, where it failed.
+localeFailure(dir: string, fixture: string, nodes: Vector[Node]) -> string
+  val e = localeEngine(dir)
+  failureOf(e.apply(stubPlan(e, graphOf(nodes), fixture)))
+
+// Whether `nodes` leave nothing to do on the stub host `dir`.
+localeSettled(dir: string, fixture: string, nodes: Vector[Node]) -> bool =
+  !stubPlan(localeEngine(dir), graphOf(nodes), fixture).hasWork
+
+// A `locale` named `name`.
+localeOfName(name: string) -> Node = node("locale", name, 1)
+
+// The locale `name` declared the default.
+preferredLocale(name: string) -> Node = node("locale", name, 1, [("default", BoolV(true))])
+
+// The locale `name` declared absent.
+absentLocale(name: string) -> Node = node("locale", name, 1, [("present", BoolV(false))])
+
+// What the provider finds `n` to need on a host with the facts `fixture` when its probe printed
+// `text`, with `others` declared on the host before it.
+localeNeeds(fixture: string, n: Node, text: string, others: Vector[Node] = []) -> string =
+  planned(deltaOf(LocaleProvider(), n, stubbed(text), contextOn(fixture, graphOf(others ++ [n]))))
+
+// --- schema and names ------------------------------------------------------------------------------
+
+@test("locale: titled by its name, with `default` (false) and `present` (true), no actions")
+localeSchema()
+  val k = kindNamed("locale").get
+  assertEq((k.refType, k.title == StringT, k.actions.isEmpty), ("Locale", true, true))
+  assertEq(k.fields.map(f -> s"${f.name}=${f.default}").mkString(" "), "default=false present=true")
+  assertEq(k.fields.forall(f -> f.kind == BoolT && !f.required && !f.secret), true)
+
+@test("a locale is C, POSIX, or a language and territory with an optional character set and modifier")
+localeNames()
+  for name in [
+    "C",
+    "POSIX",
+    "C.UTF-8",
+    "en_CA.UTF-8",
+    "en_US",
+    "de_DE.ISO-8859-1",
+    "sr_RS@latin",
+    "sr_RS.UTF-8@latin",
+    "ast_ES.UTF-8",
+    "en_CA.utf8"
+  ]
+    assertEq((name, localeError(name)), (name, None))
+  for name in [
+    "",
+    "en CA",
+    "en_CA.",
+    ".UTF-8",
+    "en_CA.UTF-8@",
+    "en_CA@a@b",
+    "en/CA",
+    "1en_CA",
+    "en_CA.UTF.8",
+    "en_CA.UTF-8 UTF-8",
+    "en_CA;rm",
+    "-en"
+  ]
+    assertEq(
+      (name, localeError(name)),
+      (
+        name,
+        Some(
+          s"`$name` is not a locale: a locale is named as `locale -a` and /usr/share/i18n/SUPPORTED name it (`en_US.UTF-8`, `C.UTF-8`)"
+        )
+      )
+    )
+  assertEq(["C", "POSIX", "C.UTF-8", "C.utf8"].forall(n -> localeBuiltin(n)), true)
+  assertEq(["en_CA.UTF-8", "Ca_ES", "POSIX.UTF-8"].exists(n -> localeBuiltin(n)), false)
+
+@test("a locale is listed by `locale -a` with its character set in lower case, without punctuation")
+localeListedNames()
+  assertEq(localeListed("en_CA.UTF-8"), "en_CA.utf8")
+  assertEq(localeListed("C.UTF-8"), "C.utf8")
+  assertEq(localeListed("de_DE.ISO-8859-1"), "de_DE.iso88591")
+  assertEq(localeListed("ru_RU.KOI8-R"), "ru_RU.koi8r")
+  assertEq(localeListed("ja_JP.8859"), "ja_JP.iso8859")
+  assertEq(localeListed("sr_RS.UTF-8@latin"), "sr_RS.utf8@latin")
+  assertEq(localeListed("sr_RS@latin"), "sr_RS@latin")
+  assertEq(localeListed("en_US"), "en_US")
+  assertEq(localeListed("en_CA.utf8"), "en_CA.utf8")
+  assertEq(localeLoose("en_CA.UTF-8"), localeLoose("en_ca.utf8"))
+  assertEq(localeLanguage("en_CA.UTF-8"), "en")
+  assertEq(localeLanguage("sr@latin"), "sr")
+  assertEq(localeLanguage("ast_ES"), "ast")
+  assertEq(localeLanguage("de.UTF-8"), "de")
+  assertEq(langValue("en_CA.UTF-8"), "en_CA.UTF-8")
+  assertEq(langValue("\"en_CA.UTF-8\""), "en_CA.UTF-8")
+  assertEq(langValue(" 'fr_CA.UTF-8' "), "fr_CA.UTF-8")
+  assertEq(langValue("\""), "\"")
+  assertEq(langValue(""), "")
+
+@test("locales are made on Debian and Ubuntu, come in packages on the RHEL family, and need nothing on Alpine")
+localeFamilies()
+  for d in ["Debian", "Ubuntu", "Rhel", "Fedora", "Alpine"]
+    assertEq((d, localeFamilyFor(d).isOk), (d, true))
+  assertEq(
+    localeFamilyFor("Arch"),
+    Err("locales on Arch are not supported yet (Debian, Ubuntu, the RHEL family and Alpine are)")
+  )
+
+// --- the checker -----------------------------------------------------------------------------------
+
+@test("the checker takes a locale's one-line form, its default, and a locale declared absent")
+localeChecks()
+  assertEq(baseDiags(["locale \"en_CA.UTF-8\""]), "")
+  assertEq(baseDiags(["locale \"en_CA.UTF-8\"", "  default = true"]), "")
+  assertEq(baseDiags(["locale \"fr_CA.UTF-8\"", "  present = false"]), "")
+  assertEq(baseDiags(["locale \"C.UTF-8\"", "  default = true"]), "")
+  assertEq(baseDiags(["locale \"en_CA.UTF-8\"", "  default = false", "  present = false"]), "")
+  assertEq(
+    graphText(["role r()", "  locale \"en_CA.UTF-8\"", "    default = true"]),
+    "1. locale \"en_CA.UTF-8\"\n     default = true\n"
+  )
+
+@test("the checker refuses a locale's name, its default declared absent, and the C library's own removed")
+localeRefusals()
+  assertEq(
+    baseDiags(["locale \"en CA\""]),
+    "main.fettle:2:10 E0350 `en CA` is not a locale: a locale is named as `locale -a` and /usr/share/i18n/SUPPORTED name it (`en_US.UTF-8`, `C.UTF-8`)"
+  )
+  assertEq(
+    baseDiags(["locale \"en_CA.UTF-8\"", "  present = false", "  default = true"]),
+    "main.fettle:4:5 E0351 a locale declared `present = false` is removed, so it cannot be the host's default (`default = true`)"
+  )
+  for name in ["C", "POSIX", "C.UTF-8"]
+    assertEq(
+      baseDiags([s"locale \"$name\"", "  present = false"]),
+      s"main.fettle:3:5 E0352 `$name` is part of the C library and cannot be removed"
+    )
+  assertEq(
+    baseDiags(["locale \"en_CA.UTF-8\"", "  default = \"yes\""]).contains("E0207 the field `default` of `locale`"),
+    true
+  )
+  assertEq(baseDiags(["locale \"en_CA.UTF-8\"", "  name = \"x\""]).contains("E0202 `locale` has no field `name`"), true)
+  // A title the program computes is the provider's to check.
+  assertEq(baseDiags(["val l = \"en CA\"", "locale \"$l\""]), "")
+
+// --- Debian and Ubuntu -----------------------------------------------------------------------------
+
+@test("locale on Debian: what a locale needs in each state the probe finds")
+localeDebianDeltas()
+  val n = localeOfName("en_CA.UTF-8")
+  val made = "available=yes\ndata=yes\ncharset=UTF-8\nlisted=yes\ndefault=no\n"
+  assertEq(localeNeeds("debian12", n, made), "=")
+  assertEq(localeNeeds("ubuntu2404", n, made), "=")
+  assertEq(localeNeeds("debian12", n, "available=no\ndata=yes\ncharset=UTF-8\ndefault=no\n"), "+")
+  // Listed but not made yet, or made but not listed, which the next `locale-gen` would undo.
+  assertEq(localeNeeds("debian12", n, "available=no\ndata=yes\ncharset=UTF-8\nlisted=yes\ndefault=no\n"), "+")
+  assertEq(localeNeeds("debian12", n, "available=yes\ndata=yes\ncharset=UTF-8\ndefault=no\n"), "+")
+  assertEq(
+    localeNeeds("debian12", localeOfName("en_CA.utf8"), "available=no\ndata=yes\nalike=en_CA.UTF-8\ndefault=no\n"),
+    "error: there is no locale `en_CA.utf8` in /usr/share/i18n/SUPPORTED: it lists `en_CA.UTF-8`"
+  )
+  assertEq(
+    localeNeeds("debian12", localeOfName("xx_YY.UTF-8"), "available=no\ndata=yes\ndefault=no\n"),
+    "error: there is no locale `xx_YY.UTF-8` in /usr/share/i18n/SUPPORTED"
+  )
+  assertEq(
+    localeNeeds("debian12", n, "available=no\ndata=no\ndefault=no\n"),
+    "error: this host has no locale data to make `en_CA.UTF-8` from (/usr/share/i18n/SUPPORTED): install the package `locales` before it"
+  )
+
+@test("locale on Debian: with `locales` still to install, the locale waits for it (decision 229)")
+localeDebianWaits()
+  val pkg = node("package", "locales", 1)
+  val n = localeOfName("en_CA.UTF-8")
+  val ctx = contextOn("debian12", graphOf([pkg, n]))
+  ctx.toApply += pkg.id
+  assertEq(
+    planned(deltaOf(LocaleProvider(), n, stubbed("available=no\ndata=no\ndefault=no\n"), ctx)),
+    "+ (locales is not installed yet)"
+  )
+  val p = preferredLocale("en_CA.UTF-8")
+  val ctx2 = contextOn("debian12", graphOf([pkg, p]))
+  ctx2.toApply += pkg.id
+  assertEq(
+    planned(deltaOf(LocaleProvider(), p, stubbed("available=no\ndata=no\ndefault=no\n"), ctx2)),
+    "+ LANG none -> en_CA.UTF-8 (locales is not installed yet)"
+  )
+  // A package declared but already installed changes nothing, so nothing may still bring the data.
+  val ctx3 = contextOn("debian12", graphOf([pkg, n]))
+  assertEq(
+    planned(deltaOf(LocaleProvider(), n, stubbed("available=no\ndata=no\ndefault=no\n"), ctx3)).startsWith("error:"),
+    true
+  )
+
+@test("locale: the default is `LANG`, compared as `locale -a` lists the names")
+localeDefaultDeltas()
+  val p = preferredLocale("en_CA.UTF-8")
+  val made = "available=yes\ndata=yes\ncharset=UTF-8\nlisted=yes\n"
+  assertEq(localeNeeds("debian12", p, made + "default=yes\nlang=en_CA.UTF-8\n"), "=")
+  assertEq(localeNeeds("debian12", p, made + "default=yes\nlang=\"en_CA.utf8\"\n"), "=")
+  assertEq(localeNeeds("debian12", p, made + "default=yes\nlang=C.UTF-8\n"), "~ LANG C.UTF-8 -> en_CA.UTF-8")
+  assertEq(localeNeeds("debian12", p, made + "default=yes\nlang=\n"), "~ LANG none -> en_CA.UTF-8")
+  assertEq(localeNeeds("debian12", p, made + "default=no\n"), "~ LANG none -> en_CA.UTF-8")
+  assertEq(
+    localeNeeds("debian12", p, "available=no\ndata=yes\ncharset=UTF-8\ndefault=yes\nlang=C.UTF-8\n"),
+    "+ LANG C.UTF-8 -> en_CA.UTF-8"
+  )
+  // Not the default: `LANG` is left as it is.
+  assertEq(localeNeeds("debian12", localeOfName("en_CA.UTF-8"), made + "default=yes\nlang=C.UTF-8\n"), "=")
+  // Two defaults on one host: each cannot be planned.
+  val q = preferredLocale("fr_CA.UTF-8")
+  assertEq(
+    localeNeeds("debian12", p, made + "default=yes\nlang=en_CA.UTF-8\n", [q]),
+    "error: `fr_CA.UTF-8` is declared the default locale as well, and a host has one default (`LANG`)"
+  )
+  assertEq(localeNeeds("debian12", p, made + "default=yes\nlang=en_CA.UTF-8\n", [localeOfName("fr_CA.UTF-8")]), "=")
+
+@test("locale: the C library's own locales are there with no locale data, and only their default changes")
+localeBuiltinDeltas()
+  assertEq(localeNeeds("debian12", localeOfName("C.UTF-8"), "available=yes\ndata=no\ndefault=no\n"), "=")
+  assertEq(localeNeeds("rocky93", localeOfName("C.UTF-8"), "available=yes\ndefault=no\n"), "=")
+  assertEq(
+    localeNeeds("debian12", preferredLocale("C.UTF-8"), "available=yes\ndata=no\ndefault=yes\nlang=en_CA.UTF-8\n"),
+    "~ LANG en_CA.UTF-8 -> C.UTF-8"
+  )
+  assertEq(
+    localeNeeds("debian12", localeOfName("C.UTF-8"), "available=no\ndata=no\ndefault=no\n"),
+    "error: this host's C library has no locale `C.UTF-8`"
+  )
+  assertEq(
+    localeNeeds("debian12", absentLocale("C.UTF-8"), "available=yes\ndefault=no\n"),
+    "error: `C.UTF-8` is part of the C library and cannot be removed"
+  )
+
+@test("locale on Debian: a locale declared absent is unlisted, unless it is neither listed nor made")
+localeDebianRemovals()
+  val n = absentLocale("en_CA.UTF-8")
+  assertEq(localeNeeds("debian12", n, "available=no\ndata=yes\ndefault=no\n"), "=")
+  assertEq(localeNeeds("debian12", n, "available=yes\ndata=yes\nlisted=yes\ndefault=no\n"), "-")
+  assertEq(localeNeeds("debian12", n, "available=yes\ndata=yes\ndefault=no\n"), "-")
+  assertEq(localeNeeds("debian12", n, "available=no\ndata=yes\nlisted=yes\ndefault=no\n"), "-")
+  assertEq(
+    localeNeeds("debian12", n, "available=yes\ndata=no\ndefault=no\n"),
+    "error: `locale-gen` removes a locale, and this host has none: install the package `locales` before it"
+  )
+  assertEq(
+    localeNeeds("debian12", node("locale", "en_CA.UTF-8", 1, [("present", BoolV(false)), ("default", BoolV(true))]), ""),
+    "error: a locale declared `present = false` is removed, so it cannot be the host's default (`default = true`)"
+  )
+  // A name the program computes is checked at plan, in the checker's words.
+  assertEq(
+    localeNeeds("debian12", localeOfName("en CA"), ""),
+    "error: `en CA` is not a locale: a locale is named as `locale -a` and /usr/share/i18n/SUPPORTED name it (`en_US.UTF-8`, `C.UTF-8`)"
+  )
+
+@test("locale on Debian: the locale is listed in locale.gen and made by locale-gen, then there is nothing to do")
+localeDebianApplies()
+  val dir = localeHost("locale-debian")
+  val nodes: Vector[Node] = [localeOfName("en_CA.UTF-8")]
+  assertEq(localePlan(dir, "debian12", nodes), [" + locale en_CA.UTF-8"])
+  assertEq(localeApply(dir, "debian12", nodes), "changed")
+  assertEq(logOf(dir), "locale-gen\n")
+  assertEq(
+    textAt(s"$dir/locale.gen"),
+    "# This file lists locales that you wish to have built.\n#\nen_CA.UTF-8 UTF-8\n# en_US.UTF-8 UTF-8\n# fr_CA.UTF-8 UTF-8\n"
+  )
+  assertEq(textAt(s"$dir/locales"), "C\nC.utf8\nPOSIX\nen_CA.utf8\n")
+  assertEq(localeSettled(dir, "debian12", nodes), true)
+  // A locale locale.gen does not mention is added at its end, with the character set SUPPORTED gives.
+  val latin: Vector[Node] = [localeOfName("en_CA")]
+  assertEq(localeApply(dir, "debian12", latin), "changed")
+  assertEq(textAt(s"$dir/locale.gen").endsWith("# fr_CA.UTF-8 UTF-8\nen_CA ISO-8859-1\n"), true)
+  assertEq(textAt(s"$dir/locales").contains("\nen_CA\n"), true)
+  assertEq(localeSettled(dir, "debian12", latin ++ nodes), true)
+  // Declared absent: its line is commented out, and locale-gen makes the others again.
+  _ = fs.writeText(s"$dir/log", "")
+  val gone: Vector[Node] = [absentLocale("en_CA.UTF-8")]
+  assertEq(localePlan(dir, "debian12", gone), [" - locale en_CA.UTF-8"])
+  assertEq(localeApply(dir, "debian12", gone), "changed")
+  assertEq(logOf(dir), "locale-gen\n")
+  assertEq(textAt(s"$dir/locale.gen").contains("\n# en_CA.UTF-8 UTF-8\n"), true)
+  assertEq(textAt(s"$dir/locales"), "C\nC.utf8\nPOSIX\nen_CA\n")
+  assertEq(localeSettled(dir, "debian12", gone ++ latin), true)
+  _ = fs.removeDirAll(dir)
+
+@test("locale on Debian: a host without locale.gen gets one, and a locale locale-gen does not make fails")
+localeDebianEdges()
+  val dir = localeHost("locale-debian-edges")
+  _ = fs.remove(s"$dir/locale.gen")
+  val nodes: Vector[Node] = [localeOfName("fr_CA.UTF-8")]
+  assertEq(localeApply(dir, "debian12", nodes), "changed")
+  assertEq(textAt(s"$dir/locale.gen"), "fr_CA.UTF-8 UTF-8\n")
+  assertEq(localeSettled(dir, "debian12", nodes), true)
+  // A locale-gen that does not make it fails the locale in its step's words.
+  put(dir, "broken", "")
+  val us: Vector[Node] = [localeOfName("en_US.UTF-8")]
+  assertEq(localeFailure(dir, "debian12", us), "locale-gen did not make the locale en_US.UTF-8")
+  _ = fs.removeDirAll(dir)
+
+@test("locale on Debian: the default is the LANG line of /etc/default/locale, its other lines kept")
+localeDebianDefault()
+  val dir = localeHost("locale-debian-default")
+  val nodes: Vector[Node] = [preferredLocale("en_CA.UTF-8")]
+  assertEq(localePlan(dir, "debian12", nodes), [" + locale en_CA.UTF-8 LANG none -> en_CA.UTF-8"])
+  assertEq(localeApply(dir, "debian12", nodes), "changed")
+  assertEq(textAt(s"$dir/default-locale"), "LANG=en_CA.UTF-8\n")
+  assertEq(localeSettled(dir, "debian12", nodes), true)
+  // An existing file keeps its other lines; one LANG line is left.
+  put(dir, "default-locale", "#  File generated by update-locale\nLANG=\"C.UTF-8\"\nLC_TIME=en_GB.UTF-8\nLANG=C")
+  assertEq(localePlan(dir, "debian12", nodes), [" ~ locale en_CA.UTF-8 LANG C -> en_CA.UTF-8"])
+  assertEq(localeApply(dir, "debian12", nodes), "changed")
+  assertEq(
+    textAt(s"$dir/default-locale"),
+    "#  File generated by update-locale\nLANG=en_CA.UTF-8\nLC_TIME=en_GB.UTF-8\n"
+  )
+  assertEq(localeSettled(dir, "debian12", nodes), true)
+  _ = fs.removeDirAll(dir)
+
+@test("locale on Ubuntu: /etc/default/locale a link to /etc/locale.conf stays a link, the file it names written")
+localeUbuntuLinkedDefault()
+  val dir = localeHost("locale-ubuntu")
+  put(dir, "locale.conf", "LANG=C.UTF-8")
+  _ = shOut(s"ln -s locale.conf ${sq(dir)}/default-locale")
+  val nodes: Vector[Node] = [preferredLocale("C.UTF-8")]
+  assertEq(localeSettled(dir, "ubuntu2404", nodes), true)
+  val fr: Vector[Node] = [preferredLocale("fr_CA.UTF-8")]
+  assertEq(localePlan(dir, "ubuntu2404", fr), [" + locale fr_CA.UTF-8 LANG C.UTF-8 -> fr_CA.UTF-8"])
+  assertEq(localeApply(dir, "ubuntu2404", fr), "changed")
+  assertEq(linkOf(s"$dir/default-locale"), "locale.conf")
+  assertEq(textAt(s"$dir/locale.conf"), "LANG=fr_CA.UTF-8\n")
+  assertEq(localeSettled(dir, "ubuntu2404", fr), true)
+  _ = fs.removeDirAll(dir)
+
+// --- the RHEL family -------------------------------------------------------------------------------
+
+@test("locale on the RHEL family: it comes with its language's langpack, which the locale does not remove")
+localeRhelDeltas()
+  val n = localeOfName("fr_CA.UTF-8")
+  assertEq(localeNeeds("rocky93", n, "available=yes\ndefault=no\n"), "=")
+  assertEq(
+    localeNeeds("rocky93", n, "available=no\ndefault=no\n"),
+    "error: there is no locale `fr_CA.UTF-8` on this host: install the package `glibc-langpack-fr` before it"
+  )
+  val pkg = node("package", "glibc-langpack-fr", 1)
+  val ctx = contextOn("rocky93", graphOf([pkg, n]))
+  ctx.toApply += pkg.id
+  assertEq(
+    planned(deltaOf(LocaleProvider(), n, stubbed("available=no\ndefault=no\n"), ctx)),
+    "+ (glibc-langpack-fr is not installed yet)"
+  )
+  assertEq(
+    localeNeeds("rocky93", preferredLocale("fr_CA.UTF-8"), "available=yes\ndefault=yes\nlang=\"C.UTF-8\"\n"),
+    "~ LANG C.UTF-8 -> fr_CA.UTF-8"
+  )
+  assertEq(localeNeeds("rocky93", absentLocale("fr_CA.UTF-8"), "available=no\ndefault=no\n"), "=")
+  assertEq(
+    localeNeeds("rocky93", absentLocale("fr_CA.UTF-8"), "available=yes\ndefault=no\n"),
+    "error: `fr_CA.UTF-8` comes with the package `glibc-langpack-fr`, which holds every `fr` locale: declare that package absent to remove them"
+  )
+
+@test("locale on the RHEL family: after its langpack in one run, and the default in /etc/locale.conf")
+localeRhelApplies()
+  val dir = localeHost("locale-rhel", data = false)
+  put(dir, "repo/glibc-langpack-fr", "2.34-100.el9")
+  val nodes: Vector[Node] = [node("package", "glibc-langpack-fr", 1), preferredLocale("fr_CA.UTF-8")]
+  assertEq(
+    localePlan(dir, "rocky93", nodes),
+    [
+      " + package glibc-langpack-fr install 2.34-100.el9",
+      " + locale fr_CA.UTF-8 LANG none -> fr_CA.UTF-8 (glibc-langpack-fr is not installed yet)"
+    ]
+  )
+  assertEq(localeApply(dir, "rocky93", nodes), "changed changed")
+  assertEq(textAt(s"$dir/locale.conf"), "LANG=fr_CA.UTF-8\n")
+  assertEq(localeSettled(dir, "rocky93", nodes), true)
+  // A langpack that does not hold the locale fails it in its step's words.
+  _ = fs.remove(s"$dir/dpkg/glibc-langpack-fr")
+  _ = fs.writeText(s"$dir/locale.conf", "LANG=fr_CA.UTF-8\n")
+  val de: Vector[Node] = [node("package", "glibc-langpack-de", 1), localeOfName("de_DE.UTF-8")]
+  put(dir, "repo/glibc-langpack-de", "2.34-100.el9")
+  val e = localeEngine(dir)
+  val applied = e.apply(stubPlan(e, graphOf(de), "rocky93"))
+  assertEq(outcomesOf(applied), "changed failed")
+  _ = fs.removeDirAll(dir)
+
+// --- the scripts -----------------------------------------------------------------------------------
+
+@test("the probe and step scripts of a `locale` on each family")
+localeGoldens()
+  val p = LocaleProvider()
+  val n = preferredLocale("en_CA.UTF-8")
+  for (fixture, family) in [("debian12", "debian"), ("rocky93", "rhel"), ("alpine320", "alpine")]
+    val ctx = contextOn(fixture, graphOf([n]))
+    assertGolden(s"locale-probe-$family.txt", probeText(p, n, ctx))
+  val debian = contextOn("debian12", graphOf([n]))
+  val fresh = stubbed("available=no\ndata=yes\ncharset=UTF-8\ndefault=yes\nlang=C.UTF-8\n")
+  assertGolden("locale-make-debian.txt", stepsText(p, n, deltaOf(p, n, fresh, debian), debian))
+  val gone = absentLocale("en_CA.UTF-8")
+  val debianGone = contextOn("debian12", graphOf([gone]))
+  val listed = stubbed("available=yes\ndata=yes\nlisted=yes\ndefault=no\n")
+  assertGolden("locale-remove-debian.txt", stepsText(p, gone, deltaOf(p, gone, listed, debianGone), debianGone))
+  val pkg = node("package", "glibc-langpack-en", 1)
+  val rhel = contextOn("rocky93", graphOf([pkg, n]))
+  rhel.toApply += pkg.id
+  val missing = stubbed("available=no\ndefault=no\n")
+  assertGolden("locale-langpack-rhel.txt", stepsText(p, n, deltaOf(p, n, missing, rhel), rhel))
+  val alpine = contextOn("alpine320", graphOf([n]))
+  assertGolden("locale-default-alpine.txt", stepsText(p, n, deltaOf(p, n, stubbed("default=no\n"), alpine), alpine))
+
+// --- Alpine ----------------------------------------------------------------------------------------
+
+@test("locale on Alpine: musl takes every name, and the default is LANG in a profile.d file of fettle's")
+localeAlpine()
+  assertEq(localeNeeds("alpine320", localeOfName("en_CA.UTF-8"), "default=no\n"), "=")
+  assertEq(localeNeeds("alpine320", absentLocale("en_CA.UTF-8"), "default=no\n"), "=")
+  assertEq(localeNeeds("alpine320", preferredLocale("en_CA.UTF-8"), "default=no\n"), "~ LANG none -> en_CA.UTF-8")
+  val dir = localeHost("locale-alpine", data = false)
+  _ = fs.remove(s"$dir/bin/locale")
+  _ = fs.remove(s"$dir/bin/locale-gen")
+  val nodes: Vector[Node] = [preferredLocale("en_CA.UTF-8")]
+  assertEq(localePlan(dir, "alpine320", nodes), [" ~ locale en_CA.UTF-8 LANG none -> en_CA.UTF-8"])
+  assertEq(localeApply(dir, "alpine320", nodes), "changed")
+  assertEq(
+    textAt(s"$dir/profile.d/10-fettle-locale.sh"),
+    "# Managed by fettle (locale): the host's default locale.\nexport LANG=en_CA.UTF-8\n"
+  )
+  assertEq(localeSettled(dir, "alpine320", nodes), true)
+  val fr: Vector[Node] = [preferredLocale("fr_CA.UTF-8")]
+  assertEq(localePlan(dir, "alpine320", fr), [" ~ locale fr_CA.UTF-8 LANG en_CA.UTF-8 -> fr_CA.UTF-8"])
+  assertEq(localeApply(dir, "alpine320", fr), "changed")
+  assertEq(
+    textAt(s"$dir/profile.d/10-fettle-locale.sh"),
+    "# Managed by fettle (locale): the host's default locale.\nexport LANG=fr_CA.UTF-8\n"
+  )
+  _ = fs.removeDirAll(dir)

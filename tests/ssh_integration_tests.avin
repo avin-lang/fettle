@@ -1213,6 +1213,75 @@ baseSettingsDebian() = baseSettingsOn("fettle-debian12")
 )
 baseSettingsAlpine() = baseSettingsOn("fettle-alpine3")
 
+// A `locale` on the target `alias` (decision 240), made the default and then removed, the host put
+// back at the end: on Debian and Ubuntu after `package "locales"`, which their images lack, in one
+// run (decision 229), the locale listed in /etc/locale.gen and made by `locale-gen`, `LANG` in
+// /etc/default/locale (Ubuntu's a link to /etc/locale.conf, which stays one); on Alpine, which musl
+// serves with no locale data, `LANG` in a profile.d file a login shell reads before Alpine's own.
+private localeOn(alias: string, musl: bool)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val name = "fr_CA.UTF-8"
+  val hadLocales = musl || outOf(root, "dpkg -s locales >/dev/null 2>&1 && echo yes || echo no").trim == "yes"
+  val link = outOf(root, "test -L /etc/default/locale && readlink /etc/default/locale || true").trim
+  val file = if musl then "/etc/profile.d/10-fettle-locale.sh" else "/etc/default/locale"
+  val saved = outOf(root, s"cat $file 2>/dev/null || echo MISSING")
+  val packages = if musl then [] else ["package \"locales\""]
+  writeProject(dir, target, "Sudo", packages ++ [s"locale \"$name\"", "  default = true"])
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  if musl
+    assertEq(
+      outOf(root, s"cat $file"),
+      s"# Managed by fettle (locale): the host's default locale.\nexport LANG=$name\n"
+    )
+    assertEq(outOf(t, "env -u LANG sh -lc 'echo $LANG'").trim, name)
+  else
+    assertEq(outOf(root, "locale -a | grep -x fr_CA.utf8 || true").trim, "fr_CA.utf8")
+    assertEq(outOf(root, s"grep -c '^$name UTF-8$$' /etc/locale.gen").trim, "1")
+    assertEq(outOf(root, "grep '^LANG=' /etc/default/locale").trim, s"LANG=$name")
+    assertEq(outOf(root, "test -L /etc/default/locale && readlink /etc/default/locale || true").trim, link)
+  // Everything is as declared, so a second run changes nothing.
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  // Declared absent: on Debian and Ubuntu its line is commented out and it is made no more.
+  writeProject(dir, target, "Sudo", [s"locale \"$name\"", "  present = false"])
+  if musl then assertEq(planCommand(args), 0)
+  else
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(outOf(root, "locale -a | grep -x fr_CA.utf8 || true").trim, "")
+    assertEq(outOf(root, s"grep -c '^# $name UTF-8$$' /etc/locale.gen").trim, "1")
+    assertEq(planCommand(args), 0)
+  val fileBack =
+    if saved == "MISSING\n" then s"rm -f $file"
+    else s"printf '%s' ${sq(saved)} >\"$$(readlink -f $file)\""
+  val localesBack =
+    if hadLocales then "true"
+    else "DEBIAN_FRONTEND=noninteractive apt-get purge -y -q locales >/dev/null 2>&1 || true"
+  // Purging `locales` removes /etc/default/locale, and on Ubuntu the file it links to as well.
+  val linkBack = if link.nonEmpty then s"ln -sfn ${sq(link)} /etc/default/locale" else "true"
+  _ = root.run(s"$localesBack; $linkBack; $fileBack", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a locale is made the default, converges and goes on debian12", timeout: 300)
+localeDebian() = localeOn("fettle-debian12", false)
+
+@test("ssh target: a locale is made the default, converges and goes on ubuntu2404", timeout: 300)
+localeUbuntu() = localeOn("fettle-ubuntu2404", false)
+
+@test(
+    "ssh target: a locale is made the default and converges on alpine3, where musl needs no locale data",
+    timeout: 240
+)
+localeAlpine3() = localeOn("fettle-alpine3", true)
+
 // A declared kind's action on the target `alias`: a marker file the kind makes, and its action `note`,
 // which appends a line to `<marker>.log`, fired by a file whose content changes, and only then.
 private ownKindActionOn(alias: string)

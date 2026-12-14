@@ -3,15 +3,15 @@ module dev.avinlang.fettle.engine
 import dev.avinlang.fettle.graph.{IntV, Node}
 
 import dev.avinlang.fettle.kinds.{
-  hostnameError, mountNumberError, mountPointError, mountWordError, mountedAbsent, sysctlKeyError, sysctlPath,
-  sysctlValueError, timezoneError
+  hostnameError, localeBuiltin, localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError,
+  mountPointError, mountWordError, mountedAbsent, sysctlKeyError, sysctlPath, sysctlValueError, timezoneError
 }
 
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
-// The providers of the host's base settings (decision 236): `sysctl`, `hostname`, `timezone` and
-// `mount`. Each probe is POSIX `sh` with `awk`, `head`, `cmp` and `readlink`, as BusyBox has them,
-// reads only, and takes no lock.
+// The providers of the host's base settings: `sysctl`, `hostname`, `timezone` and `mount` (decision
+// 236), and `locale` (decision 240). Each probe is POSIX `sh` with `awk`, `head`, `cmp`, `grep` and
+// `readlink`, as BusyBox has them, reads only, and takes no lock.
 
 // What the one probe of a resource printed, read; an error where it failed.
 private probedOnce(outputs: Vector[Output]) -> Result[Probed, string]
@@ -430,3 +430,272 @@ class MountProvider(val fstab: string = "/etc/fstab", val mounts: string = "/pro
   // Mounting makes the mount point and the directories above it (`mkdir -p`).
   override mayMakeDirectory(node: Node, dir: string) -> bool =
     flag(node, "mounted").getOrElse(true) && (node.id.title == dir || node.id.title.startsWith(dir + "/"))
+
+// --- locale ----------------------------------------------------------------------------------------
+
+// How a family of hosts gets its locales (decision 240): Debian's and Ubuntu's are listed in
+// `/etc/locale.gen` and made by `locale-gen`; the RHEL family's come with a package for each
+// language, `glibc-langpack-<language>`; musl (Alpine) needs no locale data, taking every name.
+data LocaleFamily
+  Generated
+  Langpack
+  Musl
+
+// The locale family of the distribution `distro`, a variant name of `Distro`.
+localeFamilyFor(distro: string) -> Result[LocaleFamily, string] = distro match
+  "Debian" | "Ubuntu" -> Ok(Generated)
+  "Rhel" | "Fedora" -> Ok(Langpack)
+  "Alpine" -> Ok(Musl)
+  d -> Err(s"locales on $d are not supported yet (Debian, Ubuntu, the RHEL family and Alpine are)")
+
+// The locale family of the host whose facts `ctx` holds.
+private localeFamilyOf(ctx: Context) -> Result[LocaleFamily, string] = ctx.facts match
+  Some(f) -> localeFamilyFor(f.distro)
+  None -> Err("the host's facts are not known")
+
+// The name `locale -a` lists the locale `name` by, as glibc normalizes it: its character set in
+// lower case without punctuation, `iso` before one of digits alone (`en_CA.UTF-8` is `en_CA.utf8`,
+// `de_DE.ISO-8859-1` `de_DE.iso88591`), the language, territory and modifier as written.
+localeListed(name: string) -> string
+  val at = name.indexOf("@")
+  val main = if at < 0 then name else name.slice(0, at)
+  val modifier = if at < 0 then "" else name.slice(at, name.byteLength)
+  val dot = main.indexOf(".")
+  if dot < 0 then return name
+  val charset = main.slice(dot + 1, main.byteLength).toLower.filter(c -> 'a' <= c <= 'z' || '0' <= c <= '9')
+  val digits = charset.nonEmpty && charset.forall(c -> '0' <= c <= '9')
+  s"${main.slice(0, dot)}.${if digits then "iso" + charset else charset}$modifier"
+
+// `name` in lower case without `-`: a locale named as /usr/share/i18n/SUPPORTED names it compares
+// alike with one written in another case or with its character set's dash left out.
+localeLoose(name: string) -> string = name.toLower.replace("-", "")
+
+// The language of the locale `name`, whose RHEL package is `glibc-langpack-<language>`: what comes
+// before its first `_`, `.` or `@`.
+localeLanguage(name: string) -> string
+  var end = name.byteLength
+  for sep in ["_", ".", "@"]
+    val i = name.indexOf(sep)
+    if i >= 0 && i < end then end = i
+  name.slice(0, end)
+
+// The value a file of `NAME=value` lines gives `LANG`, written as `/etc/default/locale`,
+// `/etc/locale.conf` or a shell profile holds it: its quotes and an `export` left out.
+langValue(text: string) -> string
+  val v = text.trim
+  if v.byteLength >= 2 && (v.startsWith("\"") && v.endsWith("\"") || v.startsWith("'") && v.endsWith("'")) then
+    v.slice(1, v.byteLength - 1)
+  else v
+
+// The probe of the locale `n`, listed by `locale -a` as `a` and loosely named `l` (shell words), on
+// a host of the family `family`, with `/etc/locale.gen` at `g`, glibc's list of the locales it can
+// make at `s` and the file holding `LANG` at `d`: `available=` (whether `locale -a` lists it); on
+// Debian and Ubuntu `data=` (whether `s` is there), `charset=` (the character set it gives the
+// locale) or `alike=` (a name of it alike with `n`), and `listed=` (whether `g` lists it); and
+// `default=` and `lang=` for `d`.
+localeProbe(family: LocaleFamily, n: string, a: string, l: string, g: string, s: string, d: string) -> string
+  val out = StringWriter()
+  out.write(s"export LC_ALL=C\nN=$n\nexport N\nL=$l\nexport L\na=$a\ng=$g\ns=$s\nd=$d\n")
+  if family != Musl
+    out.write(
+      "if command -v locale >/dev/null 2>&1 && locale -a 2>/dev/null | grep -Fqx \"$a\"; then echo available=yes; else echo available=no; fi\n"
+    )
+  if family == Generated
+    out.write(
+      "if [ -f \"$s\" ]; then echo data=yes; awk '$1 == ENVIRON[\"N\"] { print \"charset=\" $2; f = 1; exit } { k = tolower($1); gsub(/-/, \"\", k); if (k == ENVIRON[\"L\"] && w == \"\") w = $1 } END { if (!f && w != \"\") print \"alike=\" w }' \"$s\"; else echo data=no; fi\n" + "if [ -f \"$g\" ]; then awk '$1 == ENVIRON[\"N\"] { print \"listed=yes\"; exit }' \"$g\"; fi\n"
+    )
+  out.write(
+    "if [ -f \"$d\" ]; then echo default=yes; printf 'lang=%s\\n' \"$(awk '/^[[:space:]]*(export[[:space:]]+)?LANG=/ { sub(/^[^=]*=/, \"\"); v = $0 } END { print v }' \"$d\")\"; else echo default=no; fi"
+  )
+  out.text
+
+// The shell words that print `why` on standard error and fail the script.
+private failWith(why: string) -> Result[string, string] = Ok(s"{ echo ${quote(why)?} >&2; exit 1; }")
+
+// The locale a `locale` declares, checked.
+private localeOf(node: Node) -> Result[string, string]
+  val name = node.id.title
+  localeError(name) match
+    Some(e) -> Err(e)
+    None -> Ok(name)
+
+// The other `locale` of the host declared its default, beside `node`, if there is one.
+private otherDefault(node: Node, ctx: Context) -> Option[string] = ctx.graph match
+  Some(g) -> g.nodes.find(
+    n -> n.id.kind == "locale" && n.id != node.id && flag(n, "default").getOrElse(false)
+  ).map(n -> n.id.title)
+  None -> None
+
+// The provider of `locale`. A locale is there when `locale -a` lists it. On Debian and Ubuntu it is
+// also listed in `gen` (`/etc/locale.gen`), with the character set `supported`
+// (`/usr/share/i18n/SUPPORTED`) gives it, and made by `locale-gen`, all three from the package
+// `locales`; removed, its line is commented out and `locale-gen` makes the others again. On the RHEL
+// family it comes with its language's package, `glibc-langpack-<language>`, which a `package`
+// declares: the locale only checks that it is there, and is not removed alone, as the package holds
+// every locale of the language. musl (Alpine) takes every name, so there is nothing to make or
+// remove. The C library's own locales (`C`, `POSIX`, `C.UTF-8`) need nothing either. With `default =
+// true` the locale is the host's `LANG`: the line `LANG=` of `debianDefault`
+// (`/etc/default/locale`, where Ubuntu links it to `/etc/locale.conf`), of `rhelDefault`
+// (`/etc/locale.conf`), or of `muslDefault` (`/etc/profile.d/10-fettle-locale.sh`, read before
+// Alpine's own `20locale.sh`, which keeps a `LANG` already set), the file's other lines kept. A
+// locale still to come from a package before it (decision 229) plans `(locales is not installed
+// yet)` or `(glibc-langpack-<language> is not installed yet)`, and cannot be planned otherwise.
+class LocaleProvider(
+    val gen: string = "/etc/locale.gen",
+    val supported: string = "/usr/share/i18n/SUPPORTED",
+    val debianDefault: string = "/etc/default/locale",
+    val rhelDefault: string = "/etc/locale.conf",
+    val muslDefault: string = "/etc/profile.d/10-fettle-locale.sh"
+): Provider
+  // The file holding the default locale of a host of `family`.
+  private defaultFile(family: LocaleFamily) -> string = family match
+    Generated -> debianDefault
+    Langpack -> rhelDefault
+    Musl -> muslDefault
+
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val name = localeOf(node)?
+    val family = localeFamilyOf(ctx)?
+    Ok(
+      [
+        Shell(
+          localeProbe(
+            family,
+            quote(name)?,
+            quote(localeListed(name))?,
+            quote(localeLoose(name))?,
+            quote(gen)?,
+            quote(supported)?,
+            quote(defaultFile(family))?
+          )
+        )
+      ]
+    )
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedOnce(outputs)?
+    val name = localeOf(node)?
+    val family = localeFamilyOf(ctx)?
+    val present = flag(node, "present").getOrElse(true)
+    val preferred = flag(node, "default").getOrElse(false)
+    if !present && preferred then return Err(localeDefaultAbsent)
+    if !present && localeBuiltin(name) then return Err(localeBuiltinAbsent(name))
+    if preferred
+      otherDefault(node, ctx) match
+        Some(o) -> return Err(s"`$o` is declared the default locale as well, and a host has one default (`LANG`)")
+        None -> ()
+    val available = p.value("available") == "yes"
+    val listed = p.value("listed") == "yes"
+    val language = localeLanguage(name)
+    if !present
+      return family match
+        Musl -> Ok(Delta(InSync, "", [], None, p))
+        Langpack ->
+          if !available then Ok(Delta(InSync, "", [], None, p))
+          else Err(
+            s"`$name` comes with the package `glibc-langpack-$language`, which holds every `$language` locale: declare that package absent to remove them"
+          )
+        Generated ->
+          if !available && !listed then Ok(Delta(InSync, "", [], None, p))
+          else if p.value("data") != "yes" then Err(
+            s"`locale-gen` removes a locale, and this host has none: install the package `locales` before it"
+          )
+          else Ok(Delta(Remove, "", [FieldChange("present", "true", "false")], None, p))
+    val changes = Buffer[FieldChange]()
+    var note = ""
+    if family != Musl
+      if localeBuiltin(name)
+        if !available then return Err(s"this host's C library has no locale `$name`")
+      else if family == Langpack && !available
+        if !installsBefore(node, ctx)
+          return Err(
+            s"there is no locale `$name` on this host: install the package `glibc-langpack-$language` before it"
+          )
+        note = s" (glibc-langpack-$language is not installed yet)"
+        changes += FieldChange("generated", "no", "yes")
+      else if family == Generated && !(available && listed)
+        if p.value("data") != "yes"
+          if !installsBefore(node, ctx)
+            return Err(
+              s"this host has no locale data to make `$name` from ($supported): install the package `locales` before it"
+            )
+          note = " (locales is not installed yet)"
+        else if p.get("charset").isEmpty
+          val hint = p.get("alike").map(w -> s": it lists `$w`").getOrElse("")
+          return Err(s"there is no locale `$name` in $supported$hint")
+        changes += FieldChange("generated", "no", "yes")
+    var summary = note.trim
+    if preferred
+      val lang = if p.value("default") == "yes" then langValue(p.value("lang")) else ""
+      if localeListed(lang) != localeListed(name)
+        val from = if lang.isEmpty then "none" else lang
+        changes += FieldChange("LANG", from, name)
+        summary = s"LANG $from -> $name$note"
+    if changes.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+    val op = if changes.exists(c -> c.field == "generated") then Create else Modify
+    Ok(Delta(op, summary, changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val name = localeOf(node)?
+    val family = localeFamilyOf(ctx)?
+    val script = StringWriter()
+    val shown = Buffer[string]()
+    script.write(
+      s"set -e\numask 022\nN=${quote(name)?}\nexport N\na=${quote(localeListed(name))?}\ng=${quote(gen)?}\ns=${quote(supported)?}\n"
+    )
+    if delta.op == Remove
+      script.write(
+        "if [ -f \"$g\" ]; then\n" + "t=$(mktemp \"${g%/*}/.fettle.XXXXXX\")\n"
+          + "trap 'rm -f \"$t\"' EXIT\n"
+          + "awk '$1 == ENVIRON[\"N\"] { print \"# \" $0; next } { print }' \"$g\" >\"$t\"\n"
+          + "chmod 0644 \"$t\"\n"
+          + "mv -f \"$t\" \"$g\"\n"
+          + "trap - EXIT\n"
+          + "fi\n"
+          + "locale-gen\n"
+      )
+      shown += s"comment out $name in $gen"
+      shown += "locale-gen"
+    if delta.changes.exists(c -> c.field == "generated")
+      family match
+        Generated ->
+          script.write(
+            s"[ -f \"$$s\" ] || ${failWith(s"there is no $supported: install the package locales")?}\n" + "c=$(awk '$1 == ENVIRON[\"N\"] { print $2; exit }' \"$s\")\n"
+              + s"[ -n \"$$c\" ] || ${failWith(s"there is no locale $name in $supported")?}\n"
+              + "C=$c\nexport C\n"
+              + "if ! { [ -f \"$g\" ] && awk '$1 == ENVIRON[\"N\"] { f = 1 } END { exit !f }' \"$g\"; }; then\n"
+              + "t=$(mktemp \"${g%/*}/.fettle.XXXXXX\")\n"
+              + "trap 'rm -f \"$t\"' EXIT\n"
+              + "if [ -f \"$g\" ]; then o=$g; else o=/dev/null; fi\n"
+              + "awk '/^#/ && !d { w = $0; sub(/^#[[:space:]]*/, \"\", w); if (index(w, ENVIRON[\"N\"] \" \") == 1) { print ENVIRON[\"N\"] \" \" ENVIRON[\"C\"]; d = 1; next } } { print } END { if (!d) print ENVIRON[\"N\"] \" \" ENVIRON[\"C\"] }' \"$o\" >\"$t\"\n"
+              + "chmod 0644 \"$t\"\n"
+              + "mv -f \"$t\" \"$g\"\n"
+              + "trap - EXIT\n"
+              + "fi\n"
+              + "locale-gen\n"
+              + s"locale -a | grep -Fqx \"$$a\" || ${failWith(s"locale-gen did not make the locale $name")?}\n"
+          )
+          shown += s"list $name in $gen"
+          shown += "locale-gen"
+        _ ->
+          script.write(
+            s"locale -a | grep -Fqx \"$$a\" || ${failWith(s"there is no locale $name: install the package glibc-langpack-${localeLanguage(name)}")?}\n"
+          )
+          shown += s"check glibc-langpack-${localeLanguage(name)} gave $name"
+    if delta.changes.exists(c -> c.field == "LANG")
+      val file = defaultFile(family)
+      val line = if family == Musl then s"export LANG=$name" else s"LANG=$name"
+      val header = if family == Musl then "# Managed by fettle (locale): the host's default locale.\n" else ""
+      script.write(
+        s"d=${quote(file)?}\nLINE=${quote(line)?}\nexport LINE\nh=${quote(header)?}\n" + "t=$(readlink -f \"$d\" 2>/dev/null) || t=\n"
+          + "[ -n \"$t\" ] || t=$d\n"
+          + "mkdir -p \"${t%/*}\"\n"
+          + "w=$(mktemp \"${t%/*}/.fettle.XXXXXX\")\n"
+          + "trap 'rm -f \"$w\"' EXIT\n"
+          + "if [ -f \"$t\" ]; then cat \"$t\"; else printf '%s' \"$h\"; fi | awk '/^[[:space:]]*(export[[:space:]]+)?LANG=/ { if (!d) print ENVIRON[\"LINE\"]; d = 1; next } { print } END { if (!d) print ENVIRON[\"LINE\"] }' >\"$w\"\n"
+          + "chmod 0644 \"$w\"\n"
+          + "mv -f \"$w\" \"$t\"\n"
+          + "trap - EXIT\n"
+      )
+      shown += s"set LANG=$name in $file"
+    Ok([Step(script.text, Array.empty[byte](), shown.mkString("; "))])
