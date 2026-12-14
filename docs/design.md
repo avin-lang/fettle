@@ -1330,9 +1330,11 @@ user.
     `Context`. Review with the user.
 51. **The package index is refreshed at most once a run**, by the first step that installs or
     upgrades something when the index is older than the smallest `refresh` of those packages (one
-    hour by default) or of unknown age: `apt-get update` (age from
-    `/var/lib/apt/periodic/update-success-stamp`, which apt's own hook touches, else
-    `/var/lib/apt/lists`), `apk update` (the newest `/var/cache/apk/APKINDEX.*`). dnf keeps its
+    hour by default) or of unknown age: `apt-get update` (age from the newest of
+    `/var/lib/apt/periodic/update-success-stamp`, which a hook some images install touches,
+    `/var/lib/apt/lists/partial`, which every update touches, and `/var/lib/apt/lists`; the index
+    files keep their servers' times, so an update that found nothing new changes no other file),
+    `apk update` (the newest `/var/cache/apk/APKINDEX.*`). dnf keeps its
     metadata fresh itself, so it is never refreshed and `refresh` does nothing there. `latest` is the
     candidate in the host's index; a `latest` package that is current in an index older than
     `refresh` plans as a change (`2.8.4; refresh the index (older than 1h) for a newer version`), so
