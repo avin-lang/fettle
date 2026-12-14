@@ -11,11 +11,15 @@ edgeIndentation()
   )
   assertEq(errorsIn(["role r()", "\tpackage \"a\""]), "main.fettle:2:1 E0101 indentation uses a tab")
 
-@test("interpolation: a lone dollar is text, an escaped one too, nested strings and any scalar")
+@test("interpolation: `$$` is a dollar, before a digit or a brace too; nested strings and any scalar")
 edgeInterpolation()
   assertEq(
-    graphText(["role r()", "  file \"/a\"", "    content = \"$5 \\${x} ${\"in${1 + 2}\"} ${0o640} ${30s}\""]),
+    graphText(["role r()", "  file \"/a\"", "    content = \"$$5 $${x} ${\"in${1 + 2}\"} ${0o640} ${30s}\""]),
     "1. file \"/a\"\n     content = \"$5 ${x} in3 0o640 30s\"\n"
+  )
+  assertEq(
+    errorsIn(["role r(k: secret)", "  file \"/a\"", "    content = \"key $k\""]),
+    "main.fettle:3:21 E0210 a secret cannot be interpolated into a string"
   )
   assertEq(
     errorsIn(["role r(xs: [string])", "  package \"${xs}\""]),
@@ -130,16 +134,16 @@ shInterpolationQuoted()
   )
   assertEq(shGraph(["  val x = \"plain\""], "sh\"echo ${x}\""), shExpected("echo plain"))
   assertEq(shGraph(["  val x = \"\""], "sh\"test -z ${x}\""), shExpected("test -z ''"))
-  assertEq(shGraph(["  val x = \"$HOME `id` \\\\\""], "sh\"echo ${x}\""), shExpected("echo '$HOME `id` \\'"))
+  assertEq(shGraph(["  val x = \"$$HOME `id` \\\\\""], "sh\"echo ${x}\""), shExpected("echo '$HOME `id` \\'"))
   assertEq(shGraph(["  val x = \"é 日本\""], "sh\"echo ${x}\""), shExpected("echo 'é 日本'"))
   assertEq(shGraph([], "sh\"echo ${1 + 2} ${\"a b\"}\""), shExpected("echo 3 'a b'"))
-  assertEq(shGraph(["  val x = \"a b\""], "sh\"echo \\\"${x}\\\" $HOME\""), shExpected("echo \"a b\" $HOME"))
+  assertEq(shGraph(["  val x = \"a b\""], "sh\"echo \\\"${x}\\\" $$HOME\""), shExpected("echo \"a b\" $HOME"))
 
 @test("an interpolation inside shell double quotes is escaped for them, not single-quoted")
 shInterpolationInDoubleQuotes()
   assertEq(shGraph(["  val x = \"a b\""], "sh\"echo \\\"hello ${x}\\\"\""), shExpected("echo \"hello a b\""))
   assertEq(
-    shGraph(["  val x = \"$HOME `id` \\\\\""], "sh\"echo \\\"${x}\\\"\""),
+    shGraph(["  val x = \"$$HOME `id` \\\\\""], "sh\"echo \\\"${x}\\\"\""),
     shExpected("echo \"\\$HOME \\`id\\` \\\\\"")
   )
   assertEq(shGraph(["  val x = \"say \\\"hi\\\"\""], "sh\"echo \\\"${x}\\\"\""), shExpected("echo \"say \\\"hi\\\"\""))
@@ -164,6 +168,14 @@ shInterpolationInSingleQuotes()
   assertEq(
     errorsIn(["role r(x: string)", "  command \"c\"", "    run = sh\"echo 'a ${x}'\"", "    always = true"]),
     refusal.replace("3:22", "3:24")
+  )
+  assertEq(
+    errorsIn(["role r(x: string)", "  command \"c\"", "    run = sh\"echo '$x'\"", "    always = true"]),
+    refusal.replace("3:22", "3:21")
+  )
+  assertEq(
+    errorsIn(["role r(x: string)", "  command \"c\"", "    run = sh\"echo '$$HOME'\"", "    always = true"]),
+    ""
   )
   assertEq(
     errorsIn(["role r(x: string)", "  command \"c\"", "    run = sh\"echo \\\"'${x}'\\\"\"", "    always = true"]),

@@ -145,7 +145,7 @@ badNumbers()
 
 @test("strings decode their escapes")
 strings()
-  assertEq(toks("\"a\\tb\\n\\\\\\\"\\$\""), "\"a\\tb\\n\\\\\\\"\\$\" NEWLINE")
+  assertEq(toks("\"a\\tb\\n\\\\\\\"$$\""), "\"a\\tb\\n\\\\\\\"$$\" NEWLINE")
   assertEq(toks("\"\""), "\"\" NEWLINE")
   assertEq(toks("\"\\u{e9}\\u{1F600}\""), "\"é\u{1F600}\" NEWLINE")
   assertEq(toks("\"été — ok\""), "\"été — ok\" NEWLINE")
@@ -165,8 +165,56 @@ interpolation()
   assertEq(toks("\"${a}${b}\""), "\"${a}${b}\" NEWLINE")
   assertEq(toks("\"x ${f(\"y\", {k: 1})} z\""), "\"x ${f ( \"y\" , { k : 1 } )} z\" NEWLINE")
   assertEq(toks("\"${\"in ${deep}\"}\""), "\"${\"in ${deep}\"}\" NEWLINE")
-  assertEq(toks("\"$x $ {y} 5$\""), "\"\\$x \\$ {y} 5\\$\" NEWLINE")
-  assertEq(toks("\"\\${x}\""), "\"\\${x}\" NEWLINE")
+
+@test("`$name` interpolates the longest name after the `$`; what follows it is text")
+dollarName()
+  assertEq(toks("\"$name\""), "\"${name}\" NEWLINE")
+  assertEq(toks("\"x $name\""), "\"x ${name}\" NEWLINE")
+  assertEq(toks("\"$a.b\""), "\"${a}.b\" NEWLINE")
+  assertEq(toks("\"$a-b\""), "\"${a}-b\" NEWLINE")
+  assertEq(toks("\"$a/b\""), "\"${a}/b\" NEWLINE")
+  assertEq(toks("\"$a1x\""), "\"${a1x}\" NEWLINE")
+  assertEq(toks("\"$_x\""), "\"${_x}\" NEWLINE")
+  assertEq(toks("\"$a$b\""), "\"${a}${b}\" NEWLINE")
+  assertEq(toks("\"$a${b}\""), "\"${a}${b}\" NEWLINE")
+  assertEq(errs("\"$name $a.b $a1x $_x\""), "")
+
+@test("`$$` writes a `$`, before a name, a brace or the end of the text")
+dollarDollar()
+  assertEq(toks("\"a$$\""), "\"a$$\" NEWLINE")
+  assertEq(toks("\"$$name\""), "\"$$name\" NEWLINE")
+  assertEq(toks("\"$${x}\""), "\"$${x}\" NEWLINE")
+  assertEq(toks("\"$$$a\""), "\"$$${a}\" NEWLINE")
+  assertEq(toks("\"$$$$\""), "\"$$$$\" NEWLINE")
+  assertEq(errs("\"a$$ $$name $${x}\""), "")
+
+@test("a `$` at the end of a string is E0118")
+dollarAtEnd()
+  assertEq(errs("\"a$\""), "1:3 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(toks("\"a$\""), "\"a\" NEWLINE")
+
+@test("a `$` before a digit is E0118, so a shell's `$1` is caught")
+dollarDigit()
+  assertEq(errs("\"echo $1\""), "1:7 E0118 a `$` must begin `$name` or `${…}`")
+
+@test("a `$` before a space, `?` or `(` is E0118, whose help is `$$`")
+dollarOther()
+  assertEq(errs("\"$ x\""), "1:2 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(errs("\"$?\""), "1:2 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(errs("\"$(date)\""), "1:2 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(lex("t.fettle", "\"$1\"").diagnostics.map(d -> d.help).mkString(""), "write `$$` for a `$` that is text")
+
+@test("a keyword after `$` is E0118: `$name` interpolates a name")
+dollarKeyword()
+  assertEq(errs("\"$if\""), "1:2 E0118 `if` is a keyword, not a name to interpolate")
+  assertEq(errs("\"$true\""), "1:2 E0118 `true` is a keyword, not a name to interpolate")
+  assertEq(errs("\"$iffy $trueish\""), "")
+
+@test("`\\$` is no escape: a `$` that is text is `$$`")
+backslashDollar()
+  assertEq(errs("\"\\$\""), "1:2 E0112 `\\$` is not an escape")
+  assertEq(lex("t.fettle", "\"\\$\"").diagnostics.map(d -> d.help).mkString(""), "write `$$` for a `$` that is text")
+  assertEq(errs("\"\\${x}\""), "1:2 E0112 `\\$` is not an escape")
 
 @test("interpolation's mistakes: empty, unclosed, unclosed at the line end")
 badInterpolation()
@@ -178,6 +226,15 @@ badInterpolation()
 @test("sh strings are their own token; a name sh is a word")
 shellStrings()
   assertEq(toks("sh\"ls ${dir} | wc -l\""), "sh\"ls ${dir} | wc -l\" NEWLINE")
+
+@test("sh strings read `$name`, `$$` and a stray `$` as every string does")
+shellDollars()
+  assertEq(toks("sh\"cd $dir && echo $$HOME\""), "sh\"cd ${dir} && echo $$HOME\" NEWLINE")
+  assertEq(
+    errs("sh\"echo $1 $?\""),
+    "1:9 E0118 a `$` must begin `$name` or `${…}`; 1:12 E0118 a `$` must begin `$name` or `${…}`"
+  )
+  assertEq(errs("sh\"echo \\$HOME\""), "1:9 E0112 `\\$` is not an escape")
   assertEq(toks("sh x shx\"a\""), "sh x shx \"a\" NEWLINE")
 
 @test("cmd strings are their own token only where `cmd` touches the quote; a name cmd is a word")
@@ -190,10 +247,23 @@ commandStrings()
   assertEq(toks("cmd\"\""), "cmd\"\" NEWLINE")
   assertEq(errs("cmd\"a"), "1:1 E0111 this string is not closed on its line")
 
+@test("cmd strings read `$name`, `$$` and a stray `$` as every string does, inside single quotes too")
+commandDollars()
+  assertEq(toks("cmd\"ls $dir -l\""), "cmd\"ls ${dir} -l\" NEWLINE")
+  assertEq(toks("cmd\"echo '$$HOME' '$v'\""), "cmd\"echo '$$HOME' '${v}'\" NEWLINE")
+  assertEq(errs("cmd\"echo '$1'\""), "1:11 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(errs("cmd\"echo $\""), "1:10 E0118 a `$` must begin `$name` or `${…}`")
+
 @test("triple-quoted text drops its first line end and the closing line's margin")
 multiline()
   assertEq(toks("val t = \"\"\"\n  a\n    b ${x}\n  \"\"\"\n"), "val t = \"\"\"a\\n  b ${x}\"\"\" NEWLINE")
   assertEq(toks("\"\"\"one line\"\"\""), "\"\"\"one line\"\"\" NEWLINE")
+  assertEq(toks("val t = \"\"\"\n  $a.b $$c\n  $d\n  \"\"\"\n"), "val t = \"\"\"${a}.b $$c\\n${d}\"\"\" NEWLINE")
+  assertEq(
+    errs("val t = \"\"\"\n  $\n  a$\"\"\"\n"),
+    "2:3 E0118 a `$` must begin `$name` or `${…}`; 3:4 E0118 a `$` must begin `$name` or `${…}`"
+  )
+  assertEq(errs("\"\"\"$1\"\"\""), "1:4 E0118 a `$` must begin `$name` or `${…}`")
   assertEq(toks("\"\"\"\n\"\"\""), "\"\"\"\"\"\" NEWLINE")
   assertEq(
     toks("a\n  val t = \"\"\"\n    x\n    \"\"\"\n  b\n"),

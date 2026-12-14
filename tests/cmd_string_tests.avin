@@ -70,7 +70,7 @@ cmdStringHoleIsOneWord()
   assertEq(cmdStringLine("cmd\"echo ${\"a b\"} c\""), "echo 'a b' c")
   assertEq(cmdStringLine("cmd\"echo ${\"  \"}\""), "echo '  '")
   assertEq(cmdStringLine("cmd\"echo ${\"\"}\""), "echo ''")
-  assertEq(cmdStringLine("cmd\"echo ${\"a;b | c\"} ${\"$HOME\"}\""), "echo 'a;b | c' '$HOME'")
+  assertEq(cmdStringLine("cmd\"echo ${\"a;b | c\"} ${\"$$HOME\"}\""), "echo 'a;b | c' '$HOME'")
   assertEq(cmdStringLine("cmd\"seq ${1} ${2 + 3}\""), "seq 1 5")
 
 @test("an interpolation touching text or another interpolation joins it in one word")
@@ -107,6 +107,7 @@ cmdStringSecret()
   val refused = "E0209 a secret cannot be in a command's argument list"
   assertEq(cmdStringErrors("cmd\"login ${k}\"", "k: secret"), s"main.fettle:3:23 $refused")
   assertEq(cmdStringErrors("cmd\"login --key=${k}\"", "k: secret"), s"main.fettle:3:29 $refused")
+  assertEq(cmdStringErrors("cmd\"login $k\"", "k: secret"), s"main.fettle:3:22 $refused")
   assertEq(cmdStringErrors("cmd\"login ${ks}\"", "ks: [secret]"), s"main.fettle:3:23 $refused")
   assertEq(cmdStringErrors("cmd\"login\".stdin(k)", "k: secret"), "")
 
@@ -124,13 +125,13 @@ cmdStringNoWord()
 
 @test("a shell character outside single quotes is refused, pointing at `sh` strings")
 cmdStringShellSyntax()
-  for c in ["|", "<", ">", ";", "&", "`", "$"]
+  for c in ["|", "<", ">", ";", "&", "`", "$$"]
     assertEq(
       cmdStringErrors(s"cmd\"ls $c x\""),
-      s"main.fettle:3:11 E0285 `$c` is shell syntax, but a command string runs no shell"
+      s"main.fettle:3:11 E0285 `${c.slice(0, 1)}` is shell syntax, but a command string runs no shell"
     )
   assertEq(
-    cmdStringErrors("cmd\"echo $(date)\""),
+    cmdStringErrors("cmd\"echo $$(date)\""),
     "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell"
   )
   assertEq(
@@ -138,13 +139,28 @@ cmdStringShellSyntax()
     "main.fettle:3:11 E0285 `&` is shell syntax, but a command string runs no shell"
   )
   assertEq(
-    cmdStringErrors("cmd\"echo \\${x}\""),
+    cmdStringErrors("cmd\"echo $${x}\""),
     "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell"
   )
   // In single quotes each is text, passed as it is.
   assertEq(cmdStringLine("cmd\"grep 'a|b' f\""), "grep 'a|b' f")
-  assertEq(cmdStringLine("cmd\"echo '$HOME; x > y'\""), "echo '$HOME; x > y'")
-  assertEq(cmdStringLine("cmd\"echo '$'\""), "echo '$'")
+  assertEq(cmdStringLine("cmd\"echo '$$HOME; x > y'\""), "echo '$HOME; x > y'")
+  assertEq(cmdStringLine("cmd\"echo '$$'\""), "echo '$'")
+
+@test("a `$` is `$$` in a command string, outside single quotes too, and the help says so")
+cmdStringDollarHelp()
+  commandWords([TextP("echo $HOME")]) match
+    Err(e) -> assertEq(e.help, "use `sh\"…\"` for expansion, or write `'$$'`, in single quotes, to pass a `$` as it is")
+    Ok(_) -> assert(false)
+  assertEq(
+    cmdStringErrors("cmd\"echo $(date)\""),
+    "main.fettle:3:20 E0118 a `$` must begin `$name` or `${…}`"
+  )
+
+@test("`$name` inside single quotes in a command string interpolates, joining the quoted word")
+cmdStringDollarNameInQuotes()
+  assertEq(cmdStringLine("cmd\"echo '$v and $w' x\"", "val v = \"a b\"\n\nval w = \"c\"\n\n"), "echo 'a b and c' x")
+  assert(cmdStringErrors("cmd\"echo '$HOME'\"").contains("HOME"))
 
 @test("a double quote is text inside single quotes, so a word can hold one")
 cmdStringDoubleQuoteInSingle()
@@ -204,6 +220,6 @@ cmdStringPlanShown()
 
 @test("the formatter writes a command string back as it was written")
 cmdStringFormats()
-  val text = "role r(d: string)\n  command \"c\"\n    run = cmd\"tar --dir=${d} -x 'a b' ${[d]}\"\n"
+  val text = "role r(d: string)\n  command \"c\"\n    run = cmd\"tar --dir=$d -x 'a $$b' ${[d]}\"\n"
   assertEq(reformat(text), text)
   assertEq(reformat(reformat(text)), text)

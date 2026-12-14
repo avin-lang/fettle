@@ -43,7 +43,7 @@ forForms()
   assertEq(rendered("@params(n: int)\n@for i in 0 ..< n\n${i}\n@end\n", ", n = 3"), "0\n1\n2\n")
   assertEq(rendered("@params(n: int)\n@for i in 0 ..< n\n${i}\n@end\n", ", n = 0"), "")
 
-val chain: string = "@params(tls: bool, redirect: bool)\n@if tls\nlisten 443 ssl;\n@else if redirect\nreturn 301 https://$host$request_uri;\n@else\nlisten 80;\n@end\n"
+val chain: string = "@params(tls: bool, redirect: bool)\n@if tls\nlisten 443 ssl;\n@else if redirect\nreturn 301 https://$$host$$request_uri;\n@else\nlisten 80;\n@end\n"
 
 @test("an `@if` chain writes the first branch whose condition holds, or its `@else`")
 ifChain()
@@ -93,6 +93,30 @@ atSignText()
 interpolationInBlocks()
   val t = "@params(xs: [string], enabled: bool)\n@if enabled\nall ${(for x in xs yield x).mkString(\",\")} $${not}\n@for x in xs\n${if x == \"a\" then \"A\" else x}\n@end\n@end\n"
   assertEq(rendered(t, ", xs = [\"a\", \"b\"], enabled =true"), "all a,b ${not}\nA\nb\n")
+
+@test("`$name` in a template interpolates the name, what follows it being text")
+templateDollarName()
+  val t = "@params(name: string, port: int)\nserver_name $name.example.com;\nlisten $port;\n$name-$port/$name\n"
+  assertEq(rendered(t, ", name = \"app\", port = 80"), "server_name app.example.com;\nlisten 80;\napp-80/app\n")
+  assertEq(rendered("@params(a1: string)\n$a1\n", ", a1 = \"v\""), "v\n")
+  assertEq(rendered("@params(x: string)\nend $x", ", x = \"v\""), "end v")
+
+@test("`$$` in a template writes a `$`, before a name, a brace or the end of the text")
+templateDollarDollar()
+  val t = "@params(x: string)\nproxy_set_header Host $$host;\n$${x} $$$x $$\n"
+  assertEq(rendered(t, ", x = \"v\""), "proxy_set_header Host $host;\n${x} $v $\n")
+  assertEq(rendered("@params()\nprice $$", ""), "price $")
+
+@test("a `$` in a template that begins no interpolation is E0118, at the end of the text too")
+templateStrayDollar()
+  assertEq(templateSyntax("@params()\nkill -HUP $MAINPID $1\n"), "t.tmpl:2:20 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(templateSyntax("@params()\na $ b\n"), "t.tmpl:2:3 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(templateSyntax("@params()\nend $"), "t.tmpl:2:5 E0118 a `$` must begin `$name` or `${…}`")
+  assertEq(templateSyntax("@params()\na \\$ b\n"), "t.tmpl:2:4 E0118 a `$` must begin `$name` or `${…}`")
+
+@test("`$name` naming no parameter is the checker's unknown name")
+templateDollarUnknown()
+  assertEq(rendered("@params()\nkill -HUP $MAINPID\n", ""), "t.tmpl:2:12 E0201 there is no value `MAINPID`")
 
 @test("a block's bound name is a module declaration's or a parameter's outside it, and conditions see the module")
 scopes()

@@ -51,7 +51,7 @@ data LexedTemplate(header: Vector[Token], body: List[TemplateItem], diagnostics:
 val directiveWords: Vector[string] = ["for", "if", "else", "end"]
 
 // Lexes the template `text`, the contents of `file`. Its first line is `@params(…)`; the rest is text
-// in which `${expr}` is an interpolation and `$${` writes `${`. A line whose first non-blank
+// in which `$name` and `${expr}` are interpolations and `$$` writes `$`. A line whose first non-blank
 // characters are `@` and one of `for`, `if`, `else`, `end` (not followed by a name character) is a
 // directive line, lexed as tokens, its blanks and line end no text; `@@` at the start of a line,
 // after any blanks, writes one `@`, and `@@/*` anywhere writes `@/*`. `@/*` opens a comment, nesting
@@ -329,17 +329,11 @@ class Lexer(val file: string, val text: string)
         buf.write("@/*")
       else if c == '@' && peekAt(1) == '/' && peekAt(2) == '*'
         if !skipTemplateComment() then break
-      else if c == '$' && peekAt(1) == '$' && peekAt(2) == '{'
-        advance()
-        advance()
-        advance()
-        buf.write("${")
-      else if c == '$' && peekAt(1) == '{'
-        flushChunk(parts, buf, chunkStart)
-        val (hole, closed) = lexHole(true)
-        parts += hole
-        chunkStart = pos()
-        if !closed then break
+      else if c == '$'
+        val hole = lexDollar(parts, buf, chunkStart, true)
+        if hole.isDefined
+          chunkStart = pos()
+          if hole == Some(false) then break
       else
         if c != '\r' then buf.writeChar(c)
         if c == '\n' then lineStart = true
@@ -643,13 +637,12 @@ class Lexer(val file: string, val text: string)
         break
       if c == '\\'
         readEscape(buf)
-      else if c == '$' && peekAt(1) == '{'
-        flushChunk(parts, buf, chunkStart)
-        val (hole, closed) = lexHole(false)
-        parts += hole
-        chunkStart = pos()
-        // The hole's error stands for the string too.
-        if !closed then break
+      else if c == '$'
+        val hole = lexDollar(parts, buf, chunkStart, false)
+        if hole.isDefined
+          chunkStart = pos()
+          // The hole's error stands for the string too.
+          if hole == Some(false) then break
       else
         buf.writeChar(c)
         advance()
@@ -678,7 +671,13 @@ class Lexer(val file: string, val text: string)
       '0' -> buf.writeChar('\u{0}')
       '\\' -> buf.writeChar('\\')
       '"' -> buf.writeChar('"')
-      '$' -> buf.writeChar('$')
+      '$' -> error(
+        "E0112",
+        "`\\$` is not an escape",
+        spanFrom(start),
+        "unknown escape",
+        "write `$$` for a `$` that is text"
+      )
       'u' ->
         if atEnd || peek() != '{'
           error("E0112", "`\\u` needs a code point in braces", spanFrom(start), "as `\\u{1F600}`")
@@ -715,8 +714,55 @@ class Lexer(val file: string, val text: string)
         s"`\\$e` is not an escape",
         spanFrom(start),
         "unknown escape",
-        "the escapes are \\n \\t \\r \\0 \\\\ \\\" \\$ and \\u{…}"
+        "the escapes are \\n \\t \\r \\0 \\\\ \\\" and \\u{…}, and `$$` writes a `$`"
       )
+
+  // Reads the `$` at `at` in a string's or a template's text, adding to `parts` (after the text in
+  // `buf`, begun at `chunkStart`) what it begins. `$$` writes one `$` into `buf`; `$name` interpolates
+  // the name, the longest run of name characters, and `${expr}` the expression. Any other `$` is
+  // E0118, a keyword after `$` too, and stands for nothing. Answers, where it read an interpolation,
+  // whether that was closed (a `${` may not be); none where it wrote text or found an error.
+  private lexDollar(parts: Buffer[Piece], buf: StringWriter, chunkStart: Pos, multiline: bool) -> Option[bool]
+    val start = pos()
+    val next = peekAt(1)
+    if next == '$'
+      advance()
+      advance()
+      buf.writeChar('$')
+      return None
+    if next == '{'
+      flushChunk(parts, buf, chunkStart)
+      val (hole, closed) = lexHole(multiline)
+      parts += hole
+      return Some(closed)
+    if !isNameStart(next)
+      advance()
+      error(
+        "E0118",
+        "a `$` must begin `$name` or `${…}`",
+        spanFrom(start),
+        "a `$` that interpolates nothing",
+        "write `$$` for a `$` that is text"
+      )
+      return None
+    flushChunk(parts, buf, chunkStart)
+    advance()
+    val nameStart = pos()
+    val from = at
+    while !atEnd && isNameChar(peek())
+      advance()
+    val name = text.slice(from, at)
+    if keywords.contains(name)
+      error(
+        "E0118",
+        s"`$name` is a keyword, not a name to interpolate",
+        spanFrom(start),
+        "a keyword after `$`",
+        "write `${…}` around an expression, or `$$` for a `$` that is text"
+      )
+      return None
+    parts += Hole([Word(name, spanFrom(nameStart))], spanFrom(start))
+    Some(true)
 
   // Lexes `${…}` at `at`: the tokens of the expression up to the `}` that closes it. A hole in a
   // one-line string ends with its line.
@@ -814,12 +860,11 @@ class Lexer(val file: string, val text: string)
       val c = peek()
       if c == '\\'
         readEscape(buf)
-      else if c == '$' && peekAt(1) == '{'
-        flushChunk(parts, buf, chunkStart)
-        val (hole, closed) = lexHole(true)
-        parts += hole
-        chunkStart = pos()
-        if !closed then break
+      else if c == '$'
+        val hole = lexDollar(parts, buf, chunkStart, true)
+        if hole.isDefined
+          chunkStart = pos()
+          if hole == Some(false) then break
       else
         if c == '\n'
           lineStart = true
