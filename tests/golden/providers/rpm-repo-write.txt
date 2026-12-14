@@ -1,0 +1,40 @@
+## write /etc/yum.repos.d/docker-ce.repo
+set -e
+umask 022
+r=/etc/yum.repos.d
+k=/etc/pki/rpm-gpg
+n=docker-ce
+mkdir -p "$r"
+mkdir -p "$k"
+hash() {
+  if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum <"$1")
+  elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 <"$1")
+  else h=$(openssl dgst -sha256 -r <"$1"); fi
+  h=${h%% *}
+}
+t=$(mktemp "$k/.fettle.XXXXXX")
+trap 'rm -f "$t"' EXIT
+if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$t" https://download.docker.com/linux/rhel/gpg
+elif command -v wget >/dev/null 2>&1; then wget -q -O "$t" https://download.docker.com/linux/rhel/gpg
+else echo 'the key cannot be fetched: neither curl nor wget is on this host' >&2; exit 1; fi
+hash "$t"
+if [ "$h" != 8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a ]; then
+  echo "the key at "https://download.docker.com/linux/rhel/gpg" has SHA-256 $h, not the pinned 8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a" >&2
+  exit 1
+fi
+if ! head -c 64 "$t" | grep -q 'BEGIN PGP PUBLIC KEY BLOCK'; then
+  echo "the key at "https://download.docker.com/linux/rhel/gpg" is not ASCII-armored, as rpm imports a key" >&2
+  exit 1
+fi
+chmod 0644 "$t"
+mv -f "$t" "$k/RPM-GPG-KEY-$n"
+trap - EXIT
+rpm --import "$k/RPM-GPG-KEY-$n"
+s=$(mktemp "$r/.fettle.XXXXXX")
+trap 'rm -f "$s"' EXIT
+printf '%s\n' '[docker-ce]' 'name=Docker CE' 'baseurl=https://download.docker.com/linux/rhel/$releasever/$basearch/stable' 'enabled=1' 'gpgcheck=1' 'repo_gpgcheck=0' 'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-docker-ce' >"$s"
+chmod 0644 "$s"
+mv -f "$s" "$r/$n.repo"
+trap - EXIT
+## input
+## end

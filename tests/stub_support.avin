@@ -3,8 +3,8 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  AptRepositoryProvider, Context, CronProvider, Engine, PackageProvider, Plan, Provider, UpgradeProvider,
-  builtinProvider
+  AptRepositoryProvider, Context, CronProvider, Engine, PackageProvider, Plan, Provider, RpmRepositoryProvider,
+  UpgradeProvider, builtinProvider
 }
 
 import dev.avinlang.fettle.graph.{Graph}
@@ -182,8 +182,14 @@ val apkStub: string = "#!/bin/sh\n"
   + ": >\"$awk_db\"\n"
   + "for f in \"$STUB\"/dpkg/*; do [ -e \"$f\" ] || continue; read -r st ver <\"$f\"; printf 'C:Q1x=\\nP:%s\\nV:%s\\nA:x86_64\\n\\n' \"${f##*/}\" \"$ver\" >>\"$awk_db\"; done\n"
 
-// `rpm -qa --qf …` prints every installed package as the upgrade probe's format asks.
+// `rpm -qa --qf …` prints every installed package as the upgrade probe's format asks; `rpm --import`
+// keeps a copy of the key in `rpmkeys/`, refusing one that is not ASCII-armored as rpm does.
 val rpmStub: string = "#!/bin/sh\n"
+  + "if [ \"$1\" = --import ]; then\n"
+  + "  echo \"rpm $*\" >>\"$STUB/log\"\n"
+  + "  grep -q 'BEGIN PGP PUBLIC KEY BLOCK' \"$2\" || { echo \"error: $2: key 1 not an armored public key.\" >&2; exit 1; }\n"
+  + "  mkdir -p \"$STUB/rpmkeys\"; cp \"$2\" \"$STUB/rpmkeys/\"; exit 0\n"
+  + "fi\n"
   + "if [ \"$1\" = -qa ]; then\n"
   + "  for f in \"$STUB\"/dpkg/*; do if [ -e \"$f\" ]; then read -r st ver <\"$f\"; printf 'have %s.x86_64 %s\\n' \"${f##*/}\" \"$ver\"; fi; done\n"
   + "  exit 0\n"
@@ -198,11 +204,17 @@ val rpmStub: string = "#!/bin/sh\n"
   + "done\n"
   + "exit $code\n"
 
-// `dnf -q check-update --setopt=obsoletes=…` prints the upgrades as dnf does (`sim` in place of them
-// when the host has one), the obsoleting packages when obsoletes are on, and exits 100 when there
-// are any.
+// dnf first reads the repositories of `yum.repos.d/` that are enabled, so a package one of them
+// serves (`serves/<id>/<name>`, its version) is in `repo/` from then on. `dnf -q check-update
+// --setopt=obsoletes=…` prints the upgrades as dnf does (`sim` in place of them when the host has
+// one), the obsoleting packages when obsoletes are on, and exits 100 when there are any.
 val dnfStub: string = "#!/bin/sh\n"
   + pendingLogic
+  + "for f in \"$STUB\"/yum.repos.d/*.repo; do\n"
+  + "  [ -e \"$f\" ] && grep -q '^enabled=1$' \"$f\" || continue\n"
+  + "  id=${f##*/}; id=${id%.repo}\n"
+  + "  if [ -d \"$STUB/serves/$id\" ]; then cp \"$STUB/serves/$id/\"* \"$STUB/repo/\" 2>/dev/null; fi\n"
+  + "done\n"
   + "if [ \"$1\" = -q ] && [ \"$2\" = check-update ]; then\n"
   + "  if [ -f \"$STUB/sim\" ]; then cat \"$STUB/sim\"; exit 100; fi\n"
   + "  full=; [ \"$3\" = --setopt=obsoletes=True ] && full=1\n"
@@ -359,11 +371,13 @@ class StubTransport(val dir: string): Transport
   override close() -> Result[unit, TransportError] = inner.close()
 
 // The providers of a stub host `dir`: packages read their files under `dir/root`, apt repositories
-// are written under `dir/apt`, cron's job files under `dir/cron.d` and crontabs under `dir/tabs`.
+// are written under `dir/apt`, dnf's under `dir/yum.repos.d` with their keys in `dir/rpm-gpg`,
+// cron's job files under `dir/cron.d` and crontabs under `dir/tabs`.
 stubProviders(dir: string) -> (string) -> Option[Provider] = k -> k match
   "package" -> Some(PackageProvider(s"$dir/root"))
   "upgrade" -> Some(UpgradeProvider(s"$dir/root"))
   "aptRepository" -> Some(AptRepositoryProvider(s"$dir/apt"))
+  "rpmRepository" -> Some(RpmRepositoryProvider(s"$dir/yum.repos.d", s"$dir/rpm-gpg"))
   "cron" -> Some(CronProvider(s"$dir/cron.d", s"$dir/tabs"))
   _ -> builtinProvider(k)
 

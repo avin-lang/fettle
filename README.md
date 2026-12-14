@@ -461,8 +461,8 @@ The modules under the front end:
   hosts a target selection names.
 - `engine`: the plan, apply and verify loop over any `Transport`, the `Provider` trait each kind
   implements, the `file`, `directory`, `symlink`, `lineInFile`, `blockInFile`, `user`, `group`,
-  `command`, `download`, `archive`, `package`, `service`, `aptRepository`, `cron`, `gitCheckout` and
-  `waitFor` providers, and the pending-trigger record.
+  `command`, `download`, `archive`, `package`, `service`, `aptRepository`, `rpmRepository`, `cron`,
+  `gitCheckout` and `waitFor` providers, and the pending-trigger record.
 
 ## Plan and apply
 
@@ -523,6 +523,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `upgrade` | mode: `safe` or `full` | `refresh` (index age, `1h`); `timeout` is `1h` | apt, dnf, apk, as for `package` |
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
+| `rpmRepository` | id | `description` (the id), `baseurl`, `metalink` or `mirrorlist` (one needed), `enabled` (`true`), `gpgcheck` (`true`), `repoGpgcheck` (`false`), `key` (URL), `keySha256`, `present` | dnf (a `.repo` file in `/etc/yum.repos.d` and its key, imported with `rpm --import`) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
 | `waitFor` | `port <n>`, an `http://` or `https://` URL, or an absolute path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` is `5m`, `delay` `1s` | `bash`, `/proc/net/tcp` or `nc` for a port; `curl` or `wget` for a URL |
@@ -671,7 +672,7 @@ anywhere in a line as a comment's start. A changed, added or removed variable is
 
 A host's packages are probed in one command and those next to each other install in one
 transaction; the package index is refreshed at most once a run. Packages come after every
-`aptRepository`, and a changed repository refreshes the index itself. When another process holds
+`aptRepository` and `rpmRepository`, and a changed apt repository refreshes the index itself. When another process holds
 the package manager's lock (unattended-upgrades on a freshly booted Ubuntu holds it for minutes),
 each install, removal and refresh waits for it for half the resource's `timeout`, five minutes by
 default (`timeout = 30m` waits up to 15 minutes); a lock still held then fails with the manager's
@@ -693,7 +694,7 @@ anything is applied: `package "epel-release"` on a Fedora host is `x`, with ``th
 package, for an exact `version` they do not hold (`there is no version ...`; dnf takes a version
 without its release, as it installs one), and for an apt virtual package, which no version
 installs. Something before the package in the order
-may still add it: an `aptRepository`, another `package` (`epel-release` adds EPEL), a `command`,
+may still add it: an `aptRepository` or `rpmRepository`, another `package` (`epel-release` adds EPEL), a `command`,
 or a `file`, `download`, `lineInFile` or `blockInFile` under `/etc/apt/`, `/etc/yum.repos.d/` or
 `/etc/apk/repositories`. While one of those is still to apply, the package plans as
 `install (not in the repositories yet)`, installs in its own transaction after them, and is
@@ -702,6 +703,47 @@ index older than `refresh` is refreshed before the install, so a package it lack
 `install (not in the index yet; it is refreshed first)`, and the manager has the last word; the
 index is refreshed again before such a package once a resource that may add a repository has
 changed since.
+
+### Package repositories
+
+A vendor's repository is an `aptRepository` on Debian and Ubuntu and an `rpmRepository` on the
+RHEL family and Fedora. Each names its signing key by URL and pins it by SHA-256; the key is
+fetched on the host and refused unless it matches, before anything is written. A repository of
+the other family is a plan error naming the host's manager, so a program for both declares each
+under a test of `host.distro` (`if host.distro is Rhel(_)`).
+
+```fettle
+rpmRepository "docker-ce"
+  description = "Docker CE Stable"
+  baseurl =
+    "https://download.docker.com/linux/rhel/$$releasever/$$basearch/stable"
+  key = "https://download.docker.com/linux/rhel/gpg"
+  keySha256 =
+    "e6c650e0700b1bf4868b693b30761b926844befc8a0acb7ac0dd9b1faf1b7423"
+
+package "docker-ce"
+```
+
+The title is the repository's id: its file is `/etc/yum.repos.d/<id>.repo`, its section `[<id>]`.
+`baseurl`, `metalink` or `mirrorlist` says where its packages are (`metalink` and `mirrorlist`
+not both; dnf reads only the metalink); `description` is the `name=` dnf shows, the id unless
+set. `enabled` and `gpgcheck` are on unless set false, `repoGpgcheck` (signed metadata) off unless
+set true. dnf's own variables are written with `$$`, fettle's literal `$`: `$$releasever` reaches
+the file as `$releasever`, for dnf to expand on each host. A `$releasever` written alone is
+`E0201` at `fettle check`, with that help.
+
+The key is kept as `/etc/pki/rpm-gpg/RPM-GPG-KEY-<id>`, which the file's `gpgkey=` names, and is
+imported with `rpm --import` when the repository is written, so dnf trusts it before it first
+reads the repository, even with `repoGpgcheck`. It must be ASCII-armored, as rpm imports no other
+kind; a `file:///` URL serves a host that cannot reach the vendor. A repository that checks no
+signatures (`gpgcheck = false`, `repoGpgcheck` off) needs no key. The plan shows a new
+repository's URL, a changed file as a diff, and a changed key as `key <old> -> <new>`.
+
+dnf reads a new repository's metadata, and a changed one's, the next time it runs, so nothing is
+refreshed: a `package` the repository holds plans as `install (not in the repositories yet)` and
+installs in the same run. `present = false` removes the file and the key file; a key rpm imported
+stays, since another repository or an installed package may be checked against it (`rpm -e
+gpg-pubkey-<keyid>` in a `command` removes it). Module streams are not managed.
 
 ### Keeping a host upgraded
 
@@ -741,7 +783,7 @@ pending on a stale index it plans `refresh the index (older than 1h) for newer v
 its own metadata and is never refreshed. A host whose index a daily job refreshes (unattended-upgrades)
 plans quietly with `refresh = 1d`.
 
-An `upgrade` comes after every `aptRepository`; next to `package` resources it goes where the
+An `upgrade` comes after every `aptRepository` and `rpmRepository`; next to `package` resources it goes where the
 program declares it (`after` orders it otherwise). Declared before them, the packages install the
 newest versions on an upgraded host; after them, it upgrades what they installed too. It may take
 an hour unless its `timeout` says otherwise, since a package manager cut off midway leaves its work

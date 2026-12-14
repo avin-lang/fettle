@@ -1,0 +1,460 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.check.{article}
+import dev.avinlang.fettle.engine.{Applied, Apt, Failed, RpmRepositoryProvider, repositoryHost, rpmRepoLines, rpmRepoOf}
+import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, Node, Repository, StrV, Value}
+import dev.avinlang.fettle.project.{checkProject}
+
+// `rpmRepository` (decision 241): its checks, the `.repo` file and the key it writes and imports on
+// a stub Rocky host (the key fetched with curl from a `file://` URL and checked against its pin),
+// packages ordered after it and found in it in the same run, and its refusal on apt and apk hosts.
+
+// Docker's repository for RHEL, its key at `key` pinned to `pin`, with `more` fields in place of
+// the ones of the same name.
+dockerRepo(key: string, pin: string, more: List[(string, Value)] = []) -> Node
+  val base: List[(string, Value)] = [
+    ("description", StrV("Docker CE")),
+    ("baseurl", StrV("https://download.docker.com/linux/rhel/$releasever/$basearch/stable")),
+    ("key", StrV(key)),
+    ("keySha256", StrV(pin))
+  ]
+  node("rpmRepository", "docker-ce", 1, more ++ base.filter((k, _) -> !more.exists((m, _) -> m == k)))
+
+// The `.repo` file the repository of `dir` is expected to hold with `more` lines after `enabled`.
+repoFileIn(dir: string, enabled: string = "1") -> string =
+  "[docker-ce]\nname=Docker CE\nbaseurl=https://download.docker.com/linux/rhel/$releasever/$basearch/stable\n"
+    + s"enabled=$enabled\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file://$dir/rpm-gpg/RPM-GPG-KEY-docker-ce\n"
+
+// The line `rpm --import` of the key of `dir` writes to the stub's log.
+importLine(dir: string) -> string = s"rpm --import $dir/rpm-gpg/RPM-GPG-KEY-docker-ce\n"
+
+// The standard error of the first outcome of `a`, or nothing.
+firstError(a: Applied) -> string = a.outcomes(0) match
+  Failed(f) -> f.stderr.mkString("\n")
+  _ -> ""
+
+@test("a repository is written as a .repo file with its fetched key, the key imported, then nothing to do")
+rpmRepositoryCreated()
+  val dir = keyHost("rpm-create", armoredKey)
+  val g = graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey))])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "rocky93")
+  assertEq(
+    planText(p, dir).lines(1),
+    " + rpmRepository docker-ce https://download.docker.com/linux/rhel/$releasever/$basearch/stable"
+  )
+  assertEq(outcomesOf(e.apply(p)), "changed")
+  assertEq(logOf(dir), importLine(dir))
+  assertEq(textAt(s"$dir/rpm-gpg/RPM-GPG-KEY-docker-ce"), armoredKey)
+  assertEq(textAt(s"$dir/rpmkeys/RPM-GPG-KEY-docker-ce"), armoredKey)
+  assertEq(textAt(s"$dir/yum.repos.d/docker-ce.repo"), repoFileIn(dir))
+  assertEq(modeOf(s"$dir/rpm-gpg/RPM-GPG-KEY-docker-ce"), "644")
+  assertEq(modeOf(s"$dir/yum.repos.d/docker-ce.repo"), "644")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "RPM-GPG-KEY-docker-ce\n")
+  assertEq(entriesOf(s"$dir/yum.repos.d"), "docker-ce.repo\n")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository's key whose SHA-256 is not the pin is refused before anything is written")
+rpmKeyHashMismatch()
+  val dir = keyHost("rpm-mismatch", armoredKey)
+  val pin = sha("another key")
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", pin)]), "rocky93"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(firstError(a), s"the key at file://$dir/key has SHA-256 ${sha(armoredKey)}, not the pinned $pin")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "")
+  assertEq(fs.exists(s"$dir/yum.repos.d/docker-ce.repo"), false)
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("a key that is not ASCII-armored is refused before anything is written, as rpm imports none")
+rpmKeyNotArmored()
+  val binary = "\u{99}\u{02}\u{0D}\u{04}binary key packet"
+  val dir = keyHost("rpm-binary", binary)
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", sha(binary))]), "rocky93"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(firstError(a), s"the key at file://$dir/key is not ASCII-armored, as rpm imports a key")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "")
+  assertEq(fs.exists(s"$dir/yum.repos.d/docker-ce.repo"), false)
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository's key that cannot be fetched fails it, and nothing is written")
+rpmKeyMissing()
+  val dir = stubHost("rpm-nokey")
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/nokey", sha("x"))]), "rocky93"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "")
+  assertEq(fs.exists(s"$dir/yum.repos.d/docker-ce.repo"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("a changed field rewrites the .repo file without fetching the key again, its diff in the plan")
+rpmRepoChanged()
+  val dir = keyHost("rpm-changed", armoredKey)
+  val e = stubEngine(dir, StubTransport(dir))
+  _ = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey))]), "rocky93"))
+  val g = graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey), [("enabled", BoolV(false))])])
+  val t = StubTransport(dir)
+  val e2 = stubEngine(dir, t)
+  val p = stubPlan(e2, g, "rocky93")
+  assertEq(
+    planText(p, dir).lines.slice(1, 5),
+    [" ~ rpmRepository docker-ce", " @@ -4 +4 @@", " -enabled=1", " +enabled=0"]
+  )
+  assertEq(outcomesOf(e2.apply(p)), "changed")
+  assert(!t.scripts.exists(s -> s.contains("curl")))
+  assertEq(textAt(s"$dir/yum.repos.d/docker-ce.repo"), repoFileIn(dir, "0"))
+  // The key is imported again with every write: rpm skips a key it holds.
+  assertEq(logOf(dir), importLine(dir) + importLine(dir))
+  _ = fs.removeDirAll(dir)
+
+@test("a disabled repository says so in the plan, and its packages are not offered")
+rpmRepoDisabled()
+  val dir = keyHost("rpm-disabled", armoredKey)
+  put(dir, "serves/docker-ce/docker-ce", "27.4.1-1.el9")
+  val g = graphOf(
+    [
+      dockerRepo(s"file://$dir/key", sha(armoredKey), [("enabled", BoolV(false))]),
+      node("package", "docker-ce", 2)
+    ]
+  )
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "rocky93")
+  assertEq(
+    planText(p, dir).lines(1),
+    " + rpmRepository docker-ce https://download.docker.com/linux/rhel/$releasever/$basearch/stable (disabled)"
+  )
+  assertEq(planText(p, dir).lines(2), " + package docker-ce install (not in the repositories yet)")
+  val a = e.apply(p)
+  assertEq(outcomesOf(a).startsWith("changed failed"), true)
+  assertEq(fs.exists(s"$dir/dpkg/docker-ce"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("a changed key is fetched, checked and imported, and the plan shows both hashes")
+rpmKeyChanged()
+  val other = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQINBF62other\n-----END PGP PUBLIC KEY BLOCK-----\n"
+  val dir = keyHost("rpm-key-changed", armoredKey)
+  val e = stubEngine(dir, StubTransport(dir))
+  _ = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey))]), "rocky93"))
+  _ = fs.writeText(s"$dir/key", other)
+  val g = graphOf([dockerRepo(s"file://$dir/key", sha(other))])
+  val e2 = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e2, g, "rocky93")
+  assertEq(
+    planText(p, dir).lines(1),
+    s" ~ rpmRepository docker-ce key ${sha(armoredKey).slice(0, 12)} -> ${sha(other).slice(0, 12)}"
+  )
+  assertEq(outcomesOf(e2.apply(p)), "changed")
+  assertEq(textAt(s"$dir/rpm-gpg/RPM-GPG-KEY-docker-ce"), other)
+  assertEq(logOf(dir), importLine(dir) + importLine(dir))
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a repository that checks no signatures needs no key, and one dropped is removed with its line")
+rpmRepoWithoutKey()
+  val dir = keyHost("rpm-unsigned", armoredKey)
+  val e = stubEngine(dir, StubTransport(dir))
+  _ = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey))]), "rocky93"))
+  val unsigned = node(
+    "rpmRepository",
+    "docker-ce",
+    1,
+    [
+      ("description", StrV("Docker CE")),
+      ("baseurl", StrV("https://download.docker.com/linux/rhel/$releasever/$basearch/stable")),
+      ("gpgcheck", BoolV(false))
+    ]
+  )
+  val g = graphOf([unsigned])
+  val e2 = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e2, g, "rocky93")
+  assertEq(planText(p, dir).lines(1), s" ~ rpmRepository docker-ce key ${sha(armoredKey).slice(0, 12)} -> none")
+  assertEq(outcomesOf(e2.apply(p)), "changed")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "")
+  assertEq(
+    textAt(s"$dir/yum.repos.d/docker-ce.repo"),
+    "[docker-ce]\nname=Docker CE\nbaseurl=https://download.docker.com/linux/rhel/$releasever/$basearch/stable\n" + "enabled=1\ngpgcheck=0\nrepo_gpgcheck=0\n"
+  )
+  assertEq(logOf(dir), importLine(dir))
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a repository with no key is written without importing anything")
+rpmRepoCreatedUnsigned()
+  val dir = stubHost("rpm-unsigned-new")
+  val g = graphOf(
+    [
+      node(
+        "rpmRepository",
+        "local",
+        1,
+        [("baseurl", StrV("file:///srv/repo")), ("gpgcheck", BoolV(false))]
+      )
+    ]
+  )
+  val e = stubEngine(dir, StubTransport(dir))
+  assertEq(outcomesOf(e.apply(stubPlan(e, g, "rocky93"))), "changed")
+  assertEq(
+    textAt(s"$dir/yum.repos.d/local.repo"),
+    "[local]\nname=local\nbaseurl=file:///srv/repo\nenabled=1\ngpgcheck=0\nrepo_gpgcheck=0\n"
+  )
+  assertEq(logOf(dir), "")
+  assertEq(fs.exists(s"$dir/rpm-gpg/RPM-GPG-KEY-local"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository declared absent is removed with its key file, and the imported key stays")
+rpmRepositoryRemoved()
+  val dir = keyHost("rpm-remove", armoredKey)
+  val e = stubEngine(dir, StubTransport(dir))
+  _ = e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey))]), "rocky93"))
+  val gone = graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey), [("present", BoolV(false))])])
+  val e2 = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e2, gone, "rocky93")
+  assertEq(planText(p, dir).lines(1), " - rpmRepository docker-ce remove")
+  assertEq(outcomesOf(e2.apply(p)), "changed")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "")
+  assertEq(entriesOf(s"$dir/yum.repos.d"), "")
+  assertEq(entriesOf(s"$dir/rpmkeys"), "RPM-GPG-KEY-docker-ce\n")
+  assertEq(logOf(dir), importLine(dir))
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), gone, "rocky93").hasWork, false)
+  // Absent with no fields but its id is in sync where nothing is there.
+  val bare = graphOf([node("rpmRepository", "never", 1, [("present", BoolV(false))])])
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), bare, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a package comes after every rpm repository and installs from it in the same run")
+packageAfterRpmRepository()
+  val b = GraphBuilder()
+  b.add(node("package", "docker-ce", 1))
+  b.add(node("rpmRepository", "docker-ce", 2))
+  b.add(node("upgrade", "safe", 3))
+  val ordered = b.finish()
+  assertEq(
+    ordered.nodes.map(n -> n.id.shown).mkString(", "),
+    "rpmRepository docker-ce, package docker-ce, upgrade safe"
+  )
+  assertEq(ordered.edges.filter(e -> e.why == Repository).length, 2)
+  assertEq(Repository.shown, "packages and upgrades come after package repositories")
+  val dir = keyHost("rpm-package", armoredKey)
+  put(dir, "serves/docker-ce/docker-ce", "27.4.1-1.el9")
+  val g = graphOf([node("package", "docker-ce", 1), dockerRepo(s"file://$dir/key", sha(armoredKey))])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "rocky93")
+  // dnf does not list docker-ce until the repository is written (decision 232).
+  assertEq(planText(p, dir).lines(2), " + package docker-ce install (not in the repositories yet)")
+  assertEq(outcomesOf(e.apply(p)), "changed changed")
+  assertEq(logOf(dir), importLine(dir) + "dnf install -y docker-ce\n")
+  assertEq(textAt(s"$dir/dpkg/docker-ce"), "installed 27.4.1-1.el9\n")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository is refused on apt and apk hosts, and an apt repository on dnf hosts")
+repositoryFamilies()
+  val rpm = dockerRepo("https://example.com/key", sha("k"))
+  val g = graphOf([rpm])
+  assertEq(
+    RpmRepositoryProvider().probes(rpm, contextOn("debian12", g)).err,
+    Some(
+      "an rpmRepository is for dnf hosts (the RHEL family and Fedora); this host's packages come from apt, whose repositories are an aptRepository"
+    )
+  )
+  assertEq(
+    RpmRepositoryProvider().probes(rpm, contextOn("alpine320", g)).err,
+    Some("an rpmRepository is for dnf hosts (the RHEL family and Fedora); this host's packages come from apk")
+  )
+  assertEq(RpmRepositoryProvider().probes(rpm, contextOn("rocky93", g)).isOk, true)
+  // A repository declared absent is refused too: the program names the wrong family either way.
+  val gone = node("rpmRepository", "docker-ce", 1, [("present", BoolV(false))])
+  assertEq(RpmRepositoryProvider().probes(gone, contextOn("ubuntu2404", g)).isErr, true)
+  assertEq(
+    repositoryHost("aptRepository", Apt, contextOn("rocky93", g)).err,
+    Some(
+      "an aptRepository is for apt hosts (Debian and Ubuntu); this host's packages come from dnf, whose repositories are an rpmRepository"
+    )
+  )
+  assertEq(repositoryHost("aptRepository", Apt, testContext()).err, Some("the host's facts are not known"))
+  val dir = keyHost("repo-family", armoredKey)
+  val apt = caddyRepo(s"file://$dir/key", sha(armoredKey))
+  val p = stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([apt]), "rocky93")
+  assertEq(
+    planText(p, dir).lines(1),
+    " x aptRepository caddy-stable cannot be planned: an aptRepository is for apt hosts (Debian and Ubuntu); this host's packages come from dnf, whose repositories are an rpmRepository"
+  )
+  val p2 = stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12")
+  assertEq(
+    planText(p2, dir).lines(1).startsWith(" x rpmRepository docker-ce cannot be planned: an rpmRepository is for dnf"),
+    true
+  )
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository's fields are checked before anything runs")
+rpmRepositoryChecks()
+  val pin = sha("k")
+  val base: List[(string, Value)] = [
+    ("baseurl", StrV("https://e.com/el/$releasever/$basearch")),
+    ("key", StrV("https://e.com/key")),
+    ("keySha256", StrV(pin))
+  ]
+  val bad = (fields: List[(string, Value)]) -> rpmRepoOf(node("rpmRepository", "r", 1, fields)).err.getOrElse(
+    "accepted"
+  )
+  val replaced = (f: string, v: Value) -> (f, v) :: base.filter((k, _) -> k != f)
+  val without = (f: string) -> base.filter((k, _) -> k != f)
+  assertEq(bad(base), "accepted")
+  assertEq(bad(without("baseurl")), "an rpmRepository needs `baseurl`, `metalink` or `mirrorlist`")
+  assertEq(
+    bad(("metalink", StrV("https://mirrors.e.com/metalink?repo=el$releasever")) :: without("baseurl")),
+    "accepted"
+  )
+  assertEq(bad(("mirrorlist", StrV("https://mirrors.e.com/list")) :: without("baseurl")), "accepted")
+  assertEq(bad(("mirrorlist", StrV("https://mirrors.e.com/list")) :: base), "accepted")
+  assertEq(
+    bad(("metalink", StrV("https://m.e.com/a")) :: ("mirrorlist", StrV("https://m.e.com/b")) :: base),
+    "an rpmRepository takes `metalink` or `mirrorlist`, not both: dnf reads only the metalink"
+  )
+  assertEq(bad(replaced("baseurl", StrV("ftp://e.com/el"))), "accepted")
+  assertEq(bad(replaced("baseurl", StrV("file:///srv/repo"))), "accepted")
+  assertEq(
+    bad(replaced("baseurl", StrV("e.com/el"))),
+    "`baseurl` is an https://, http://, ftp:// or file:/// URL, not `e.com/el`"
+  )
+  assertEq(bad(replaced("baseurl", StrV("file://srv/repo"))).startsWith("`baseurl` is an https://"), true)
+  assertEq(
+    bad(replaced("baseurl", StrV("https://e.com/a b"))),
+    "`https://e.com/a b` in `baseurl` holds white space, a control character or `#`"
+  )
+  assertEq(bad(replaced("metalink", StrV("https://e.com/m\nenabled=0"))).contains("white space"), true)
+  assertEq(bad(replaced("mirrorlist", StrV(""))).contains("white space"), true)
+  assertEq(bad(replaced("baseurl", BoolV(true))), "`baseurl` is a string, not `true`")
+  assertEq(bad(replaced("description", StrV("Docker CE Stable - $basearch"))), "accepted")
+  for d in ["", "  ", "two\nlines", "a\u{7F}b"]
+    assertEq(
+      bad(replaced("description", StrV(d))),
+      "`description` is one line of text, not empty, without control characters"
+    )
+  assertEq(bad(replaced("enabled", StrV("yes"))), "`enabled` is a bool, not `\"yes\"`")
+  assertEq(
+    bad(without("keySha256")),
+    "an rpmRepository with a `key` needs `keySha256`, the SHA-256 its key must have"
+  )
+  assertEq(bad(without("key")), "`keySha256` pins a `key`, and this rpmRepository has none")
+  val unchecked =
+    "an rpmRepository that checks signatures (`gpgcheck`, unless set false, or `repoGpgcheck`) needs `key`, the URL of its signing key"
+  assertEq(bad(without("key").filter((k, _) -> k != "keySha256")), unchecked)
+  assertEq(
+    bad(
+      ("gpgcheck", BoolV(false)) :: ("repoGpgcheck", BoolV(true)) :: without("key").filter((k, _) -> k != "keySha256")
+    ),
+    unchecked
+  )
+  assertEq(bad(("gpgcheck", BoolV(false)) :: without("key").filter((k, _) -> k != "keySha256")), "accepted")
+  assertEq(bad(replaced("keySha256", StrV(pin.slice(0, 63)))).startsWith("`keySha256` is 64"), true)
+  assertEq(
+    bad(replaced("key", StrV("ftp://e.com/key"))),
+    "`key` is the URL of the signing key (https://…), not `ftp://e.com/key`"
+  )
+  for name in ["", ".hidden", "-x", "a b", "a/b", "epel:9", "ünï", "a]b"]
+    assertEq(rpmRepoOf(node("rpmRepository", name, 1, base)).isErr, true)
+  for name in ["docker-ce", "pgdg16", "nginx.org", "X_1"]
+    assertEq(rpmRepoOf(node("rpmRepository", name, 1, base)).isOk, true)
+  assertEq(
+    rpmRepoOf(node("rpmRepository", "a b", 1, base)).err,
+    Some("`a b` is not a repository id (letters, digits, `_`, `-` and `.`)")
+  )
+
+@test("an rpm repository's .repo lines: name defaults to the id, each URL given, the flags, the key")
+rpmRepoFileLines()
+  val r = rpmRepoOf(
+    node(
+      "rpmRepository",
+      "epel",
+      1,
+      [
+        ("metalink", StrV("https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever_major&arch=$basearch")),
+        ("repoGpgcheck", BoolV(true)),
+        ("key", StrV("https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9")),
+        ("keySha256", StrV(sha("k")))
+      ]
+    )
+  ).ok.get
+  assertEq(
+    rpmRepoLines(r, "/etc/pki/rpm-gpg/RPM-GPG-KEY-epel"),
+    [
+      "[epel]",
+      "name=epel",
+      "metalink=https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever_major&arch=$basearch",
+      "enabled=1",
+      "gpgcheck=1",
+      "repo_gpgcheck=1",
+      "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-epel"
+    ]
+  )
+
+@test("the rpm repository's probe and steps as the host runs them")
+rpmRepositoryScripts()
+  val p = RpmRepositoryProvider()
+  val g = graphOf([dockerRepo("https://download.docker.com/linux/rhel/gpg", sha("k"))])
+  val n = g.nodes(0)
+  val ctx = contextOn("rocky93", g)
+  assertGolden("rpm-repo-probe.txt", probeText(p, n, ctx))
+  assertGolden("rpm-repo-write.txt", stepsText(p, n, deltaOf(p, n, [printed("")], ctx), ctx))
+  val known = printed(s"key=${sha("k")}\nrepo=yes\n--\n[docker-ce]\n")
+  assertGolden("rpm-repo-rewrite.txt", stepsText(p, n, deltaOf(p, n, [known], ctx), ctx))
+  val gone = node("rpmRepository", "docker-ce", 1, [("present", BoolV(false))])
+  assertGolden("rpm-repo-remove.txt", stepsText(p, gone, deltaOf(p, gone, [known], ctx), ctx))
+
+@test("dnf's variables are written with `$$` and reach the .repo file as dnf reads them")
+dnfVariablesInStrings()
+  val g = graphText(
+    [
+      "role r()",
+      "  rpmRepository \"docker-ce\"",
+      "    baseurl = \"https://download.docker.com/linux/rhel/$$releasever/$$basearch/stable\"",
+      "    gpgcheck = false"
+    ]
+  )
+  assert(g.contains("https://download.docker.com/linux/rhel/$releasever/$basearch/stable"))
+  val lines = [
+    "role r()",
+    "  rpmRepository \"docker-ce\"",
+    "    baseurl = \"https://e.com/$releasever/\"",
+    "    gpgcheck = false"
+  ]
+  assertEq(errorsIn(lines), "main.fettle:3:31 E0201 there is no value `releasever`")
+  val help = checkProject(projectOf([("main.fettle", src(lines))])).map(d -> d.help).mkString("")
+  assertEq(help, "dnf's variable is written `$$releasever`, leaving `$releasever` to dnf")
+  for v in ["basearch", "releasever_major", "arch"]
+    val h = checkProject(
+      projectOf([("main.fettle", src(["role r()", s"  val u = \"a$$$v\"", "  file \"/x\"", "    content = u"]))])
+    ).map(d -> d.help).mkString("")
+    assertEq(h.contains(s"`$$$$$v`"), true)
+  // A name not dnf's keeps the nearest-name help.
+  val other = checkProject(
+    projectOf([("main.fettle", src(["role r()", "  val basename = \"x\"", "  val u = \"$basenam\""]))])
+  ).filter(d -> d.code == "E0201").map(d -> d.help).mkString("")
+  assertEq(other, "did you mean `basename`?")
+  // The README's example, under a test of the distribution, evaluates on Debian to nothing of it.
+  val readme = graphText(
+    [
+      "role r()",
+      "  if host.distro is Rhel(_)",
+      "    rpmRepository \"docker-ce\"",
+      "      description = \"Docker CE Stable\"",
+      "      baseurl =",
+      "        \"https://download.docker.com/linux/rhel/$$releasever/$$basearch/stable\"",
+      "      key = \"https://download.docker.com/linux/rhel/gpg\"",
+      "      keySha256 =",
+      "        \"e6c650e0700b1bf4868b693b30761b926844befc8a0acb7ac0dd9b1faf1b7423\"",
+      "    package \"docker-ce\""
+    ]
+  )
+  assertEq(readme.contains("rpmRepository"), false)
+  assertEq(readme.contains("E0"), false)
+  assertEq(article("rpmRepository"), "an")
+  assertEq(article("RpmRepository"), "an")
+  assertEq(article("rpmish"), "an")

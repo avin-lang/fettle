@@ -607,6 +607,8 @@ preview, the per-resource probe is the truth.
 | `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
 | `replaceInFile` | path and pattern | `pattern` (Avin regex), `replacement` (a string or a function of the groups), `onlyAfter`, `onlyBefore`, `validate` (239) |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
+| `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key`, `keySha256`, `present`; a deb822 `.sources` file and its key (53) |
+| `rpmRepository` | id | `description`, `baseurl`/`metalink`/`mirrorlist`, `enabled`, `gpgcheck`, `repoGpgcheck`, `key`, `keySha256`, `present`; a `.repo` file and its imported key (241) |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
@@ -1410,7 +1412,7 @@ user.
     way. A key already matching its pin is not fetched again. The repositories written in one step
     run `apt-get update` once after; a removed one (`rm -f` of its file and keys) does not refresh.
     Every `package` is ordered after every `aptRepository` (a known relationship, shown as "packages
-    come after apt repositories"). Review with the user.
+    and upgrades come after package repositories", 241). Review with the user.
 54. **Services.** systemd's probe reads `LoadState`, `is-enabled`, `is-active` and
     `NeedDaemonReload`. `enabled`, `enabled-runtime`, `alias`, `linked` and `linked-runtime` are
     enabled; `static`, `indirect`, `generated` and `transient` units are as declared whichever way
@@ -3565,3 +3567,58 @@ user.
     not edited through; the file is staged beside itself with its owner (as root) and mode,
     checked by `validate`, and moved into place, as a line's is (161). A search that backtracks past
     Avin's budget cannot be planned, the error naming the field (238 (g)).
+241. **dnf repositories: the kind `rpmRepository`, Ansible's `yum_repository` and `rpm_key`**
+    (2026-12-14). (a) **Shape**: the title is the repository id (letters, digits, `_`, `-`, `.`),
+    its file `/etc/yum.repos.d/<id>.repo` with the one section `[<id>]`; the fields are dnf's own
+    names, camel-cased where dnf has an underscore: `description` (`name=`, the id unless set; one
+    line), `baseurl`, `metalink`, `mirrorlist` (each one `https://`, `http://`, `ftp://` or
+    `file:///` URL, no white space, control character or `#`; one at least, and `metalink` and
+    `mirrorlist` not both, since dnf reads only the metalink), `enabled` (`true`), `gpgcheck`
+    (`true`), `repoGpgcheck` (`false`), `key` and `keySha256` (53's rules), and `present`. The
+    file is written whole, in that order, `enabled`, `gpgcheck` and `repo_gpgcheck` always as `1`
+    or `0`, and `gpgkey=` only with a key; anything else in it is a difference the plan shows as a
+    diff. `baseurl` is one URL, not a list as `uris` is: a list of base URLs is rare on dnf, where
+    mirrors are a `mirrorlist` or `metalink`, and the frequent form stays a plain string. (b)
+    **The key is fetched, pinned, kept and imported.** As 53, the host fetches `key` with `curl`,
+    else `wget`, and refuses it unless its SHA-256 is the pin, before anything is written; it must
+    be ASCII-armored too (`rpm --import` takes no other kind, and dnf's `gpgkey=` neither). It is
+    kept as `/etc/pki/rpm-gpg/RPM-GPG-KEY-<id>`, the place RHEL's own keys are, named by the file's
+    `gpgkey=file://…`, and imported with `rpm --import` with every write of the repository (rpm
+    skips a key it holds). Leaving the import to dnf, which imports a `gpgkey=` on first use, was
+    weighed and refused: the trust would be added by a later `dnf install`, outside the plan that
+    declared it, and `dnf repoquery`, which the package probe runs without `-y`, cannot answer the
+    import question, so a `repoGpgcheck` repository would fail the probe. The pin makes the key
+    exact and the plan says when it changes (`key <old> -> <new>`); a `file:///` key, or a
+    repository's URL on the local network, serves a host that reaches no vendor. A repository with
+    neither `gpgcheck` nor `repoGpgcheck` needs no key (an internal mirror of unsigned packages);
+    one that checks either without a key cannot be planned, and `keySha256` without `key` neither.
+    A key dropped from a repository is removed with its `gpgkey=` line (`key <old> -> none`). (c)
+    **`present = false`** removes the file and the key file, and leaves the key in rpm's database:
+    another repository (EPEL and its testing repository), or a package already installed from this
+    one, may be checked against it, and a key fettle cannot tell is unused is not fettle's to
+    remove; `rpm -e gpg-pubkey-<keyid>` in a `command` does it. (d) **dnf's variables are written
+    with `$$`**: `$releasever`, `$basearch` and the others are dnf's, expanded by dnf on each host,
+    and fettle's `$name` interpolation (0.0.4) would read them as fettle names. `$$` is already
+    fettle's literal `$`, so `"…/$$releasever/$$basearch/"` reaches the file as dnf writes it, with
+    no new syntax and no fettle value pretending to be dnf's (a `host` fact for the release would
+    pin one host's value into a file dnf expands itself). A `$releasever` written alone is `E0201`
+    as any unknown name, its help saying `$$releasever` for each of dnf's variable names
+    (`releasever`, `releasever_major`, `releasever_minor`, `basearch`, `arch`, `contentdir`). (e)
+    **Nothing is refreshed.** dnf keeps its metadata per repository, its cache named by the id and
+    a hash of the URLs, and reads a repository it has no metadata for, or whose URL changed, the
+    next time it runs; so a written repository needs no `dnf makecache`, which would also make an
+    unreachable mirror fail the repository rather than the package that needs it. Repositories
+    are written one step each, not batched as apt's are for their one `apt-get update`. (f)
+    **Order and decision 232**: every `package` and `upgrade` comes after every `rpmRepository`,
+    as after every `aptRepository`, the relationship now shown as "packages and upgrades come
+    after package repositories"; an `rpmRepository` counts among what may add a package to the
+    repositories, so a package only it holds plans as `install (not in the repositories yet)`,
+    is probed again once the repository is written, and installs in the same run. (g) **One
+    family each**: an `rpmRepository` on an apt or apk host, and an `aptRepository` on a dnf or apk
+    host, cannot be planned, the error naming the kind's manager and the host's (`an rpmRepository
+    is for dnf hosts (the RHEL family and Fedora); this host's packages come from apt, whose
+    repositories are an aptRepository`), so a program for several distributions tests
+    `host.distro`; declared absent too, as the program names the wrong family either way. (h)
+    Module streams (`dnf module`) are not part of the kind. A message names the kind with `an`,
+    the article of the letter `r` read aloud, as for any name starting with an initialism read
+    letter by letter.
