@@ -614,6 +614,7 @@ preview, the per-resource probe is the truth.
 | `hostname` | the name | the running name and `/etc/hostname` (236) |
 | `timezone` | the zone | `/etc/localtime` and Debian's `/etc/timezone` (236) |
 | `mount` | mount point | `src`, `fstype`, `options`, `dump`, `passno`, `mounted`, `present`; its `/etc/fstab` line and the mount (236) |
+| `locale` | the locale | `default`, `present`; made by `locale-gen` (Debian, Ubuntu) or a langpack (RHEL), and `LANG` (240) |
 
 Every kind also has `timeout`, `retries` (`0`) and `delay` (`5s`): a change or an action that fails
 is tried again `retries` more times, `delay` apart (decision 235).
@@ -3390,7 +3391,7 @@ user.
     no lock. Codes are checked where written out and, computed, at plan in the same words. (g)
     `locale` is not among them: it is a mechanism of each family (Debian's `/etc/locale.gen` and
     `locale-gen`, Ubuntu's `locale-gen <name>`, RHEL's `localectl` and a langpack package), and
-    Alpine's musl has no locales to generate, so it is decided on its own.
+    Alpine's musl has no locales to generate, so it is decided on its own (240).
 237. **A kind's block holds `val`s, and a value may start on the line after `=`** (user,
     2026-12-14). (a) `val pattern = value` in a `kind`'s block names a value for the parts and
     actions written after it, worked out for each resource as the parts are, the parameters in
@@ -3483,3 +3484,49 @@ user.
     references; only ERE has `[[:digit:]]` (Avin writes `\p{Digit}`); and ERE takes the
     leftmost-longest match where Avin takes the leftmost-first, which differs only for
     alternatives one of which is a prefix of another.
+240. **A built-in `locale` kind: a locale the host has, and with `default = true` its `LANG`**
+    (2026-12-14; Ansible's `community.general.locale_gen`, and the `localectl set-locale` or
+    `/etc/default/locale` task that sets the default beside it). (a) One kind covers both
+    everyday needs: `locale "en_CA.UTF-8"` makes the locale available, and `default = true` under
+    it makes it the host's `LANG` as well, so the frequent form is one line or two. The title is
+    the identity; `present` (`true`) and `default` (`false`) are its fields. A name is `C`,
+    `POSIX`, or a language and territory of letters, digits and `_`, then optionally `.` and a
+    character set of letters, digits and `-`, then optionally `@` and a modifier (`E0350`).
+    `default = true` with `present = false` is `E0351`, and `present = false` on the C library's
+    own `C`, `POSIX` or `C.*` is `E0352`. A program's own `kind` may not be named `locale`
+    (`E0276`, as for 236's kinds). A locale is compared as `locale -a` lists it, the character
+    set in lower case without punctuation (`en_CA.utf8`), so a `LANG` written either way is in
+    sync. (b) **Each family by its own mechanism.** On Debian and Ubuntu (the same mechanism:
+    Ubuntu's `locale-gen` with no argument reads `/etc/locale.gen` as Debian's does) a locale is
+    in sync when `locale -a` lists it and an uncommented line of `/etc/locale.gen` names it; else
+    the line is uncommented, or added with the character set `/usr/share/i18n/SUPPORTED` gives
+    the name, and `locale-gen` runs, the step failing if the locale is still not listed. A name
+    SUPPORTED lacks cannot be planned, and where it holds the name in another case or without a
+    dash the error names that spelling (`it lists en_CA.UTF-8`). On the RHEL family a locale
+    comes with its language's package, `glibc-langpack-<language>`; the locale only checks that
+    it is listed. On Alpine, musl has no locale data and takes every name, so a locale is always
+    available there and only its default is set: a plan-time refusal would make a role for
+    several families branch on the family for no gain. The C library's own locales need nothing on any family. (c)
+    **The kind installs no package.** Debian's `locales` (which holds `locale-gen` and
+    SUPPORTED, and which the images lack) and RHEL's langpack are declared by a `package`, as
+    `tzdata` is for `timezone` (236): a package has its own refresh, plan line and removal, and
+    a langpack holds every locale of its language, so its lifetime is a package's, not one
+    locale's. Where the data is missing the locale cannot be planned and names the package,
+    unless a resource before it may still install it (229), when it plans `(locales is not
+    installed yet)` or `(glibc-langpack-en is not installed yet)` and is made in the same run.
+    (d) **The default is the `LANG=` line of the family's file**: `/etc/default/locale` on Debian
+    and Ubuntu (Ubuntu's a link to `/etc/locale.conf`, which stays a link: the file it names is
+    written), `/etc/locale.conf` on the RHEL family, and on Alpine
+    `/etc/profile.d/10-fettle-locale.sh`, fettle's own, read before Alpine's `20locale.sh`, which
+    keeps a `LANG` already set. Every other line of the file (`LC_TIME=`) is kept, and a file
+    written twice holds one `LANG=` line. The file is written rather than `localectl
+    set-locale` run: `localectl` clears every variable it is not given, and needs a running
+    `systemd-localed`, which a container lacks. It takes effect at the next login. Two locales
+    of one host declared the default cannot be planned, each naming the other. The plan reads
+    `+ locale en_CA.UTF-8  LANG C.UTF-8 -> en_CA.UTF-8`, or `~` where only the default changes.
+    (e) **Removal**: `present = false` comments the locale's line out of `/etc/locale.gen` and
+    runs `locale-gen`, which makes the others again; it is in sync when neither listed nor
+    made. On the RHEL family a locale still there cannot be planned, as removing it is removing
+    its langpack, which a `package` with `present = false` declares; on Alpine there is nothing
+    to remove. (f) The probe is POSIX `sh` with `awk` and `grep`, reads only, and takes no lock,
+    as 236's are.

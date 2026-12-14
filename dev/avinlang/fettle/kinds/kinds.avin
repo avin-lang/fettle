@@ -69,6 +69,15 @@ val mountKind: KindSpec = KindSpec(
   ]
 )
 
+// A locale the host has (decision 240), the title (`en_CA.UTF-8`), and with `default = true` the
+// host's default, its `LANG`; `present = false` removes it.
+val localeKind: KindSpec = KindSpec(
+  "locale",
+  StringT,
+  "Locale",
+  [FieldSpec("default", BoolT, false, "false"), FieldSpec("present", BoolT, false, "true")]
+)
+
 // Whether `c` may be in a sysctl key: a letter, a digit, or one of `_-.:/@+`.
 private sysctlKeyChar(c: char) -> bool =
   'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || "_-.:/@+".contains(s"$c")
@@ -151,6 +160,39 @@ mountNumberError(field: string, n: long) -> Option[string] =
 // unmounted.
 val mountedAbsent: string =
   "a mount declared `present = false` loses its /etc/fstab line and is unmounted, so it cannot be `mounted = true`"
+
+// Whether the locale `name` is one the C library holds itself (`C`, `POSIX`, `C.UTF-8`), which no
+// package provides and nothing generates.
+localeBuiltin(name: string) -> bool = name == "C" || name == "POSIX" || name.startsWith("C.")
+
+// Why `name` is not a locale's name, or `None` when it is one: `C` or `POSIX`, or a language and
+// territory of letters, digits and `_` starting with a letter (`en_CA`), then a `.` and a character
+// set of letters, digits and `-` (`UTF-8`), then an `@` and a modifier of letters and digits
+// (`latin`), the last two each optional.
+localeError(name: string) -> Option[string]
+  val word = (w: string, extra: string) -> w.nonEmpty && w.forall(
+    c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || extra.contains(s"$c")
+  )
+  val at = name.indexOf("@")
+  val main = if at < 0 then name else name.slice(0, at)
+  val modifierOk = at < 0 || word(name.slice(at + 1, name.byteLength), "")
+  val dot = main.indexOf(".")
+  val base = if dot < 0 then main else main.slice(0, dot)
+  val charsetOk = dot < 0 || word(main.slice(dot + 1, main.byteLength), "-")
+  val first = base.nonEmpty && base.slice(0, 1).forall(c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z')
+  if first && word(base, "_") && charsetOk && modifierOk then None
+  else Some(
+    s"`$name` is not a locale: a locale is named as `locale -a` and /usr/share/i18n/SUPPORTED name it (`en_US.UTF-8`, `C.UTF-8`)"
+  )
+
+// Why a locale declared `present = false` and `default = true` is refused: a locale the host does
+// not have cannot be its default.
+val localeDefaultAbsent: string =
+  "a locale declared `present = false` is removed, so it cannot be the host's default (`default = true`)"
+
+// Why the built-in locale `name` cannot be declared `present = false`: the C library holds it.
+localeBuiltinAbsent(name: string) -> string =
+  s"`$name` is part of the C library and cannot be removed"
 
 // Why a resource's `retries` is refused, at check and at plan: `n` is negative.
 retriesError(
@@ -541,7 +583,7 @@ val failTextEmpty: string = "`failIfOutputHas` is empty, and every output holds 
 val builtinKinds: List[KindSpec] = [
   packageKind, upgradeKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind,
   blockInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind, waitForKind,
-  sysctlKind, hostnameKind, timezoneKind, mountKind
+  sysctlKind, hostnameKind, timezoneKind, mountKind, localeKind
 ]
 
 // The built-in kind named `name`.
