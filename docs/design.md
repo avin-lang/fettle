@@ -3156,5 +3156,7 @@ user.
     before the timeout ends, with the other half left for the change. No field of its own: the
     frequent form writes nothing, and `timeout = 30m` waits 15 minutes. Packages that install
     together wait for half their largest `timeout`, the one the engine gives the batch; an
-    `aptRepository`'s refresh waits for half its own. `--host-timeout` still bounds the whole host,
+    `aptRepository`'s refresh waits for half its own. An `upgrade`'s refresh and its upgrade wait for
+    half its `timeout` too, which defaults to an hour: 30 minutes, the time an upgrade of a freshly
+    booted host may queue behind unattended-upgrades. `--host-timeout` still bounds the whole host,
     the wait included.

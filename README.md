@@ -614,8 +614,9 @@ upgrade "safe"
 
 apt's `safe` installs no new package either, and keeps back an upgrade that needs one; dnf and apk
 may install a new dependency in either mode. apt runs with `DEBIAN_FRONTEND=noninteractive` and keeps
-a configuration file the administrator changed (`--force-confdef --force-confold`). Any other title
-is `E0295` at `fettle check`.
+a configuration file the administrator changed (`--force-confdef --force-confold`). Like a package,
+it waits for the manager's lock, here for half its `timeout`, which is an hour by default: 30
+minutes. Any other title is `E0295` at `fettle check`.
 
 The probe asks the manager to simulate the upgrade (`apt-get -s`, `dnf check-update`, `apk upgrade
 --simulate`), and the plan lists every package it would touch under the resource:
