@@ -590,7 +590,12 @@ anywhere in a line as a comment's start. A changed, added or removed variable is
 
 A host's packages are probed in one command and those next to each other install in one
 transaction; the package index is refreshed at most once a run. Packages come after every
-`aptRepository`, and a changed repository refreshes the index itself. A restart asked for in the same
+`aptRepository`, and a changed repository refreshes the index itself. When another process holds
+the package manager's lock (unattended-upgrades on a freshly booted Ubuntu holds it for minutes),
+each install, removal and refresh waits for it for half the resource's `timeout`, five minutes by
+default (`timeout = 30m` waits up to 15 minutes); a lock still held then fails with the manager's
+own message. apt waits through `-o DPkg::Lock::Timeout` (apt 1.9.11 and later: Debian 11, Ubuntu
+20.04), apk through `--wait`, and dnf waits for its own lock. A restart asked for in the same
 run as a reload or a start does both.
 
 ### Keeping a host upgraded
