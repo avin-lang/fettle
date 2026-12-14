@@ -1,0 +1,153 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{IntV, Node, StrV, durationText}
+
+import dev.avinlang.fettle.kinds.{
+  PathWait, PortWait, UrlWait, WaitTarget, waitAddressError, waitContainsError, waitFieldError, waitStatusError,
+  waitTargetOf
+}
+
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `waitFor` (decision 235): a condition on the host that the apply waits for. Its
+// probe, POSIX `sh`, prints `state=yes` when the condition holds, `state=no` and what it saw
+// (`seen=…`) when it does not, and `state=none` when the host has nothing to test it with. A
+// condition that holds is in sync; one that does not plans as a wait, which the engine carries out
+// by probing again every `delay` until it holds or the `timeout` ends (`Engine.poll`). Nothing on
+// the host is ever changed.
+//
+// A port is tested by connecting to it with `bash`'s `/dev/tcp`, else, for a loopback address, by
+// finding a socket listening on it in `/proc/net/tcp` and `/proc/net/tcp6` (BusyBox hosts, which
+// have no `bash`), else with `nc -z`; `timeout` bounds a connection where the host has it. A URL is
+// fetched with `curl`, else `wget`, following redirects, for at most ten seconds; it holds when the
+// status is 2xx (or `status`) and, with `contains`, the body holds the text. A path holds when it
+// exists and, with `contains`, it is a file holding the text.
+
+// The address a port is tested on when `address` does not say.
+val defaultWaitAddress: string = "127.0.0.1"
+
+// What `node` waits for, with its fields checked as `fettle check` checks them written out.
+private waitOf(node: Node) -> Result[WaitTarget, string]
+  val target = waitTargetOf(node.id.title)?
+  for name in ["address", "status", "contains", "retries"]
+    if node.field(name).isDefined
+      waitFieldError(target, name) match
+        Some(e) -> return Err(e)
+        None -> ()
+  node.field("status") match
+    Some(IntV(n)) -> waitStatusError(n) match
+      Some(e) -> return Err(e)
+      None -> ()
+    _ -> ()
+  text(node, "contains").flatMap(t -> waitContainsError(t)) match
+    Some(e) -> return Err(e)
+    None -> ()
+  text(node, "address").flatMap(t -> waitAddressError(t)) match
+    Some(e) -> return Err(e)
+    None -> ()
+  Ok(target)
+
+// The probe of a port `port` at `address`.
+private portProbe(address: string, port: int) -> Result[string, string]
+  val a = quote(address)?
+  val loopback = address == "127.0.0.1" || address == "localhost" || address == "::1"
+  val out = StringWriter()
+  out.write(s"a=$a\np=$port\nt=\n")
+  out.write("if command -v timeout >/dev/null 2>&1; then t='timeout 5'; fi\n")
+  out.write("if command -v bash >/dev/null 2>&1; then\n")
+  out.write("  if $t bash -c 'exec 3<>\"/dev/tcp/$0/$1\"' \"$a\" \"$p\" 2>/dev/null; then echo state=yes\n")
+  out.write("  else echo state=no; echo \"seen=nothing took a connection on $a port $p\"; fi\n")
+  if loopback
+    out.write("elif [ -r /proc/net/tcp ]; then\n")
+    out.write("  f=/proc/net/tcp; if [ -r /proc/net/tcp6 ]; then f=\"$f /proc/net/tcp6\"; fi\n")
+    out.write("  x=$(printf '%04X' \"$p\")\n")
+    out.write(
+      "  if awk -v x=\"$x\" 'FNR > 1 && $4 == \"0A\" { n = split($2, s, \":\"); if (s[n] == x) f = 1 } END { exit !f }' $f; then echo state=yes\n"
+    )
+    out.write("  else echo state=no; echo \"seen=nothing listens on port $p\"; fi\n")
+  out.write("elif command -v nc >/dev/null 2>&1; then\n")
+  out.write("  if $t nc -z -w 3 \"$a\" \"$p\" </dev/null >/dev/null 2>&1; then echo state=yes\n")
+  out.write("  else echo state=no; echo \"seen=nothing took a connection on $a port $p\"; fi\n")
+  out.write("else echo state=none; fi")
+  Ok(out.text)
+
+// The lines that end a probe whose fetched body is in `$b`, its status in `$code`: the condition
+// holds when the status is `status` (any 2xx when `None`) and the body holds `contains`.
+private answerLines(status: Option[long], contains: Option[string]) -> Result[string, string]
+  val out = StringWriter()
+  val ok = status match
+    Some(n) -> s"[ \"$$code\" = $n ]"
+    None -> "case $code in 2??) true ;; *) false ;; esac"
+  out.write("if [ -z \"$code\" ]; then echo state=no; echo \"seen=no answer$why\"\n")
+  out.write(s"elif ! { $ok; }; then echo state=no; echo \"seen=status $$code\"\n")
+  contains match
+    Some(c) ->
+      val q = quote(c)?
+      out.write(s"elif ! grep -F -q -e $q \"$$b\"; then echo state=no; echo \"seen=status $$code, without \"$q\n")
+    None -> ()
+  out.write("else echo state=yes; fi\nrm -f \"$b\" \"$b.e\"")
+  Ok(out.text)
+
+// The probe of the URL `url`.
+private urlProbe(url: string, status: Option[long], contains: Option[string]) -> Result[string, string]
+  val u = quote(url)?
+  val out = StringWriter()
+  out.write(s"u=$u\nwhy=\n")
+  out.write("b=$(mktemp 2>/dev/null) || b=/tmp/fettle-wait.$$\n")
+  out.write("if command -v curl >/dev/null 2>&1; then\n")
+  out.write("  code=$(curl -sS -L -o \"$b\" -w '%{http_code}' --max-time 10 \"$u\" 2>\"$b.e\") || :\n")
+  out.write("  if [ \"$code\" = 000 ]; then code=; fi\n")
+  out.write("  if [ -s \"$b.e\" ]; then why=\": $(head -n 1 \"$b.e\" | tr -d '\\r')\"; fi\n")
+  out.write("elif command -v wget >/dev/null 2>&1; then\n")
+  out.write(
+    "  code=$(wget -S -O \"$b\" -T 10 \"$u\" 2>&1 | awk '$1 ~ /^HTTP\\// { c = $2 } END { print c }')\n"
+  )
+  out.write("else echo state=none; rm -f \"$b\"; exit 0; fi\n")
+  out.write(answerLines(status, contains)?)
+  Ok(out.text)
+
+// The probe of the path `path`.
+private pathWaitProbe(path: string, contains: Option[string]) -> Result[string, string]
+  val p = quote(path)?
+  contains match
+    None -> Ok(s"if [ -e $p ]; then echo state=yes; else echo state=no; echo 'seen=no such path'; fi")
+    Some(c) ->
+      val q = quote(c)?
+      Ok(
+        s"if [ ! -e $p ]; then echo state=no; echo 'seen=no such path'\n" + s"elif [ -f $p ] && grep -F -q -e $q $p; then echo state=yes\n"
+          + s"else echo state=no; echo \"seen=it does not hold \"$q; fi"
+      )
+
+class WaitForProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val contains = text(node, "contains")
+    val script = waitOf(node)? match
+      PortWait(port) -> portProbe(text(node, "address").getOrElse(defaultWaitAddress), port)?
+      UrlWait(url) ->
+        val status = node.field("status") match
+          Some(IntV(n)) -> Some(n)
+          _ -> None
+        urlProbe(url, status, contains)?
+      PathWait(path) -> pathWaitProbe(path, contains)?
+    Ok([Shell(script)])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val target = waitOf(node)?
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(o.stdout)
+    val wait = s"wait up to ${durationText(resourceTimeout(node))}"
+    p.value("state") match
+      "yes" -> Ok(Delta(InSync, "", [], None, p))
+      "no" -> Ok(Delta(Wait, s"($wait)", [], None, p))
+      _ ->
+        val (tools, missing) = target match
+          UrlWait(_) -> ("curl or wget", "neither `curl` nor `wget` to fetch a URL with")
+          _ -> ("bash or nc", "neither `bash` nor `nc` to test a port with")
+        // A tool an earlier resource may still install defers the probe to the apply (decision 229).
+        if !installsBefore(node, ctx) then return Err(s"the host has $missing")
+        Ok(Delta(Wait, s"($tools is not installed yet; $wait)", [], None, p))
+
+  // A wait changes nothing: the engine probes the resource again until it holds (`Engine.poll`).
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = Ok([])

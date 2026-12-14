@@ -2,11 +2,13 @@ module dev.avinlang.fettle.engine
 
 import avin.collections.mutable.{Map as Table}
 import avin.random.{Random}
+import avin.threads
 import avin.threads.{withTimeout}
 import avin.time
 import dev.avinlang.json.{Arr, Str, parse as parseJson, quote as jsonQuote}
 import dev.avinlang.fettle.facts.{Facts}
-import dev.avinlang.fettle.graph.{DurationV, Graph, Node, ResourceId, TriggerEdge, durationText}
+import dev.avinlang.fettle.graph.{DurationV, Graph, IntV, Node, ResourceId, TriggerEdge, durationText}
+import dev.avinlang.fettle.kinds.{retriesError}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbe, probeScript, quote}
 import dev.avinlang.fettle.transport.{ExitCode, KilledBy, Transport}
 
@@ -111,11 +113,60 @@ val defaultResourceTimeout: long = 600000
 // (decision 228).
 val defaultUpgradeTimeout: long = 3600000
 
-// How long the change of `node`, or an action on it, may take, in milliseconds.
+// How long a `waitFor` waits when its `timeout` does not say: five minutes, as Ansible's `wait_for`
+// does (decision 235).
+val defaultWaitTimeout: long = 300000
+
+// How long the change of `node`, or an action on it, may take, in milliseconds; for a `waitFor`, how
+// long it waits.
 resourceTimeout(node: Node) -> long = node.field("timeout") match
   Some(DurationV(ms)) -> ms
   _ if node.id.kind == "upgrade" -> defaultUpgradeTimeout
+  _ if node.id.kind == "waitFor" -> defaultWaitTimeout
   _ -> defaultResourceTimeout
+
+// How long is waited before a failed change of `node`, or a failed action on it, is tried again, or
+// between a `waitFor`'s probes, in milliseconds: its `delay`, else five seconds (as Ansible's
+// `delay`), or one second for a `waitFor` (decision 235).
+delayOf(node: Node) -> long = node.field("delay") match
+  Some(DurationV(ms)) -> ms
+  _ if node.id.kind == "waitFor" -> 1000
+  _ -> 5000
+
+// How many times a failed change of `node`, or a failed action on it, is tried again: its
+// `retries`, 0 when not given, and never negative.
+retriesOf(node: Node) -> Result[int, string] = node.field("retries") match
+  Some(IntV(n)) if n >= 0 -> Ok(int(n))
+  Some(IntV(n)) -> Err(retriesError(n))
+  Some(other) -> Err(s"`retries` is a number of tries, not `${other.shown}`")
+  None -> Ok(0)
+
+// The time a run reads and waits by: milliseconds from a fixed start, and a pause. Tests give the
+// engine one that pauses without waiting.
+trait Clock
+  // Milliseconds since a fixed start.
+  now() -> long
+
+  // Waits `ms` milliseconds.
+  pause(ms: long)
+
+// The machine's own clock.
+class SystemClock(): Clock
+  override now() -> long = time.monotonic().toMillis
+
+  override pause(ms: long)
+    if ms > 0 then threads.sleep(ms.millis)
+
+// A failed change of `node`, or the failed action `action` on it, about to be tried again: the try
+// that failed, how many tries there are in all, why it failed, and how long is waited first.
+data Retry(node: Node, action: string, attempt: int, attempts: int, failure: Failure, delay: long)
+
+// The failure of the last of `tries` tries.
+private triedFailure(f: Failure, tries: int) -> Failure =
+  Failure(s"${f.reason} (tried $tries times)", f.command, f.ending, f.stderr, f.timedOut, f.stops)
+
+// Whether a failure may be tried again: one that ran past its timeout, or that stops the host, may not.
+private retriable(f: Failure) -> bool = !f.timedOut && !f.stops
 
 // The failure of a change or action that ran longer than its timeout of `ms` milliseconds, the
 // command at work then (empty for none).
@@ -127,6 +178,8 @@ data Outcome
   // It was as declared already.
   Unchanged
   Changed
+  // A `waitFor` whose condition came to hold while the apply waited; nothing was changed.
+  Waited
   Failed(failure: Failure)
   // A resource it depends on, the one at `because`, failed or was skipped.
   Skipped(because: int)
@@ -178,14 +231,19 @@ private hostPath(file: string) -> Result[string, string] =
 // failed action makes its resource's outcome `Failed` too, so what depends on it is skipped. Each
 // resource's change and each action runs for at most the resource's timeout (`resourceTimeout`); one
 // that runs longer fails, and as the session it was cut off in cannot be trusted, every resource
-// after it is skipped. With `stopOnFailure`, the first failure of any kind does the same (5.5).
+// after it is skipped. With `stopOnFailure`, the first failure of any kind does the same (5.5). A
+// change or an action that fails otherwise is tried again as its resource's `retries` says, after
+// its `delay`, and `onRetry` hears of each try that failed before another; `clock` is the time it
+// waits by, and a `waitFor` polls by (decision 235).
 class Engine(
     val transport: Transport,
     val ctx: Context,
     val pendingFile: string,
     val providers: (string) -> Option[Provider] = k -> builtinProvider(k),
     val listener: (Node, string, Outcome) -> unit = (_, _, _) -> (),
-    val stopOnFailure: bool = false
+    val stopOnFailure: bool = false,
+    val onRetry: (Retry) -> unit = _ -> (),
+    val clock: Clock = SystemClock()
 )
   // Whether the host has been changed during this apply, so that a plan's probe may be stale.
   private var touched = false
@@ -239,9 +297,10 @@ class Engine(
     ctx.toApply.clear()
     var i = 0
     for node in graph.nodes
-      val delta = slots(i) match
-        Ok(at) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
-        Err(e) -> Err(e)
+      val delta = (slots(i), retriesOf(node)) match
+        (_, Err(e)) -> Err(e)
+        (Ok(at), _) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
+        (Err(e), _) -> Err(e)
       val checked = delta match
         Ok(d) -> parentCheck(node, d, resources, found, ctx, providers).map(aw -> (awaiting(d, aw), aw))
         Err(e) -> Err(e)
@@ -392,7 +451,7 @@ class Engine(
       listener(node, "", outcomes(i))
       if !outcomes(i).blocks && stopped.isEmpty
         for a in actionsFor(plan, i, record, fired)
-          val outcome = timed(resourceTimeout(node), () -> action(node, a, record))
+          val outcome = retried(node, a, () -> timed(resourceTimeout(node), () -> action(node, a, record)))
           runs += ActionRun(i, a, outcome)
           listener(node, a, outcome)
           if outcome.blocks
@@ -405,6 +464,22 @@ class Engine(
   private halts(o: Outcome) -> bool = o match
     Failed(f) -> f.timedOut || f.stops || stopOnFailure
     _ -> false
+
+  // What the action `a` on `node` ended with, `body` running it: run again after the resource's
+  // `delay` while it fails, as many more times as its `retries` says (decision 235).
+  private retried(node: Node, a: string, body: () -> Outcome) -> Outcome
+    val retries = retriesOf(node).getOrElse(0)
+    var attempt = 1
+    while true
+      val o = body()
+      o match
+        Failed(f) if retriable(f) && attempt <= retries ->
+          onRetry(Retry(node, a, attempt, retries + 1, f, delayOf(node)))
+          clock.pause(delayOf(node))
+          attempt += 1
+        Failed(f) if attempt > 1 -> return Failed(triedFailure(f, attempt))
+        _ -> return o
+    Unchanged
 
   // What `body` answers, run for at most `ms` milliseconds; a failure past the time, or no answer in
   // it, is the timeout's failure naming the command at work.
@@ -459,6 +534,7 @@ class Engine(
     if delta.inSync
       note(i, node, provider, delta)
       return Unchanged
+    if delta.op == Wait then return poll(provider, node, delta)
     awaitedFailure(plan.entries(i).awaits) match
       Some(f) -> return Failed(f)
       None -> ()
@@ -500,8 +576,32 @@ class Engine(
           if k >= lines.length || lines(k) != "dir" then return Some(Failure(a.missing, "", "", [], false, true))
         None
 
+  // Waits for the condition `node` declares, which `first` found not to hold: probes it again every
+  // `delay` until it holds, or fails once its `timeout` has passed, saying what the last probe saw.
+  // A failed wait stops the host, as what follows a `waitFor` comes after it to find the condition met
+  // (decision 235).
+  private poll(provider: Provider, node: Node, first: Delta) -> Outcome
+    val limit = resourceTimeout(node)
+    val every = delayOf(node)
+    val began = clock.now()
+    var last = first
+    while true
+      val spent = clock.now() - began
+      if spent >= limit then break
+      clock.pause(if limit - spent < every then limit - spent else every)
+      probed.clear()
+      last = probeOne(provider, node) match
+        Ok(d) -> d
+        Err(e) -> return Failed(Failure(e, "", "", [], false, true))
+      if last.inSync then return Waited
+    val seen = last.current.value("seen")
+    val why = if seen.nonEmpty then s": $seen" else ""
+    Failed(Failure(s"it did not hold within ${durationText(limit)}$why", "", "", [], false, true))
+
   // Applies the resources of `group` (each with what it needs) with one set of steps, answering
-  // each one's outcome.
+  // each one's outcome. A try that fails is made again after the group's longest `delay`, as many
+  // more times as its largest `retries` says, for those resources a probe then finds still to change;
+  // one the probe finds as declared has changed (decision 235).
   private together(
       g: Graph,
       provider: Provider,
@@ -523,6 +623,52 @@ class Engine(
         Some(f) -> return all(Failed(f))
         None -> ()
     val limit = group.map((k, _) -> resourceTimeout(g.nodes(k))).max
+    val retries = group.map((k, _) -> retriesOf(g.nodes(k)).getOrElse(0)).max
+    val delay = group.map((k, _) -> delayOf(g.nodes(k))).max
+    val ended = Table[int, Outcome]()
+    // The tries made at each resource's change.
+    val tries = Table[int, int]()
+    var left = group
+    var attempt = 1
+    while !left.isEmpty
+      val out = attempted(g, provider, left, triggers, fired, limit)
+      val failing = Buffer[(int, Failure)]()
+      for ((k, _), o) in left.zip(out)
+        ended(k) = o
+        tries(k) = attempt
+        o match
+          Failed(f) if retriable(f) -> failing += (k, f)
+          _ -> ()
+      if attempt > retries then break
+      for (k, f) in failing
+        onRetry(Retry(g.nodes(k), "", attempt, retries + 1, f, delay))
+      if !failing.isEmpty then clock.pause(delay)
+      probed.clear()
+      // What a failed try left as declared has changed; what still differs is tried again.
+      val again = Buffer[(int, Delta)]()
+      for (k, _) in failing
+        probeOne(provider, g.nodes(k)) match
+          Err(e) -> ended(k) = Failed(Failure(s"it cannot be probed again: $e", "", "", []))
+          Ok(d) if d.inSync -> ended(k) = settled(g, k, provider, d, triggers, fired)
+          Ok(d) -> again += (k, d)
+      left = again.toVector
+      attempt += 1
+    group.map(
+      (k, _) -> ended(k) match
+        Failed(f) if tries(k) > 1 && retriable(f) -> Failed(triedFailure(f, tries(k)))
+        o -> o
+    )
+
+  // One try at the changes of `group`, run for at most `limit` milliseconds: each resource's outcome.
+  private attempted(
+      g: Graph,
+      provider: Provider,
+      group: Vector[(int, Delta)],
+      triggers: Vector[TriggerEdge],
+      fired: Buffer[(int, string)],
+      limit: long
+  ) -> Vector[Outcome]
+    val all = (o: Outcome) -> group.map(_ -> o)
     running = ""
     val began = time.monotonic()
     val ended = withTimeout(limit.millis, _ -> change(g, provider, group, triggers, fired))
@@ -566,25 +712,36 @@ class Engine(
     for (k, d) in group
       val node = g.nodes(k)
       // A command that ran is not probed again: its exit status was its outcome.
-      val verified =
-        if runs(d.op) then Ok(())
+      val verified: Result[Option[Delta], Failure] =
+        if runs(d.op) then Ok(None)
         else probeOne(provider, node) match
           Err(e) -> Err(Failure(s"it cannot be verified: $e", "", "", []))
           Ok(after) if !after.inSync ->
             val what = if after.summary.nonEmpty then after.summary else after.changes.map(c -> c.field).mkString(", ")
             Err(Failure(s"it did not converge: $what", "", "", []))
-          Ok(after) ->
-            note(k, node, provider, after)
-            Ok(())
+          Ok(after) -> Ok(Some(after))
       val outcome = verified match
         Err(f) -> Failed(f)
-        Ok(_) ->
-          ctx.changed += node.id
-          for t in triggers
-            if t.sources.contains(k) && !fired.contains((t.target, t.action)) then fired += (t.target, t.action)
-          Changed
+        Ok(Some(after)) -> settled(g, k, provider, after, triggers, fired)
+        Ok(None) -> settled(g, k, provider, d, triggers, fired)
       out += outcome
     out.toVector
+
+  // The outcome of the resource at `k`, changed and now as declared (`after`, whose notes are kept):
+  // it is counted as changed in this run, and the actions of `triggers` it is a source of are fired.
+  private settled(
+      g: Graph,
+      k: int,
+      provider: Provider,
+      after: Delta,
+      triggers: Vector[TriggerEdge],
+      fired: Buffer[(int, string)]
+  ) -> Outcome
+    if after.inSync then note(k, g.nodes(k), provider, after)
+    ctx.changed += g.nodes(k).id
+    for t in triggers
+      if t.sources.contains(k) && !fired.contains((t.target, t.action)) then fired += (t.target, t.action)
+    Changed
 
   // Keeps the notes `provider` has of `node`, the resource at `k`, from the probe that found it as
   // declared (`d`).

@@ -28,8 +28,18 @@ data FieldSpec(name: string, kind: FieldType, secret: bool = false, default: str
 data KindSpec(name: string, title: FieldType, refType: string, fields: List[FieldSpec], actions: List[string] = [])
 
 // The fields every kind has besides its own: `timeout`, how long a change of the resource, or an
-// action on it, may take (section 5.4).
-val commonFields: List[FieldSpec] = [FieldSpec("timeout", DurationT, false, "10m")]
+// action on it, may take (section 5.4); `retries`, how many times a change or an action that failed
+// is tried again, and `delay`, how long is waited before each try (decision 235).
+val commonFields: List[FieldSpec] = [
+  FieldSpec("timeout", DurationT, false, "10m"),
+  FieldSpec("retries", IntT, false, "0"),
+  FieldSpec("delay", DurationT, false, "5s")
+]
+
+// Why a resource's `retries` is refused, at check and at plan: `n` is negative.
+retriesError(
+    n: long
+) -> string = s"`retries` is how many times a failed change is tried again, 0 or more, and this is $n"
 
 impl KindSpec
   // The field `name`, the kind's own or a common one.
@@ -318,6 +328,76 @@ val gitCheckoutKind: KindSpec = KindSpec(
   ]
 )
 
+// A condition on the host that a run waits for (decision 235). The title says what it is: `port
+// 5432` (a TCP port that takes a connection, at `address`), an `http://` or `https://` URL (that
+// answers with a 2xx status, or `status`), or an absolute path (that exists). `contains` asks a URL's
+// body or a path's file to hold a text. `delay` is how long it waits between probes (`1s` here), and
+// `timeout` how long it waits in all (`5m` here).
+val waitForKind: KindSpec = KindSpec(
+  "waitFor",
+  StringT,
+  "WaitFor",
+  [FieldSpec("address", StringT), FieldSpec("status", IntT), FieldSpec("contains", StringT)]
+)
+
+// What a `waitFor` waits for, read from its title.
+data WaitTarget
+  // A TCP port that takes a connection.
+  PortWait(port: int)
+  // An `http://` or `https://` URL that answers.
+  UrlWait(url: string)
+  // An absolute path that exists.
+  PathWait(path: string)
+
+// What the `waitFor` titled `title` waits for, or why the title says nothing it can wait for.
+waitTargetOf(title: string) -> Result[WaitTarget, string]
+  val refused = Err(
+    s"a `waitFor` is titled by what it waits for, `port <number>`, an `http://` or `https://` URL, or an absolute path, and `$title` is none of them"
+  )
+  if title.exists(c -> int(c) < 32 || int(c) == 127) then return refused
+  if title.startsWith("port ")
+    val digits = title.slice(5, title.byteLength)
+    if digits.isEmpty || digits.byteLength > 5 || !digits.forall(c -> '0' <= c <= '9') then return refused
+    val n = digits.toLongOption().getOrElse(0)
+    if n < 1 || n > 65535 then return Err(s"a port is 1 to 65535, and `$title` names $n")
+    return Ok(PortWait(int(n)))
+  if title.startsWith("http://") || title.startsWith("https://")
+    if title.exists(c -> c == ' ') || title.byteLength <= title.indexOf("//") + 2 then return refused
+    return Ok(UrlWait(title))
+  if title.startsWith("/") then Ok(PathWait(title)) else refused
+
+// Why the field `field` of a `waitFor` that waits for `target` is refused, if it is: a field its form
+// does not read, or `retries`, as a `waitFor` probes until its `timeout` instead.
+waitFieldError(target: WaitTarget, field: string) -> Option[string] = (target, field) match
+  (_, "retries") -> Some(
+    "a `waitFor` probes again every `delay` until its `timeout`, so it takes no `retries`: give it a longer `timeout`"
+  )
+  (PortWait(_), "address") -> None
+  (_, "address") -> Some("`address` is the host a port is tested on, and this `waitFor` waits for no port")
+  (UrlWait(_), "status") -> None
+  (_, "status") -> Some("`status` is the HTTP status a URL answers with, and this `waitFor` waits for no URL")
+  (PortWait(_), "contains") -> Some(
+    "`contains` is a text a URL's answer or a file holds, and this `waitFor` waits for a port"
+  )
+  _ -> None
+
+// Why a `waitFor`'s `status` is refused: an HTTP status is 100 to 599.
+waitStatusError(n: long) -> Option[string] =
+  if 100 <= n <= 599 then None else Some(s"`status` is an HTTP status, 100 to 599, and this is $n")
+
+// Why a `waitFor`'s `contains` is refused: it is one line, and not empty.
+waitContainsError(text: string) -> Option[string] =
+  if text.isEmpty then Some("`contains` is empty, and every answer holds the empty text")
+  else if text.contains("\n") || text.contains("\r") then Some(
+    "`contains` is one line of text, and this holds a line end"
+  )
+  else None
+
+// Why a `waitFor`'s `address` is refused: a host name or an IP address, with no space in it.
+waitAddressError(text: string) -> Option[string] =
+  if text.nonEmpty && !text.exists(c -> int(c) <= 32 || int(c) == 127) then None
+  else Some(s"`address` is a host name or an IP address, and `$text` is not one")
+
 // Why `revision` is not a commit's full SHA-1 (40 hexadecimal digits, in either case), or `None` when
 // it is one (decision 169).
 gitRevisionError(revision: string) -> Option[string] =
@@ -344,7 +424,7 @@ val failTextEmpty: string = "`failIfOutputHas` is empty, and every output holds 
 // Every built-in kind, in the order the design lists them.
 val builtinKinds: List[KindSpec] = [
   packageKind, upgradeKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind,
-  blockInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind
+  blockInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, cronKind, gitCheckoutKind, waitForKind
 ]
 
 // The built-in kind named `name`.

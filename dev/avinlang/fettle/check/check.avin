@@ -5,7 +5,8 @@ import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
   cronVariableValueError, failTextEmpty, gitRevisionError, kindNamed, linePatternError, normalAbsolute, okStatusError,
-  refusedPurge, sha256Error, upgradeModeError
+  PathWait, refusedPurge, retriesError, sha256Error, upgradeModeError, waitAddressError, waitContainsError,
+  waitFieldError, waitStatusError, waitTargetOf
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1007,6 +1008,7 @@ class Checker(
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
+    if r.kind == "waitFor" then waitFor(r) else retriesField(r)
     RefTy(r.kind)
 
   // Checks a resource of `k`, a kind the program declares: its title has the type of `k`'s first
@@ -1056,7 +1058,55 @@ class Checker(
     for p in fields
       if p.default.isEmpty && !set.contains(p.name)
         error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `${p.name}`", r.span, s"no `${p.name}`")
+    retriesField(r)
     RefTy(r.kind)
+
+  // A resource's `retries` written out as a negative number (`E0298`, decision 235). A computed one
+  // is checked when the host is planned, in the same words.
+  private retriesField(r: ResourceDecl)
+    for s in r.body
+      s match
+        FieldS("retries", UnaryE("-", IntE(n, _), sp), _) if n > 0 -> error("E0298", retriesError(-n), sp, "negative")
+        _ -> ()
+
+  // What a `waitFor` owes beyond its fields' types (decision 235), checked where it is written out:
+  // a title that says what it waits for (`E0296`); only the fields its form reads, and no `retries`
+  // (`E0297`); a `status` of 100 to 599, and a `contains` and an `address` it can test (`E0298`).
+  // Computed ones are checked when the host is planned, in the same words.
+  private waitFor(r: ResourceDecl)
+    val target = r.title match
+      StrE(parts, _, sp) -> literalText(parts).map(t -> (waitTargetOf(t), sp))
+      _ -> None
+    target.foreach(
+      (t, sp) -> t.err.foreach(
+        e -> error(
+          "E0296",
+          e,
+          sp,
+          "not a condition",
+          "write `waitFor \"port 5432\"`, `waitFor \"http://localhost:8000/health\"` or `waitFor \"/run/app.sock\"`"
+        )
+      )
+    )
+    val known = target.flatMap((t, _) -> t.toOption)
+    for s in r.body
+      s match
+        FieldS(name, value, sp) ->
+          val refused = known match
+            Some(w) -> waitFieldError(w, name)
+            None if name == "retries" -> waitFieldError(PathWait("/"), name)
+            None -> None
+          refused match
+            Some(e) -> error("E0297", e, sp, "not for this wait")
+            None ->
+              val bad: Option[string] = (name, value) match
+                ("status", IntE(n, _)) -> waitStatusError(n)
+                ("status", UnaryE("-", IntE(n, _), _)) -> waitStatusError(-n)
+                ("contains", StrE(parts, _, _)) -> literalText(parts).flatMap(t -> waitContainsError(t))
+                ("address", StrE(parts, _, _)) -> literalText(parts).flatMap(t -> waitAddressError(t))
+                _ -> None
+              bad.foreach(e -> error("E0298", e, value.extent, "refused"))
+        _ -> ()
 
   // What a `directory` owes beyond its fields' types (decisions 163 to 167): `fileMode` only with a
   // `source`; neither `source` nor `purge = true` where it is written `present = false`; and no

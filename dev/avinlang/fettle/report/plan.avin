@@ -3,11 +3,12 @@ module dev.avinlang.fettle.report
 import avin.diff.{diffLines, renderUnified}
 
 import dev.avinlang.fettle.engine.{
-  Applied, Changed, Create, Entry, Failed, Modify, Op, Outcome, Plan, PlannedAction, Remove, Run, Skipped, Unchanged
+  Applied, Changed, Create, Entry, Failed, Modify, Op, Outcome, Plan, PlannedAction, Remove, Retry, Run, Skipped,
+  Unchanged, Wait, Waited
 }
 
 import dev.avinlang.fettle.facts.{Facts}
-import dev.avinlang.fettle.graph.{Node, ResourceId, quote}
+import dev.avinlang.fettle.graph.{Node, ResourceId, durationText, quote}
 
 // The plan and apply output, as section 2.7 of the design prints it:
 //
@@ -52,6 +53,7 @@ private mark(op: Op) -> string = op match
   Remove -> "-"
   Run(true) -> "!"
   Run(false) -> ">"
+  Wait -> "~"
   _ -> " "
 
 // The hunks of a unified diff of `before` and `after` with no context lines, without the `---` and
@@ -145,6 +147,8 @@ planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   out.write(
     s"\nPlan: ${counted(hosts.length, "host")}; $creates to create, $changes to change, $removes to remove, ${counted(actions, "action")}."
   )
+  val waits = plans.map(p -> p.count(Wait)).sum
+  if waits > 0 then out.write(s" ${counted(waits, "condition")} to wait for.")
   if errors > 0 then out.write(s" ${counted(errors, "resource")} cannot be planned.")
   if unreachable > 0 then out.write(s" ${counted(unreachable, "host")} unreachable.")
   if unplanned > 0 then out.write(s" ${counted(unplanned, "host")} not planned.")
@@ -174,12 +178,22 @@ runPlanStatus(hosts: Vector[Result[Plan, Unplanned]]) -> int =
 planStatus(plans: Vector[Plan]) -> int = runPlanStatus(allPlanned(plans))
 
 // A resource's outcome as a progress line names it: `changed`, `failed`, `timed out` (a failure by
-// running longer than its timeout), `skipped`, `ok`.
+// running longer than its timeout), `skipped`, `waited` (a `waitFor` whose condition came to hold),
+// `ok`.
 outcomeWord(o: Outcome) -> string = o match
   Failed(f) -> if f.timedOut then "timed out" else "failed"
   Skipped(_) -> "skipped"
   Unchanged -> "ok"
+  Waited -> "waited"
   _ -> "changed"
+
+// The progress line of a change, or of the action `r.action` on a resource, that failed and is about
+// to be tried again on `host`: `web1  retry   command migrate: try 1 of 4 failed (a command failed,
+// exited with status 1); again in 5s` (decision 235).
+retryLine(host: string, r: Retry) -> string
+  val what = if r.action.nonEmpty then s"${resourceLabel(r.node.id)}: ${r.action}" else resourceLabel(r.node.id)
+  val why = if r.failure.ending.nonEmpty then s"${r.failure.reason}, ${r.failure.ending}" else r.failure.reason
+  s"$host  retry   $what: try ${r.attempt} of ${r.attempts} failed ($why); again in ${durationText(r.delay)}\n"
 
 // The outcome word of `o` in a column eight wide, a longer word followed by a space.
 private outcomeColumn(o: Outcome) -> string
