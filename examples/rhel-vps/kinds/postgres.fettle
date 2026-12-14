@@ -1,0 +1,46 @@
+/* PostgreSQL's own objects: a role that may log in, and a database. Both talk
+   to the server with psql through its local socket, so the resources that use
+   them run `as "postgres"`, the superuser account that socket lets in without
+   a password.
+
+   psql reads the SQL on its standard input, and `:'r'` and `:"r"` in it are
+   the variable set with `-v r=…`, quoted by psql as a literal and as a name:
+   no value is ever spliced into SQL text.
+   */
+module kinds
+
+/* A role that may log in with `password`, made if it is missing. The password
+   is a `secret`, so fettle lets it reach the machine on standard input only:
+   never in a command line, the plan, or a log. It is dollar-quoted, so a
+   quote or a backslash in it is just a character.
+
+   The probe sees whether the role exists, not what its password is, so
+   `apply` never touches the password of a role that is there. Setting it is
+   the action `setPassword`, which runs only when a trigger fires it: the
+   `app` role fires it when the file that holds the password changes.
+   */
+kind pgRole(name: string, password: secret)
+  probe = cmd"psql -tA -v r=$name".stdin("""
+    SELECT 1 FROM pg_roles WHERE rolname = :'r';
+    """)
+  ok = probe.stdout.trim() == "1"
+  apply = cmd"psql -v ON_ERROR_STOP=1 -v r=$name".stdin(
+    secret.concat(
+      """CREATE ROLE :"r" LOGIN PASSWORD $$p$$""",
+      password,
+      "$$p$$;",
+    ),
+  )
+  action setPassword = cmd"psql -v ON_ERROR_STOP=1 -v r=$name".stdin(
+    secret.concat("""ALTER ROLE :"r" PASSWORD $$p$$""", password, "$$p$$;"),
+  )
+  show = "create role $name"
+
+// A database owned by `owner`, made with createdb if it is missing.
+kind pgDatabase(name: string, owner: string)
+  probe = cmd"psql -tA -v d=$name".stdin("""
+    SELECT 1 FROM pg_database WHERE datname = :'d';
+    """)
+  ok = probe.stdout.trim() == "1"
+  apply = cmd"createdb --owner $owner $name"
+  show = "create database $name owned by $owner"

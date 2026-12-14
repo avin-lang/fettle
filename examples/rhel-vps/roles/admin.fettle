@@ -1,0 +1,51 @@
+/* Who may log in, and how: the operator's own account with sudo, and an sshd
+   that accepts keys only.
+   */
+module roles
+
+/* The person who runs the machine: an account of their own, their SSH keys,
+   and sudo. `wheel` is the RHEL family's administrators' group.
+   */
+role operator(name: string, keys: [string])
+  /* `authorizedKeys` is exclusive: the account's authorized_keys holds these
+     keys and no others, so a key taken out of the inventory is taken off the
+     machine on the next apply.
+     */
+  user name
+    shell = "/bin/bash"
+    groups = ["wheel"]
+    authorizedKeys = keys
+
+  /* `wheel` may sudo with the account's password, which this account does
+     not have. A sudoers file with a mistake in it can lock everyone out of
+     sudo. `validate` runs `visudo` on the staged copy (`staged`) and the
+     file is moved into place only if it passes.
+     */
+  file "/etc/sudoers.d/90-$name"
+    content = "$name ALL=(ALL) NOPASSWD: ALL\n"
+    mode = 0o440
+    validate = cmd"visudo -cf $staged"
+
+/* sshd accepts keys only, never a password and never root, and only from the
+   `allowed` accounts. The RHEL family's sshd_config reads the `.conf` files
+   in `sshd_config.d` before its own lines and keeps the first value it sees
+   for each setting, so a file named `00-…` wins over the image's `50-`
+   files.
+   */
+role sshHardening(allowed: [string])
+  /* `sshd -t` checks the staged file before it replaces the old one: an sshd
+     that cannot read its configuration would refuse the next login, fettle's
+     own included.
+     */
+  val conf = file "/etc/ssh/sshd_config.d/00-hardening.conf"
+    content = render("sshd-hardening.conf.tmpl", allowed = allowed.unique())
+    mode = 0o600
+    validate = cmd"sshd -t -f $staged"
+
+  /* A reload, not a restart: sshd rereads its configuration and the open
+     sessions, fettle's among them, stay up.
+     */
+  service "sshd"
+    running = true
+    enabled = true
+    on conf -> reload

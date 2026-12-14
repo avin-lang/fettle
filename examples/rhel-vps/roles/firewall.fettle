@@ -1,0 +1,45 @@
+/* The firewall and the guard on SSH: firewalld lets in only what `allowed`
+   names, and fail2ban bans an address that keeps failing to log in.
+   */
+module roles
+
+import kinds.{firewalldService}
+
+/* `allowed` holds firewalld's own service names, such as `ssh` and `https`
+   (`firewall-cmd --get-services` lists them). Each is let in by the
+   project's own kind `firewalldService` (kinds/firewalld.fettle).
+   */
+role firewall(
+  allowed: [string],
+  bantime: duration = 1h,
+  maxRetry: int = 5,
+)
+  package "firewalld"
+
+  /* firewalld is installed but not running on a fresh Rocky or AlmaLinux
+     image, and not installed at all on Fedora's. It starts before the rules,
+     as `firewall-cmd` works through the running daemon. Its default zone
+     lets SSH in already, so starting it never cuts off the SSH session
+     fettle is working through.
+     */
+  service "firewalld"
+    running = true
+    enabled = true
+
+  for service in allowed
+    firewalldService service
+
+  /* fail2ban reads sshd's failures from the systemd journal, which needs
+     python3-systemd, and bans through firewalld, which its packaging in
+     Fedora and EPEL sets up.
+     */
+  package "fail2ban"
+  package "python3-systemd"
+
+  val jail = file "/etc/fail2ban/jail.d/sshd.local"
+    content = render("sshd.jail.tmpl", bantime = bantime, maxRetry = maxRetry)
+
+  service "fail2ban"
+    running = true
+    enabled = true
+    on jail -> reload
