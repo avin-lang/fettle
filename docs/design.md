@@ -2984,3 +2984,12 @@ user.
     resource of a built-in kind, so there is nothing inside a kind for the other makers' rules to
     count. The `package`, `command`, `archive`, `gitCheckout`
     and `user` rules of 220 are unchanged. No new diagnostic code was needed.
+224. **The host key checked is of a type the known-hosts file records, as OpenSSH checks it.** A
+    server with several host keys presents the one of the first type the client asks for; libssh2
+    asks for ECDSA first, so a host `ssh` had recorded by its Ed25519 key was refused as unknown.
+    Before the handshake fettle (through the `ssh` package) asks first for the types the
+    known-hosts file in use lists for the host, matched as the check matches it (`[host]:port` or
+    the host alone, plain or hashed), then for the rest in OpenSSH's default order: Ed25519, ECDSA,
+    RSA signed with SHA-2. A host the file does not list, and so the key `fettle trust` and
+    `--accept-new` record, is Ed25519 where the host has one, as `ssh` would record. A pinned
+    `hostKey` reads no file and asks in the default order.
