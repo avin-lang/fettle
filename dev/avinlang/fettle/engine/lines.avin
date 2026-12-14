@@ -95,34 +95,18 @@ private editCommand(node: Node, write: bool, input: string) -> Result[string, st
 private missingFileError(kind: string, path: string) -> string =
   s"there is no file `$path` on the host, and a `$kind` does not create one"
 
-// Whether a resource ordered before `node`, directly or through others, may still make its file in
-// this run: a `file` of its path, or a `package`, `command`, `archive` or a `gitCheckout` above the
-// path, none of them declared absent, that the plan being made found still to apply (decision 148).
+// Whether a resource applied before `node` may still make its file in this run: a `file` of its
+// path, or a `package`, `command`, `archive` or a `gitCheckout` above the path, none of them
+// declared absent, that the plan being made found still to apply (decision 148).
 private madeBefore(node: Node, ctx: Context) -> bool = appliesBefore(node, ctx, n -> makes(n, node.id.title))
 
-// Whether a resource `which` accepts, ordered before `node` directly or through others, is one the
-// plan being made found still to apply: while a host is planned, what it would still change before
-// `node` (decisions 148 and 173).
+// Whether a resource `which` accepts, before `node` in the order apply follows (the graph's order:
+// every ordering, then declaration order), is one the plan being made found still to apply: while a
+// host is planned, what it would still change before `node` (decisions 148, 173 and 229).
 appliesBefore(node: Node, ctx: Context, which: (Node) -> bool) -> bool = ctx.graph match
   Some(g) ->
     val at = g.nodes.indexWhere(n -> n.id == node.id)
-    if at < 0 then return false
-    // The graph's order puts every resource after those it is ordered after, so one pass from `node`
-    // back to the first resource marks everything before it.
-    val before = Buffer[bool]()
-    for _ in 0 ..< at + 1
-      before += false
-    before(at) = true
-    var k = at
-    var found = false
-    while k >= 0 && !found
-      if before(k)
-        val n = g.nodes(k)
-        if k < at && which(n) && ctx.toApply.contains(n.id) then found = true
-        for e in g.edges
-          if g.later(e) == k && g.earlier(e) < k then before(g.earlier(e)) = true
-      k -= 1
-    found
+    at > 0 && g.nodes.slice(0, at).exists(n -> which(n) && ctx.toApply.contains(n.id))
   None -> false
 
 // Whether applying `n` may make the file `path`.
@@ -184,7 +168,7 @@ private editProbe(node: Node, ctx: Context, pattern: string) -> Result[Vector[Co
   )
 
 // What a probe of `node` that found no regular file to edit means: the path absent, as declared
-// when `node` is absent, a change when something ordered before it may make the file (described by
+// when `node` is absent, a change when something applied before it may make the file (described by
 // `deferred` and `changes`), and an error otherwise; or the pattern of the field `field` refused,
 // or a link, a directory or a special file at the path.
 private editTrouble(

@@ -2005,16 +2005,18 @@ user.
     2026-12-12; supersedes 83's `no such file yet` for every missing file): the plan says `there is
     no file `<path>` on the host, and a `lineInFile` does not create one` under the host's heading,
     at the resource, so host, resource and path are all named, and nothing is created. The one
-    exception is a file something in the same run may still make: a resource ordered before the
-    line, by any edge (a reference, `after`, the `file` its lines edit) directly or through other
-    resources, that is a `file` of exactly that path, or a `package`, `command` or `archive`, none
+    exception is a file something in the same run may still make: a resource apply runs before the
+    line, in the host's order (4.4: every edge, a reference, `after`, the `file` its lines edit,
+    and declaration order between resources no edge orders, as decision 220 counts a directory's
+    makers), that is a `file` of exactly that path, or a `package`, `command` or `archive`, none
     declared absent, which the plan found still to apply or could not plan. Those are what can make
     a file fettle cannot see in advance: a `file` makes its path; a package, a command and an
     archive make files no declaration names. A `directory`, `user`, `group`, `download` (whose path
     a line cannot share, 84), `symlink`, `service`, `cron` or another `lineInFile` makes no file a
     line can edit, so it defers nothing, and neither does a resource already as declared, which
-    will not run. Only ordering counts, as for every other resource: a package declared but not
-    ordered before the line may apply after it, so it does not defer the check. A deferred line
+    will not run. Only the order apply follows counts: `package "ufw"` declared before
+    `lineInFile "/etc/default/ufw"` defers it with no `after`, and one declared after it, or put
+    after it by an edge, does not, since it applies after the line. A deferred line
     plans as `1 line added (no such file yet)`; at apply it is probed again once the host has
     changed, and a file still missing fails it in the same words (its edit step says them too,
     should the file go between the probe and the step). `present = false` on a missing file stays
@@ -2298,8 +2300,8 @@ user.
     off and optional locks off, so a plan never rewrites the index of a checkout another account
     owns nor runs a program a checkout's configuration names. Review with the user.
 173. **Without `git` on the host, a checkout cannot be planned**, saying to declare `package "git"`,
-    unless a `package` still to apply is ordered before it, by decision 148's rule (directly or
-    through other resources, not declared absent, found by the plan still to apply): then it plans
+    unless a `package` still to apply comes before it, by decision 148's rule (before it in the
+    order apply follows, not declared absent, found by the plan still to apply): then it plans
     with `(git is not installed yet)` and a checkout's revision as `?`, and the apply, which
     probes again, fails in the same words if git is still missing (its step checks too). Any
     package counts, as distributions name it differently (`git`, `git-core`); a `command` does not,
@@ -2612,7 +2614,8 @@ user.
     Its identity is kind and title, as for most built-in kinds. Review with the user.
 204. **Planning and applying a kind's resource.** Its `probe` is one command of the host's batch
     probe. A status of 126 or 127 means the command could not be run at all and leaves the resource
-    unplanned ("its probe could not be run"); any other status goes to `ok`. A part that stops
+    unplanned ("its probe could not be run"), unless something applied before it may still install
+    the program (decision 229); any other status goes to `ok`. A part that stops
     (`fail`, the step budget) leaves it unplanned with the part's message ("its `ok` stopped: …").
     `apply` and `show` are evaluated only where `ok` is false. The plan shows such a resource as a
     change, `~ kind title show`, since a kind cannot tell making from changing; applying evaluates
@@ -3071,3 +3074,39 @@ user.
     Inside `cmd"…"` single quotes a `$` is `$$` as well (`cmd"echo '$$HOME'"`), and `$name` there
     interpolates, joining the quoted word. The TextMate grammars colour `$name` as
     `variable.other.interpolated`, `$$` as an escape and a stray `$` as `invalid.illegal`.
+229. **A probe whose program is not installed yet waits for what may install it** (found
+    2026-12-14: on a fresh Debian 13, where ufw is not preinstalled, `package "ufw"` planned to
+    install while every `ufwAllow` after it was "cannot be planned", so the example could not
+    converge the host in one run, as Ansible does). (a) A probe the program writes that exits 126
+    or 127, the shell's "not executable" and "not found", is a declared kind's `probe` (204) or a
+    `command`'s `unless` or `onlyIf` (226). Where a `package`, `command` or `archive`, none
+    declared absent, comes before the resource in the order apply follows (4.4, declaration order
+    included, as 148 and 220 count) and the plan found it still to apply or could not plan it, the
+    resource plans as a change with `(ufw is not installed yet)`, a kind's resource as `~ ufwAllow
+    OpenSSH (ufw is not installed yet)` and a command as `> command c (ufw is not installed yet)`,
+    the words of 173's `(git is not installed yet)` and 83's `(no such file yet)`. The program named
+    is the one the shell's error names (`sh: 1: ufw: not found`, `bash: line 1: ufw: command not
+    found`), else the program of a `cmd(…)`, else `(its program is not installed yet)` for shell
+    text whose error says nothing fettle reads. (b) At apply the resource is probed again once the
+    host has changed, as every resource is, and is then judged as any other: `ok` decides a kind's
+    resource and the guard decides a command. A probe that still cannot run fails it in the plan's
+    error words (`its probe could not be run (status 127): …`, ``the `unless` command could not be
+    run (status 127): …``), and its step refuses the same way should the host not have changed, so
+    neither an `apply` nor a guarded command ever runs over a probe that did not run. (c) With
+    nothing before it still to apply, the resource cannot be planned, as before: a mistyped program
+    is caught by `plan`. (d) Only 126 and 127 defer. Any other status is the kind's own to read
+    (204) and a guard's answer (226), so treating it as "not installed" would hide a real answer;
+    a probe written as a pipe (`sh"ufw status | sed …"`) exits with its last program's status and
+    hides a missing first one, so a probe runs its program directly (`cmd"ufw status"`) and reads
+    the output in fettle, as the example's `ufwStatus` does. (e) The installers are a `package`, a
+    `command` and an `archive`, the resources that run programs fettle cannot see into and so may
+    put a program on the host; a `file`, `download`, `gitCheckout`, `user`, a declared kind's
+    resource and the rest do not count, so a `sysctl` declared earlier never stands for ufw. Any
+    package counts, as for 173's git, since a program's package is often named otherwise. (f) No
+    `needs` part names a kind's program: the order already says which installer comes first, and an
+    `after = package "ufw"` is the way to put one before a resource declared ahead of it, so a
+    second spelling of `after` would add nothing; the frequent form, the package declared above
+    the resource, needs nothing written. Built-in kinds whose probes need a program keep their own
+    rules: `gitCheckout` (173), `cron` and `archive` probe with `command -v` and note a missing
+    tool themselves, and `service` plans `(not installed yet)`. No diagnostic code: these are plan
+    outcomes, as 148's.

@@ -2,9 +2,12 @@ module tests
 
 import avin.fs
 
-import dev.avinlang.fettle.engine.{Applied, Engine, Failed, OwnKindProvider, Plan, providersWith}
+import dev.avinlang.fettle.engine.{
+  Applied, Engine, Failed, OwnKindProvider, Plan, installsBefore, missingProgram, notInstalledNote, providersWith
+}
+
 import dev.avinlang.fettle.eval.{Evaluated, evaluate}
-import dev.avinlang.fettle.graph.{PathV, StrV, showGraph}
+import dev.avinlang.fettle.graph.{BoolV, CommandV, PathV, StrV, showGraph}
 import dev.avinlang.fettle.project.{checkProject}
 import dev.avinlang.fettle.report.{outcomeWord}
 import dev.avinlang.fettle.shell.{Shell}
@@ -506,6 +509,109 @@ kindProbeFails()
   )
   assertEq(kindPlan(dir, exits).hasWork, false)
   _ = fs.removeDirAll(dir)
+
+// A kind whose probe runs `fettle-tooly`, which the stub host lacks until `install`, a command
+// declared before or after the kind's resource (`first`), copies it into the stub's `bin`; `run`
+// is the install's command, `creates` its guard.
+toolProgram(dir: string, first: bool, run: string, creates: string) -> Evaluated
+  val kind = [
+    "kind tooled(n: string)",
+    "  probe = cmd(\"fettle-tooly\")",
+    "  ok = probe.stdout.trim() == \"up\"",
+    "  apply = cmd(\"true\")",
+    "  show = n",
+    ""
+  ]
+  val install = ["  command \"install\"", s"    run = $run", s"    creates = \"$creates\""]
+  val res = ["  tooled \"a\""]
+  kindProgram(kind ++ ["role r()"] ++ (if first then install ++ res else res ++ install))
+
+// A stub host whose `tool` file is a program printing `up`, not yet on the `PATH`.
+toolHost(name: string) -> string
+  val dir = kindHost(name)
+  _ = fs.writeText(s"$dir/tool", "#!/bin/sh\necho up\n")
+  _ = shOut(s"chmod +x ${sq(dir)}/tool")
+  dir
+
+@test(
+  "a kind's probe that cannot run while an earlier command still to apply may install its program plans as a change, and is probed again at apply"
+)
+kindProbeDeferred()
+  val dir = toolHost("kind-deferred")
+  val tool = s"$dir/bin/fettle-tooly"
+  val e = toolProgram(dir, true, s"cmd(\"cp\", \"$dir/tool\", \"$tool\")", tool)
+  assertEq(
+    planText(kindPlan(dir, e), dir).lines.slice(1, 3).mkString("\n"),
+    " > command install /T/bin/fettle-tooly does not exist\n ~ tooled a (fettle-tooly is not installed yet)"
+  )
+  val a = kindApply(dir, e)
+  assertEq(failures(a), "")
+  // Probed again once the command has run, the resource is found as declared.
+  assertEq(kindOutcomes(a), "changed ok")
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a deferred kind's probe that still cannot run at apply fails the resource in the plan's words")
+kindProbeStillMissing()
+  val dir = toolHost("kind-still-missing")
+  val e = toolProgram(dir, true, "cmd(\"true\")", s"$dir/never")
+  assertEq(planText(kindPlan(dir, e), dir).contains(" ~ tooled a (fettle-tooly is not installed yet)"), true)
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "changed failed")
+  assertEq(failures(a).startsWith("its probe could not be run (status 127): "), true)
+  assertEq(failures(a).contains("fettle-tooly"), true)
+  _ = fs.removeDirAll(dir)
+
+@test("a kind's probe that cannot run is not deferred by a command declared after it, or one already as declared")
+kindProbeNotDeferred()
+  val dir = toolHost("kind-not-deferred")
+  val tool = s"$dir/bin/fettle-tooly"
+  val install = s"cmd(\"cp\", \"$dir/tool\", \"$tool\")"
+  val after = planText(kindPlan(dir, toolProgram(dir, false, install, tool)), dir)
+  assertEq(after.contains(" x tooled a cannot be planned: its probe could not be run (status 127)"), true)
+  _ = fs.writeText(s"$dir/flag", "")
+  val done = planText(kindPlan(dir, toolProgram(dir, true, "cmd(\"true\")", s"$dir/flag")), dir)
+  assertEq(done.contains(" x tooled a cannot be planned: its probe could not be run (status 127)"), true)
+  _ = fs.removeDirAll(dir)
+
+@test("a package, command or archive still to apply before a resource may install its program; nothing else does")
+installersBefore()
+  for (kind, title, fields, installs) in [
+    ("package", "ufw", [], true),
+    ("package", "ufw", [("present", BoolV(false))], false),
+    ("command", "get", [("run", shc("true"))], true),
+    ("archive", "/opt/a.tgz", [("source", StrV("/tmp/a.tgz"))], true),
+    ("file", "/usr/bin/x", [], false),
+    ("directory", "/opt/x", [], false),
+    ("user", "app", [], false),
+    ("gitCheckout", "/opt/x", [("repo", StrV("/srv/x.git"))], false),
+    ("sysctl", "vm.swappiness", [], false)
+  ]
+    val first = node(kind, title, 1, fields.toList)
+    val g = graphOf([first, node("tooled", "a", 2)])
+    val ctx = contextOn("debian12", g)
+    assertEq(installsBefore(g.nodes(1), ctx), false)
+    ctx.toApply += first.id
+    assertEq(installsBefore(g.nodes(1), ctx), installs)
+    // What comes after it installs nothing for it.
+    assertEq(installsBefore(g.nodes(0), ctx), false)
+
+@test("the program a probe lacked is the one the shell names, else a `cmd(…)`'s program, else none")
+programsMissing()
+  val tooly = Some(CommandV("tooly", [], None, false))
+  for (stderr, c, named) in [
+    ("/bin/sh: 1: ufw: not found", None, Some("ufw")),
+    ("sh: ufw: not found", None, Some("ufw")),
+    ("bash: line 1: ufw: command not found", None, Some("ufw")),
+    ("sh: 3: /usr/sbin/ufw: not found\n", None, Some("/usr/sbin/ufw")),
+    ("sh: 1: ./tooly: Permission denied", tooly, Some("tooly")),
+    ("", tooly, Some("tooly")),
+    ("", Some(CommandV("ufw status | head -1", [], None, true)), None),
+    ("", None, None)
+  ]
+    assertEq(missingProgram(stderr, c), named)
+  assertEq(notInstalledNote(Some("ufw")), "(ufw is not installed yet)")
+  assertEq(notInstalledNote(None), "(its program is not installed yet)")
 
 @test("a probe reads a string on its standard input")
 kindProbeStdin()

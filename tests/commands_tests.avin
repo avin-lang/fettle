@@ -123,6 +123,65 @@ guardNotFound()
   )
   _ = fs.removeDirAll(dir)
 
+// A graph of a command `install` that makes the program `<dir>/bin/tooly` (exiting 1) by `run`,
+// unless `<dir>/flag` exists, then a command `c` touching `<dir>/done` unless `tooly` succeeds.
+guardedByTool(dir: string, run: string) -> Graph = graphOf(
+  [
+    command("install", [("run", shc(run)), ("creates", PathV(s"$dir/flag"))]),
+    command(
+      "c",
+      [("run", shc(s"touch ${sq(dir)}/done")), ("unless", CommandV(s"$dir/bin/tooly", [], None, false))]
+    )
+  ]
+)
+
+@test("a guard that cannot run while an earlier command still to apply may install its program runs once it can")
+guardDeferred()
+  val dir = scratchDir("guard-deferred")
+  _ = fs.createDirAll(s"$dir/bin")
+  val tool = s"$dir/bin/tooly"
+  val g = guardedByTool(dir, s"printf '#!/bin/sh\\nexit 1\\n' >${sq(tool)}; chmod +x ${sq(tool)}")
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)),
+    " > command install /T/flag does not exist\n > command c (/T/bin/tooly is not installed yet)"
+  )
+  val a = applyWith(engineIn(dir), g)
+  assertEq(outcomesOf(a), "changed changed")
+  assertEq(fs.exists(s"$dir/done"), true)
+  _ = fs.removeDirAll(dir)
+
+@test("a deferred guard that still cannot run at apply fails its command, which does not run")
+guardStillMissing()
+  val dir = scratchDir("guard-missing")
+  val g = guardedByTool(dir, "true")
+  val a = applyWith(engineIn(dir), g)
+  assertEq(outcomesOf(a), "changed failed")
+  assertEq(whyFailed(a, 1).startsWith("the `unless` command could not be run (status 127): "), true)
+  assertEq(fs.exists(s"$dir/done"), false)
+  // Nothing before it still to apply: it cannot be planned.
+  _ = fs.writeText(s"$dir/flag", "")
+  assert(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).contains(
+      " x command c cannot be planned: the `unless` command could not be run (status 127)"
+    )
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a deferred guard's plan, applied with nothing having changed the host, never runs the command blind")
+guardDeferredUnprobed()
+  val dir = scratchDir("guard-blind")
+  val g = guardedByTool(dir, "true")
+  val p = CommandProvider()
+  val ctx = contextOn("debian12", g)
+  ctx.toApply += g.nodes(0).id
+  val d = p.delta(g.nodes(1), [Output(127, "", "sh: 1: tooly: not found")], ctx)
+  assertEq(planned(d), "> (tooly is not installed yet)")
+  assertEq(
+    stepsText(p, g.nodes(1), d, ctx),
+    "error: the `unless` command could not be run (status 127): sh: 1: tooly: not found"
+  )
+  _ = fs.removeDirAll(dir)
+
 @test("a command's standard input is a string or a secret, and a secret step hides its errors")
 commandStdin()
   val dir = scratchDir("stdin")

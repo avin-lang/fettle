@@ -160,8 +160,12 @@ class CommandProvider(): Provider
       if line.isDefined
         val o = outputs(at)
         at += 1
-        if o.code == 126 || o.code == 127
-          return Err(s"the `$name` command could not be run (status ${o.code}): ${o.stderr.trim}")
+        if couldNotRun(o.code)
+          val why = s"the `$name` command could not be run (status ${o.code}): ${o.stderr.trim}"
+          // A program an earlier resource may still install defers the guard to the apply (decision 229).
+          if !installsBefore(node, ctx) then return Err(why)
+          val note = notInstalledNote(missingProgram(o.stderr, node.field(name)))
+          return Ok(Delta(Run(false), note, [], None, Probed([("unrunnable", why)], None)))
         if name == "unless"
           if o.succeeded then runs = false else why += s"`unless` failed with status ${o.code}"
         else if o.succeeded then why += "`onlyIf` succeeded"
@@ -172,7 +176,11 @@ class CommandProvider(): Provider
       node: Node,
       delta: Delta,
       ctx: Context
-  ) -> Result[Vector[Step], string] = Ok([runStep(node, false, ctx)?])
+  ) -> Result[Vector[Step], string]
+    // A deferred guard is run again before anything is applied; one that still cannot run stops here.
+    val unrunnable = delta.current.value("unrunnable")
+    if unrunnable.nonEmpty then return Err(unrunnable)
+    Ok([runStep(node, false, ctx)?])
 
   override action(node: Node, action: string, ctx: Context) -> Result[Vector[Step], string]
     if action != "run" then return Err(s"`command` has no action `$action`")

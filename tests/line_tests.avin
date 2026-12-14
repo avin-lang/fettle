@@ -218,6 +218,38 @@ lineAfterTransitively()
   assertEq(textAt(f), "x\n")
   _ = fs.removeDirAll(dir)
 
+@test("a command declared before a line, with nothing ordering them, makes its file before the line is applied")
+lineAfterDeclaredCommand()
+  val dir = stubHost("line-declared-after")
+  val f = s"$dir/made.conf"
+  val g = graphOf([command("make", [("run", shc(s"touch ${sq(f)}")), ("creates", PathV(f))]), lif(f, "x", 2)])
+  assertEq(g.edges.length, 0)
+  assertEq(lineShown(dir, g).lines.last, " ~ lineInFile /T/made.conf \"x\" 1 line added (no such file yet)")
+  assertEq(outcomesOf(lineApply(dir, g)), "changed changed")
+  assertEq(textAt(f), "x\n")
+  assertEq(linePlan(dir, g).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a package declared before a line defers its missing file; one declared after it, or already installed, does not")
+lineDeclarationOrder()
+  val p = LineInFileProvider()
+  val absent = [printed("type=absent\n")]
+  val pkg = node("package", "ufw", 1)
+  // Declared before the line, with no edge between them.
+  val before = graphOf([pkg, lif("/etc/default/ufw", "x", 2)])
+  assertEq(before.edges.length, 0)
+  val ctx = contextOn("debian12", before)
+  val line = before.nodes(1)
+  assertEq(planned(deltaOf(p, line, absent, ctx)), s"error: ${noFile("/etc/default/ufw")}")
+  ctx.toApply += pkg.id
+  assertEq(planned(deltaOf(p, line, absent, ctx)), "~ 1 line added (no such file yet)")
+  // Declared after the line, it applies after it and defers nothing.
+  val after = graphOf([lif("/etc/default/ufw", "x", 1), node("package", "ufw", 2)])
+  assertEq(after.nodes(0).id.kind, "lineInFile")
+  val later = contextOn("debian12", after)
+  later.toApply += pkg.id
+  assertEq(planned(deltaOf(p, after.nodes(0), absent, later)), s"error: ${noFile("/etc/default/ufw")}")
+
 @test(
   "only a package, command, archive or gitCheckout above the path still to apply, or a `file` of the path, may make a line's file"
 )

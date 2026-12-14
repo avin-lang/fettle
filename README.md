@@ -202,7 +202,13 @@ role tuned()
   is in sync. Where it does not, the plan shows `~ kind title show`, and applying runs `apply`,
   probes again and fails the resource ("did not converge: …") if `ok` is still false. A probe that
   cannot run at all (status 126 or 127), or a part that stops (`fail`), leaves the resource
-  unplanned with that reason.
+  unplanned with that reason — except a probe whose program a `package`, `command` or `archive`
+  before it and still to apply may install: it plans as `~ ufwAllow OpenSSH (ufw is not installed
+  yet)` and is probed again at apply, failing in the same words if it still cannot run (decision
+  229). So `package "ufw"` declared above the resources of a kind that runs `ufw` lets one run
+  install it and use it; write the probe as the program itself (`cmd"ufw status"`), not as a pipe,
+  whose status is its last program's and hides a missing first one. A `command`'s `unless` and
+  `onlyIf` wait the same way.
 - `as "user"` runs `probe` and `apply` as that user through `su`, as it does a `command`'s, which
   needs a root login. A parameter may be a `secret`; it reaches `apply` only on its standard input
   (`.stdin(…)`), never `show` (a string) or the plan, and an `apply` handling one keeps its error
@@ -604,10 +610,10 @@ the end, ending as the file's last line does. `present = false` removes every li
 The changed file is staged beside the file with its owner, group and mode, checked by `validate`, and
 moved into place. The file is never created or removed: a line for a file that is not there cannot
 be planned (``there is no file `…` on the host, and a `lineInFile` does not create one``), unless
-something ordered before the line may still make it in the same run — a `file` of that path, or a
-`package`, `command` or `archive` the plan finds still to apply, ordered before the line directly or
-through other resources (`after` a reference to the package). Then the line plans as `1 line added (no such
-file yet)` and fails at apply, in the same words, if the file is still not there. `present = false`
+something applied before the line may still make it in the same run — a `file` of that path, or a
+`package`, `command` or `archive` the plan finds still to apply, before the line in the order apply
+follows (declared before it, or put before it by `after` or a reference). Then the line plans as
+`1 line added (no such file yet)` and fails at apply, in the same words, if the file is still not there. `present = false`
 with no file is as declared. A symlink is not edited through, and a directory or special file at
 the path cannot be planned.
 

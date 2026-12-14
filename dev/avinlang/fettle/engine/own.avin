@@ -1,6 +1,6 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{CommandV, Node, OwnKinds, SecretV, StrV, Value}
+import dev.avinlang.fettle.graph.{CommandV, Node, OwnKinds, SecretV, StrV, Value, removal}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The provider of the resource kinds a program declares (`kind`, section 2.6). A resource's probe is
@@ -18,7 +18,43 @@ providersWith(kinds: OwnKinds) -> (string) -> Option[Provider] = k -> builtinPro
   None -> if kinds.declares(k) then Some(OwnKindProvider(kinds)) else None
 
 // Exit statuses of a probe that say its command could not be run at all: not executable, not found.
-private couldNotRun(code: int) -> bool = code == 126 || code == 127
+couldNotRun(code: int) -> bool = code == 126 || code == 127
+
+// Whether a resource applied before `node` may still install a program in this run: a `package`, a
+// `command` or an `archive`, none declared absent, that the plan being made found still to apply, as
+// the files a package, a command or an archive makes are ones fettle cannot see in advance
+// (decision 229).
+installsBefore(node: Node, ctx: Context) -> bool =
+  appliesBefore(
+    node,
+    ctx,
+    n -> !removal(n) && (n.id.kind == "package" || n.id.kind == "command" || n.id.kind == "archive")
+  )
+
+// The program a command that could not be run lacked: the one the shell names on standard error
+// (`sh: 1: ufw: not found`, `bash: line 1: ufw: command not found`), else the program of a `cmd(…)`
+// `c`, else none.
+missingProgram(stderr: string, c: Option[Value]) -> Option[string]
+  for l in stderr.lines
+    val t = l.trim
+    for tail in [": command not found", ": not found"]
+      if t.endsWith(tail)
+        val head = t.slice(0, t.byteLength - tail.byteLength)
+        val colon = head.lastIndexOf(": ")
+        val name = if colon < 0 then head else head.slice(colon + 2, head.byteLength)
+        if name.nonEmpty then return Some(name.trim)
+  c match
+    Some(CommandV(p, _, _, false)) -> Some(p)
+    _ -> None
+
+// How a plan notes a probe deferred until the program it runs is installed: `(ufw is not installed
+// yet)`, naming the program when it can be named (decision 229).
+notInstalledNote(program: Option[string]) -> string = program match
+  Some(p) -> s"($p is not installed yet)"
+  None -> "(its program is not installed yet)"
+
+// Why a resource whose probe exited `code` (126 or 127) with `stderr` cannot go on.
+private unrunnable(code: int, stderr: string) -> string = s"its probe could not be run (status $code): ${stderr.trim}"
 
 class OwnKindProvider(val kinds: OwnKinds): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
@@ -37,15 +73,21 @@ class OwnKindProvider(val kinds: OwnKinds): Provider
     // A `makes` that stops leaves the resource unplanned, as a part that stops does.
     _ = kinds.makes(node)?
     val o = outputs(0)
-    if couldNotRun(o.code) then return Err(s"its probe could not be run (status ${o.code}): ${o.stderr.trim}")
-    val j = kinds.judge(node, o.stdout, o.stderr, o.code)?
     // What the probe printed is kept whole, so `steps` judges the same output again for `apply`.
     val current = Probed([("exit", s"${o.code}"), ("stderr", o.stderr)], Some(o.stdout))
+    if couldNotRun(o.code)
+      // A program an earlier resource may still install defers the probe to the apply (decision 229).
+      if !installsBefore(node, ctx) then return Err(unrunnable(o.code, o.stderr))
+      val program = missingProgram(o.stderr, kinds.probe(node).toOption)
+      return Ok(Delta(Modify, notInstalledNote(program), [], None, current))
+    val j = kinds.judge(node, o.stdout, o.stderr, o.code)?
     if j.ok then Ok(Delta(InSync, "", [], None, current)) else Ok(Delta(Modify, j.show, [], None, current))
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
     val p = delta.current
     val exit = p.value("exit").toIntOption().getOrElse(0)
+    // A deferred probe is run again before anything is applied; one that still cannot run stops here.
+    if couldNotRun(exit) then return Err(unrunnable(exit, p.value("stderr")))
     val j = kinds.judge(node, p.rest.getOrElse(""), p.value("stderr"), exit)?
     if j.ok then return Ok([])
     commandStep(j.apply, node, ctx)

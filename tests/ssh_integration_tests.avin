@@ -981,6 +981,38 @@ private ownKindOn(alias: string)
 @test("ssh target: a declared kind (sysctl) plans, applies, converges and fails on debian12")
 ownKindDebian() = ownKindOn("fettle-debian12")
 
+@test(
+  "ssh target: a kind whose program a package before it installs plans, applies and converges in one run on debian12"
+)
+kindAfterPackageDebian()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  _ = root.run("apt-get remove -y -q tree >/dev/null 2>&1", Array.empty[byte]())
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct("fettle-debian12", kh).get
+  val args = boxArgs(dir, kh)
+  val kind = [
+    "kind treeSeen(n: string)",
+    "  probe = cmd\"tree --version\"",
+    "  ok = probe.exit == 0",
+    "  apply = cmd\"true\"",
+    "  show = n",
+    ""
+  ]
+  writeProject(dir, target, "Sudo", ["package \"tree\"", "treeSeen \"tree\""], kind)
+  // Without tree, the kind's probe waits for the package before it rather than stopping the plan.
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(planCommand(args), 0)
+  // With the package after it, the probe that cannot run is an error of the plan.
+  _ = root.run("apt-get remove -y -q tree >/dev/null 2>&1", Array.empty[byte]())
+  writeProject(dir, target, "Sudo", ["treeSeen \"tree\"", "package \"tree\""], kind)
+  assertEq(planCommand(args), 1)
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
 @test("ssh target: a declared kind (sysctl) plans, applies, converges and fails on alpine3")
 ownKindAlpine() = ownKindOn("fettle-alpine3")
 
