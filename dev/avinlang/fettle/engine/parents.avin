@@ -96,13 +96,21 @@ readParents(dirs: Vector[(string, string)], o: Output) -> Result[Table[string, s
   Ok(out)
 
 // A directory a path is made in that is not on the host when the plan is made, `named` as the plan
-// names it, left to the resources `by`, applied before the path in the same run, which may make it.
-// The engine checks it again just before the path is made (`Engine.apply`).
-data Awaited(dir: string, named: string, by: Vector[ResourceId])
+// names it, left to the resources `by`, applied before the path in the same run, which may make it,
+// of which `likely` are those `likelyMaker` picks out. The engine checks it again just before the
+// path is made (`Engine.apply`), whichever of `by` made it.
+data Awaited(dir: string, named: string, by: Vector[ResourceId], likely: Vector[ResourceId] = [])
 
 impl Awaited
-  // The resources it is left to, as a plan and a failure name them: `package caddy` or `command setup`.
-  makers -> string = by.map(id -> s"`${id.shown}`").mkString(" or ")
+  // The resources a plan and a failure name as its makers: the likely ones, all of them, as
+  // `package nginx` or `package nginx-extras`; when none is likely, every one of `by` when there are
+  // at most three, and otherwise the first and the last with how many there are, as
+  // `package unzip` … `command certbot` (9 earlier resources).
+  makers -> string
+    val quoted = (ids: Vector[ResourceId]) -> ids.map(id -> s"`${id.shown}`")
+    if likely.nonEmpty then return quoted(likely).mkString(" or ")
+    if by.length <= 3 then return quoted(by).mkString(" or ")
+    s"`${by(0).shown}` … `${by(by.length - 1).shown}` (${by.length} earlier resources)"
 
   // The words a plan adds after the line of the path that awaits it.
   planned -> string = s"$named is to be made by $makers"
@@ -125,6 +133,30 @@ makesDirectory(n: Node, dir: string, providers: (string) -> Option[Provider] = k
       home == dir && (!isTrue(n, "system") || n.field("home").isDefined || n.field("keys").isDefined)
     k -> providers(k).exists(p -> p.mayMakeDirectory(n, dir))
 
+// Whether `name` names a directory of the path `dir`: it is one of the path's components, or one
+// followed by a digit, `-` or `.`. `nginx` names /etc/nginx/sites-available, `fail2ban`
+// /etc/fail2ban/jail.d, `postgresql` /etc/postgresql/16/main, and `php8.3-fpm`, `nginx-extras` and
+// `postgresql-16` name /etc/php/8.3/fpm, /etc/nginx/conf.d and /var/lib/postgresql the same way;
+// `certbot` does not name /etc/letsencrypt, nor `phpmyadmin` /etc/php.
+namesDirectory(name: string, dir: string) -> bool =
+  dir.split("/").exists(c ->
+    c.nonEmpty && (
+      name == c || name.charCount > c.charCount && name.startsWith(c) && "0123456789-.".contains(
+        name.drop(c.charCount).take(1)
+      )
+    )
+  )
+
+// Whether `n`, which may make the directory `dir` (`makesDirectory`), is likely to, so that a plan
+// names it: a package, a command or an archive whose name (a package's name, a command's title, the
+// file name of an archive's path) names a directory of `dir` (`namesDirectory`), since fettle cannot
+// see what it makes; a `gitCheckout`, a `user` or a resource of a declared kind always, since each
+// may make `dir` only by its own path, home or `makes`.
+likelyMaker(n: Node, dir: string) -> bool = n.id.kind match
+  "package" | "command" -> namesDirectory(n.id.title, dir)
+  "archive" -> namesDirectory(n.id.title.split("/").last, dir)
+  _ -> true
+
 // The resources before `node` in the graph being planned that may make the directory `dir` and
 // that the plan found still to apply (or could not plan), in the order they apply.
 private earlierMakers(
@@ -132,13 +164,11 @@ private earlierMakers(
     dir: string,
     ctx: Context,
     providers: (string) -> Option[Provider]
-) -> Vector[ResourceId] = ctx.graph match
+) -> Vector[Node] = ctx.graph match
   Some(g) ->
     val at = g.nodes.indexWhere(n -> n.id == node.id)
     if at <= 0 then []
-    else g.nodes.slice(0, at).filter(
-      n -> makesDirectory(n, dir, providers) && ctx.toApply.contains(n.id)
-    ).map(n -> n.id)
+    else g.nodes.slice(0, at).filter(n -> makesDirectory(n, dir, providers) && ctx.toApply.contains(n.id))
   None -> []
 
 // What `node`, whose plan is `d`, needs of the directories its paths are in: an error when it cannot
@@ -181,12 +211,13 @@ parentCheck(
     found.get(dir) match
       Some("other") -> return Err(s"${m.named(dir)} exists on the host and is not a directory ($place)")
       Some("absent") ->
-        val by = earlierMakers(node, dir, ctx, providers)
-        if by.isEmpty
+        val makers = earlierMakers(node, dir, ctx, providers)
+        if makers.isEmpty
           return Err(
             s"${m.named(dir)} does not exist on the host and is not declared ($place); declare it with `directory \"$dir\"`"
           )
-        awaited += Awaited(dir, m.named(dir), by)
+        val likely = makers.filter(n -> likelyMaker(n, dir)).map(n -> n.id)
+        awaited += Awaited(dir, m.named(dir), makers.map(n -> n.id), likely)
       _ -> ()
   Ok(awaited.toVector)
 

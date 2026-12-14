@@ -2935,10 +2935,11 @@ user.
     before `file "/etc/caddy/Caddyfile"` needs no `directory "/etc/caddy"`; one declared after it
     leaves nothing to wait for, and neither does one already as declared, which will not run. A
     path left to them plans as usual with `(its directory <dir> is to be made by `package caddy`)`
-    after its description, every such resource named, `or` between them, in the order they apply.
-    Just before the path is made, apply checks each directory it awaits (`[ -d ]`); one still
-    missing fails the path with `its directory <dir> does not exist, though <resources>, applied
-    before it, was to make it`, and the host stops there as on a timeout, every resource after it
+    after its description, the likely ones among them named as decision 223 says, `or` between
+    them, in the order they apply. Just before the path is made, apply checks each directory it
+    awaits (`[ -d ]`), whichever of them made it; one still missing fails the path with `its
+    directory <dir> does not exist, though <resources>, applied before it, was to make it`, naming
+    them as the plan did, and the host stops there as on a timeout, every resource after it
     skipped and `apply` exiting 1, since nothing after it was planned with the directory missing.
     Otherwise the resource is an `x` line, "cannot be planned", naming the directory and the
     resource's `file:line:column`, with `declare it with directory "<dir>"`; `plan` exits 1 and
@@ -2983,4 +2984,25 @@ user.
     `part = value` lines and actions (a resource line there is the parse error `E0150`), never a
     resource of a built-in kind, so there is nothing inside a kind for the other makers' rules to
     count. The `package`, `command`, `archive`, `gitCheckout`
-    and `user` rules of 220 are unchanged. No new diagnostic code was needed.
+    and `user` rules of 220 are unchanged. No new diagnostic code was needed. A resource whose
+    `makes` names the directory is always among those a plan names (decision 223).
+223. **A plan names the likely makers of a missing directory** (user, 2026-12-13: on a fresh VPS a
+    file in /etc/nginx/sites-available was said to be made by `package unzip` or `command swapfile`
+    or … nine resources, of which only `package nginx` makes it). Of the resources 220 leaves a
+    missing directory D to, the plan's `(its directory D is to be made by …)` and the failure at
+    apply name only the likely ones, in the order they apply, `or` between them: (a) a `package` or
+    `command` whose name or title, or an `archive` whose path's file name, names a component of D,
+    being equal to it or the component followed by a digit, `-` or `.`; (b) a `gitCheckout`, a
+    `user` and a resource of a declared kind, always, since each may make D only by its own path,
+    home or `makes`. So `nginx` names /etc/nginx/sites-available, `fail2ban` /etc/fail2ban/jail.d,
+    `postgresql` /etc/postgresql/16/main, and `php8.3-fpm`, `postgresql-16` and `nginx-extras`
+    name /etc/php/8.3/fpm, /var/lib/postgresql and /etc/nginx/conf.d; `phpmyadmin` does not name
+    /etc/php, nor `ngin` /etc/nginx, and comparison is case-sensitive. A name that only shares a
+    meaning with the directory is not matched: `certbot` does not name /etc/letsencrypt. (c) When
+    none is likely, every one is named when there are at most three, and otherwise the first and
+    the last with how many there are: `(its directory /etc/letsencrypt/renewal-hooks/deploy is to be
+    made by `package unzip` … `command certbot-app.example.com` (9 earlier resources))`. (d) Only
+    the wording narrows: the path still awaits every resource 220 counts, apply's check just before
+    it passes whichever of them made the directory, and a resource not named never turns a path
+    that would be awaited into an error. A component rule (and not a guess at what a package
+    installs) keeps the choice predictable from the plan line alone.

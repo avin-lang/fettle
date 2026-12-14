@@ -2,8 +2,8 @@ module tests
 
 import avin.fs
 import dev.avinlang.fettle.cli.{main as cliMain}
-import dev.avinlang.fettle.engine.{Engine, Plan, makesDirectory, providersWith}
-import dev.avinlang.fettle.graph.{BoolV, ListV, Node, PathV, StrV}
+import dev.avinlang.fettle.engine.{Awaited, Engine, Plan, likelyMaker, makesDirectory, namesDirectory, providersWith}
+import dev.avinlang.fettle.graph.{BoolV, ListV, Node, PathV, ResourceId, StrV}
 import dev.avinlang.fettle.report.{applyStatus, showApplied}
 
 // A path is created only in a directory that exists on the host, that a `directory` of the same
@@ -615,3 +615,164 @@ directoryMakers()
     "purge"
   ]
     assertEq(makesDirectory(node(k, "/x/y", 1), "/x"), false)
+
+// --- which earlier resources a plan names ------------------------------------------------------------
+
+@test("a name names a directory when it is a component of the path, or one followed by a digit, `-` or `.`")
+namesDirectoryRule()
+  assertEq(namesDirectory("nginx", "/etc/nginx/sites-available"), true)
+  assertEq(namesDirectory("fail2ban", "/etc/fail2ban/jail.d"), true)
+  assertEq(namesDirectory("postgresql", "/etc/postgresql/16/main"), true)
+  assertEq(namesDirectory("sites-available", "/etc/nginx/sites-available"), true)
+  assertEq(namesDirectory("php8.3-fpm", "/etc/php/8.3/fpm"), true)
+  assertEq(namesDirectory("postgresql-16", "/var/lib/postgresql"), true)
+  assertEq(namesDirectory("nginx-extras", "/etc/nginx/conf.d"), true)
+  assertEq(namesDirectory("python3.12", "/usr/lib/python3/dist-packages"), true)
+  // A name that only begins like a component, a component longer than the name, another case, a
+  // name with a `/` in it and an empty name name nothing.
+  assertEq(namesDirectory("certbot", "/etc/letsencrypt/renewal-hooks/deploy"), false)
+  assertEq(namesDirectory("phpmyadmin", "/etc/php"), false)
+  assertEq(namesDirectory("php_x", "/etc/php"), false)
+  assertEq(namesDirectory("ngin", "/etc/nginx"), false)
+  assertEq(namesDirectory("nginx", "/etc/nginx-extra"), false)
+  assertEq(namesDirectory("Nginx", "/etc/nginx"), false)
+  assertEq(namesDirectory("etc/nginx", "/etc/nginx"), false)
+  assertEq(namesDirectory("", "/etc/nginx"), false)
+
+@test(
+  "a package, a command or an archive is a likely maker when its name names the directory; any other maker always is"
+)
+likelyMakerByKind()
+  val d = "/etc/nginx/sites-available"
+  assertEq(likelyMaker(node("package", "nginx", 1), d), true)
+  assertEq(likelyMaker(node("package", "unzip", 1), d), false)
+  assertEq(likelyMaker(node("command", "nginx-site", 1), d), true)
+  assertEq(likelyMaker(node("command", "swapfile", 1), d), false)
+  // An archive is named by the file name of its path.
+  assertEq(likelyMaker(node("archive", "/srv/dl/nginx-1.24.tar.gz", 1), d), true)
+  assertEq(likelyMaker(node("archive", "/srv/nginx/app.tar.gz", 1), d), false)
+  // A `gitCheckout`, a `user` and a declared kind's resource may make a directory only by their own
+  // path, home or `makes`, so each that may make it is likely to.
+  assertEq(likelyMaker(node("gitCheckout", "/srv/app", 1), "/srv/app/docs"), true)
+  assertEq(likelyMaker(node("user", "deploy", 1), "/home/deploy"), true)
+  assertEq(likelyMaker(node("mkd", "/srv/x", 1), "/srv/x"), true)
+
+@test("the makers named are the likely ones; with none, up to three are named and more as the first … the last")
+awaitedMakersWording()
+  val ids = (titles: Vector[string]) -> titles.map(t -> ResourceId("command", t))
+  val all = ids(["a", "nginx", "b", "nginx-site", "c"])
+  val at = "its directory /etc/nginx/sites"
+  assertEq(Awaited("/etc/nginx/sites", at, all, ids(["nginx"])).makers, "`command nginx`")
+  assertEq(
+    Awaited("/etc/nginx/sites", at, all, ids(["nginx", "nginx-site"])).makers,
+    "`command nginx` or `command nginx-site`"
+  )
+  assertEq(Awaited("/x", at, ids(["a"])).makers, "`command a`")
+  assertEq(Awaited("/x", at, ids(["a", "b", "c"])).makers, "`command a` or `command b` or `command c`")
+  assertEq(Awaited("/x", at, ids(["a", "b", "c", "d"])).makers, "`command a` … `command d` (4 earlier resources)")
+  assertEq(Awaited("/x", at, all).makers, "`command a` … `command c` (5 earlier resources)")
+  assertEq(
+    Awaited("/x", at, all).planned,
+    "its directory /etc/nginx/sites is to be made by `command a` … `command c` (5 earlier resources)"
+  )
+
+@test("the plan names only the earlier command whose title names the directory; apply still waits on every one")
+parentNamesLikelyMaker()
+  val dir = scratchDir("parent-likely")
+  val g = graphOf(
+    [
+      maker("swapfile", 1, s"mkdir -p ${sq(dir)}/nginx/sites", s"$dir/nginx/sites"),
+      idle("nginx", 2),
+      node("file", s"$dir/nginx/sites/f", 3, [("content", StrV("x"))])
+    ]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines(2),
+    " + file /T/nginx/sites/f 1 line (its directory /T/nginx/sites is to be made by `command nginx`)"
+  )
+  assertEq(p.entries(2).awaits.map(a -> a.by.map(id -> id.shown)), [["command swapfile", "command nginx"]])
+  // The command the plan does not name makes the directory, and the path is made in it.
+  assertEq(outcomesOf(engineIn(dir).apply(p)), "changed changed changed")
+  assertEq(textAt(s"$dir/nginx/sites/f"), "x")
+  _ = fs.removeDirAll(dir)
+
+@test("several earlier commands whose titles name the directory are all named, in the order they apply")
+parentNamesSeveralLikely()
+  val dir = scratchDir("parent-likely-several")
+  val g = graphOf(
+    [
+      idle("nginx", 1),
+      idle("a", 2),
+      idle("nginx-site", 3),
+      node("file", s"$dir/nginx/sites/f", 4, [("content", StrV("x"))])
+    ]
+  )
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).lines(3),
+    " + file /T/nginx/sites/f 1 line (its directory /T/nginx/sites is to be made by `command nginx` or `command nginx-site`)"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("with no likely maker and more than three, the plan names the first and the last and counts them")
+parentNamesFirstAndLast()
+  val dir = scratchDir("parent-likely-none")
+  val g = graphOf(
+    [idle("a", 1), idle("b", 2), idle("c", 3), idle("d", 4), node("file", s"$dir/gone/f", 5, [("content", StrV("x"))])]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(
+    bodyOf(planText(p, dir)).lines(4),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `command a` … `command d` (4 earlier resources))"
+  )
+  assertEq(p.entries(4).awaits(0).by.length, 4)
+  val three = graphOf(
+    [idle("a", 1), idle("b", 2), idle("c", 3), node("file", s"$dir/gone/f", 4, [("content", StrV("x"))])]
+  )
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), three), dir)).lines(3),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `command a` or `command b` or `command c`)"
+  )
+  // The failure at apply names them as the plan did.
+  val a = engineIn(dir).apply(p)
+  assertEq(outcomesOf(a), "changed changed changed changed failed")
+  assertEq(
+    squeeze(showApplied([a], 0).replace(dir, "/T")).contains(
+      "its directory /T/gone does not exist, though `command a` … `command d` (4 earlier resources), applied before it, was to make it"
+    ),
+    true
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a directory a likely maker did not make fails the path at apply, naming the likely maker")
+parentLikelyMakerBrokenPromise()
+  val dir = scratchDir("parent-likely-liar")
+  val g = graphOf([idle("a", 1), idle("nginx", 2), node("file", s"$dir/nginx/sites/f", 3, [("content", StrV("x"))])])
+  val a = engineIn(dir).apply(planWith(engineIn(dir), g))
+  assertEq(outcomesOf(a), "changed changed failed")
+  assertEq(
+    squeeze(showApplied([a], 0).replace(dir, "/T")).contains(
+      "its directory /T/nginx/sites does not exist, though `command nginx`, applied before it, was to make it"
+    ),
+    true
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a declared kind's resource whose `makes` names the directory is named over a command that only may make it")
+parentKindNamedOverCommand()
+  val dir = scratchDir("parent-likely-kind")
+  val command = ["  command \"setup\"", "    run = sh\"true\"", s"    creates = \"$dir/never\""]
+  val p = ownPlan(dir, mkdKind("[d]", command ++ [s"  mkd \"$dir/gone\""] ++ fileIn(s"$dir/gone/f"))).1
+  assertEq(
+    bodyOf(planText(p, dir)).lines(2),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `mkd /T/gone`)"
+  )
+  assertEq(p.entries(2).awaits(0).by.map(id -> id.shown), ["command setup", s"mkd $dir/gone"])
+  // A command whose title names the directory is named beside it.
+  val named = ["  command \"gone\"", "    run = sh\"true\"", s"    creates = \"$dir/never\""]
+  val q = ownPlan(dir, mkdKind("[d]", named ++ [s"  mkd \"$dir/gone\""] ++ fileIn(s"$dir/gone/f"))).1
+  assertEq(
+    bodyOf(planText(q, dir)).lines(2),
+    " + file /T/gone/f 1 line (its directory /T/gone is to be made by `command gone` or `mkd /T/gone`)"
+  )
+  _ = fs.removeDirAll(dir)

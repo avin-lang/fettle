@@ -675,10 +675,23 @@ so. On a fresh host, `package "caddy"` followed by `file "/etc/caddy/Caddyfile"`
   + file /etc/caddy/Caddyfile                       3 lines (its directory /etc/caddy is to be made by `package caddy`)
 ```
 
-Just before the path is made, `apply` checks the directory again; if it is still missing, the path
-fails with `its directory /etc/caddy does not exist, though `package caddy`, applied before it, was
-to make it` and the host stops there, every resource after it skipped. A resource that comes after
-the path, or that is already as declared and so will not run, leaves nothing to wait for.
+The line names the likely makers only. A package or command is likely when its name (an archive:
+the file name of its path) is a component of the directory's path, or such a component followed by a
+digit, `-` or `.`: `nginx` and `nginx-extras` for `/etc/nginx/sites-available`, `php8.3-fpm` for
+`/etc/php/8.3/fpm`, `postgresql` for `/etc/postgresql/16/main`. A `gitCheckout`, a `user` and a
+resource whose `makes` names the directory always are. When none is likely, all of them are named
+if there are at most three, else the first and the last with a count:
+
+```
+  + file /etc/letsencrypt/renewal-hooks/deploy/reload-nginx  2 lines (its directory /etc/letsencrypt/renewal-hooks/deploy is to be made by `package unzip` … `command certbot-app.example.com` (9 earlier resources))
+```
+
+Only the wording narrows: the path still waits for every earlier resource that may make its
+directory. Just before the path is made, `apply` checks the directory again, whichever of them made
+it; if it is still missing, the path fails with `its directory /etc/caddy does not exist, though
+`package caddy`, applied before it, was to make it` and the host stops there, every resource after
+it skipped. A resource that comes after the path, or that is already as declared and so will not
+run, leaves nothing to wait for.
 
 Every resource that cannot be planned gets its own line. A directory declared `present = false` above
 a path that is kept, or a directory that is a file on the host or is declared as one, is refused the
