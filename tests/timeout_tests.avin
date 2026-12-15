@@ -8,7 +8,9 @@ import dev.avinlang.fettle.engine.{
   Applied, Engine, Failed, Outcome, Skipped, builtinProvider, defaultResourceTimeout, resourceTimeout
 }
 
-import dev.avinlang.fettle.graph.{BoolV, DurationV, GraphBuilder, StrV}
+import dev.avinlang.fettle.cli.{appliedWithin}
+import dev.avinlang.fettle.graph.{BoolV, DurationV, GraphBuilder, Node, StrV}
+import dev.avinlang.fettle.report.{applyTimedOut, runApplyStatus, showRunApplied}
 import dev.avinlang.fettle.transport.{LocalTransport}
 
 // A resource's `timeout` and `--stop-on-failure` in the engine: a change or an action that runs
@@ -143,4 +145,106 @@ stopOnFailure()
   // A host with no failure applies everything either way.
   val fine = graphOf([command("ok", [("run", shc("true")), ("always", BoolV(true))])])
   assertEq(outcomesOf(applyWith(stoppingEngine(dir, true), fine)), "changed")
+  _ = fs.removeDirAll(dir)
+
+// --- The host's timeout ----------------------------------------------------------------------------
+
+// A command resource titled `title` that always runs `script`.
+private always(title: string, script: string) -> Node = command(title, [("run", shc(script)), ("always", BoolV(true))])
+
+@test("--host-timeout while applying: the ending names the limit and the resource at work")
+hostTimesOut()
+  val dir = scratchDir("host-timeout")
+  val e = engineIn(dir)
+  val g = graphOf([always("slow", "sleep 20"), always("after", s"echo ran >${sq(dir)}/after")])
+  val ended = [appliedWithin(e, planWith(e, g), Some(1000.millis))]
+  assertEq(
+    showRunApplied(ended, 1),
+    src(
+      [
+        "web1  timed out",
+        "web1: done in 1 s. 0 changed, 0 failed, 0 unreachable. 1 host timed out.",
+        "",
+        "timed out: web1: it ran longer than --host-timeout, 1s, while applying command slow (g.fettle:1:1)"
+      ]
+    )
+  )
+  assertEq(runApplyStatus(ended), 1)
+  assertEq(textAt(s"$dir/after"), "(missing)")
+  _ = fs.removeDirAll(dir)
+
+@test("several hosts: the ending explains each that timed out or failed, in the run's order")
+severalHostsTimeOut()
+  val dir = scratchDir("host-timeout-several")
+  val run = (host: string, script: string, limit: Option[time.Duration]) ->
+    val e = engineIn(s"$dir/$host")
+    appliedWithin(e, e.plan(host, facts("debian12"), graphOf([always("job", script)])).ok.get, limit)
+  val ended = [
+    run("web1", "true", Some(1.minutes)),
+    run("web2", "sleep 20", Some(1000.millis)),
+    run("web3", "exit 3", None),
+    run("web4", "sleep 20", Some(500.millis))
+  ]
+  assertEq(
+    showRunApplied(ended, 2),
+    src(
+      [
+        "web1  [1/1]  changed 1",
+        "web2  timed out",
+        "web3  [1/1]  changed 0, failed 1",
+        "web4  timed out",
+        "web1, web2, web3, web4: done in 2 s. 1 changed, 1 failed, 0 unreachable. 2 hosts timed out.",
+        "",
+        "timed out: web2: it ran longer than --host-timeout, 1s, while applying command job (g.fettle:1:1)",
+        "",
+        "failed: web3 command job (g.fettle:1:1): a command failed",
+        "  command: /bin/sh -c 'exit 3'",
+        "  exited with status 3",
+        "",
+        "timed out: web4: it ran longer than --host-timeout, 500ms, while applying command job (g.fettle:1:1)"
+      ]
+    )
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("--host-timeout in an action names the resource it is on and the action")
+hostTimesOutInAction()
+  val dir = scratchDir("host-timeout-action")
+  val b = GraphBuilder()
+  val conf = b.add(node("file", s"$dir/conf", 1, [("content", StrV("v1\n"))]))
+  val slow = b.add(node("command", "slow", 7, [("run", shc("sleep 20"))]))
+  b.trigger([conf], slow, "run", at(2))
+  val e = engineIn(dir)
+  assertEq(
+    appliedWithin(e, planWith(e, b.finish()), Some(4000.millis)).err.map(u -> u.why),
+    Some("it ran longer than --host-timeout, 4s, while applying command slow: run (g.fettle:7:1)")
+  )
+  assertEq(textAt(s"$dir/conf"), "v1\n")
+  _ = fs.removeDirAll(dir)
+
+@test("--host-timeout while packages are installed together names the first and counts the others")
+hostTimesOutInGroup()
+  val dir = debianHost("host-timeout-group")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([pkg("caddy", 1), pkg("curl", 2), pkg("git", 3)]), "debian12")
+  _ = fs.writeText(s"$dir/bin/apt-get", "#!/bin/sh\nsleep 20\n")
+  assertEq(
+    appliedWithin(e, p, Some(2000.millis)).err.map(u -> u.why),
+    Some("it ran longer than --host-timeout, 2s, while applying package caddy and 2 others (g.fettle:1:1)")
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("an apply cut off before its first resource names the limit alone")
+hostTimesOutBeforeAny() = assertEq(
+  applyTimedOut(1, None, false),
+  "it ran longer than --host-timeout, 1ms, while applying"
+)
+
+@test("the engine is at work on nothing before an apply and once it has ended")
+atWorkOnNothing()
+  val dir = scratchDir("at-work")
+  val e = engineIn(dir)
+  assertEq(e.atWork.isEmpty, true)
+  assertEq(outcomesOf(applyWith(e, graphOf([always("quick", "true")]))), "changed")
+  assertEq(e.atWork.isEmpty, true)
   _ = fs.removeDirAll(dir)

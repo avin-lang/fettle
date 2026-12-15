@@ -1,8 +1,10 @@
 module tests
 
 import avin.fs
-import avin.threads.{Mutex, withTimeout}
+import avin.threads.{Mutex}
 import avin.time
+
+import dev.avinlang.fettle.cli.{appliedWithin}
 
 import dev.avinlang.fettle.engine.{
   Applied, Boots, Context, Dnf, Engine, Failed, Failure, Pending, Plan, Provider, Reboot, RebootProvider, bootProbe,
@@ -11,7 +13,7 @@ import dev.avinlang.fettle.engine.{
 
 import dev.avinlang.fettle.facts.{factsScript}
 import dev.avinlang.fettle.graph.{BoolV, DurationV, Graph, GraphBuilder, IntV, Node, ResourceId, StrV, Value}
-import dev.avinlang.fettle.report.{progressLine, rebootLine, showApplied}
+import dev.avinlang.fettle.report.{progressLine, rebootLine, showApplied, showRunApplied}
 import dev.avinlang.fettle.runner.{Go, HostWork, Rollout, fanOut}
 
 import dev.avinlang.fettle.transport.{
@@ -673,14 +675,38 @@ stillAsks()
   assertEq(planLines(dir, g).lines(0), needed)
   _ = fs.removeDirAll(dir)
 
-@test("--host-timeout ends the wait, and the engine says it was waiting for the host")
+@test("--host-timeout ends the wait, and the ending names the limit, the reboot and the wait for the host")
 hostTimeoutEndsWait()
   val dir = restartable("rb-host-timeout")
   asksForReboot(dir)
   val e = Engine(Restarting(dir, _ -> noAnswer()), rootContext(), pendingIn(dir), rebootKinds(dir))
   val p = planOf(e, graphOf([reboot("if needed")]))
-  assertEq(withTimeout(2000.millis, _ -> e.apply(p)).isEmpty, true)
-  assertEq(e.restarting, true)
+  val ended = appliedWithin(e, p, Some(2000.millis))
+  assertEq(
+    showRunApplied([ended], 2),
+    src(
+      [
+        "web1  timed out",
+        "web1: done in 2 s. 0 changed, 0 failed, 0 unreachable. 1 host timed out.",
+        "",
+        "timed out: web1: it ran longer than --host-timeout, 2s, while applying reboot if needed (g.fettle:1:1), waiting for the host to come back"
+      ]
+    )
+  )
+  assertEq(restarts(dir), 1)
+  _ = fs.removeDirAll(dir)
+
+@test("--host-timeout in the wait of a reboot on change names its action")
+hostTimeoutEndsTriggeredWait()
+  val dir = restartable("rb-host-timeout-change")
+  val e = Engine(Restarting(dir, _ -> noAnswer()), rootContext(), pendingIn(dir), rebootKinds(dir))
+  val ended = appliedWithin(e, planOf(e, grubGraph(dir)), Some(4000.millis))
+  assertEq(
+    ended.err.map(u -> u.why),
+    Some(
+      "it ran longer than --host-timeout, 4s, while applying reboot on change: restart (g.fettle:1:1), waiting for the host to come back"
+    )
+  )
   assertEq(restarts(dir), 1)
   _ = fs.removeDirAll(dir)
 

@@ -1,0 +1,79 @@
+module tests
+
+import avin.fs
+import avin.process.{Child, Command}
+import avin.threads.{sleep}
+import avin.time
+
+// What a run prints when its standard output is no terminal (decision 257): each line has left fettle
+// before the run goes on. A test's own standard output keeps nothing back, so a program is built
+// here from the fan-out's source and its output read from a pipe and from a file.
+
+// Two hosts through the fan-out, each writing to both streams, the second waiting for the file the
+// program is given before its last line.
+private val twoHostsProgram: Vector[string] = [
+  "import avin.fs",
+  "import avin.threads.{sleep}",
+  "import avin.time",
+  "import dev.avinlang.fettle.runner.{Go, HostWork, Out, Turn, fanOut}",
+  "",
+  "host(name: string, go: Option[string]) -> HostWork[unit, unit] =",
+  "  _ -> ((), (out: Out, turn: Turn) ->",
+  "    if turn == Go",
+  "      out.out(s\"$name 1\\n\")",
+  "      out.err(s\"$name 2\\n\")",
+  "      out.out(s\"$name 3\\n\")",
+  "      while go.exists(f -> !fs.exists(f))",
+  "        sleep(10.millis)",
+  "      out.out(s\"$name 4\\n\"))",
+  "",
+  "main(args: Vector[string])",
+  "  _ = fanOut(2, [host(\"one\", None), host(\"two\", Some(args(0)))], _ -> [true, true])"
+]
+
+private val linesBeforeGo: string = "one 1\none 2\none 3\none 4\ntwo 1\ntwo 2\ntwo 3\n"
+
+// `c` started, or the test failed.
+private startedChild(c: Command) -> Child = c.start() match
+  Ok(x) -> x
+  Err(e) -> fail(s"it cannot be started: $e")
+
+// The next `n` lines `c` writes into its pipe, or those before its end.
+private nextLines(c: Child, n: int) -> string
+  val text = StringWriter()
+  for _ in 0 ..< n
+    c.stdout().readLine() match
+      Ok(Some(l)) -> text.write(s"$l\n")
+      _ -> break
+  text.text
+
+@test(
+    "a run into a pipe or a file: each line is there before its host goes on, both streams in order",
+    timeout: 300
+)
+linesLeaveAsPrinted()
+  val dir = scratchDir("output")
+  val runner = "dev/avinlang/fettle/runner"
+  _ = fs.createDirAll(s"$dir/$runner")
+  _ = fs.writeText(s"$dir/$runner/runner.avin", textAt(s"$runner/runner.avin"))
+  _ = fs.writeText(s"$dir/main.avin", src(twoHostsProgram))
+  val program = s"$dir/two-hosts"
+  assertEq(Command("avin", "build", dir, "-O0", "-o", program).run().map(s -> s.isSuccess), Ok(true))
+  // A line held back never comes: the program is stopped at its limit, still waiting for `go`.
+  val run = (go: string) -> Command(program, s"$dir/$go").errorsToOutput().withTimeout(20.seconds)
+
+  val piped = startedChild(run("go-pipe").pipeOutput())
+  assertEq(nextLines(piped, 7), linesBeforeGo)
+  _ = fs.writeText(s"$dir/go-pipe", "")
+  assertEq(nextLines(piped, 2), "two 4\n")
+  assertEq(piped.waitFor().map(s -> s.isSuccess), Ok(true))
+
+  val log = s"$dir/log"
+  val filed = startedChild(run("go-file").toFile(log))
+  while filed.isAlive() && !textAt(log).contains("two 3\n")
+    sleep(10.millis)
+  assertEq((filed.isAlive(), textAt(log)), (true, linesBeforeGo))
+  _ = fs.writeText(s"$dir/go-file", "")
+  assertEq(filed.waitFor().map(s -> s.isSuccess), Ok(true))
+  assertEq(textAt(log), linesBeforeGo + "two 4\n")
+  _ = fs.removeDirAll(dir)

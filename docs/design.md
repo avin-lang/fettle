@@ -1873,8 +1873,13 @@ user.
     with `--local` too; anything else is a usage error. A host past it is cancelled where it is
     (`withTimeout`), its session closed, and is its own outcome, `timed out`: under its name in the
     plan (`it did not finish planning in 30s`), in its line of apply's ending, and counted in either
-    summary (` n hosts timed out.`) only when there are any. What a host timed out while applying had
-    changed is in its progress lines, not in the summary's counts. Review with the user.
+    summary (` n hosts timed out.`) only when there are any. After the summary, where a failed
+    resource is explained, the ending says why: for a host cut off while applying, the limit and what
+    it was at work on, `timed out: web1: it ran longer than --host-timeout, 8s, while applying reboot
+    if needed (site.fettle:4:3), waiting for the host to come back` (the last part only in a reboot's
+    wait). An action is named after its resource (`service nginx: restart`), and resources changed
+    together by the first and how many others (`package curl and 3 others`). What a host timed out
+    while applying had changed is in its progress lines, not in the summary's counts.
 124. **A resource's `timeout` is a field every kind has**, a `duration`, `10m` by default (5.4). It
     bounds the change of the resource (its steps and the probe that verifies it) and each action on
     it; resources of a batching kind changed together share the longest of their timeouts. One
@@ -4257,3 +4262,8 @@ user.
     are refused at plan in the same words. (l) A `recurse` leaves an environment and a
     `node_modules` whole, and a `purge` keeps them. gem, Composer, cpanm, conda, Poetry, uv, yarn and
     pnpm have no kind: a `command` with a guard, or with `on` the checkout, runs them.
+257. **What a run prints leaves fettle as it is printed, whatever standard output is.** The plan, and
+    each host's progress, `retry` and `reboot` lines and `fettle run`'s output, are flushed one piece
+    at a time (`printed`, the fan-out's writer), so `fettle apply web1 --yes > log`, `| tee` and a CI
+    log show a run as it goes, as a terminal does, and lines on the two streams keep their order
+    where both lead to one place. A flush per line costs nothing beside the command the line reports.

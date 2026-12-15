@@ -247,6 +247,10 @@ class SystemClock(): Clock
 // that failed, how many tries there are in all, why it failed, and how long is waited first.
 data Retry(node: Node, action: string, attempt: int, attempts: int, failure: Failure, delay: long)
 
+// What an apply is at work on: a resource, or the action `action` on it (empty for the resource's own
+// change), and how many `others` of its kind are changed together with it.
+data Working(node: Node, action: string = "", others: int = 0)
+
 // The failure of the last of `tries` tries.
 private triedFailure(f: Failure, tries: int) -> Failure =
   Failure(s"${f.reason} (tried $tries times)", f.command, f.ending, f.stderr, f.timedOut, f.stops)
@@ -340,6 +344,9 @@ class Engine(
 )
   // Whether the host was told to restart and has not come back yet.
   private var away = false
+
+  // What the apply is at work on.
+  private var work: Option[Working] = None
 
   // What the pending record keeps of the host's boots.
   private var boots = Boots()
@@ -759,7 +766,9 @@ class Engine(
           (Some(o), _, _) -> o
           (None, Some(k), _) -> Skipped(k)
           (None, None, Some(k)) -> Skipped(k)
-          (None, None, None) -> resource(plan, i, outcomes, record, fired, decided)
+          (None, None, None) ->
+            work = Some(Working(node))
+            resource(plan, i, outcomes, record, fired, decided)
         recordBlocked(node, outcomes(i))
         listener(node, "", outcomes(i))
       else blocker.foreach(k -> barred(i) = k)
@@ -776,8 +785,11 @@ class Engine(
             None if isReboot(target.id) ->
               // One restart does the work of every `restart` asked for before it.
               if !fired.contains((j, a)) && !record.contains(Pending(target.id, a)) then continue
+              work = Some(Working(target, a))
               restartAction(plan, j, outcomes, record, fired)
-            None -> retried(target, a, () -> timed(resourceTimeout(target), () -> action(target, a, record)))
+            None ->
+              work = Some(Working(target, a))
+              retried(target, a, () -> timed(resourceTimeout(target), () -> action(target, a, record)))
           folded.filterInPlace(x -> x != (j, a))
           reportFolded(runs)
           runs.filterInPlace(r -> !(r.target == j && r.action == a && r.outcome == Unchanged))
@@ -791,6 +803,7 @@ class Engine(
           if halts(outcome)
             stopped = Some(j)
             break
+    work = None
     Applied(plan, outcomes.toVector, runs.toVector, noted.toVector)
 
   // Adds the actions a restart of the host did the work of to `runs`, as having changed nothing more.
@@ -975,6 +988,10 @@ class Engine(
   // Whether the host was told to restart and has not come back yet.
   restarting -> bool = away
 
+  // What the apply is at work on, or was when it was cut off; `None` before its first resource and
+  // once it has ended.
+  atWork -> Option[Working] = work
+
   // Whether what comes after the resource at `k` is skipped: it failed or was skipped, or the run
   // leaves it as it is and it comes after one that did.
   private blocked(outcomes: Buffer[Outcome], k: int) -> bool = outcomes(k).blocks || barred.contains(k)
@@ -1132,6 +1149,7 @@ class Engine(
           Ok(d) -> if !d.inSync then group += (j, d)
           Err(_) -> break
         j += 1
+    work = Some(Working(node, "", group.length - 1))
     val ended = together(g, provider, group.toVector, record, fired)
     for k in 1 ..< group.length
       val (at, _) = group(k)
