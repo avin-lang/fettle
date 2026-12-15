@@ -1,28 +1,33 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{BoolV, IntV, Node, removal}
+import dev.avinlang.fettle.graph.{
+  BoolV, IntV, ListV, Node, ResourceId, below, editsLines, gitCredential, homeOf, pathField, removal, usualHome
+}
+
 import dev.avinlang.fettle.kinds.{gitRefNameError, gitRevisionError, gitTargetFields}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The provider of `gitCheckout`: a git working tree at its path, checked out at the commit its
 // `revision` names by its full SHA-1, or that its `branch` or `tag` names on `repo` when the host is
-// planned, fetched from `repo` (decisions 169 to 174 and 244).
+// planned, fetched from `repo` (decisions 169 to 174, 244 and 259).
 //
 // A branch or a tag is read with `git ls-remote` on the host, as the account git runs as, so the
 // host's own network and credentials answer it; the probe prints `remote=` (the commit, a tag peeled
 // to it, empty when `repo` has no such branch or tag) or `unread=` (the first line git printed when
-// `repo` could not be read). The commit read first in a run is kept in the context and is the one
-// the steps check out and the probe after them verifies, so the apply makes what the plan showed.
-// With `update = false` a checkout once made is left at its commit, and nothing is read from `repo`.
+// `repo` could not be read) with `home=` (the account's home directory). The commit read first in a
+// run is kept in the context and is the one the steps check out and the probe after them verifies,
+// so the apply makes what the plan showed. With `update = false` a checkout once made is left at its
+// commit, and nothing is read from `repo`.
 //
-// The probe runs as the login and changes nothing: git reads the checkout with `safe.directory`
-// open to it, `core.fsmonitor` off and optional locks off, so planning never writes the index of a
+// The probe runs as the login and changes nothing: git reads the checkout with `safe.directory` open
+// to it, `core.fsmonitor` off and optional locks off, so planning never writes the index of a
 // checkout another account owns, nor runs a program its configuration names. It prints `git=` (the
-// host has `git`), `login=`, `type=` (`absent`, `empty`, `repo`, `dir`, `file` or `link`), `owner=`
-// (the top directory's `user:group`) and, for a checkout git reads, `checkout=yes`, `head=` (the
-// commit checked out), `origin=` (the URL of the remote `origin`), `changed=` (tracked files changed),
-// `untracked=`, `local=` (a commit of HEAD that no remote-tracking ref, tag or fettle's record holds),
-// `unpushed=` (the same for any branch) and `stash=`.
+// host has `git`), `login=`, `account=missing` when the host has no account of the owner's name,
+// `type=` (`absent`, `empty`, `repo`, `dir`, `file` or `link`), `owner=` (the top directory's
+// `user:group`) and, for a checkout git reads, `checkout=yes`, `head=` (the commit checked out),
+// `origin=` (the URL of the remote `origin`), `changed=` (tracked files changed), `untracked=`,
+// `local=` (a commit of HEAD that no remote-tracking ref, tag or fettle's record holds), `unpushed=`
+// (the same for any branch) and `stash=`.
 //
 // A checkout is made by `git init`, the remote `origin` set to `repo`, the commit fetched by its SHA-1
 // (`depth` commits deep when declared) and checked out detached. A server that does not give a commit
@@ -41,6 +46,9 @@ private gitProbe(node: Node, spec: GitSpec) -> Result[Command, string]
   out.write(s"d=${quote(d)?}\n")
   out.write("if command -v git >/dev/null 2>&1; then echo git=yes; else echo git=no; fi\n")
   out.write("printf 'login=%s\\n' \"$(id -un 2>/dev/null)\"\n")
+  text(node, "owner") match
+    Some(o) -> out.write(s"if ! id -u ${quote(o)?} >/dev/null 2>&1; then echo account=missing; fi\n")
+    None -> ()
   out.write("if [ -L \"$d\" ]; then echo type=link\n")
   out.write("elif [ -d \"$d\" ]; then\n")
   out.write("  if [ -e \"$d/.git\" ] || [ -L \"$d/.git\" ]; then echo type=repo\n")
@@ -75,8 +83,8 @@ private gitProbe(node: Node, spec: GitSpec) -> Result[Command, string]
 
 // The probe's lines that read the commit the branch or tag `name` (`field`) names on `repo`, as the
 // account git runs as: the owner through `su` when the login is root and another account, nothing
-// when it is not root (the plan refuses that), the login otherwise. With `update = false` they read
-// it only where there is no checkout yet.
+// when it is not root (the plan refuses that) or the host has no such account yet, the login
+// otherwise. With `update = false` they read it only where there is no checkout yet.
 private remoteLines(node: Node, spec: GitSpec, field: string, name: string) -> Result[string, string]
   val r = if field == "branch" then s"refs/heads/$name" else s"refs/tags/$name"
   val peeled = if field == "branch" then "" else r + "^{}"
@@ -88,7 +96,7 @@ private remoteLines(node: Node, spec: GitSpec, field: string, name: string) -> R
   out.write(s"  o=${quote(text(node, "owner").getOrElse(""))?}\n")
   out.write("  if [ -n \"$o\" ] && [ \"$(id -un 2>/dev/null)\" != \"$o\" ]; then\n")
   out.write(
-    s"    if [ \"$$(id -u)\" = 0 ]; then r=$$(su -s /bin/sh \"$$o\" -c ${quote(read)?} 2>&1); c=$$?; else r=; c=-; fi\n"
+    s"    if [ \"$$(id -u)\" = 0 ] && id -u \"$$o\" >/dev/null 2>&1; then r=$$(su -s /bin/sh \"$$o\" -c ${quote(read)?} 2>&1); c=$$?; else r=; c=-; fi\n"
   )
   out.write(s"  else r=$$( ($read) 2>&1); c=$$?; fi\n")
   out.write("  if [ \"$c\" = 0 ]; then\n")
@@ -97,6 +105,11 @@ private remoteLines(node: Node, spec: GitSpec, field: string, name: string) -> R
   )
   out.write("  elif [ \"$c\" != - ]; then\n")
   out.write("    printf 'unread=%s\\n' \"$(printf '%s\\n' \"$r\" | grep -v '^[[:space:]]*$' | head -n 1)\"\n")
+  // Where the account's keys and git configuration are.
+  out.write("    n=${o:-$(id -un)}\n")
+  out.write("    " + entryLines("passwd").trim.replace("\n", "\n    ") + "\n")
+  out.write("    h=$(printf '%s\\n' \"$e\" | cut -d: -f6)\n")
+  out.write("    printf 'home=%s\\n' \"${h:-$HOME}\"\n")
   out.write("  fi\n")
   out.write("fi")
   Ok(out.text)
@@ -175,8 +188,9 @@ private pinKey(node: Node, spec: GitSpec, field: string, name: string) -> string
 
 // The commit `node` checks out, from what its probe `p` printed: its `revision`, or the commit its
 // branch or tag named when it was first read in this run, which is then kept. Empty when it is not
-// known yet: git is not on the host, or `update = false` left `repo` unread. A `repo` that could
-// not be read, or holds no such branch or tag, cannot be planned.
+// known yet: git or its account is not on the host, `update = false` left `repo` unread, or `repo`
+// could not be read and a file git may need for that is still to apply before `node`. A `repo` that
+// could not be read otherwise, or holds no such branch or tag, cannot be planned.
 private wantedCommit(node: Node, spec: GitSpec, p: Probed, ctx: Context) -> Result[string, string] = spec.target match
   Pinned(c) -> Ok(c)
   Followed(f, n) ->
@@ -185,9 +199,10 @@ private wantedCommit(node: Node, spec: GitSpec, p: Probed, ctx: Context) -> Resu
       Some(c) -> return Ok(c)
       None -> ()
     p.get("unread") match
-      Some(why) -> return Err(
-        s"the $f `$n` of ${spec.repo} cannot be read: ${if why.isEmpty then "git printed nothing" else why}"
-      )
+      Some(why) ->
+        val said = s"the $f `$n` of ${spec.repo} cannot be read: ${if why.isEmpty then "git printed nothing" else why}"
+        leftToEarlier(node, ctx, credentialLack(node, p, ctx, said), said)?
+        return Ok("")
       None -> ()
     p.get("remote") match
       Some("") -> Err(s"${spec.repo} has no $f `$n`")
@@ -206,6 +221,64 @@ private val noGitError: string =
 // The lack of `git`, which a package applied before a checkout may bring.
 private gitLack() -> Lack =
   Lack("git is not installed", n -> n.id.kind == "package" && !removal(n), titled(["git"]))
+
+// The lack of the owner `name` on the host: a `user` of that name makes it, and a `package` or a
+// `command` may, as their scripts make accounts fettle cannot see in advance. The package `git`,
+// which comes before every checkout, makes none.
+private ownerLack(name: string) -> Lack = Lack(
+  s"there is no user `$name` on the host",
+  n ->
+    !removal(n) && (
+      n.id.kind == "user" && n.id.title == name || n.id.kind == "package" && n.id.title != "git" || n.id.kind == "command"
+    ),
+  n -> n.id == ResourceId("user", name)
+)
+
+// The lack of what git needs to read the repository, as `said`: a file of the SSH or git
+// configuration of the account git runs as, which a resource before `node` writes, links, edits or,
+// for a `command`, `creates`. The account's home is the one the probe found, and the one its `user`
+// declares.
+private credentialLack(node: Node, p: Probed, ctx: Context, said: string) -> Lack
+  val homes = Buffer[string]()
+  if p.value("home").nonEmpty then homes += p.value("home")
+  text(node, "owner") match
+    Some(o) -> homes += declaredHome(o, ctx)
+    None -> ()
+  val all = homes.toVector
+  Lack(said, n -> !removal(n) && writtenPath(n).exists(f -> gitCredential(f, all)))
+
+// The file the resource `n` writes, links or edits, or the path a `command` says it `creates`.
+private writtenPath(n: Node) -> Option[string] = n.id.kind match
+  "file" | "download" | "symlink" -> Some(n.id.title)
+  "command" -> pathField(n, "creates")
+  k -> if editsLines(k) then Some(n.id.title) else None
+
+// The home of the user `name` as the program declares it, else the usual one.
+private declaredHome(name: string, ctx: Context) -> string =
+  ctx.graph.flatMap(
+    g -> g.nodes.find(n -> n.id == ResourceId("user", name))
+  ).map(n -> homeOf(n)).getOrElse(usualHome(name))
+
+// Why a checkout to be made at `node`'s path, which holds nothing, will find files there: a resource
+// still to apply before it puts one in it, or is a user with keys whose home it is. Planned, the
+// checkout would be refused once the apply reaches it.
+private filledBefore(node: Node, ctx: Context) -> Option[string]
+  val d = node.id.title
+  val fills = (n: Node) -> n.id.kind match
+    "user" -> homeOf(n) == d && (
+      n.field("authorizedKeys") match
+        Some(ListV(keys)) -> keys.nonEmpty
+        _ -> false
+    )
+    "authorizedKey" ->
+      val file = text(n, "path").getOrElse("")
+      if file.startsWith("/") then below(file, d) else declaredHome(n.id.title, ctx) == d
+    "file" | "directory" | "symlink" | "download" | "archive" | "gitCheckout" -> below(n.id.title, d)
+    k -> editsLines(k) && below(n.id.title, d)
+  before(node, ctx).find(n -> !removal(n) && ctx.toApply.contains(n.id) && fills(n)).map(
+    n ->
+      s"`${n.id.shown}`, applied before this checkout, puts files in $d, and fettle never checks out over files: check out into a directory of its own, or declare that one `after` the checkout"
+  )
 
 // The account git runs as for `node`, given the login the probe found: the declared owner when it is
 // another account than the login (which needs a root login), else none, for the login itself.
@@ -246,52 +319,80 @@ class GitCheckoutProvider(): Provider
     val d = node.id.title
     val kind = p.value("type")
     val hasGit = p.value("git") == "yes"
-    val note = if hasGit then "" else " (git is not installed yet)"
+    val userMissing = p.value("account") == "missing"
+    val owner = text(node, "owner").getOrElse("")
+    // What the checkout waits for, and whether it waits for the files git reads `repo` with.
+    val noteOf = (c: string) ->
+      val waits = Buffer[string]()
+      if !hasGit then waits += "git is not installed yet"
+      if present(node) && userMissing then waits += "user not created yet"
+      if c.isEmpty && p.get("unread").isDefined then waits += notAppliedYet(node, ctx, credentialLack(node, p, ctx, ""))
+      if waits.isEmpty then "" else s" (${waits.mkString("; ")})"
     // Without `git`, the checkout goes on only when a package still to apply comes before it.
     val gitMissing = () -> if hasGit then Ok(()) else leftToEarlier(node, ctx, gitLack(), noGitError)
     if present(node) || kind == "repo" then _ = runAs(node, p.value("login"), ctx)?
+    // Without its owner on the host, it goes on only when something still to apply may make the account.
+    val ownerMissing = () ->
+      if !present(node) || !userMissing then Ok(())
+      else
+        val why = s"there is no user `$owner` on the host, and a `gitCheckout` does not create its owner: declare `user \"$owner\"`"
+        leftToEarlier(node, ctx, ownerLack(owner), why)
+    // The path is empty now, and must still be when the checkout is made.
+    val staysEmpty = () -> filledBefore(node, ctx) match
+      Some(why) -> Err(why)
+      None -> Ok(())
     // The commit to check out where one is made or moved; a checkout kept as it is needs none.
     val wanted = () -> if present(node) then wantedCommit(node, spec, p, ctx) else Ok("")
     kind match
       "absent" ->
         if !present(node) then return Ok(Delta(InSync, "", [], None, p))
         gitMissing()?
+        ownerMissing()?
+        staysEmpty()?
         val c = wanted()?
         val owned = declaredAttributes(node)
         val more = if owned.isEmpty then "" else s", ${owned.mkString(", ")}"
-        Ok(Delta(Create, s"from ${spec.repo} ${atText(spec, c)}$more$note", [], None, p))
+        Ok(Delta(Create, s"from ${spec.repo} ${atText(spec, c)}$more${noteOf(c)}", [], None, p))
       "empty" ->
         if !present(node) then return Err(
           s"$d is an empty directory, not a checkout, and fettle removes only a checkout"
         )
         gitMissing()?
+        ownerMissing()?
+        staysEmpty()?
         val c = wanted()?
         val changes = [FieldChange("revision", "", c)] ++ ownerChanges(node, p.value("owner"))
         Ok(
           Delta(
             Modify,
-            s"check out ${spec.repo} ${atText(spec, c)} into the empty directory$note",
+            s"check out ${spec.repo} ${atText(spec, c)} into the empty directory${noteOf(c)}",
             changes,
             None,
             p
           )
         )
       "repo" ->
-        if present(node) && !spec.update then return keptDelta(node, p)
+        ownerMissing()?
+        if present(node) && !spec.update then return keptDelta(
+          node,
+          p,
+          if userMissing then " (user not created yet)" else ""
+        )
         if !hasGit
           gitMissing()?
           if !present(node) then return Ok(
-            Delta(Remove, s"at an unknown commit$note", [FieldChange("present", "true", "false")], None, p)
+            Delta(Remove, s"at an unknown commit${noteOf("")}", [FieldChange("present", "true", "false")], None, p)
           )
           val c = wanted()?
           val changes = [FieldChange("revision", "?", c)] ++ ownerChanges(node, p.value("owner"))
           return Ok(
-            Delta(Modify, s"revision ? -> ${shortWanted(c)}${followedText(spec)}$note", changes, None, p)
+            Delta(Modify, s"revision ? -> ${shortWanted(c)}${followedText(spec)}${noteOf(c)}", changes, None, p)
           )
         if p.value("checkout") != "yes" then return Err(
           s"$d holds a `.git` that git does not read as the top of a checkout"
         )
-        gitRepoDelta(node, spec, wanted()?, p)
+        val c = wanted()?
+        gitRepoDelta(node, spec, c, p, if present(node) then noteOf(c) else "")
       "dir" -> Err(s"$d holds files and is not a git checkout; fettle never checks out over them")
       "file" -> Err(s"$d is a file, not a git checkout")
       "link" -> Err(s"$d is a symlink, and a `gitCheckout` does not follow one")
@@ -302,7 +403,9 @@ class GitCheckoutProvider(): Provider
     val p = delta.current
     val d = node.id.title
     val q = quote(d)?
-    val user = runAs(node, p.value("login"), ctx)?
+    // A checkout whose owner is gone is looked at and removed by the login itself.
+    val gone = delta.op == Remove && p.value("account") == "missing"
+    val user = runAs(node, p.value("login"), ctx)?.filter(_ -> !gone)
     val body = StringWriter()
     body.write(s"d=$q\n")
     val ownerFixed = ownerChanges(node, p.value("owner")).exists(c -> c.field == "owner")
@@ -351,17 +454,18 @@ class GitCheckoutProvider(): Provider
     Ok([Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} $at in $q")])
 
 // What a checkout made with `update = false` needs: its owner and group alone, as it stays at its
-// commit with its own work, and `repo` is not read (decision 244).
-private keptDelta(node: Node, p: Probed) -> Result[Delta, string]
+// commit with its own work, and `repo` is not read (decision 244). `note` ends the plan's line.
+private keptDelta(node: Node, p: Probed, note: string) -> Result[Delta, string]
   if p.value("git") == "yes" && p.value("checkout") != "yes" then return Err(
     s"${node.id.title} holds a `.git` that git does not read as the top of a checkout"
   )
   val owned = ownerChanges(node, p.value("owner"))
   if owned.isEmpty then Ok(Delta(InSync, "", [], None, p))
-  else Ok(Delta(Modify, changesText(owned), owned, None, p))
+  else Ok(Delta(Modify, changesText(owned) + note, owned, None, p))
 
-// What a checkout git reads needs, from the probe `p`, to be at the commit `wanted`.
-private gitRepoDelta(node: Node, spec: GitSpec, wanted: string, p: Probed) -> Result[Delta, string]
+// What a checkout git reads needs, from the probe `p`, to be at the commit `wanted`,
+// empty when it is not known yet. `note` ends the plan's line.
+private gitRepoDelta(node: Node, spec: GitSpec, wanted: string, p: Probed, note: string) -> Result[Delta, string]
   val d = node.id.title
   val head = p.value("head")
   val changed = p.value("changed")
@@ -379,8 +483,8 @@ private gitRepoDelta(node: Node, spec: GitSpec, wanted: string, p: Probed) -> Re
     return Ok(Delta(Remove, s"at ${shortCommit(head)}", [FieldChange("present", "true", "false")], None, p))
   val changes = Buffer[FieldChange]()
   val words = Buffer[string]()
-  if head != wanted
-    if p.value("local").nonEmpty then return Err(localCommitsError(d, p.value("local")))
+  if head != wanted || wanted.isEmpty
+    if wanted.nonEmpty && p.value("local").nonEmpty then return Err(localCommitsError(d, p.value("local")))
     changes += FieldChange("revision", head, wanted)
     words += s"revision ${shortCommit(head)} -> ${shortWanted(wanted)}${followedText(spec)}"
   val origin = p.value("origin")
@@ -391,7 +495,7 @@ private gitRepoDelta(node: Node, spec: GitSpec, wanted: string, p: Probed) -> Re
   changes ++= owned
   if owned.nonEmpty then words += changesText(owned)
   if changes.isEmpty then Ok(Delta(InSync, "", [], None, p))
-  else Ok(Delta(Modify, words.mkString(", "), changes.toVector, None, p))
+  else Ok(Delta(Modify, words.mkString(", ") + note, changes.toVector, None, p))
 
 // Why a checkout with changed tracked files cannot go on.
 private localChangesError(d: string) -> string =

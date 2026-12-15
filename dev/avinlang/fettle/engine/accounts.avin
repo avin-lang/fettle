@@ -2,7 +2,7 @@ module dev.avinlang.fettle.engine
 
 import avin.crypto
 import avin.encoding
-import dev.avinlang.fettle.graph.{BoolV, IntV, ListV, Node, SecretV, StrV, Value}
+import dev.avinlang.fettle.graph.{BoolV, IntV, ListV, Node, SecretV, StrV, Value, homeOf, removal}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The providers of `user` and `group`. Each probe first says which tools the host manages accounts
@@ -419,7 +419,8 @@ class UserProvider(): Provider
     val out = Buffer[Step]()
     val changed = (f: string) -> delta.op == Create || delta.changes.exists(c -> c.field == f)
     if delta.op == Create
-      val body = if busybox then busyboxCreate(n, w)? else shadowCreate(n, w)?
+      val bare = homeIsCheckout(node, ctx)
+      val body = if busybox then busyboxCreate(n, w, bare)? else shadowCreate(n, w, bare)?
       out += Step(script(body), Array.empty[byte](), body.trim.replace("\n", "; "))
     else
       val found = foundUser(delta.current)?
@@ -457,8 +458,14 @@ private created(w: WantedUser) -> string
 // home nor keys.
 private makesHome(w: WantedUser) -> bool = !w.system || w.home.isDefined || w.keys.exists(ks -> !ks.isEmpty)
 
-// `useradd` for a new user, `n` its name as a shell word.
-private shadowCreate(n: string, w: WantedUser) -> Result[string, string]
+// Whether the program checks a repository out at the home of the user `node`. That home is made
+// empty, without the files of `/etc/skel`, as a checkout is never made over files (decision 259).
+private homeIsCheckout(node: Node, ctx: Context) -> bool = ctx.graph.exists(
+  g -> g.nodes.exists(n -> n.id.kind == "gitCheckout" && !removal(n) && n.id.title == homeOf(node))
+)
+
+// `useradd` for a new user, `n` its name as a shell word, its home left empty when `bare`.
+private shadowCreate(n: string, w: WantedUser, bare: bool) -> Result[string, string]
   val words = Buffer[string]()
   words += "useradd"
   if w.system then words += "-r"
@@ -476,11 +483,13 @@ private shadowCreate(n: string, w: WantedUser) -> Result[string, string]
     Some(h) -> words ++= ["-d", quote(h)?]
     None -> ()
   words += if makesHome(w) then "-m" else "-M"
+  if makesHome(w) && bare then words ++= ["-k", "/dev/null"]
   words += n
   Ok(words.mkString(" ") + "\n")
 
-// busybox's `adduser` for a new user, then `addgroup` for each of its other groups.
-private busyboxCreate(n: string, w: WantedUser) -> Result[string, string]
+// busybox's `adduser` for a new user, its home left empty when `bare`, then `addgroup` for each of
+// its other groups.
+private busyboxCreate(n: string, w: WantedUser, bare: bool) -> Result[string, string]
   val words = Buffer[string]()
   words ++= ["adduser", "-D"]
   if w.system then words += "-S"
@@ -495,6 +504,7 @@ private busyboxCreate(n: string, w: WantedUser) -> Result[string, string]
     Some(h) -> words ++= ["-h", quote(h)?]
     None -> ()
   if !makesHome(w) then words += "-H"
+  else if bare then words ++= ["-k", "/dev/null"]
   words += n
   val out = StringWriter()
   out.write(words.mkString(" ") + "\n")

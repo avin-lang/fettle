@@ -2802,6 +2802,110 @@ gitCheckoutDebian() = gitCheckoutOn("fettle-debian12")
 @test("ssh target: a gitCheckout on alpine3: after git's package, as its owner, moved, refused while changed, removed")
 gitCheckoutAlpine() = gitCheckoutOn("fettle-alpine3")
 
+// A first run on the target `alias` whose one apply makes an account and checks out as it, by branch:
+// at the account's own home, left without skeleton files; and from a repository that only the
+// account's `.gitconfig`, written in the same run, says how to reach.
+private freshCheckoutOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val top = named("/srv/fettle-fresh")
+  val (app, dep) = (account("fettlefra"), account("fettlefrd"))
+  val drop = (u: string) -> s"id $u >/dev/null 2>&1 && { userdel $u 2>/dev/null || deluser $u; }"
+  // A uid free on the target, as git reads a repository on disk only for its owner.
+  val uid = outOf(
+    root,
+    "u=$((20000 + $$ % 30000)); while id -u $u >/dev/null 2>&1; do u=$((u + 1)); done; echo $u"
+  ).trim
+  val gitCfg = "git -c user.name=t -c user.email=t@example.com"
+  val setup = [
+    "set -e",
+    s"rm -rf $top",
+    "command -v git >/dev/null 2>&1 || { if command -v apk >/dev/null; then apk add -q git; elif command -v dnf >/dev/null; then dnf install -y -q git; else apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends git >/dev/null; fi; }",
+    "mkdir -p /etc/skel",
+    "[ -n \"$(ls -A /etc/skel)\" ] || echo x >/etc/skel/.profile",
+    s"mkdir -p $top/src",
+    s"cd $top",
+    "git init -q --bare origin.git",
+    "cd src",
+    "git init -q",
+    "echo v1 >f",
+    "git add f",
+    s"$gitCfg commit -q -m c1",
+    "git push -q ../origin.git HEAD:refs/heads/main",
+    s"chown -R $uid $top/origin.git"
+  ].mkString("\n")
+  assertEq(root.run(setup, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+  val tip = outOf(root, s"git -C $top/src rev-parse HEAD")
+  val head = (d: string) -> outOf(root, s"git -c safe.directory='*' -C $d rev-parse HEAD; stat -c %U $d $d/f")
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      s"user \"$app\"",
+      s"  uid = $uid",
+      s"  home = \"$top/app\"",
+      s"gitCheckout \"$top/app\"",
+      s"  repo = \"$top/origin.git\"",
+      "  branch = \"main\"",
+      s"  owner = \"$app\""
+    ]
+  )
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(head(s"$top/app"), s"$tip$app\n$app\n")
+  assertEq(outOf(root, s"ls -A $top/app"), ".git\nf\n")
+  assertEq(planCommand(args), 0)
+
+  // The second account's repository is read through the `.gitconfig` declared after the checkout.
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      s"user \"$dep\"",
+      s"  home = \"$top/home\"",
+      "  system = true",
+      s"gitCheckout \"$top/site\"",
+      "  repo = \"nowhere:origin.git\"",
+      "  branch = \"main\"",
+      s"  owner = \"$dep\"",
+      s"file \"$top/home/.gitconfig\"",
+      s"  content = \"[url \\\"$top/\\\"]\\n\\tinsteadOf = nowhere:\\n[safe]\\n\\tdirectory = *\\n\"",
+      s"  owner = \"$dep\""
+    ]
+  )
+  // With the account there but not the file, the repository cannot be read yet.
+  for _ in 0 ..< 2
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(head(s"$top/site"), s"$tip$dep\n$dep\n")
+    assertEq(planCommand(args), 0)
+    assertEq(root.run(s"rm -rf $top/site $top/home/.gitconfig", Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+  _ = root.run(s"${drop(app)}; ${drop(dep)}; rm -rf $top; true", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "ssh target: one first run on debian12 makes an account and checks out as it, at its home and through its git configuration"
+)
+freshCheckoutDebian() = freshCheckoutOn("fettle-debian12")
+
+@test(
+  "ssh target: one first run on alpine3 makes an account and checks out as it, at its home and through its git configuration"
+)
+freshCheckoutAlpine() = freshCheckoutOn("fettle-alpine3")
+
+@test(
+  "ssh target: one first run on fedora44 makes an account and checks out as it, at its home and through its git configuration"
+)
+freshCheckoutFedora() = freshCheckoutOn("fettle-fedora44")
+
 // `blockInFile`s under `blockDir`: in `sshd.conf` one block before the last `Match` line under a
 // `validate`, one at the start whose lines are `top`, and a line after them; one in an XML file with
 // XML comments for markers, after a pattern; and one removed from `drop.conf`.

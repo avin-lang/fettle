@@ -673,7 +673,8 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
 2. **Known relationships** (Puppet's autorequire): a path after its parent `directory`; a file's
    or an archive's `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
    `symlink` after its target if managed; a `gitCheckout` after the `directory` of its path or the
-   nearest one above it, its `owner`/`group`, and a `package "git"` (decision 173).
+   nearest one above it, its `owner`/`group`, a `package "git"` (decision 173), and the SSH and git
+   files of its account (decision 259).
 3. **Declaration order** for everything else, as Puppet does since 3.3: the program runs in the order a
    reader sees it. This removes almost every `after` from real programs and makes output stable.
 4. **`after a, b`** where nothing above says it.
@@ -1347,7 +1348,7 @@ user.
     digits, `_ . -`, with an optional final `$`. `groups` is exclusive and compared as a set, the
     primary group left out of both sides. `system` and a group's `system` act only at creation; a
     new user gets a home directory (`useradd -m`) unless it is a system user declaring neither a
-    `home` nor keys. A changed `home` is `usermod -d` without moving the files. Removal is
+    `home` nor keys; one a `gitCheckout` is made at is left empty (259). A changed `home` is `usermod -d` without moving the files. Removal is
     `userdel`/`deluser` and never removes the home directory. Review with the user.
 44. **`authorizedKeys`** is exclusive and compared as a set of lines (order, repeats, blank lines and
     a CRLF make no difference); `[]` with no file is in sync. The file is written staged beside
@@ -2372,7 +2373,8 @@ user.
     directory's are. The probe runs as the login and changes nothing: git reads the checkout with
     `safe.directory` open to it (else git refuses another account's checkout), `core.fsmonitor`
     off and optional locks off, so a plan never rewrites the index of a checkout another account
-    owns nor runs a program a checkout's configuration names. Review with the user.
+    owns nor runs a program a checkout's configuration names. An owner the host does not have yet
+    is 259's. Review with the user.
 173. **Without `git` on the host, a checkout cannot be planned**, saying to declare `package "git"`,
     unless a `package` still to apply comes before it, by decision 148's rule (before it in the
     order apply follows, not declared absent, found by the plan still to apply): then it plans
@@ -2388,7 +2390,7 @@ user.
     or an unknown host key fails the apply at once instead of waiting for an answer that cannot
     come. A private repository over SSH uses the key and `known_hosts` of the account git runs as
     (the owner's, 172), which the program declares with `file` resources — a deploy key's
-    `content` a `secret`, so the vault machinery carries it — ordered before the checkout; over
+    `content` a `secret`, so the vault machinery carries it — which come before the checkout (259); over
     HTTPS, the account's git credential configuration. fettle's SSH connection forwards no agent,
     so the operator's keys never reach the host. A field for a key was the other choice: it would
     duplicate what a `file` with a secret does and fix one place for a key that several checkouts
@@ -3859,7 +3861,7 @@ user.
     branch main of <repo> cannot be read: <git's first line>`); the checkout stays as it is and the
     host's other resources go on, as with any resource that cannot be planned. Without `git` on the
     host, 173's deferral shows the commit as `?`; the apply's probe, made again once the package is
-    in, reads it. (d) **The apply checks out what the plan showed**: the commit a branch or tag is
+    in, reads it. An owner or a credential the same run makes is deferred the same way (259). (d) **The apply checks out what the plan showed**: the commit a branch or tag is
     first found to name in a run is kept in the run's context (`Context.pin`), and the probes made
     again before the step and after it (to verify) take it instead of reading anew, so a commit
     pushed between the plan and the step is not checked out, and the verifying probe does not
@@ -4206,3 +4208,42 @@ user.
     at a time (`printed`, the fan-out's writer), so `fettle apply web1 --yes > log`, `| tee` and a CI
     log show a run as it goes, as a terminal does, and lines on the two streams keep their order
     where both lead to one place. A flush per line costs nothing beside the command the line reports.
+259. **A checkout waits for what the same run makes for it: its owner, its credentials, an empty
+    home.** (a) **The owner**: where the host has no account of the `owner`'s name, the probe says so
+    and reads nothing from `repo`. The checkout plans when a `user` of that name, a `package` other
+    than `git` or a `command` before it is still to apply, by 148's rule: ` + gitCheckout /srv/app
+    from <repo> branch main at ?, owner app (user not created yet)`, and the apply, which probes
+    again, reads the branch. A package and a command count because their scripts make accounts
+    (`www-data`, `useradd` in a script) and refusing would keep the whole host from its first run;
+    `git` makes none, so the common program with a mistyped owner is caught by the plan. With
+    nothing to make it the checkout cannot be planned, in fettle's words (`there is no user app on
+    the host, and a gitCheckout does not create its owner: declare user "app"`), not `su`'s, which
+    are in the host's language. The rule is the same for `branch`, `tag`, a pinned `revision` and
+    `update = false`, whose steps give files to the owner though they read nothing. A `group` is
+    not looked at: planning does not use it, and it comes before the checkout by itself. A checkout
+    declared absent whose owner is gone is examined and removed by the login. (b) **Credentials**:
+    a `repo` that cannot be read plans with `?` while a resource before the checkout that may be
+    what git reads it with is still to apply, and the plan names it: `(file
+    /home/app/.ssh/id_ed25519 is not applied yet)`. Those are, in the home of the account git runs
+    as, anything in `.ssh` but `authorized_keys`, `.gitconfig`, `.config/git/config`,
+    `.git-credentials`, `.config/git/credentials` and `.netrc`, and `/etc/ssh/ssh_known_hosts`:
+    written, linked or edited by a `file`, `download`, `symlink` or an edit, or the `creates` of a
+    `command` (`ssh-keyscan`). The home is the host's entry, and the one its `user` declares. A key
+    kept elsewhere is found by the `.ssh/config` that names it. With none to come, an unreadable
+    `repo` stays an error; and one that can be read shows its commit whatever is to come. (c)
+    **Order**: the checkout comes after those of them a `file`, a `download` or an edit writes, wherever
+    they are declared, as it comes after its owner (with no `owner`, those in `/root` and `/etc/ssh`,
+    as the graph does not know another login's home); a file below the checkout's own path and one the
+    program orders after the checkout are left where they are, so this never makes a cycle. A
+    `symlink` is not moved, since a home's `.gitconfig` is often a link into a checkout, nor is a
+    `command`. (d) **A checkout at its account's home**: `useradd -m` fills a new home from
+    `/etc/skel`, for a system account too, and a checkout is never made over files (171), so the
+    home of a new `user` that a `gitCheckout` of the program is at is made empty (`-k /dev/null`,
+    to `useradd` and busybox's `adduser`). Leaving it out for every system account was the other
+    choice: it changes homes no checkout needs, and misses the account that is not one. Taking away
+    files equal to the skeleton's was another, and deletes from a person's home. An account made
+    earlier keeps its files, and the checkout is refused as ever. (e) **What fills the path first**:
+    a checkout to be made at a path that a resource before it, still to apply, puts something in (a
+    `file` below it, a `user` with `authorizedKeys` whose home it is) cannot be planned and names
+    that resource, as the apply would refuse it after changing the host. So a deploy key and the
+    checkout it reads are in different directories.

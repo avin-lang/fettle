@@ -58,6 +58,22 @@ lackCause(node: Node, ctx: Context, lack: Lack) -> Option[string]
 leftToEarlier(node: Node, ctx: Context, lack: Lack, otherwise: string) -> Result[unit, string] =
   if stillToCome(node, ctx, lack) then Ok(()) else Err(lackCause(node, ctx, lack).getOrElse(otherwise))
 
+// The resources `ids` in words, `` `package a` and `command b` ``; more than three are named by the
+// first and the last.
+private namedTogether(ids: Vector[ResourceId]) -> string
+  val quoted = ids.map(id -> s"`${id.shown}`")
+  val n = quoted.length
+  if n == 1 then quoted(0)
+  else if n <= 3 then s"${quoted.take(n - 1).mkString(", ")} and ${quoted(n - 1)}"
+  else s"${quoted(0)} … ${quoted(n - 1)} ($n earlier resources)"
+
+// The resources before `node` that the plan being made found still to apply and that may supply
+// `lack`, as a plan's line names them: `` `file a` is not applied yet``. Empty when there is none.
+notAppliedYet(node: Node, ctx: Context, lack: Lack) -> string
+  val ids = before(node, ctx).filter(n -> lack.by(n) && ctx.toApply.contains(n.id)).map(n -> n.id)
+  if ids.isEmpty then ""
+  else s"${namedTogether(ids)} ${if ids.length == 1 then "is" else "are"} not applied yet"
+
 // Those of `ids` that failed in this run, in words: `` `package a` and `command b` failed``; when
 // none failed, those that were skipped; when none was, those left out of this run (`--only`,
 // `--skip`) that the plan did not find as declared. More than three are named by the first and the last.
@@ -69,13 +85,8 @@ blockedAmong(ids: Vector[ResourceId], ctx: Context) -> Option[string]
     else if skipped.nonEmpty then skipped
     else ids.filter(id -> ctx.left.get(id) == Some(true))
   if named.isEmpty then return None
-  val quoted = named.map(id -> s"`${id.shown}`")
-  val n = quoted.length
-  val who =
-    if n == 1 then quoted(0)
-    else if n <= 3 then s"${quoted.take(n - 1).mkString(", ")} and ${quoted(n - 1)}"
-    else s"${quoted(0)} … ${quoted(n - 1)} ($n earlier resources)"
-  val were = if n == 1 then "was" else "were"
+  val who = namedTogether(named)
+  val were = if named.length == 1 then "was" else "were"
   val ended =
     if failed.nonEmpty then "failed" else if skipped.nonEmpty then s"$were skipped" else s"$were left out of this run"
   Some(s"$who $ended")

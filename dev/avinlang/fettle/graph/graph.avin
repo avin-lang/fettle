@@ -47,6 +47,9 @@ data Why
   CheckedOut
   // `from` is the package `git`, whose program the git checkout `to` runs.
   Tool
+  // `from` is a file of SSH's or git's configuration that the git checkout `to` may need to read its
+  // repository: a key, `known_hosts`, `.gitconfig`, stored credentials.
+  Credential
   // `after from` in `to`'s declaration.
   After
   // `from` is the directory whose undeclared entries the `purge` `to` removes.
@@ -121,6 +124,7 @@ impl Why
     Unpacked -> "it unpacks into that directory"
     CheckedOut -> "it checks out into that directory"
     Tool -> "it runs the program that package installs"
+    Credential -> "git may need it to read the repository"
     After -> "`after` says so"
     Purges -> "it removes what that directory holds undeclared"
     Recurses -> "it hands that directory's owner, group and modes down"
@@ -298,6 +302,7 @@ class GraphBuilder
   // reported with each of its edges.
   finish() -> Graph
     addKnownRelationships()
+    credentialsFirst()
     recursesLast()
     val n = nodes.length
     val reported = diagnostics.length
@@ -332,6 +337,28 @@ class GraphBuilder
       edges.map(e -> Edge(position(e.from), position(e.to), e.why, e.span)).toVector,
       triggers.map(t -> TriggerEdge(t.sources.map(s -> position(s)), position(t.target), t.action, t.span)).toVector
     )
+
+  // Orders each git checkout after the files of its account's SSH and git configuration that the
+  // program writes or edits (`gitCredential`), since git may need them to read the repository
+  // (decision 259): the account is the `owner`, its home the one its `user` declares or the usual one,
+  // or, with no `owner`, the login, taken to be root, as no other login's home is known here. One the program orders after
+  // the checkout, at any remove, stays after it, and so does one inside the checkout.
+  private credentialsFirst()
+    for k in 0 ..< nodes.length
+      val node = nodes(k)
+      if node.id.kind != "gitCheckout" || removal(node) then continue
+      val home = node.field("owner") match
+        Some(StrV(o)) -> find(ResourceId("user", o)).map(i -> homeOf(nodes(i))).getOrElse(usualHome(o))
+        _ -> usualHome("root")
+      val after = reachedFrom(k)
+      for j in 0 ..< nodes.length
+        val n = nodes(j)
+        val writes = n.id.kind == "file" || n.id.kind == "download" || editsLines(n.id.kind)
+        if writes && !removal(n) && !after(j) && gitCredential(n.id.title, [home]) && !within(
+          n.id.title,
+          node.id.title
+        )
+          order(j, k, Credential, node.span)
 
   // Orders each directory's `recurse` after every resource that puts something in that directory, so
   // that one apply hands over what it made there too (decision 252). One the program orders after the
@@ -452,7 +479,8 @@ class GraphBuilder
   // after its user and group, a user after its groups, a cron job after the user it runs as, an
   // authorized key after its user (and the directory of an absolute `path`), a
   // symlink after its managed target, an archive after the directory it unpacks into, a git checkout
-  // after the directory at or above its path and the package `git`; a path, and a mount, after the
+  // after the directory at or above its path and the package `git` (`credentialsFirst` adds its
+  // account's SSH and git files); a path, and a mount, after the
   // mount whose file system holds it (a directory at its mount point too, decision 236); and a
   // package or an upgrade after every apt and rpm repository.
   private addKnownRelationships()
@@ -680,6 +708,25 @@ within(path: string, dir: string) -> bool = path == dir || below(path, dir)
 
 // Whether `path` is below `dir`.
 below(path: string, dir: string) -> bool = path != dir && path.startsWith(if dir == "/" then "/" else dir + "/")
+
+// The home directory a new user `name` gets when none is declared.
+usualHome(name: string) -> string = if name == "root" then "/root" else s"/home/$name"
+
+// The home directory of the user the `user` `n` declares: its `home`, else the usual one.
+homeOf(n: Node) -> string = pathField(n, "home").getOrElse(usualHome(n.id.title))
+
+// Whether the file `path` may be what git reads a repository with, for an account whose home is one
+// of `homes`: anything in `~/.ssh` but the keys that let others in, git's configuration and stored
+// credentials, `~/.netrc`, or the host's own `ssh_known_hosts` (decisions 174 and 259).
+gitCredential(path: string, homes: Vector[string]) -> bool =
+  path == "/etc/ssh/ssh_known_hosts" || homes.exists(h ->
+    below(path, h) && credentialFile(path.drop(if h == "/" then 1 else h.charCount + 1))
+  )
+
+// `gitCredential` for `rel`, a path from the home.
+private credentialFile(rel: string) -> bool =
+  [".gitconfig", ".git-credentials", ".netrc", ".config/git/config", ".config/git/credentials"].contains(rel)
+    || rel.startsWith(".ssh/") && !rel.startsWith(".ssh/authorized_keys")
 
 // The absolute path the field `name` of `n` holds, if it holds one.
 pathField(n: Node, name: string) -> Option[string] = n.field(name) match

@@ -1,10 +1,15 @@
 module tests
 
 import avin.fs
-import dev.avinlang.fettle.engine.{Applied, GitCheckoutProvider, Modify, Plan}
-import dev.avinlang.fettle.graph.{After, BoolV, Graph, GraphBuilder, IntV, Node, StrV, Value}
+import dev.avinlang.fettle.engine.{Applied, Context, GitCheckoutProvider, Modify, Plan}
+
+import dev.avinlang.fettle.graph.{
+  After, BoolV, Graph, GraphBuilder, IntV, ListV, Node, PathV, ResourceId, StrV, Value, gitCredential
+}
+
 import dev.avinlang.fettle.kinds.{BoolT, IntT, PathT, StringT, kindNamed}
 import dev.avinlang.fettle.shell.{Output}
+import dev.avinlang.fettle.transport.{Ran, Transport, TransportError}
 
 // The `gitCheckout` kind: its schema and checks, and checkouts made, moved, refused and removed on a
 // stub host from a repository in a scratch directory, with this machine's `git`.
@@ -974,3 +979,333 @@ gitCheckoutTriggers()
   assertEq(outcomesOf(gitApply(dir, g)), "changed ok")
   assertEq(textAt(log), "ran\nran\n")
   _ = fs.removeDirAll(dir)
+
+// The context of a plan of `nodes`, in that order, in which those named in `pending` are still to
+// apply, with the node of the checkout.
+private pendingContext(nodes: Vector[Node], pending: Vector[string]) -> (Context, Node)
+  val g = graphOf(nodes)
+  val ctx = rootContext()
+  ctx.graph = Some(g)
+  for n in g.nodes
+    if pending.contains(n.id.shown) then ctx.toApply += n.id
+  (ctx, g.nodes.find(n -> n.id.kind == "gitCheckout").get)
+
+private val noApp: string =
+  "error: there is no user `app` on the host, and a `gitCheckout` does not create its owner: declare `user \"app\"`"
+
+@test("a checkout whose owner is still to be made is planned, saying so, in every form")
+gitCheckoutOwnerToCome()
+  val p = GitCheckoutProvider()
+  val sha = "0123456789abcdef0123456789abcdef01234567"
+  val url = "https://e.com/a.git"
+  val app = ("owner", StrV("app"))
+  val absent = "git=yes\nlogin=root\naccount=missing\ntype=absent\n"
+  val empty = "git=yes\nlogin=root\naccount=missing\ntype=empty\nowner=root:root\n"
+  val there = s"git=yes\nlogin=root\naccount=missing\ntype=repo\nowner=root:root\ncheckout=yes\nhead=$sha\norigin=$url\nchanged=0\nuntracked=0\nlocal=\nunpushed=\nstash=no\n"
+  for (co, probe, shown) in [
+    (
+      following("/srv/app", url, "branch", "main", [app]),
+      absent,
+      s"+ from $url branch main at ?, owner app (user not created yet)"
+    ),
+    (
+      following("/srv/app", url, "tag", "v1", [app]),
+      absent,
+      s"+ from $url tag v1 at ?, owner app (user not created yet)"
+    ),
+    (checkout("/srv/app", url, sha, [app]), absent, s"+ from $url at ${abbrev(sha)}, owner app (user not created yet)"),
+    (
+      following("/srv/app", url, "branch", "main", [app, ("update", BoolV(false))]),
+      absent,
+      s"+ from $url branch main at ?, owner app (user not created yet)"
+    ),
+    (
+      following("/srv/app", url, "branch", "main", [app]),
+      empty,
+      s"~ check out $url branch main at ? into the empty directory (user not created yet)"
+    ),
+    (
+      following("/srv/app", url, "branch", "main", [app]),
+      there,
+      s"~ revision ${abbrev(sha)} -> ? (branch main), owner root -> app (user not created yet)"
+    ),
+    (checkout("/srv/app", url, sha, [app]), there, "~ owner root -> app (user not created yet)"),
+    (
+      following("/srv/app", url, "branch", "main", [app, ("update", BoolV(false))]),
+      there,
+      "~ owner root -> app (user not created yet)"
+    ),
+    (
+      following("/srv/app", url, "branch", "main", [app]),
+      absent.replace("git=yes", "git=no"),
+      "error: the host has no `git`: declare `package \"git\"` (a checkout comes after it), or order the package that brings it before this checkout"
+    )
+  ]
+    val (ctx, node) = pendingContext([node("user", "app", 1), co], ["user app"])
+    assertEq(planned(deltaOf(p, node, [printed(probe)], ctx)), shown)
+    if !shown.startsWith("error")
+      // Once applying, the user has had its turn; with no `user` at all, nothing makes the account.
+      ctx.toApply.clear()
+      assertEq(planned(deltaOf(p, node, [printed(probe)], ctx)), noApp)
+      ctx.blocked(ResourceId("user", "app")) = true
+      assertEq(
+        planned(deltaOf(p, node, [printed(probe)], ctx)),
+        "error: there is no user `app` on the host, and `user app` failed"
+      )
+      val (alone, only) = pendingContext([co], [])
+      assertEq(planned(deltaOf(p, only, [printed(probe)], alone)), noApp)
+  // Neither git nor the user is there yet.
+  val (ctx, co) = pendingContext(
+    [node("package", "git", 1), node("user", "app", 1), following("/srv/app", url, "branch", "main", [app])],
+    ["package git", "user app"]
+  )
+  assertEq(
+    planned(deltaOf(p, co, [printed(absent.replace("git=yes", "git=no"))], ctx)),
+    s"+ from $url branch main at ?, owner app (git is not installed yet; user not created yet)"
+  )
+
+@test("what may make a checkout's owner: its `user`, a package but git's own, a command")
+gitCheckoutOwnerMakers()
+  val p = GitCheckoutProvider()
+  val co = following("/srv/app", "https://e.com/a.git", "branch", "main", [("owner", StrV("app"))])
+  for (n, makes) in [
+    (node("user", "app", 1), true),
+    (node("user", "bea", 1), false),
+    (node("user", "app", 1, [("present", BoolV(false))]), false),
+    (node("package", "git", 1), false),
+    (node("package", "app-server", 1), true),
+    (command("accounts", [("run", shc("true"))]), true),
+    (node("directory", "/srv", 1), false)
+  ]
+    val (ctx, c) = pendingContext([n, co], [n.id.shown])
+    assertEq(
+      planned(deltaOf(p, c, [printed("git=yes\nlogin=root\naccount=missing\ntype=absent\n")], ctx)),
+      if makes then "+ from https://e.com/a.git branch main at ?, owner app (user not created yet)" else noApp
+    )
+
+@test("a checkout declared absent whose owner is gone is removed by the login itself")
+gitCheckoutRemovedOwnerGone()
+  val p = GitCheckoutProvider()
+  val co = checkout(
+    "/srv/app",
+    "https://e.com/a.git",
+    "0123456789abcdef0123456789abcdef01234567",
+    [("owner", StrV("app")), ("present", BoolV(false))]
+  )
+  val there = (more: string) -> [
+    printed(
+      s"git=yes\nlogin=root\n${more}type=repo\nowner=1001:1001\ncheckout=yes\nhead=1111111111111111111111111111111111111111\n" + "origin=https://e.com/a.git\nchanged=0\nuntracked=0\nlocal=\nunpushed=\nstash=no\n"
+    )
+  ]
+  val gone = deltaOf(p, co, there("account=missing\n"))
+  assertEq(planned(gone), "- at 111111111111")
+  assert(!stepsText(p, co, gone).contains("su -s"))
+  assert(stepsText(p, co, deltaOf(p, co, there(""))).contains("su -s /bin/sh app"))
+
+@test("the probe says when the owner's account is missing, and reads nothing from the repo as it")
+gitCheckoutOwnerMissingProbe()
+  val (dir, o) = gitHost("git-no-account")
+  val g = graphOf([following(s"$dir/app", o.url, "branch", "main", [("owner", StrV("nosuchuser"))])])
+  val out = shOut(probeText(GitCheckoutProvider(), g.nodes(0)))
+  assert(out.contains("account=missing\n"))
+  assert(!out.contains("unread="))
+  assert(!out.contains("remote="))
+  val mine = graphOf([following(s"$dir/app", o.url, "branch", "main", [("owner", StrV(shOut("id -un").trim))])])
+  assert(!shOut(probeText(GitCheckoutProvider(), mine.nodes(0))).contains("account=missing"))
+  _ = fs.removeDirAll(dir)
+
+@test("a repo that cannot be read yet is planned as `?` while a file git reads it with is still to apply")
+gitCheckoutCredentialsToCome()
+  val p = GitCheckoutProvider()
+  val url = "git@e.com:a.git"
+  val co = following("/srv/app", url, "branch", "main", [("owner", StrV("app"))])
+  val user = node("user", "app", 1, [("home", PathV("/var/lib/app"))])
+  val unread = (
+      home: string
+  ) -> s"git=yes\nlogin=root\ntype=absent\nunread=Permission denied (publickey).\nhome=$home\n"
+  val refused = s"the branch `main` of $url cannot be read: Permission denied (publickey)."
+  val line = ("line", StrV("x"))
+  for (n, counts) in [
+    (node("file", "/var/lib/app/.ssh/id_ed25519", 1), true),
+    (node("file", "/var/lib/app/.ssh/known_hosts", 1), true),
+    (node("file", "/var/lib/app/.gitconfig", 1), true),
+    (node("file", "/var/lib/app/.git-credentials", 1), true),
+    (node("file", "/var/lib/app/.netrc", 1), true),
+    (node("file", "/etc/ssh/ssh_known_hosts", 1), true),
+    (node("symlink", "/var/lib/app/.ssh/config", 1), true),
+    (command("scan", [("run", shc("true")), ("creates", PathV("/var/lib/app/.ssh/known_hosts"))]), true),
+    (node("lineInFile", "/var/lib/app/.ssh/config", 1, [line]), true),
+    (node("file", "/var/lib/app/.ssh/authorized_keys", 1), false),
+    (node("file", "/var/lib/app/.bashrc", 1), false),
+    (node("file", "/home/other/.ssh/id_ed25519", 1), false),
+    (node("file", "/var/lib/app/.netrc", 1, [("present", BoolV(false))]), false),
+    (command("scan", [("run", shc("true"))]), false)
+  ]
+    val shown = n.id.shown
+    val (ctx, c) = pendingContext([user, n, co], [shown])
+    for home in ["/var/lib/app", "/home/app"]
+      assertEq(
+        planned(deltaOf(p, c, [printed(unread(home))], ctx)),
+        if counts then s"+ from $url branch main at ?, owner app (`$shown` is not applied yet)" else s"error: $refused"
+      )
+    // Nothing is to come once it is applied, or as declared already.
+    ctx.toApply.clear()
+    assertEq(planned(deltaOf(p, c, [printed(unread("/var/lib/app"))], ctx)), s"error: $refused")
+    if counts
+      ctx.blocked(n.id) = true
+      assertEq(
+        planned(deltaOf(p, c, [printed(unread("/var/lib/app"))], ctx)),
+        s"error: $refused, and `$shown` failed"
+      )
+
+@test("a repo that can be read shows its commit whatever is still to apply; a missing branch is an error")
+gitCheckoutCredentialsNotNeeded()
+  val p = GitCheckoutProvider()
+  val sha = "0123456789abcdef0123456789abcdef01234567"
+  val url = "https://e.com/a.git"
+  val key = node("file", "/home/app/.ssh/id_ed25519", 1)
+  val hosts = node("file", "/home/app/.ssh/known_hosts", 1)
+  val co = following("/srv/app", url, "branch", "main", [("owner", StrV("app"))])
+  val (ctx, c) = pendingContext([key, hosts, co], [key.id.shown, hosts.id.shown])
+  val read = (more: string) -> planned(deltaOf(p, c, [printed(s"git=yes\nlogin=root\ntype=absent\n$more")], ctx))
+  assertEq(read("remote=\n"), s"error: $url has no branch `main`")
+  // Both files are named; a checkout there moves to a commit not known yet, its own commits aside.
+  assertEq(
+    read("unread=no\nhome=/home/app\n"),
+    s"+ from $url branch main at ?, owner app (`file /home/app/.ssh/id_ed25519` and `file /home/app/.ssh/known_hosts` are not applied yet)"
+  )
+  val there = s"git=yes\nlogin=root\ntype=repo\nowner=app:app\ncheckout=yes\nhead=$sha\norigin=$url\nchanged=0\nuntracked=0\nlocal=$sha\nunpushed=\nstash=no\nunread=no\nhome=/home/app\n"
+  assertEq(
+    planned(deltaOf(p, c, [printed(there)], ctx)),
+    s"~ revision ${abbrev(sha)} -> ? (branch main) (`file /home/app/.ssh/id_ed25519` and `file /home/app/.ssh/known_hosts` are not applied yet)"
+  )
+  assertEq(read(s"remote=$sha\n"), s"+ from $url branch main at ${abbrev(sha)}, owner app")
+
+@test("with no owner, the login's own files are what git reads a repo with")
+gitCheckoutLoginCredentials()
+  val p = GitCheckoutProvider()
+  val co = following("/srv/app", "https://e.com/a.git", "branch", "main")
+  for (title, counts) in [("/home/ed/.netrc", true), ("/home/app/.netrc", false)]
+    val n = node("file", title, 1)
+    val (ctx, c) = pendingContext([n, co], [n.id.shown])
+    val shown = planned(deltaOf(p, c, [printed("git=yes\nlogin=ed\ntype=absent\nunread=no\nhome=/home/ed\n")], ctx))
+    assertEq(shown.startsWith("+ "), counts)
+  assert(gitCredential("/.netrc", ["/"]))
+  assert(!gitCredential("/home/ed/.sshx/a", ["/home/ed"]))
+
+// The stub host whose login's home directory is `home`.
+private class HomedTransport(dir: string, home: string): Transport
+  private val inner = StubTransport(dir)
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] =
+    inner.run(s"HOME=${sq(home)}\nexport HOME\n" + script, input)
+
+  override close() -> Result[unit, TransportError] = inner.close()
+
+@test("a repo read with a file of the same run: the plan shows `?`, the apply reads it and checks it out")
+gitCheckoutCredentialApplied()
+  val (dir, o) = gitHost("git-credential")
+  val app = s"$dir/app"
+  _ = fs.createDirAll(s"$dir/home")
+  // git finds the repository by the `insteadOf` of the configuration this run writes.
+  val config = node(
+    "file",
+    s"$dir/home/.gitconfig",
+    1,
+    [("content", StrV(s"[url \"$dir/\"]\n\tinsteadOf = nowhere:\n"))]
+  )
+  val g = graphOf([config, following(app, "nowhere:origin.git", "branch", "main")])
+  val engine = () -> engineIn(dir, HomedTransport(dir, s"$dir/home"))
+  val first = planText(stubPlan(engine(), g, "debian12"), dir)
+  assert(
+    first.contains(
+      "gitCheckout /T/app from nowhere:origin.git branch main at ? (`file /T/home/.gitconfig` is not applied yet)"
+    )
+  )
+  val e = engine()
+  assertEq(outcomesOf(e.apply(stubPlan(e, g, "debian12"))), "changed changed")
+  assertEq(headOf(app), o.commits(2))
+  assert(planText(stubPlan(engine(), g, "debian12"), dir).contains("no changes"))
+  // Without the file, the repo cannot be read.
+  _ = fs.removeDirAll(s"$dir/home")
+  _ = fs.createDirAll(s"$dir/home")
+  val alone = graphOf([following(app, "nowhere:origin.git", "branch", "main")])
+  assert(
+    planText(stubPlan(engine(), alone, "debian12"), dir).contains(
+      "cannot be planned: the branch `main` of nowhere:origin.git cannot be read: "
+    )
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a checkout comes after its account's SSH and git files, wherever they are declared, unless told otherwise")
+gitCheckoutCredentialOrder()
+  val titles = (g: Graph) -> g.nodes.map(n -> n.id.shown).mkString(", ")
+  val url = "git@e.com:a.git"
+  val co = following("/srv/app", url, "branch", "main", [("owner", StrV("app"))])
+  val user = node("user", "app", 1, [("home", PathV("/var/lib/app"))])
+  val key = node("file", "/var/lib/app/.ssh/id_ed25519", 1)
+  val edit = node("lineInFile", "/var/lib/app/.ssh/known_hosts", 1, [("line", StrV("x"))])
+  assertEq(
+    titles(graphOf([co, key, edit, user])),
+    s"${key.id.shown}, ${edit.id.shown}, user app, gitCheckout /srv/app"
+  )
+  // The usual home of an account the program does not declare, the login's, and the host's file.
+  for (title, owner, first) in [
+    ("/home/app/.netrc", "app", true),
+    ("/root/.netrc", "root", true),
+    ("/root/.ssh/known_hosts", "", true),
+    ("/etc/ssh/ssh_known_hosts", "", true),
+    ("/home/bea/.netrc", "app", false),
+    ("/home/app/.profile", "app", false)
+  ]
+    val fields: List[(string, Value)] = if owner.isEmpty then [] else [("owner", StrV(owner))]
+    val g = graphOf([following("/srv/app", url, "branch", "main", fields), node("file", title, 1)])
+    assertEq(g.nodes(0).id.kind, if first then "file" else "gitCheckout")
+  // One removed, one inside the checkout, and one ordered after it keep their places.
+  val gone = node("file", "/var/lib/app/.netrc", 1, [("present", BoolV(false))])
+  assertEq(titles(graphOf([user, co, gone])), "user app, gitCheckout /srv/app, file /var/lib/app/.netrc")
+  val inside = following("/var/lib/app", url, "branch", "main", [("owner", StrV("app"))])
+  assertEq(titles(graphOf([user, inside, key])), s"user app, gitCheckout /var/lib/app, ${key.id.shown}")
+  val b = GraphBuilder()
+  val u = b.add(user)
+  val c = b.add(co)
+  val k = b.add(key)
+  b.order(c, k, After, at(2))
+  assertEq(titles(b.finish()), s"user app, gitCheckout /srv/app, ${key.id.shown}")
+  assertEq(u, 0)
+
+@test("a checkout at a path that what comes before it fills is refused when the host is planned")
+gitCheckoutFilledBefore()
+  val p = GitCheckoutProvider()
+  val co = following("/srv/app", "https://e.com/a.git", "branch", "main", [("owner", StrV("app"))])
+  val home = ("home", PathV("/srv/app"))
+  val user = node("user", "app", 1, [home])
+  val keys = (ks: List[string]) -> node("user", "app", 1, [home, ("authorizedKeys", ListV(ks.map(k -> StrV(k))))])
+  val why = (shown: string) ->
+    s"error: `$shown`, applied before this checkout, puts files in /srv/app, and fettle never checks out over files: check out into a directory of its own, or declare that one `after` the checkout"
+  for (u, n, filled) in [
+    (user, node("directory", "/srv", 1), ""),
+    (user, node("directory", "/srv/app", 1), ""),
+    (user, node("file", "/srv/application", 1), ""),
+    (user, node("file", "/srv/app/.env", 1, [("present", BoolV(false))]), ""),
+    (user, node("file", "/srv/app/.ssh/id_ed25519", 1), "file /srv/app/.ssh/id_ed25519"),
+    (user, node("directory", "/srv/app/.ssh", 1), "directory /srv/app/.ssh"),
+    (user, node("authorizedKey", "app", 1), "authorizedKey app"),
+    (user, node("authorizedKey", "bea", 1), ""),
+    (user, node("authorizedKey", "bea", 1, [("path", StrV("/srv/app/keys"))]), "authorizedKey bea"),
+    (keys(["ssh-ed25519 AAAA a"]), node("directory", "/srv", 1), "user app"),
+    (keys([]), node("directory", "/srv", 1), "")
+  ]
+    val (ctx, c) = pendingContext([u, n, co], [u.id.shown, n.id.shown])
+    assertEq(
+      planned(deltaOf(p, c, [printed("git=yes\nlogin=root\naccount=missing\ntype=absent\n")], ctx)),
+      if filled.isEmpty then "+ from https://e.com/a.git branch main at ?, owner app (user not created yet)" else why(
+        filled
+      )
+    )
+  // A checkout that is there already is not made, so what is put in it does not matter.
+  val env = node("file", "/srv/app/.env", 1)
+  val (ctx, c) = pendingContext([env, co], [env.id.shown])
+  val sha = "0123456789abcdef0123456789abcdef01234567"
+  val there = s"git=yes\nlogin=root\ntype=repo\nowner=app:app\ncheckout=yes\nhead=$sha\norigin=https://e.com/a.git\nchanged=0\nuntracked=1\nlocal=\nunpushed=\nstash=no\nremote=$sha\n"
+  assertEq(planned(deltaOf(p, c, [printed(there)], ctx)), "=")
