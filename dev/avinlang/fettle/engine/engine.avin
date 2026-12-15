@@ -73,8 +73,8 @@ impl Entry
 data PlannedAction(target: int, action: string, sources: Vector[int], pending: bool, after: int)
 
 // A host's plan: its graph, what each resource needs (one entry per node, in the graph's order), the
-// actions to run, what the host's pending record holds, and the pending actions whose resource the
-// program no longer declares, which are dropped.
+// actions to run, what the host's pending record holds, and the pending actions the kind of a resource
+// the program declares no longer offers, which are dropped.
 data Plan(
     host: string,
     facts: Facts,
@@ -316,12 +316,15 @@ class Engine(
         Ok((d, _)) if d.inSync -> ()
         _ -> ctx.toApply += node.id
       i += 1
-    // A pending action is dropped once its resource, or the action itself, is no longer declared.
-    val stillDeclared = (r: Pending) -> graph.nodes.exists(
+    // A pending action of a resource the program does not declare stays in the record and is neither
+    // run nor shown: another program may apply to this host too and owe it (decision 247). One of a
+    // declared resource whose kind no longer offers the action is dropped.
+    val ours = recorded.filter(r -> graph.nodes.exists(n -> n.id == r.id))
+    val offered = (r: Pending) -> graph.nodes.exists(
       n -> n.id == r.id && !providers(n.id.kind).exists(p -> !p.offers(n, r.action))
     )
-    val declared = recorded.filter(stillDeclared)
-    val dropped = recorded.filter(r -> !stillDeclared(r))
+    val declared = ours.filter(offered)
+    val dropped = ours.filter(r -> !offered(r))
     Ok(Plan(host, facts, graph, entries.toVector, actionsOf(graph, entries.toVector, declared), recorded, dropped))
 
   // The actions a plan runs: each trigger with a source that changes, and each pending action, once

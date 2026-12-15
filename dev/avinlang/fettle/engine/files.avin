@@ -280,8 +280,13 @@ private validateLine(node: Node) -> Result[Option[string], string] = node.field(
   None -> Ok(None)
   Some(CommandV(_, _, Some(_), _)) -> Err("a `validate` command takes no standard input")
   Some(CommandV(text, _, None, true)) ->
-    val t = text.replace(s"'$stagedPath'", "%s").replace(stagedPath, "%s")
-    if !t.contains("%s") then return Err("a `validate` command names the file it checks as `%s`")
+    // Inside the shell's double quotes the evaluator wrote the `$` of `staged` escaped, and the
+    // parameter stands there as it is; anywhere else it takes quotes of its own.
+    val inner = text.replace("\\" + stagedPath, "${1}")
+    val t = inner.replace(s"'$stagedPath'", "%s").replace(stagedPath, "%s")
+    if inner == text && !t.contains("%s") then return Err(
+      "a `validate` command names the file it checks as `%s`"
+    )
     Ok(Some(s"/bin/sh -c ${quote(t.replace("%s", "\"$1\""))?} fettle \"$$t\" </dev/null"))
   Some(CommandV(program, args, None, false)) ->
     val words = word(StrV(program)) :: args.map(a -> word(a).replace(stagedPath, "%s"))

@@ -1310,7 +1310,7 @@ user.
     resource and its trigger's sources, or right after the resource when no trigger names it,
     together with any trigger of this run so the action runs once; the plan shows a pending action
     there though nothing changes. The record is JSON lines of kind, title and action; one whose
-    resource is no longer declared is shown, dropped and cleared. A change whose steps fail leaves
+    resource the program does not declare stays as it is (247). A change whose steps fail leaves
     its actions pending, since it may have changed part of the file. A failed action fails its
     resource, so its dependents not yet applied are skipped. Review with the user.
 40. **Secrets are read when a run needs them**, not at evaluation: a `SecretV` keeps its source
@@ -1417,8 +1417,10 @@ user.
     Every `package` is ordered after every `aptRepository` (a known relationship, shown as "packages
     and upgrades come after package repositories", 241). Review with the user.
 54. **Services.** systemd's probe reads `LoadState`, `is-enabled`, `is-active` and
-    `NeedDaemonReload`. `enabled`, `enabled-runtime`, `alias`, `linked` and `linked-runtime` are
-    enabled; `static`, `indirect`, `generated` and `transient` units are as declared whichever way
+    `NeedDaemonReload`. `enabled`, `enabled-runtime`, `linked` and `linked-runtime` are enabled.
+    `is-enabled` answers `alias` for another name of a unit whether or not the unit is enabled
+    (Fedora's `dnf-automatic.timer` is `dnf5-automatic.timer`), so the probe then asks about the
+    unit itself, by its `Id`; `enable` and `disable` follow an alias themselves. `static`, `indirect`, `generated` and `transient` units are as declared whichever way
     (systemd decides them); a masked unit declared running or enabled cannot be planned unless it
     is declared `masked = false` (243). A unit not
     installed yet (its package comes in the same run) plans as `start, enable (not installed yet)`.
@@ -3914,3 +3916,12 @@ user.
     the other adding a line to it, so the graph refuses an `authorizedKey` of the default file
     for a present `user` that declares `authorizedKeys` (`E0464`, both positions shown). A key in
     another `path`, and a `user` that leaves `authorizedKeys` unset, are fine.
+247. **A pending action of a resource the program does not declare is kept** (2026-12-15; revises 39).
+    A host may be applied to by more than one program, and they share its pending record: the plan
+    of one used to drop every action whose resource it did not declare, and its apply cleared them,
+    so a restart another program's failed run owed was lost. Such an action now stays in the record,
+    neither run, shown nor counted as work, until a program that declares the resource runs it. The
+    cost is that an action owed by a resource taken out of the only program stays recorded; it does
+    nothing unless the resource is declared again, when it runs once. An action of a declared
+    resource whose kind no longer offers it is still dropped and said so (214), since the program
+    that declares the resource is the one that decides its actions.

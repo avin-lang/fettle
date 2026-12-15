@@ -29,6 +29,10 @@ data Value
   SecretV(source: string, parts: List[Value])
   // A command: the program, its arguments, and its standard input if any.
   CommandV(program: string, args: List[Value], stdin: Option[Value], shell: bool)
+  // A function of a pattern's groups that only puts them into text (`replaceInFile`'s `replacement`,
+  // decision 239): its parameters, and its text's parts in order, a string for its own text and an
+  // int for the place of a parameter (1 for the first).
+  FunctionV(params: List[string], parts: List[Value])
   // A reference to a resource of the graph.
   RefV(id: ResourceId)
   // A group of resources a role call made: what `after` on it orders after.
@@ -175,6 +179,7 @@ impl Value
         Some(i) -> s".stdin(${i.shown})"
         None -> ""
       s"$head(${(StrV(p) :: args).map(a -> a.shown).mkString(", ")})$input"
+    FunctionV(ps, parts) -> functionText(ps, parts)
     RefV(id) -> s"<${id.shown}>"
     GroupV(ids) -> s"<${ids.map(i -> i.shown).mkString(", ")}>"
 
@@ -188,6 +193,26 @@ impl Value
     VariantV(_, _, fs) -> fs.exists((_, v) -> v.holdsSecret)
     CommandV(_, args, stdin, _) -> args.exists(v -> v.holdsSecret) || stdin.exists(v -> v.holdsSecret)
     _ -> false
+
+// The function of `params` making the text of `parts`, as fettle writes it: `a -> "${a}b"`, each parameter in braces where what follows would read as part of its name, a literal `$` as `$$`.
+private functionText(params: List[string], parts: List[Value]) -> string
+  val out = StringWriter()
+  var rest = parts
+  while rest.nonEmpty
+    rest.head match
+      IntV(i) ->
+        val joined = rest.tail.headOption match
+          Some(StrV(t)) -> t.charIterator().take(1).exists(c -> c.isLetterOrDigit || c == '_')
+          _ -> false
+        val name = params(int(i) - 1)
+        out.write(if joined then "${" + name + "}" else "$" + name)
+      StrV(t) ->
+        val q = quote(t.replace("$", "$$"))
+        out.write(q.slice(1, q.byteLength - 1))
+      _ -> ()
+    rest = rest.tail
+  val names = if params.length == 1 then params.head else s"(${params.mkString(", ")})"
+  s"$names -> \"${out.text}\""
 
 // `text` in double quotes with its quotes, backslashes and line ends escaped.
 quote(text: string) -> string

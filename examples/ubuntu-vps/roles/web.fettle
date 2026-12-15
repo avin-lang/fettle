@@ -66,7 +66,10 @@ role nginxSite(site: Site)
     _ -> false
 
   /* The site, written once the certificate is there (`after cert`). It keeps
-     serving `webroot` for the challenges of each renewal.
+     serving `webroot` for the challenges of each renewal. `validate` has
+     nginx test the staged copy, inside a minimal configuration of its own,
+     before it replaces the site in place: a mistake in the template stops
+     the run here and the old site stays.
      */
   val conf = file "/etc/nginx/sites-available/${site.domain}"
     content = render(
@@ -75,6 +78,12 @@ role nginxSite(site: Site)
       certificate = certificate,
       http2Line = !oldNginx,
     )
+    validate = sh"""
+      conf=$$(mktemp)
+      trap 'rm -f "$$conf"' EXIT
+      echo "events {} http { include $staged; }" >"$$conf"
+      nginx -t -q -c "$$conf"
+      """
     after cert
 
   val enabled = symlink "/etc/nginx/sites-enabled/${site.domain}"
