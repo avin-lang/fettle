@@ -9,10 +9,21 @@ Containers that fettle's integration tests connect to over SSH, run in their own
 | `ubuntu2404` | `ubuntu:24.04` | systemd | `ssh` |
 | `ubuntu2604` | `ubuntu:26.04` | systemd | `ssh` |
 | `alpine3` | `alpine:3.20` | OpenRC | `sshd` |
+| `fedora44` | `fedora:44` (dnf5) | systemd | `sshd` |
+| `rocky9` | `rockylinux/rockylinux:9` (dnf4) | systemd | `sshd` |
 
 `ubuntu2604` is what a 26.04 server is: its `sudo` is sudo-rs (the others have classic sudo, and
 alpine3 doas as well), systemd 259 and OpenSSH 10. sudo-rs ignores `Defaults requiretty`, so the
 requiretty tests run on ubuntu2404 only.
+
+`fedora44` and `rocky9` are built from one directory, `images/dnf`, with the base image as a build
+argument. They install from a repository inside the image and from nowhere else (the distribution's
+own are disabled), so their tests need no network; only building the image does. `make-repo.sh` there
+lists what it holds: the distribution's packages the tests install, and small packages of its own in
+several versions, with a provided name, an obsoleted package and a signed one. A test that needs
+another package adds it there, and `reset` rebuilds. Neither has Python beyond the one Rocky's dnf is
+written in, so a test that needs it belongs on another target. Out of reach in a container: an
+upgraded kernel and the reboot it asks for, SELinux, and firewalld, which is not installed.
 
 Each has two users, both with key-only SSH login (password login is off):
 
@@ -57,7 +68,8 @@ keeps its state in `tests/integration/.state`.
     Host fettle-debian12            user fettle, passwordless sudo
     Host fettle-debian12-pw         user fettlepw, sudo with a password
 
-(and likewise `fettle-ubuntu2404`, `fettle-ubuntu2604`, `fettle-alpine3`). Each block names the mapped port, the test
+(and likewise `fettle-ubuntu2404`, `fettle-ubuntu2604`, `fettle-alpine3`, `fettle-fedora44`,
+`fettle-rocky9`). Each block names the mapped port, the test
 private key, `StrictHostKeyChecking accept-new`, and a known_hosts file in the state directory. A test run
 reads the file, or runs `ssh -F "$(./targets.zsh state-dir)/ssh_config" fettle-debian12 ...`, and
 uses `reset <name>` to
@@ -67,7 +79,8 @@ known_hosts entry for the port.
 The state directory is inside the git directory, and `.state/` is git-ignored; no private key is
 committed.
 
-fettle's own SSH tests (`tests/ssh_integration_tests.avin`, every test named `ssh target: …`) read
+fettle's own SSH tests (`tests/ssh_integration_tests.avin`, and `tests/dnf_integration_tests.avin` for
+the dnf targets; every test named `ssh target: …`) read
 the state directory's `ssh_config`, finding it as `targets.zsh` does. Without it, or with a target that does not answer, each says it is skipped and
 passes. To run them for real, from the repository root:
 
@@ -79,7 +92,7 @@ groups, files, directories and cron jobs, and doas on alpine3. The targets are s
 run on the machine, several at a time, so every name a test makes carries a token of its run
 (process and time, from `named` and `account` in `ssh_integration_tests.avin`; a new test uses them
 for each name it creates) and the test removes what it made. What a run cannot make its own stays
-shared: the packages and services it installs (`nginx`, `cron`), the doas rule for `fettle`, fettle's
+shared: the packages and services it installs (`nginx`, `cron`, the dnf targets' `fettle-…` packages), the doas rule for `fettle`, fettle's
 own pending-trigger record (`/var/lib/fettle/pending`, `~/.local/state/fettle/pending`), and the
 crontabs and `/etc/cron.d`, in which a test looks only at its own jobs. `reset <name>` gives a fresh
 target.

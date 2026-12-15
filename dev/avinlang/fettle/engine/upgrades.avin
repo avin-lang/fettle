@@ -6,9 +6,9 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell}
 
 // The provider of `upgrade` (decision 228): every installed package the host's manager has a newer
 // version of, upgraded in one transaction. The title is the mode. `safe` upgrades and removes
-// nothing (`apt-get upgrade`, `dnf upgrade` without obsoletes, `apk upgrade`); `full` lets the
-// manager install, replace and remove what the upgrade needs (`apt-get dist-upgrade`, `dnf upgrade`
-// with obsoletes and erasing allowed, `apk upgrade --available`).
+// nothing (`apt-get upgrade`, `dnf upgrade` of the packages the probe found, `apk upgrade`); `full`
+// lets the manager install, replace and remove what the upgrade needs (`apt-get dist-upgrade`, `dnf
+// upgrade` with obsoletes and erasing allowed, `apk upgrade --available`).
 //
 // The probe asks the manager to simulate the upgrade and prints, for each package it would touch,
 // `upgrade:<name>=<installed> <new>` (the installed version left out where it is not known),
@@ -36,12 +36,12 @@ private val aptSimulated: string = "$1 == \"Inst\" { if ($3 ~ /^\\[/) { o = $3; 
 
 // The awk program that reads rpm's installed packages (`have <name>.<arch> <version>`), then `dnf
 // check-update`: `<name>.<arch> <version> <repository>` for each upgrade (one row may wrap onto the
-// next line), then, under `Obsoleting Packages`, each package that replaces others followed by the
-// indented packages it replaces. A replacement of a package by its own newer version is already one
-// of the upgrades.
+// next line; dnf5 puts the heading `Upgrades` above them), then, under `Obsoleting Packages`, each
+// package that replaces others followed by the indented packages it replaces. A replacement of a
+// package by its own newer version is already one of the upgrades.
 private val dnfChecked: string = "$1 == \"have\" { have[$2] = $3; next } "
   + "/^Obsoleting/ { obs = 1; k = 0; next } "
-  + "NF == 0 { next } "
+  + "NF == 0 || (k == 0 && NF == 1 && $1 !~ /\\./) { next } "
   + "{ if (k == 0) lead = substr($0, 1, 1); for (i = 1; i <= NF; i++) w[k++] = $i; if (k < 3) next; k = 0; "
   + "n = w[0]; sub(/\\.[^.]*$/, \"\", n); "
   + "if (!obs) { up[n] = 1; print \"upgrade:\" n \"=\" ((w[0] in have) ? have[w[0]] \" \" : \"\") w[1] } "
@@ -104,14 +104,22 @@ apkUpgradeProbe(mode: UpgradeMode, root: string) -> string =
     + s"if [ -d $root/lib/modules ] && [ ! -d \"$root/lib/modules/$$k\" ]; then echo \"reboot=$$k\"; fi\n"
     + "exit 0"
 
+// The names of the packages the probe `p` found a newer version of, each once.
+upgradedNames(p: Probed) -> Vector[string]
+  val out = Buffer[string]()
+  for (k, _) in p.entries
+    if k.startsWith("upgrade:") && !out.contains(k.drop(8)) then out += k.drop(8)
+  out.toVector
+
 // The line that upgrades the host in `mode`, waiting up to `wait` seconds for the manager's lock
-// (decision 231).
-upgradeAllLine(m: Manager, mode: UpgradeMode, wait: long) -> string = m match
+// (decision 231). `words` are the packages to upgrade, as shell words, which only a safe upgrade by dnf
+// names: a `dnf upgrade` of everything replaces obsoleted packages whatever `obsoletes` is set to.
+upgradeAllLine(m: Manager, mode: UpgradeMode, wait: long, words: string) -> string = m match
   Apt ->
     val conf = "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
     s"${managerCommand(m, s"${aptVerb(mode)} -y", wait)} $conf"
   Dnf ->
-    val obsoletes = if mode == Full then "--setopt=obsoletes=True --allowerasing" else "--setopt=obsoletes=False"
+    val obsoletes = if mode == Full then "--setopt=obsoletes=True --allowerasing" else s"--setopt=obsoletes=False $words"
     s"${managerCommand(m, "upgrade -y", wait)} $obsoletes"
   Apk -> managerCommand(m, apkUpgradeVerb(mode), wait)
 
@@ -186,7 +194,7 @@ class UpgradeProvider(val root: string = ""): Provider
     if m != Dnf && !ctx.marked("index") && indexStale(delta.current, refreshOf(node))
       out += lineStep(refreshLine(m, wait))
       ctx.mark("index")
-    out += lineStep(upgradeAllLine(m, mode, wait))
+    out += lineStep(upgradeAllLine(m, mode, wait, wordsOf(upgradedNames(delta.current))?))
     Ok(out.toVector)
 
   override notes(node: Node, found: Probed, ctx: Context) -> Vector[string] = found.get("reboot") match

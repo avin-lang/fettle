@@ -80,9 +80,10 @@ private val pendingLogic: string = "pending() {\n"
 // apt-get, dnf and apk share the logic of installing and removing: each word not an option is a
 // package, `name=version` (`name-version` for dnf) an exact one; the version installed is that or
 // the candidate in `repo/`. An upgrade naming no package upgrades the whole system as `pending`
-// says, fully under `dist-upgrade`, `--allowerasing` (dnf) or `--available` (apk).
+// says, fully under `dist-upgrade`, `--available` (apk), or by dnf, which replaces obsoleted packages
+// then whatever `obsoletes` is set to.
 private val installLogic: string = pendingLogic
-  + "skip=0; words=0; full=\n"
+  + "skip=0; words=0; full=${live:-}\n"
   + "[ \"$cmd\" = dist-upgrade ] && full=1\n"
   + "for a in \"$@\"; do\n"
   + "  if [ $skip = 1 ]; then skip=0; continue; fi\n"
@@ -210,7 +211,8 @@ val rpmStub: string = "#!/bin/sh\n"
 // dnf first reads the repositories of `yum.repos.d/` that are enabled, so a package one of them
 // serves (`serves/<id>/<name>`, its version) is in `repo/` from then on. `dnf -q check-update
 // --setopt=obsoletes=…` prints the upgrades as dnf does (`sim` in place of them when the host has
-// one), the obsoleting packages when obsoletes are on, and exits 100 when there are any.
+// one), the obsoleting packages when obsoletes are on, and exits 100 when there are any. A name a
+// package provides installs and upgrades that package, but removes nothing, as with dnf5.
 val dnfStub: string = "#!/bin/sh\n"
   + pendingLogic
   + "for f in \"$STUB\"/yum.repos.d/*.repo; do\n"
@@ -245,7 +247,7 @@ val dnfStub: string = "#!/bin/sh\n"
   + "spec() {\n"
   + "  for a in \"$@\"; do\n"
   + "    n=$a\n"
-  + "    [ -f \"$STUB/provides/$a\" ] && n=$(cat \"$STUB/provides/$a\")\n"
+  + "    [ \"$cmd\" != remove ] && [ -f \"$STUB/provides/$a\" ] && n=$(cat \"$STUB/provides/$a\")\n"
   + "    for p in \"$STUB\"/repo/*; do\n"
   + "      b=${p##*/}\n"
   + "      case \"$a\" in\n"

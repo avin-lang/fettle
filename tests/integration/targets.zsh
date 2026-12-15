@@ -47,8 +47,13 @@ state_dir() {
 stdir=$(state_dir)
 profile=${FETTLE_COLIMA_PROFILE:-fettle}
 ctx=${FETTLE_DOCKER_CONTEXT:-colima-$profile}
-all_targets=(debian12 ubuntu2404 ubuntu2604 alpine3)
+all_targets=(debian12 ubuntu2404 ubuntu2604 alpine3 fedora44 rocky9)
 prefix=fettle-target-
+
+# The targets built from `images/dnf`, each with its base image; another is built from the directory
+# of its own name.
+typeset -A dnf_base
+dnf_base=(fedora44 fedora:44 rocky9 rockylinux/rockylinux:9)
 
 dk() { docker --context $ctx "$@" }
 
@@ -130,15 +135,20 @@ ssh_config_block() {
 }
 
 start_one() {
-  local n=$1 p i
+  local n=$1 p i image=$here/images/$1
+  local -a base
+  if (( ${+dnf_base[$n]} )); then
+    image=$here/images/dnf
+    base=(--build-arg BASE=${dnf_base[$n]})
+  fi
   if is_running $n; then
     print "$n: already running"
     return 0
   fi
   dk rm -f $prefix$n >/dev/null 2>&1 || true
   print "$n: building image"
-  dk build -q -t fettle-target-img-$n --build-arg "PUBKEY=$(<$stdir/id_ed25519.pub)" \
-    $here/images/$n >/dev/null
+  dk build -q -t fettle-target-img-$n --build-arg "PUBKEY=$(<$stdir/id_ed25519.pub)" $base \
+    $image >/dev/null
   print "$n: starting"
   dk run -d --name $prefix$n --hostname $n --label fettle.target=$n \
     ${=$(run_args $n)} -p 127.0.0.1::22 fettle-target-img-$n >/dev/null

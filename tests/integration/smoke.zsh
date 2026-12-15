@@ -9,9 +9,10 @@ stdir=$($here/targets.zsh state-dir)
 failures=0
 checked=0
 
-declare -A expected_id expected_init
-expected_id=(debian12 debian ubuntu2404 ubuntu ubuntu2604 ubuntu alpine3 alpine)
-expected_init=(debian12 systemd ubuntu2404 systemd ubuntu2604 systemd alpine3 openrc)
+declare -A expected_id expected_init sshd_unit
+expected_id=(debian12 debian ubuntu2404 ubuntu ubuntu2604 ubuntu alpine3 alpine fedora44 fedora rocky9 '"rocky"')
+expected_init=(debian12 systemd ubuntu2404 systemd ubuntu2604 systemd alpine3 openrc fedora44 systemd rocky9 systemd)
+sshd_unit=(debian12 ssh ubuntu2404 ssh ubuntu2604 ssh fedora44 sshd rocky9 sshd)
 
 fail() { print "  FAIL: $*"; failures=$(( failures + 1 )) }
 ok() { print "  ok: $*" }
@@ -25,7 +26,7 @@ on() {
   ssh -F $cfg $host "$@"
 }
 
-for n in debian12 ubuntu2404 ubuntu2604 alpine3; do
+for n in debian12 ubuntu2404 ubuntu2604 alpine3 fedora44 rocky9; do
   grep -q "^Host fettle-$n\$" $cfg || continue
   checked=$(( checked + 1 ))
   print "== $n"
@@ -50,7 +51,8 @@ for n in debian12 ubuntu2404 ubuntu2604 alpine3; do
     systemd)
       state=$(on fettle-$n 'systemctl is-system-running' 2>&1) || true
       if [[ $state == running || $state == degraded ]]; then ok "systemd is-system-running: $state"; else fail "systemd is-system-running: '$state'"; fi
-      if on fettle-$n 'sudo systemctl restart ssh && systemctl is-active ssh' >/dev/null 2>&1; then ok "systemctl restart ssh"; else fail "systemctl restart ssh"; fi
+      unit=${sshd_unit[$n]}
+      if on fettle-$n "sudo systemctl restart $unit && systemctl is-active $unit" >/dev/null 2>&1; then ok "systemctl restart $unit"; else fail "systemctl restart $unit"; fi
       ;;
     openrc)
       comm=$(on fettle-$n 'cat /proc/1/comm' 2>&1) || comm=""
