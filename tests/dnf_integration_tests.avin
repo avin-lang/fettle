@@ -1,0 +1,399 @@
+module tests
+
+// Integration tests against the dnf targets of `tests/integration/`: `fedora44` (dnf5) and `rocky9`
+// (dnf4). What every target is tested for runs here on these two, by the functions of
+// `ssh_integration_tests.avin`; then what only a dnf host has. They install from the repository in the
+// target's image (`images/dnf/make-repo.sh` lists its packages) and need no network.
+import avin.fs
+
+import dev.avinlang.fettle.cli.{RunArgs, apply as applyCommand, plan as planCommand, plans as runPlans}
+import dev.avinlang.fettle.report.{showRunPlan}
+import dev.avinlang.fettle.transport.{BecomeTransport, SshTransport, Sudo, SudoPassword, Transport}
+
+@test("ssh target: plan and apply a package, directory, files, service and triggers on fedora44")
+applyFedora() = appliesTo("fettle-fedora44")
+
+@test("ssh target: plan and apply a package, directory, files, service and triggers on rocky9")
+applyRocky() = appliesTo("fettle-rocky9")
+
+@test("ssh target: a package no repository holds cannot be planned on fedora44")
+missingFedora() = missingPackages("fettle-fedora44")
+
+@test("ssh target: a package no repository holds cannot be planned on rocky9")
+missingRocky() = missingPackages("fettle-rocky9")
+
+// Another dnf installing `fettle-slow`, which makes /run/fettle-slow once dnf is at work, its lock
+// held, and then takes five seconds.
+private val slowInstall: string = "dnf -y remove fettle-slow; rm -f /run/fettle-slow; dnf -y install fettle-slow &\n"
+  + "while [ ! -e /run/fettle-slow ]; do sleep 0.1; done; touch \"$1\"; wait; dnf -y remove fettle-slow"
+
+@test("ssh target: a package waits for another dnf at work on fedora44")
+lockFedora() = waitsForLock("fettle-fedora44", slowInstall, 5)
+
+@test("ssh target: a package waits for another dnf at work on rocky9")
+lockRocky() = waitsForLock("fettle-rocky9", slowInstall, 5)
+
+@test("ssh target: the base settings (sysctl, hostname, timezone, mount) apply, converge and go on fedora44")
+baseSettingsFedora() = baseSettingsOn("fettle-fedora44")
+
+@test("ssh target: the base settings (sysctl, hostname, timezone, mount) apply, converge and go on rocky9")
+baseSettingsRocky() = baseSettingsOn("fettle-rocky9")
+
+@test("ssh target: cron jobs as files in /etc/cron.d on fedora44 with cronie: applied, unchanged, changed, removed")
+cronFedora() = cronOn("fettle-fedora44", true, "cronie")
+
+@test("ssh target: cron jobs as files in /etc/cron.d on rocky9 with cronie: applied, unchanged, changed, removed")
+cronRocky() = cronOn("fettle-rocky9", true, "cronie")
+
+// On one of the two, as it waits for cron's next minute and both run cronie.
+@test("ssh target: a cron job's variables reach it from its file in /etc/cron.d on rocky9 with cronie", timeout: 240)
+cronEnvRocky() = cronEnvOn("fettle-rocky9", true, "cronie", "crond")
+
+@test("ssh target: systemd's extras on fedora44: unit files reloaded, masked, a user's own service")
+systemdFedora() = systemdOn("fettle-fedora44", "systemd-pam")
+
+@test("ssh target: systemd's extras on rocky9: unit files reloaded, masked, a user's own service")
+systemdRocky() = systemdOn("fettle-rocky9", "systemd-pam")
+
+@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on fedora44")
+linesFedora() = linesOn("fettle-fedora44")
+
+@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on rocky9")
+linesRocky() = linesOn("fettle-rocky9")
+
+@test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on fedora44 (gawk)")
+replacesFedora() = replacesOn("fettle-fedora44")
+
+@test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on rocky9 (gawk)")
+replacesRocky() = replacesOn("fettle-rocky9")
+
+@test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on fedora44 (gawk)")
+blocksFedora() = blocksOn("fettle-fedora44")
+
+@test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on rocky9 (gawk)")
+blocksRocky() = blocksOn("fettle-rocky9")
+
+@test("ssh target: lineInFile placements and replaceInFile on fedora44 (gawk)")
+replaceFedora() = replaceOn("fettle-fedora44")
+
+@test("ssh target: lineInFile placements and replaceInFile on rocky9 (gawk)")
+replaceRocky() = replaceOn("fettle-rocky9")
+
+@test("ssh target: a directory tree copied and purged on fedora44")
+treeFedora() = treeOn("fettle-fedora44")
+
+@test("ssh target: a directory tree copied and purged on rocky9")
+treeRocky() = treeOn("fettle-rocky9")
+
+@test("ssh target: a group and a user in it on fedora44: applied, unchanged, changed, removed")
+accountsFedora() = accountsOn("fettle-fedora44")
+
+@test("ssh target: a group and a user in it on rocky9: applied, unchanged, changed, removed")
+accountsRocky() = accountsOn("fettle-rocky9")
+
+@test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on fedora44")
+authorizedKeyFedora() = authorizedKeyOn("fettle-fedora44")
+
+@test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on rocky9")
+authorizedKeyRocky() = authorizedKeyOn("fettle-rocky9")
+
+@test("ssh target: a user and its primary group both declared absent go in one apply on fedora44")
+accountsRemovedTogetherFedora() = accountsRemovedTogetherOn("fettle-fedora44")
+
+@test("ssh target: a user and its primary group both declared absent go in one apply on rocky9")
+accountsRemovedTogetherRocky() = accountsRemovedTogetherOn("fettle-rocky9")
+
+// A dnf target, with a project in `dir` that runs against it.
+private class DnfHost(val ssh: SshTransport, val alias: string, val dir: string, val kh: string)
+  val root: Transport = BecomeTransport(ssh, Sudo)
+
+  // What `script` prints as root.
+  sh(script: string) -> string = outOf(root, script)
+
+  // The role's body, for the runs that follow.
+  body(lines: Vector[string]) = writeProject(dir, direct(alias, kh).get, "Sudo", lines)
+
+  // The exit status of `fettle plan` and of `fettle apply --yes`, with the arguments `more`.
+  plan(more: Vector[string] = []) -> int = planCommand(boxArgs(dir, kh) ++ more)
+  apply(more: Vector[string] = []) -> int = applyCommand(boxArgs(dir, kh) ++ ["--yes"] ++ more)
+
+  // The plan as it is printed, each run of blanks one.
+  planned() -> string = runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
+    noVaults()
+  ).map(showRunPlan).getOrElse("").split(" ").filter(w -> w.nonEmpty).mkString(" ")
+
+  // The body applied, and a plan of it afterwards that has nothing to do.
+  converges()
+    assertEq(plan(), 2)
+    assertEq(apply(), 0)
+    assertEq(plan(), 0)
+
+  // `<name> <version>` of the package `name`, or `none`.
+  has(name: string) -> string = sh(s"rpm -q --qf '%{NAME} %{VERSION}' $name || echo none").trim.lines.last
+
+  // The packages `names` removed, without dnf.
+  without(names: string) = _ = sh(
+    s"for p in $names; do if rpm -q $$p >/dev/null 2>&1; then rpm -e $$p; fi; done"
+  )
+
+  // How many lines dnf has logged: each run of dnf as root adds some, and nothing else does.
+  dnfLog() -> string = sh("cat /var/log/dnf.log /var/log/dnf5.log 2>/dev/null | wc -l").trim
+
+  close()
+    _ = ssh.close()
+    _ = fs.removeDirAll(dir)
+
+// The dnf target `alias`, or `None` where it is not up.
+private dnfHost(alias: string) -> Option[DnfHost] = onTarget(alias).map(t ->
+  val (dir, kh) = scratchKnownHosts()
+  DnfHost(t, alias, dir, kh)
+)
+
+// A package through its versions on the target `alias`: installed at a pinned one, left alone, moved to
+// the newest, moved back to a pinned older one, and removed.
+private versionsOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  h.without("fettle-demo")
+  h.body(["package \"fettle-demo\"", "  version = \"1.0\""])
+  assert(h.planned().contains("+ package fettle-demo install 1.0"))
+  h.converges()
+  assertEq(h.has("fettle-demo"), "fettle-demo 1.0")
+  // Installed at any version, it is what a package with no version asks for.
+  h.body(["package \"fettle-demo\""])
+  assertEq(h.plan(), 0)
+  h.body(["package \"fettle-demo\"", "  version = \"latest\""])
+  assert(h.planned().contains("~ package fettle-demo upgrade 1.0-1 -> 2.0-1"))
+  h.converges()
+  assertEq(h.has("fettle-demo"), "fettle-demo 2.0")
+  // A pin with its release, older than what is installed.
+  h.body(["package \"fettle-demo\"", "  version = \"1.1-1\""])
+  h.converges()
+  assertEq(h.has("fettle-demo"), "fettle-demo 1.1")
+  h.body(["package \"fettle-demo\"", "  present = false"])
+  h.converges()
+  assertEq(h.has("fettle-demo"), "none")
+  // With no version, the newest is installed.
+  h.body(["package \"fettle-demo\""])
+  assert(h.planned().contains("+ package fettle-demo install 2.0-1"))
+  h.converges()
+  assertEq(h.has("fettle-demo"), "fettle-demo 2.0")
+  h.without("fettle-demo")
+  h.close()
+
+@test("ssh target: dnf installs a pinned version, the latest, an older pin, and removes, on fedora44")
+versionsFedora() = versionsOn("fettle-fedora44")
+
+@test("ssh target: dnf installs a pinned version, the latest, an older pin, and removes, on rocky9")
+versionsRocky() = versionsOn("fettle-rocky9")
+
+// `fettle-virtual`, which `fettle-demo` provides, on the target `alias`: installed, in place under
+// either name, and removed, the plan naming the package that goes.
+private virtualOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  h.without("fettle-demo")
+  h.body(["package \"fettle-virtual\""])
+  h.converges()
+  assertEq(h.has("fettle-demo"), "fettle-demo 2.0")
+  h.body(["package \"fettle-demo\"", "package \"fettle-virtual\"", "  version = \"latest\""])
+  assertEq(h.plan(), 0)
+  h.body(["package \"fettle-virtual\"", "  present = false"])
+  assert(h.planned().contains("(`fettle-virtual` is provided by `fettle-demo`, which is removed)"))
+  h.converges()
+  assertEq(h.has("fettle-demo"), "none")
+  h.close()
+
+@test("ssh target: a name another package provides is installed, in place and removed on fedora44")
+virtualFedora() = virtualOn("fettle-fedora44")
+
+@test("ssh target: a name another package provides is installed, in place and removed on rocky9")
+virtualRocky() = virtualOn("fettle-rocky9")
+
+// On the target `alias`, a plan with nothing to do runs no dnf: packages in place, one at the version
+// it pins, one absent, and the part `--only` leaves. One that lacks a package does run it, and an
+// unknown name beside the others is the only error.
+private quietOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  val note = named("/root/fettle-dnf-note")
+  h.without("fettle-demo fettle-upkeep")
+  _ = h.sh("rpm -i /srv/fettle/base/fettle-demo-1.1-1.noarch.rpm")
+  val settled = [
+    "package \"bash\"", "package \"sudo\"", "package \"fettle-demo\"", "  version = \"1.1\"",
+    "package \"fettle-upkeep\"", "  present = false"
+  ]
+  h.body(settled)
+  val before = h.dnfLog()
+  assertEq(h.plan(), 0)
+  assertEq(h.apply(), 0)
+  assertEq(h.dnfLog(), before)
+  h.body(["package \"fettle-upkeep\"", s"file \"$note\"", "  content = \"x\\n\""])
+  val only = ["--only", s"file $note"]
+  assertEq(h.plan(only), 2)
+  assertEq(h.apply(only), 0)
+  assertEq(h.plan(only), 0)
+  assertEq(h.sh(s"cat $note"), "x\n")
+  assertEq(h.has("fettle-upkeep"), "none")
+  assertEq(h.dnfLog(), before)
+  assertEq(h.plan(), 2)
+  assertEq(h.dnfLog() == before, false)
+  h.body(settled ++ ["package \"fettle-no-such-package\""])
+  assertEq(h.plan(), 1)
+  assert(h.planned().contains("there is no package `fettle-no-such-package` in the host's repositories"))
+  _ = h.sh(s"rm -f $note")
+  h.without("fettle-demo")
+  h.close()
+
+@test("ssh target: no dnf runs where every package is as declared, nor for what --only leaves out, on fedora44")
+quietFedora() = quietOn("fettle-fedora44")
+
+@test("ssh target: no dnf runs where every package is as declared, nor for what --only leaves out, on rocky9")
+quietRocky() = quietOn("fettle-rocky9")
+
+// A repository added on the target `alias` and a package of it, signed with the repository's key,
+// installed in the same run; a key that is not the pinned one writes nothing; the repository disabled,
+// and removed. dnf checks the signature against the key fettle imported.
+private repositoryOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  val id = named("fettle-signed")
+  val file = s"/etc/yum.repos.d/$id.repo"
+  val key = s"/etc/pki/rpm-gpg/RPM-GPG-KEY-$id"
+  val sum = h.sh("sha256sum /srv/fettle/RPM-GPG-KEY-signed | cut -d' ' -f1").trim
+  val repo = (pin: string, more: Vector[string]) -> [
+    s"rpmRepository \"$id\"",
+    "  baseurl = \"file:///srv/fettle/signed\"",
+    "  key = \"file:///srv/fettle/RPM-GPG-KEY-signed\"",
+    s"  keySha256 = \"$pin\""
+  ] ++ more
+  val imported = () -> h.sh("rpm -q gpg-pubkey --qf '%{SUMMARY}\\n' | grep -c 'tests@example.com'").trim
+  val forget = "for k in $(rpm -q gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\\n' | awk '/tests@example.com/ { print $1 }'); do rpm -e \"$k\"; done"
+  h.without("fettle-signed")
+  _ = h.sh(forget)
+  assertEq(imported(), "0")
+
+  h.body(repo("0".repeat(64), []))
+  assertEq(h.apply(), 1)
+  assertEq(h.sh(s"ls $file $key 2>/dev/null"), "")
+
+  h.body(repo(sum, []))
+  h.converges()
+  assertEq(imported(), "1")
+  h.body(repo(sum, []) ++ ["package \"fettle-signed\""])
+  h.converges()
+  assertEq(h.has("fettle-signed"), "fettle-signed 1.0")
+
+  // The repository and the package from nothing, in one run.
+  h.without("fettle-signed")
+  _ = h.sh(s"rm -f $file $key")
+  h.converges()
+  assertEq(h.has("fettle-signed"), "fettle-signed 1.0")
+
+  // A disabled repository offers nothing.
+  h.without("fettle-signed")
+  h.body(repo(sum, ["  enabled = false"]))
+  h.converges()
+  h.body(repo(sum, ["  enabled = false"]) ++ ["package \"fettle-signed\""])
+  assertEq(h.plan(), 1)
+
+  h.body([s"rpmRepository \"$id\"", "  present = false"])
+  h.converges()
+  assertEq(h.sh(s"ls $file $key 2>/dev/null"), "")
+  _ = h.sh(forget)
+  h.close()
+
+@test("ssh target: an rpmRepository with a signed package is added, refused for its key, disabled, removed on fedora44")
+repositoryFedora() = repositoryOn("fettle-fedora44")
+
+@test("ssh target: an rpmRepository with a signed package is added, refused for its key, disabled, removed on rocky9")
+repositoryRocky() = repositoryOn("fettle-rocky9")
+
+// `upgrade` on the target `alias`, with one package that has a newer version and one another obsoletes:
+// `safe` upgrades the first and leaves the second, `full` replaces the second too. A container has no
+// kernel of its own and these hosts no `needs-restarting`, so no reboot is asked for.
+private upgradeOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  h.without("fettle-demo fettle-upkeep fettle-before fettle-after")
+  _ = h.sh("cd /srv/fettle/base && rpm -i fettle-upkeep-1.0-1.noarch.rpm fettle-before-1.0-1.noarch.rpm")
+  h.body(["upgrade \"safe\""])
+  val safe = h.planned()
+  assert(safe.contains("~ fettle-upkeep 1.0-1 -> 1.1-1"))
+  assertEq(safe.contains("fettle-before"), false)
+  h.converges()
+  assertEq(h.has("fettle-upkeep"), "fettle-upkeep 1.1")
+  assertEq(h.has("fettle-before"), "fettle-before 1.0")
+  h.body(["upgrade \"full\""])
+  val full = h.planned()
+  assert(full.contains("+ fettle-after 1.0-1"))
+  assert(full.contains("- fettle-before 1.0-1"))
+  h.converges()
+  assertEq(h.has("fettle-after"), "fettle-after 1.0")
+  assertEq(h.has("fettle-before"), "none")
+  h.without("fettle-upkeep fettle-after")
+  h.close()
+
+@test("ssh target: upgrade safe leaves an obsoleted package and upgrade full replaces it on fedora44")
+upgradeFedora() = upgradeOn("fettle-fedora44")
+
+@test("ssh target: upgrade safe leaves an obsoleted package and upgrade full replaces it on rocky9")
+upgradeRocky() = upgradeOn("fettle-rocky9")
+
+// A service declared by another name of its unit on the target `alias`, as RHEL and Fedora ship many:
+// disabled though systemd calls the name `alias`, then enabled and disabled through it.
+private aliasOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  val own = named("fettle-real")
+  val nick = named("fettle-nick")
+  val units = "/usr/lib/systemd/system"
+  _ = h.sh(
+    s"printf '[Service]\\nExecStart=/bin/sleep 900\\n[Install]\\nWantedBy=multi-user.target\\n' >$units/$own.service\n" + s"ln -s $own.service $units/$nick.service; systemctl daemon-reload"
+  )
+  assertEq(h.sh(s"systemctl is-enabled $nick"), "alias\n")
+  h.body([s"service \"$nick\"", "  running = true", "  enabled = true"])
+  h.converges()
+  assertEq(h.sh(s"systemctl is-enabled $own; systemctl is-active $own"), "enabled\nactive\n")
+  h.body([s"service \"$nick\"", "  running = false", "  enabled = false"])
+  h.converges()
+  assertEq(h.sh(s"systemctl is-enabled $own; systemctl is-active $own"), "disabled\ninactive\n")
+  _ = h.sh(s"rm -f $units/$own.service $units/$nick.service; systemctl daemon-reload")
+  h.close()
+
+@test("ssh target: a service named by an alias of its unit is as enabled as the unit on fedora44")
+aliasFedora() = aliasOn("fettle-fedora44")
+
+@test("ssh target: a service named by an alias of its unit is as enabled as the unit on rocky9")
+aliasRocky() = aliasOn("fettle-rocky9")
+
+// A `locale` on the target `alias`, its data the package `glibc-langpack-fr`: installed and made the
+// default in /etc/locale.conf, which is put back at the end.
+private langpackOn(alias: string)
+  val h = dnfHost(alias) match
+    Some(x) -> x
+    None -> return
+  val saved = h.sh("cat /etc/locale.conf 2>/dev/null || echo MISSING")
+  h.without("glibc-langpack-fr")
+  h.body(["package \"glibc-langpack-fr\"", "locale \"fr_CA.UTF-8\"", "  default = true"])
+  h.converges()
+  assertEq(h.sh("locale -a | grep -x fr_CA.utf8"), "fr_CA.utf8\n")
+  assertEq(h.sh("grep '^LANG=' /etc/locale.conf"), "LANG=fr_CA.UTF-8\n")
+  h.without("glibc-langpack-fr")
+  _ = h.sh(
+    if saved == "MISSING\n" then "rm -f /etc/locale.conf" else s"printf '%s' ${sq(saved)} >/etc/locale.conf"
+  )
+  h.close()
+
+@test("ssh target: a locale after its langpack is made the default and converges on fedora44")
+langpackFedora() = langpackOn("fettle-fedora44")
+
+@test("ssh target: a locale after its langpack is made the default and converges on rocky9")
+langpackRocky() = langpackOn("fettle-rocky9")

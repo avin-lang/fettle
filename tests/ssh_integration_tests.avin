@@ -334,7 +334,13 @@ sudoRsNeedsPassword() = sudoNeedsPasswordOn("fettle-ubuntu2604-pw")
 
 @test("ssh target: become SudoPassword as fettlepw, the script's input intact after the password")
 becomeSudoPassword()
-  for alias in ["fettle-debian12-pw", "fettle-ubuntu2604-pw", "fettle-alpine3-pw"]
+  for alias in [
+    "fettle-debian12-pw",
+    "fettle-ubuntu2604-pw",
+    "fettle-alpine3-pw",
+    "fettle-fedora44-pw",
+    "fettle-rocky9-pw"
+  ]
     val t = onTarget(alias) match
       Some(x) -> x
       None -> return
@@ -776,7 +782,7 @@ passphraseKeys()
 // Writes into `dir` a project whose host `box` is `target`, logging in as the target's user with its
 // key and becoming root as `become` says (the inventory's words), and whose role holds `body`, after
 // the top-level declarations `top`.
-private writeProject(dir: string, target: SshTarget, become: string, body: Vector[string], top: Vector[string] = [])
+writeProject(dir: string, target: SshTarget, become: string, body: Vector[string], top: Vector[string] = [])
   val lines = top ++ ["role r()"] ++ body.map(l -> s"  $l") ++ [
     "",
     "connect all",
@@ -795,7 +801,7 @@ private writeProject(dir: string, target: SshTarget, become: string, body: Vecto
 
 // The arguments of a run against `box` for the project in `dir`: no SSH configuration, the known
 // hosts in `kh`, a new host key recorded.
-private boxArgs(dir: string, kh: string) -> Vector[string] = [
+boxArgs(dir: string, kh: string) -> Vector[string] = [
   "box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"
 ]
 
@@ -808,7 +814,7 @@ private runRefusal(dir: string, kh: string, acceptNew: bool) -> string =
     Err(r) -> r.message
 
 // Passphrase sources with nothing in them: these projects hold no vault.
-private noVaults() -> Sources = Sources(
+noVaults() -> Sources = Sources(
   None,
   None,
   None,
@@ -838,9 +844,14 @@ private webBody(version: string) -> Vector[string] = [
   "  on conf, extra -> run"
 ]
 
+// The branch of a shell `if` on the host's package manager that removes the package `name` from a dnf
+// host. dnf keeps its own metadata fresh, so no index is refreshed.
+private dnfWithout(name: string) -> string =
+  s"elif command -v dnf >/dev/null; then ! rpm -q $name >/dev/null || dnf -y remove $name >/dev/null 2>&1"
+
 // The whole of a project's life on the target `alias`, through the commands: applied to a host that
 // has none of it, applied again, changed, and with an action that fails and is run by the next apply.
-private appliesTo(alias: string)
+appliesTo(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -852,6 +863,7 @@ private appliesTo(alias: string)
   val fresh = [
     s"rm -rf $webDir /var/lib/fettle/pending",
     "if command -v apk >/dev/null; then apk del nginx >/dev/null 2>&1; apk update >/dev/null 2>&1",
+    dnfWithout("nginx"),
     "else apt-get purge -y nginx nginx-common >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
   ].mkString("\n")
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
@@ -959,9 +971,9 @@ applyAlpine() = appliesTo("fettle-alpine3")
 applyUbuntu2604() = appliesTo("fettle-ubuntu2604")
 
 // A package installed on the target `alias` while another process holds the package manager's
-// lock for eight seconds, as unattended-upgrades does on a fresh host: the install waits for it
-// and succeeds. `holder` takes the lock and creates the file `$1` once it holds it.
-private waitsForLock(alias: string, holder: string)
+// lock for `seconds`, as unattended-upgrades does on a fresh host: the install waits for it and
+// succeeds. `holder` takes the lock and creates the file `$1` once it holds it.
+waitsForLock(alias: string, holder: string, seconds: int = 8)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -973,6 +985,7 @@ private waitsForLock(alias: string, holder: string)
   val fresh = [
     s"rm -f $held",
     "if command -v apk >/dev/null; then apk del tree >/dev/null 2>&1; apk update >/dev/null 2>&1",
+    dnfWithout("tree"),
     "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
   ].mkString("\n")
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
@@ -990,11 +1003,11 @@ private waitsForLock(alias: string, holder: string)
   assertEq(root.run(hold, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
   val began = now().epochMillis
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  // The install could only finish once the holder let go, eight seconds after it took the lock.
-  assertEq(now().epochMillis - began >= 7000, true)
+  // The install could only finish once the holder let go, `seconds` after it took the lock.
+  assertEq(now().epochMillis - began >= long(seconds - 1) * 1000, true)
   assertEq(outOf(root, "command -v tree >/dev/null && echo installed || echo missing"), "installed\n")
   _ = root.run(
-    s"rm -f $held; if command -v apk >/dev/null; then apk del tree; else apt-get remove -y tree; fi >/dev/null 2>&1",
+    s"rm -f $held; { if command -v apk; then apk del tree\n${dnfWithout("tree")}\nelse apt-get remove -y tree; fi; } >/dev/null 2>&1",
     Array.empty[byte]()
   )
   _ = t.close()
@@ -1003,7 +1016,7 @@ private waitsForLock(alias: string, holder: string)
 // The plan on the target `alias`, its index just refreshed, of a package its repositories hold, of
 // one they do not hold, and of a version they do not hold: the first is to install, the others
 // cannot be planned (decision 232).
-private missingPackages(alias: string)
+missingPackages(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -1012,7 +1025,8 @@ private missingPackages(alias: string)
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   val fresh = "if command -v apk >/dev/null; then apk del tree >/dev/null 2>&1; apk update >/dev/null 2>&1\n"
-    + "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
+    + dnfWithout("tree")
+    + "\nelse apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
     _ = fs.removeDirAll(dir)
@@ -1139,7 +1153,7 @@ ownKindAlpine() = ownKindOn("fettle-alpine3")
 // `hostname`, whose /etc/hostname is the container's mount point and so is written in place; a
 // `timezone` after `package "tzdata"`, which alpine3's image lacks, in one run (decision 229); and a
 // `mount` of a tmpfs, as the targets are privileged.
-private baseSettingsOn(alias: string)
+baseSettingsOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -1384,9 +1398,10 @@ private val crontabOthers: string = "sed '/^# fettle: cron /{N;d;}'"
 
 // Cron jobs through the commands on the target `alias`: applied, applied again with nothing to do,
 // changed, and removed, with everything else the host's cron reads left as it was. `files` says the
-// host keeps jobs as files in `/etc/cron.d` (its cron installed by the same program); otherwise its
-// cron is BusyBox crond and they are lines of the users' crontabs.
-private cronOn(alias: string, files: bool)
+// host keeps jobs as files in `/etc/cron.d`, its cron installed by the same program as the package
+// `cron` (cronie brings a job of its own, `0hourly`); otherwise its cron is BusyBox crond and they are
+// lines of the users' crontabs.
+cronOn(alias: string, files: bool, cron: string = "cron")
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -1396,15 +1411,15 @@ private cronOn(alias: string, files: bool)
   val args = boxArgs(dir, kh)
   // A host with neither job, and for the package a package index to install from.
   val fresh =
-    if files then s"rm -f /etc/cron.d/$cronJob /etc/cron.d/$cronJob2; apt-get update >/dev/null 2>&1"
+    if files then s"rm -f /etc/cron.d/$cronJob /etc/cron.d/$cronJob2; command -v dnf >/dev/null || apt-get update >/dev/null 2>&1"
     else s"for u in root fettle; do f=/etc/crontabs/$$u; [ -f \"$$f\" ] && sed -i '/^# fettle: cron $cronJob/,+1d' \"$$f\"; done; [ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle"
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
     _ = fs.removeDirAll(dir)
     skipping(s"$alias has no package index (no network?)")
     return
-  val first: Vector[string] = if files then ["package \"cron\""] else []
-  val others = if files then "ls /etc/cron.d | grep -v '^fettle'" else s"cat /etc/crontabs/root | $crontabOthers"
+  val first: Vector[string] = if files then [s"package \"$cron\""] else []
+  val others = if files then "ls /etc/cron.d | grep -v -e '^fettle' -e '^0hourly$'" else s"cat /etc/crontabs/root | $crontabOthers"
   val before = outOf(root, others)
   val show =
     if files then s"cat /etc/cron.d/$cronJob /etc/cron.d/$cronJob2; stat -c '%a %U' /etc/cron.d/$cronJob"
@@ -1469,9 +1484,10 @@ private cronEnvBody(first: Vector[string], present: bool, hash: bool) -> Vector[
 
 // A job's variables as the host's own cron gives them to it, on the target `alias`: the job is
 // applied, the host's cron runs it within two minutes, and what it wrote shows each variable as
-// declared; then it is removed. `files` says the host keeps jobs as files in `/etc/cron.d`;
-// otherwise its cron is BusyBox crond and the job is a line of root's crontab.
-private cronEnvOn(alias: string, files: bool)
+// declared; then it is removed. `files` says the host keeps jobs as files in `/etc/cron.d`, its cron
+// the package `cron` and the service `daemon`; otherwise its cron is BusyBox crond and the job is a
+// line of root's crontab.
+cronEnvOn(alias: string, files: bool, cron: string = "cron", daemon: string = "cron")
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -1480,7 +1496,7 @@ private cronEnvOn(alias: string, files: bool)
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   val fresh =
-    if files then s"rm -f /etc/cron.d/$envJob $envFile; apt-get update >/dev/null 2>&1"
+    if files then s"rm -f /etc/cron.d/$envJob $envFile; command -v dnf >/dev/null || apt-get update >/dev/null 2>&1"
     else s"sed -i '/^# fettle: cron $envJob/,+1d' /etc/crontabs/root; rm -f $envFile; apk update >/dev/null 2>&1"
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
@@ -1488,7 +1504,7 @@ private cronEnvOn(alias: string, files: bool)
     skipping(s"$alias has no package index (no network?)")
     return
   val first: Vector[string] =
-    if files then ["package \"cron\"", "service \"cron\"", "  running = true"]
+    if files then [s"package \"$cron\"", s"service \"$daemon\"", "  running = true"]
     else ["package \"busybox-openrc\"", "service \"crond\"", "  running = true"]
   writeProject(dir, target, "Sudo", cronEnvBody(first, true, files))
   assertEq(applyCommand(args ++ ["--yes"]), 0)
@@ -1521,8 +1537,9 @@ cronUbuntu2604() = cronOn("fettle-ubuntu2604", true)
 
 // A unit of the system's manager named `name` and one of the user `who`'s, both running `sleep`
 // for `secs` seconds, with `drop` the drop-in's `Environment=` line (none when empty), and the
-// system's unit `masked` or not. `who` is created first, and the PAM module its manager needs.
-private unitsBody(name: string, who: string, secs: int, drop: string, masked: bool) -> Vector[string]
+// system's unit `masked` or not. `who` is created first, and the package `pam`, which holds the PAM
+// module its manager needs.
+private unitsBody(pam: string, name: string, who: string, secs: int, drop: string, masked: bool) -> Vector[string]
   val unitText = (
       wanted: string
   ) -> s"  content = \"[Service]\\nExecStart=/bin/sleep $secs\\n[Install]\\nWantedBy=$wanted\\n\""
@@ -1537,7 +1554,7 @@ private unitsBody(name: string, who: string, secs: int, drop: string, masked: bo
   val on = if drop.isEmpty then "  on unit -> restart" else "  on unit, drop -> restart"
   // The unit is a vendor's, under /usr/lib: a mask is a link in /etc/systemd/system, where systemctl
   // will not put one over a unit file.
-  ["package \"libpam-systemd\"", s"user \"$who\"", s"val unit = file \"/usr/lib/systemd/system/$name.service\"", unitText("multi-user.target")] ++ dropIn ++ [s"service \"$name\""] ++ state ++ [on] ++ [
+  [s"package \"$pam\"", s"user \"$who\"", s"val unit = file \"/usr/lib/systemd/system/$name.service\"", unitText("multi-user.target")] ++ dropIn ++ [s"service \"$name\""] ++ state ++ [on] ++ [
     s"file \"/etc/systemd/user/$name.service\"",
     unitText("default.target"),
     s"service \"$name\"",
@@ -1549,7 +1566,7 @@ private unitsBody(name: string, who: string, secs: int, drop: string, masked: bo
 // systemd's extras on the target `alias` (decision 243): a unit file and a drop-in written and
 // reloaded once without a word in the program, the unit masked and unmasked, and the same unit in a
 // user's own manager, the user lingering.
-private systemdOn(alias: string)
+systemdOn(alias: string, pam: string = "libpam-systemd")
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -1559,7 +1576,8 @@ private systemdOn(alias: string)
   val args = boxArgs(dir, kh)
   val name = named("fettle-unit")
   val who = account("fu")
-  if !root.run("apt-get update >/dev/null 2>&1", Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
+  val index = "command -v dnf >/dev/null || apt-get update >/dev/null 2>&1"
+  if !root.run(index, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
     _ = fs.removeDirAll(dir)
     skipping(s"$alias has no package index (no network?)")
@@ -1572,7 +1590,7 @@ private systemdOn(alias: string)
   )
 
   // The first apply writes both units, reloads, and starts them; the user lingers.
-  writeProject(dir, target, "Sudo", unitsBody(name, who, 1000, "", false))
+  writeProject(dir, target, "Sudo", unitsBody(pam, name, who, 1000, "", false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(sys("is-active"), "active\n")
@@ -1583,7 +1601,7 @@ private systemdOn(alias: string)
   assertEq(planCommand(args), 0)
 
   // A changed unit and a new drop-in: reloaded, so the restart runs the new definition.
-  writeProject(dir, target, "Sudo", unitsBody(name, who, 2000, "Environment=FETTLE=1", false))
+  writeProject(dir, target, "Sudo", unitsBody(pam, name, who, 2000, "Environment=FETTLE=1", false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(prop("NeedDaemonReload"), "no\n")
@@ -1592,13 +1610,13 @@ private systemdOn(alias: string)
   assertEq(planCommand(args), 0)
 
   // Masked: stopped, and nothing starts it; then unmasked, started and enabled again.
-  writeProject(dir, target, "Sudo", unitsBody(name, who, 2000, "Environment=FETTLE=1", true))
+  writeProject(dir, target, "Sudo", unitsBody(pam, name, who, 2000, "Environment=FETTLE=1", true))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(sys("is-enabled"), "masked\n")
   assertEq(sys("is-active"), "inactive\n")
   assertEq(planCommand(args), 0)
-  writeProject(dir, target, "Sudo", unitsBody(name, who, 2000, "Environment=FETTLE=1", false))
+  writeProject(dir, target, "Sudo", unitsBody(pam, name, who, 2000, "Environment=FETTLE=1", false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(sys("is-enabled"), "enabled\n")
@@ -1622,7 +1640,13 @@ systemdUbuntu2604() = systemdOn("fettle-ubuntu2604")
 
 @test("ssh target: apply as a user whose sudo needs a password, and what a wrong or missing one says")
 applySudoPassword()
-  for alias in ["fettle-debian12-pw", "fettle-ubuntu2604-pw", "fettle-alpine3-pw"]
+  for alias in [
+    "fettle-debian12-pw",
+    "fettle-ubuntu2604-pw",
+    "fettle-alpine3-pw",
+    "fettle-fedora44-pw",
+    "fettle-rocky9-pw"
+  ]
     val t = onTarget(alias) match
       Some(x) -> x
       None -> return
@@ -1801,7 +1825,8 @@ private multiOutcomes(dir: string, kh: string, words: Vector[string]) -> Vector[
       Err(u) -> s"${u.host}: ${if u.unreachable then "unreachable" else "not planned"}")
     Err(r) -> [r.message]
 
-// The four integration targets, as aliases of the targets' SSH configuration.
+// The four targets of the tests of several hosts at once, as aliases of the targets' SSH
+// configuration. What those test is the same whatever the hosts run, so the dnf targets stay out.
 private val allTargets: Vector[string] = ["fettle-debian12", "fettle-ubuntu2404", "fettle-ubuntu2604", "fettle-alpine3"]
 
 // Writes into `dir` a project whose group `four` holds a host for each of `targets` (`h0` …), each
@@ -2030,7 +2055,7 @@ private linesBody(line: string, check: string) -> Vector[string] = [
 // `lineInFile` on the target `alias`, whose `awk`, `stat` and `mktemp` are GNU's or busybox's: lines
 // added and removed byte for byte, the file's owner and mode kept, a trigger fired once, nothing to
 // do the second time, and a `validate` that fails leaving the file and its directory as they were.
-private linesOn(alias: string)
+linesOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -2125,7 +2150,7 @@ private replacesBody(pattern: string) -> Vector[string] = [
 // replaced and the rest removed, lines of one path applied in order, `/`, `&`, `\` and `'` intact, a
 // CRLF line matched, nothing to do the second time; and a pattern the host's `awk` refuses cannot be
 // planned.
-private replacesOn(alias: string)
+replacesOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -2384,7 +2409,7 @@ private accountsBody(shell: string, groupPresent: bool, userPresent: bool) -> Ve
 
 // A group and a user in it through the commands on the target `alias`: applied, applied again with
 // nothing to do, changed, and removed: the user, and then its group.
-private accountsOn(alias: string)
+accountsOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -2458,7 +2483,7 @@ private keyBody(key: string, present: bool) -> Vector[string] = [
 // A key of a user made in the same apply on the target `alias`: the file and `~/.ssh` made with the
 // user's ownership and modes 0600 and 0700, a line the program does not declare kept, the key's
 // comment changed in place, then the key removed.
-private authorizedKeyOn(alias: string)
+authorizedKeyOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -2517,7 +2542,7 @@ accountsRemovedTogetherAlpine() = accountsRemovedTogetherOn("fettle-alpine3")
 
 // A group and a user in it made, then both declared absent: one apply removes the user and then its
 // group, which the host refuses to remove while it is the user's primary group.
-private accountsRemovedTogetherOn(alias: string)
+accountsRemovedTogetherOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -2809,7 +2834,7 @@ private blocksBody(top: string) -> Vector[string] = [
 // placed, in order with a line of the same file, owner and mode kept, quotes, `$`, `&` and `\` intact,
 // a CRLF block changed in place and kept in CRLF, a block removed, nothing to do the second time, a
 // changed block changed where it is; and markers that do not pair up cannot be planned.
-private blocksOn(alias: string)
+blocksOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -2894,7 +2919,7 @@ private val replaceBody: Vector[string] = [
 // `lineInFile` placements and `replaceInFile` on the target `alias`: lines where they are placed,
 // replacements made on the control machine and written back with the owner and mode kept, a CRLF
 // file kept in CRLF, nothing to do the second time.
-private replaceOn(alias: string)
+replaceOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return
@@ -3025,7 +3050,7 @@ private treeBody(source: string) -> Vector[string] = [
 
 // A local tree copied to the target `alias`, what the target held undeclared purged, a second plan
 // empty, and a file removed from the local tree purged from the target in the next apply.
-private treeOn(alias: string)
+treeOn(alias: string)
   val t = onTarget(alias) match
     Some(x) -> x
     None -> return

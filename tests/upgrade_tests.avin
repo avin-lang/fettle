@@ -125,20 +125,20 @@ upgradeProbes()
 
 @test("the upgrade commands are non-interactive and exactly these, by manager and mode")
 upgradeLines()
-  assertEq(upgradeAllLine(Apt, Safe, 1800), aptUpgradeLine)
-  assertEq(upgradeAllLine(Apt, Full, 1800), aptDistUpgradeLine)
-  assertEq(upgradeAllLine(Dnf, Safe, 1800), "dnf upgrade -y --setopt=obsoletes=False")
-  assertEq(upgradeAllLine(Dnf, Full, 1800), "dnf upgrade -y --setopt=obsoletes=True --allowerasing")
-  assertEq(upgradeAllLine(Apk, Safe, 1800), "apk upgrade --wait 1800")
-  assertEq(upgradeAllLine(Apk, Full, 1800), "apk upgrade --available --wait 1800")
+  assertEq(upgradeAllLine(Apt, Safe, 1800, "git curl"), aptUpgradeLine)
+  assertEq(upgradeAllLine(Apt, Full, 1800, "git curl"), aptDistUpgradeLine)
+  assertEq(upgradeAllLine(Dnf, Safe, 1800, "git curl"), "dnf upgrade -y --setopt=obsoletes=False git curl")
+  assertEq(upgradeAllLine(Dnf, Full, 1800, "git curl"), "dnf upgrade -y --setopt=obsoletes=True --allowerasing")
+  assertEq(upgradeAllLine(Apk, Safe, 1800, "git curl"), "apk upgrade --wait 1800")
+  assertEq(upgradeAllLine(Apk, Full, 1800, "git curl"), "apk upgrade --available --wait 1800")
 
 @test("the wait is the line's own: apt and apk carry it, dnf waits for its lock itself")
 upgradeLineWaits()
-  assert(upgradeAllLine(Apt, Safe, 45).contains(" -o DPkg::Lock::Timeout=45 "))
-  assert(upgradeAllLine(Apt, Full, 45).contains(" -o DPkg::Lock::Timeout=45 "))
-  assertEq(upgradeAllLine(Apk, Safe, 45), "apk upgrade --wait 45")
-  assertEq(upgradeAllLine(Apk, Full, 1), "apk upgrade --available --wait 1")
-  assertEq(upgradeAllLine(Dnf, Safe, 45), upgradeAllLine(Dnf, Safe, 1800))
+  assert(upgradeAllLine(Apt, Safe, 45, "git").contains(" -o DPkg::Lock::Timeout=45 "))
+  assert(upgradeAllLine(Apt, Full, 45, "git").contains(" -o DPkg::Lock::Timeout=45 "))
+  assertEq(upgradeAllLine(Apk, Safe, 45, "git"), "apk upgrade --wait 45")
+  assertEq(upgradeAllLine(Apk, Full, 1, "git"), "apk upgrade --available --wait 1")
+  assertEq(upgradeAllLine(Dnf, Safe, 45, "git"), upgradeAllLine(Dnf, Safe, 1800, "git"))
 
 @test("upgrade's default hour waits 1800 s for the lock, in its refresh and its upgrade; a timeout changes it")
 upgradeLockWait()
@@ -158,7 +158,7 @@ upgradeLockWait()
   )
   assertEq(
     upgradeSteps(timeoutOf(60000), "rocky93", "upgrade:git=1 2\n"),
-    "dnf upgrade -y --setopt=obsoletes=False"
+    "dnf upgrade -y --setopt=obsoletes=False git"
   )
 
 @test("what the probe printed becomes the plan's list: upgraded, installed and removed packages")
@@ -231,7 +231,15 @@ upgradeStepLines()
   assertEq(upgradeSteps(upgrade("safe", 1), "debian12", "index-age=60\nupgrade:curl=1 2\n"), aptUpgradeLine)
   assertEq(upgradeSteps(upgrade("safe", 1), "debian12", "upgrade:curl=1 2\n"), s"$aptUpdate1800\n$aptUpgradeLine")
   assertEq(upgradeSteps(upgrade("full", 1), "ubuntu2404", "index-age=9999\n"), s"$aptUpdate1800\n$aptDistUpgradeLine")
-  assertEq(upgradeSteps(upgrade("safe", 1), "rocky93", "upgrade:git=1 2\n"), "dnf upgrade -y --setopt=obsoletes=False")
+  // A safe one names what is upgraded, a package of two architectures once.
+  assertEq(
+    upgradeSteps(
+      upgrade("safe", 1),
+      "rocky93",
+      "upgrade:glibc=1 2\nupgrade:glibc=1 2\nupgrade:libstdc++=1 2\nupgrade:git=1 2\n"
+    ),
+    "dnf upgrade -y --setopt=obsoletes=False glibc libstdc++ git"
+  )
   assertEq(
     upgradeSteps(upgrade("full", 1), "rocky93", "upgrade:git=1 2\n"),
     "dnf upgrade -y --setopt=obsoletes=True --allowerasing"
@@ -493,7 +501,7 @@ dnfOnStub()
     [" ~ upgrade safe 1 to upgrade", " ~ nginx 1.20.1-14.el9_2.1 -> 1.20.1-16.el9_4.1"]
   )
   assertEq(outcomesOf(e.apply(p)), "changed")
-  assertEq(logOf(dir), "dnf upgrade -y --setopt=obsoletes=False\n")
+  assertEq(logOf(dir), "dnf upgrade -y --setopt=obsoletes=False nginx\n")
   assertEq(textAt(s"$dir/dpkg/oldthing"), "installed 1.0-1.el9\n")
   assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([upgrade("safe", 1)]), "rocky93").hasWork, false)
   // Full: what obsoletes says is installed and removed.
@@ -548,6 +556,28 @@ dnfSimulationRead()
       " ~ grub2-tools 1:2.06-80.el9 -> 1:2.06-92.el9",
       " + newthing 2.0-1.el9",
       " - oldthing 1.0-1.el9"
+    ]
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("dnf5's check-update output is read: its headings are no packages")
+dnf5SimulationRead()
+  val dir = stubHost("up-dnf5sim")
+  put(dir, "dpkg/fettle-upkeep", "installed 1.0-1")
+  put(dir, "dpkg/fettle-before", "installed 1.0-1")
+  put(
+    dir,
+    "sim",
+    "Upgrades\nfettle-upkeep.x86_64     1.1-1 fettle-base\n\nObsoleting packages\n" + "fettle-after.noarch      1.0-1 fettle-base\n    fettle-before.noarch 1.0-1 <unknown>"
+  )
+  val p = stubPlan(stubEngine(dir, StubTransport(dir)), graphOf([upgrade("full", 1)]), "rocky93")
+  assertEq(
+    planText(p, dir).lines.slice(1, 5),
+    [
+      " ~ upgrade full 1 to upgrade, 1 to install, 1 to remove",
+      " ~ fettle-upkeep 1.0-1 -> 1.1-1",
+      " + fettle-after 1.0-1",
+      " - fettle-before 1.0-1"
     ]
   )
   _ = fs.removeDirAll(dir)

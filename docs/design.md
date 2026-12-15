@@ -3145,7 +3145,9 @@ user.
 228. **`upgrade "safe"` and `upgrade "full"` keep a host's installed packages upgraded** (user,
     2026-12-14; Ansible's `apt: upgrade=yes` and `upgrade=dist`, `dnf: name='*' state=latest`). One
     built-in kind whose title is its mode, so the everyday form is one line: `safe` removes nothing
-    (`apt-get upgrade`, `dnf upgrade --setopt=obsoletes=False`, `apk upgrade`); `full` lets the
+    (`apt-get upgrade`, `dnf upgrade --setopt=obsoletes=False <names>`, `apk upgrade`), dnf being
+    given the names the probe found to upgrade, as a `dnf upgrade` that names none replaces
+    obsoleted packages whatever `obsoletes` is set to; `full` lets the
     manager install, replace and remove what the upgrade needs (`apt-get dist-upgrade`, `dnf
     upgrade --setopt=obsoletes=True --allowerasing`, `apk upgrade --available`). Any other title
     written out is `E0295` at `fettle check`; a computed one makes the resource unplannable in the
@@ -3318,8 +3320,8 @@ user.
     declared. An exact `version` is compared with the providing package's installed version; an
     install of a provided name at an exact version is passed to dnf as `name-version`, which dnf
     resolves only for a real package name, so dnf's own error is the outcome there. (c) `present =
-    false` on a provided name hands the name to `dnf remove`, which removes the package that
-    provides it; the plan's summary names that package (``remove 5.2.1-1.fc41 (`dnf-automatic` is
+    false` on a provided name hands `dnf remove` the name of the package that provides it, as dnf5
+    removes nothing by a provided name; the plan's summary names that package (``remove 5.2.1-1.fc41 (`dnf-automatic` is
     provided by `dnf5-plugin-automatic`, which is removed)``), so the removal of a package under
     another name is never a surprise. A plain name's summary is unchanged. apt and apk are as
     before: apt's virtual packages keep 232's message.
@@ -4145,3 +4147,12 @@ user.
     of the run. One that fails ahead of its turn fails its resource at its turn. (g) Resources are
     reported in the same order and words. A `command` with no guard has nothing to probe and takes
     no round trip before it runs.
+254. **Two dnf integration targets, `fedora44` and `rocky9`** (26, 110): `fedora:44` with dnf5 and
+    `rockylinux/rockylinux:9` with dnf4, systemd in both, as the two managers differ where fettle
+    meets them (dnf5 removes nothing by a provided name). One Dockerfile, `images/dnf`, makes both.
+    They install from a repository inside the image and from no other, so their tests are quick and
+    no mirror can fail them: the distribution's packages the tests install, and small ones built
+    with the image, in several versions, with a provided name, an obsoleted package, a signed one
+    and one slow to install. /etc/shadow has mode 0400 there, not the family's 0000: the AppArmor
+    profile of the virtual machine's kernel confines `unix_chkpwd` in a container too, and denies
+    it the capability root reads a file of mode 0000 by.
