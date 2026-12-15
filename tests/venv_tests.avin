@@ -1,0 +1,487 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, Provider, VenvProvider, builtinProvider}
+import dev.avinlang.fettle.graph.{After, BoolV, Graph, GraphBuilder, ListV, Node, PathV, StrV, Value}
+
+import dev.avinlang.fettle.kinds.{
+  ListT, PathT, StringT, kindNamed, pythonError, pythonPackageName, requirementError, requirementName
+}
+
+import dev.avinlang.fettle.transport.{LocalTransport, Ran, Transport, TransportError}
+
+// The `venv` kind (decision 256): its schema and checks, its order, what it finds an environment to
+// need, the scripts a root login runs for another account, and environments made, changed, broken and
+// removed here with this machine's Python, from packages made by the test.
+
+// A transport that runs each script here after the shell lines `exports`.
+class Exporting(val exports: string): Transport
+  private val inner = LocalTransport()
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] =
+    inner.run(exports + "\n" + script, input)
+
+  override close() -> Result[unit, TransportError] = inner.close()
+
+// A `venv` at `path` with `fields`.
+private venv(path: string, fields: List[(string, Value)], line: int = 1) -> Node = node("venv", path, line, fields)
+
+// The field `packages` listing `names`.
+private packagesOf(names: Vector[string]) -> (string, Value) =
+  ("packages", ListV(names.map(n -> StrV(n)).toList))
+
+// The plan's mark and text for a `venv` with `fields` whose probe printed `probe`, for a root login.
+private venvNeeds(fields: List[(string, Value)], probe: string) -> string =
+  planned(deltaOf(VenvProvider(), venv("/srv/app/venv", fields), [printed(probe)]))
+
+// The probe of a working environment of the account `app`, then `more`.
+private venvReady(more: string) -> string =
+  "login=root\ntype=venv\nowner=app:app\nabove=app\nfile=yes\ntool=3.11\nensure=yes\nmade=3.11.2\n" + "python=3.11\npip=yes\n" + more
+
+@test("a venv's title is a path; none of its fields is required and `python` is python3 unless said; it has no action")
+venvSchema()
+  val k = kindNamed("venv").get
+  assertEq(k.title == PathT, true)
+  assertEq(k.refType, "Venv")
+  assertEq(k.fields.map(f -> f.name).mkString(" "), "packages requirements python owner group present")
+  assertEq(k.fields.exists(f -> f.required), false)
+  assertEq(k.field("packages").get.kind == ListT(StringT), true)
+  assertEq(k.field("requirements").get.kind == PathT, true)
+  assertEq(k.field("python").get.default, "python3")
+  assertEq(k.actions.isEmpty, true)
+
+@test("a package for pip is a name with its extras and versions")
+requirementsTaken()
+  for r in [
+    "gunicorn",
+    "gunicorn==23.0.0",
+    "gunicorn == 23.0.0",
+    "uvicorn[standard]",
+    "uvicorn[standard, dev]==0.30.1",
+    "django>=5,<6",
+    "Flask~=3.0",
+    "foo===1.0",
+    "foo!=1.5",
+    "foo==1.*",
+    "foo==1.0+cu118",
+    "zope.interface",
+    "x"
+  ]
+    assertEq((r, requirementError(r)), (r, None))
+
+@test("names compare as pip compares them: case, and runs of `-`, `_` and `.`")
+requirementNames()
+  for n in ["Flask_Login", "flask-login", "FLASK.LOGIN", "flask_-_login"]
+    assertEq(pythonPackageName(n), "flask-login")
+  assertEq(requirementName(" Uvicorn[standard]==0.30"), "uvicorn")
+  assertEq(requirementName("django>=5,<6"), "django")
+
+// The errors of a `venv` with `lines` in its body.
+private venvErrors(lines: Vector[string]) -> string =
+  errorsIn(["role r()", "  venv \"/srv/app/venv\""] ++ lines.map(l -> s"    $l"))
+
+@test("a package written out that is no name with extras and versions is E0550")
+requirementRefused()
+  val shape = (t: string) ->
+    s"main.fettle:3:17 E0550 `$t` is not a package for pip: write its name, with any extras and version (`gunicorn==23.0.0`, `uvicorn[standard]`, `django>=5,<6`)"
+  for t in ["", "two words", "foo 1.0", "foo==", "foo[", "foo[]", "foo=>1", "_foo", "foo-", "foo==1.0,", "foo]"]
+    assertEq(venvErrors([s"packages = [\"$t\"]"]), shape(t))
+  assertEq(
+    venvErrors(["packages = [\"gunicorn=23.0.0\"]"]),
+    "main.fettle:3:17 E0550 `gunicorn=23.0.0` pins no version: a version is pinned with `==`, as in `gunicorn==23.0.0`"
+  )
+  for t in [
+    "git+https://example.com/a.git",
+    "foo @ https://example.com/foo.whl",
+    "./foo",
+    "/srv/foo.whl",
+    "-e",
+    "foo; python_version < '3.9'"
+  ]
+    assertEq(
+      venvErrors([s"packages = [\"$t\"]"]),
+      s"main.fettle:3:17 E0550 `$t` is more than a package's name and version: a URL, a path, an option or a condition stands in a file of `requirements`"
+    )
+
+@test("one package listed twice, under any spelling, is E0551")
+requirementListedTwice()
+  assertEq(
+    venvErrors(["packages = [\"Flask_Login\", \"gunicorn\", \"flask-login==0.6.3\"]"]),
+    "main.fettle:3:44 E0551 `packages` lists `flask-login` twice, and a virtual environment holds one version of a package"
+  )
+
+@test("a `python` that is neither a command nor an absolute path is E0552")
+pythonChecked()
+  for p in ["python3", "python3.12", "/opt/python/bin/python3"]
+    assertEq(pythonError(p), None)
+    assertEq(venvErrors([s"python = \"$p\""]), "")
+  for p in ["", "bin/python3", "python3 -E", "-c"]
+    assertEq(
+      venvErrors([s"python = \"$p\""]),
+      s"main.fettle:3:14 E0552 `python` is the command or the absolute path of a Python (`python3.12`), and `$p` is neither"
+    )
+
+@test("computed packages and a computed python are checked when the host is planned, in the same words")
+venvComputed()
+  assertEq(
+    venvNeeds([packagesOf(["a=1"])], venvReady("")),
+    "error: `a=1` pins no version: a version is pinned with `==`, as in `a==1`"
+  )
+  assertEq(
+    venvNeeds([packagesOf(["a.b", "A_B"])], venvReady("")),
+    "error: `packages` lists `a-b` twice, and a virtual environment holds one version of a package"
+  )
+  assertEq(
+    venvNeeds([("python", StrV("a b"))], venvReady("")),
+    "error: `python` is the command or the absolute path of a Python (`python3.12`), and `a b` is neither"
+  )
+
+@test("a venv to be made shows its Python, what goes into it and its owner, many packages cut short")
+venvCreated()
+  val absent = "login=root\ntype=absent\nabove=root\nfile=yes\ntool=3.11\nensure=yes\n"
+  assertEq(venvNeeds([], absent), "+ Python 3.11")
+  assertEq(
+    venvNeeds(
+      [
+        ("requirements", PathV("/srv/app/requirements.txt")),
+        packagesOf(["gunicorn==23.0.0"]),
+        ("owner", StrV("app")),
+        ("group", StrV("web"))
+      ],
+      absent
+    ),
+    "+ Python 3.11, /srv/app/requirements.txt, gunicorn==23.0.0, owner app:web"
+  )
+  assertEq(
+    venvNeeds([packagesOf(["a", "b", "c", "d", "e", "f", "g"])], absent),
+    "+ Python 3.11, a, b, c, d, e, 2 more packages"
+  )
+  assertEq(
+    venvNeeds([], "login=root\ntype=empty\nowner=root:root\nabove=root\ntool=3.11\nensure=yes\n"),
+    "~ Python 3.11"
+  )
+
+@test("a venv with all it declares is in sync; what it lacks is shown as old and new versions, at most five")
+venvChanged()
+  assertEq(venvNeeds([packagesOf(["a"])], venvReady("state=done\n")), "=")
+  // An environment another tool made has no record, and needs none for its packages.
+  assertEq(venvNeeds([packagesOf(["a"])], venvReady("state=\n")), "=")
+  assertEq(
+    venvNeeds([packagesOf(["a"])], venvReady("state=done\nneed=22.0 gunicorn ==23.0\nneed=- flask *\nneed=- b ==1.0\n")),
+    "~ gunicorn 22.0 -> 23.0, install flask, install b==1.0"
+  )
+  assertEq(
+    venvNeeds(
+      [packagesOf(["a"])],
+      venvReady("state=done\nneed=4.2 django <6,>=5\nneed=0.30 uvicorn[standard] * httptools\n")
+    ),
+    "~ django 4.2 -> <6,>=5, uvicorn[standard] needs httptools"
+  )
+  val many = ["a", "b", "c", "d", "e", "f", "g"].map(n -> s"need=- $n *\n").mkString("")
+  assertEq(
+    venvNeeds([packagesOf(["a"])], venvReady("state=done\n" + many)),
+    "~ install a, install b, install c, install d, install e and 2 more"
+  )
+
+@test("a requirements file is installed once, and again when it changes; an install cut short is finished")
+venvRecord()
+  val req = ("requirements", PathV("/srv/app/requirements.txt"))
+  assertEq(venvNeeds([req], venvReady("state=done abc\nhash=abc\n")), "=")
+  assertEq(venvNeeds([req], venvReady("state=done abc\nhash=def\n")), "~ requirements.txt changed")
+  assertEq(venvNeeds([req], venvReady("state=\nhash=def\n")), "~ install requirements.txt")
+  assertEq(venvNeeds([req], venvReady("state=done\nhash=def\n")), "~ install requirements.txt")
+  assertEq(venvNeeds([req], venvReady("state=installing\nhash=abc\n")), "~ finish an interrupted install")
+  assertEq(venvNeeds([packagesOf(["a"])], venvReady("state=installing\n")), "~ finish an interrupted install")
+  assertEq(
+    venvNeeds([req], venvReady("state=done abc\nhash=def\nneed=2.0 flask ==3.0\n")),
+    "~ flask 2.0 -> 3.0, requirements.txt changed"
+  )
+
+@test("a venv is made anew when it was not finished, its Python is gone or another, or the program names another")
+venvRebuilt()
+  val there = "login=root\ntype=venv\nowner=app:app\nabove=app\ntool=3.13\nensure=yes\n"
+  assertEq(venvNeeds([], there + "made=3.13.1\nstate=making\n"), "~ rebuild: it was not finished")
+  assertEq(venvNeeds([], there + "made=3.11.2\nstate=done\n"), "~ rebuild: its Python 3.11 is gone")
+  assertEq(venvNeeds([], there + "made=\nstate=\n"), "~ rebuild: its Python is gone")
+  assertEq(venvNeeds([], there + "made=3.11.2\nstate=done\npython=3.13\npip=no\n"), "~ rebuild: Python 3.11 -> 3.13")
+  val on311 = there + "made=3.11.2\nstate=done\npython=3.11\npip=yes\n"
+  assertEq(venvNeeds([], on311), "=")
+  assertEq(venvNeeds([("python", StrV("python3.13"))], on311), "~ rebuild: Python 3.11 -> 3.13")
+  assertEq(venvNeeds([], there + "made=3.13.1\nstate=done\npython=3.13\npip=no\n"), "~ install pip")
+  assertEq(
+    venvNeeds([], "login=root\ntype=venv\nowner=app:app\ntool=3.6\nensure=yes\nmade=3.6.8\npython=3.6\n"),
+    "error: the Python of /srv/app/venv is 3.6, and a `venv` needs 3.8 or later: name a newer one with `python`"
+  )
+
+@test("a changed owner or group is the only change; what is not a virtual environment is left alone")
+venvOwnerAndPaths()
+  assertEq(venvNeeds([("owner", StrV("app")), ("group", StrV("app"))], venvReady("state=done\n")), "=")
+  assertEq(
+    venvNeeds([("owner", StrV("web")), ("group", StrV("web"))], venvReady("state=done\n")),
+    "~ owner app -> web, group app -> web"
+  )
+  assertEq(
+    venvNeeds([], "login=root\ntype=dir\nowner=root:root\n"),
+    "error: /srv/app/venv holds files and is not a virtual environment; fettle never makes one over them"
+  )
+  assertEq(venvNeeds([], "login=root\ntype=file\n"), "error: /srv/app/venv is a file, not a virtual environment")
+  assertEq(
+    venvNeeds([], "login=root\ntype=link\n"),
+    "error: /srv/app/venv is a symlink, and a `venv` does not follow one"
+  )
+  val gone = [("present", BoolV(false))].toList
+  assertEq(venvNeeds(gone, "login=root\ntype=absent\n"), "=")
+  assertEq(venvNeeds(gone, "login=root\ntype=venv\nowner=app:app\n"), "-")
+  assertEq(
+    venvNeeds(gone, "login=root\ntype=empty\nowner=app:app\n"),
+    "error: /srv/app/venv is an empty directory, not a virtual environment, and fettle removes only an environment"
+  )
+  assertEq(
+    venvNeeds([], "login=root\ntype=venv\nowner=UNKNOWN:UNKNOWN\nmade=3.11\n"),
+    "error: /srv/app/venv belongs to an account the host does not have: declare its `owner`"
+  )
+
+@test("installing as another owner needs a root login")
+venvNeedsRoot()
+  val p = VenvProvider()
+  val probe = [printed(venvReady("state=done\n").replace("login=root", "login=ed"))]
+  val owned = venv("/srv/app/venv", [("owner", StrV("app"))])
+  assertEq(
+    planned(deltaOf(p, owned, probe, testContext())),
+    "error: installing as `app` needs a root login, and the login is `ed`"
+  )
+  assertEq(planned(deltaOf(p, venv("/srv/app/venv", []), probe, testContext())), "=")
+
+@test("without Python, a venv names the family's package, and plans after one still to apply")
+venvNoPython()
+  val p = VenvProvider()
+  val bare = "login=root\ntype=absent\nabove=root\n"
+  val noEnsure = bare + "tool=3.11\nensure=no\n"
+  for (fixture, python, probe, said, pkg) in [
+    ("debian12", "python3", bare, "the host has no `python3`", "python3-venv"),
+    ("debian12", "python3", noEnsure, "the host's `python3` lacks the `venv` and `ensurepip` modules", "python3-venv"),
+    ("ubuntu2404", "python3.12", bare, "the host has no `python3.12`", "python3.12-venv"),
+    ("rocky93", "python3.12", bare, "the host has no `python3.12`", "python3.12"),
+    ("alpine320", "python3", bare, "the host has no `python3`", "python3")
+  ]
+    val b = GraphBuilder()
+    val k = b.add(node("package", pkg, 1, []))
+    val v = b.add(venv("/srv/app/venv", [("python", StrV(python))], 2))
+    b.order(k, v, After, at(2))
+    val g = b.finish()
+    val ctx = contextOn(fixture, g)
+    val n = g.nodes.find(x -> x.id.kind == "venv").get
+    assertEq(
+      planned(deltaOf(p, n, [printed(probe)], ctx)),
+      s"error: $said: declare `package \"$pkg\"` (a virtual environment comes after it)"
+    )
+    ctx.toApply += g.nodes.find(x -> x.id.kind == "package").get.id
+    val lacking = if probe == bare then python else pkg
+    val version = if probe == bare then "" else "Python 3.11"
+    assertEq(
+      planned(deltaOf(p, n, [printed(probe)], ctx)),
+      s"+ $version ($lacking is not installed yet)".replace("+  ", "+ ")
+    )
+  // An interpreter of no package is named alone.
+  assertEq(
+    venvNeeds([("python", StrV("/opt/py/bin/python3"))], bare),
+    "error: the host has no `/opt/py/bin/python3`, which a virtual environment is made with"
+  )
+
+@test("a requirements file not there plans only after what may put it there")
+venvNoRequirements()
+  val p = VenvProvider()
+  val probe = [printed("login=root\ntype=absent\nabove=root\nfile=no\ntool=3.11\nensure=yes\n")]
+  val fields = [("requirements", PathV("/srv/app/requirements.txt"))].toList
+  for (kind, title, defers) in [
+    ("gitCheckout", "/srv/app", true),
+    ("file", "/srv/app/requirements.txt", true),
+    ("file", "/srv/app/other.txt", false),
+    ("gitCheckout", "/srv/other", false)
+  ]
+    val g = graphOf([node(kind, title, 1, []), venv("/opt/venv", fields, 2)])
+    val ctx = contextOn("debian12", g)
+    val n = g.nodes.find(x -> x.id.kind == "venv").get
+    val missing = "error: there is no file `/srv/app/requirements.txt` on the host to install from"
+    assertEq(planned(deltaOf(p, n, probe, ctx)), missing)
+    ctx.toApply += g.nodes.find(x -> x.id.kind == kind).get.id
+    assertEq(
+      (title, planned(deltaOf(p, n, probe, ctx))),
+      (title, if defers then "+ Python 3.11, /srv/app/requirements.txt" else missing)
+    )
+  assertEq(
+    venvNeeds(fields, venvReady("state=done abc\nunread=/srv/app/base.txt\n")),
+    "error: `/srv/app/base.txt` cannot be read by the account that installs from it"
+  )
+
+@test("a venv comes after its directory, checkout, requirements file, owner, group and Python's package")
+venvOrdering()
+  val g = graphText(
+    [
+      "role r()",
+      "  venv \"/srv/app/venv\"",
+      "    requirements = \"/etc/app/requirements.txt\"",
+      "    python = \"python3.12\"",
+      "    owner = \"app\"",
+      "    group = \"web\"",
+      "  lineInFile \"/etc/app/requirements.txt\"",
+      "    line = \"gunicorn\"",
+      "  file \"/etc/app/requirements.txt\"",
+      "    owner = \"app\"",
+      "  directory \"/etc/app\"",
+      "  gitCheckout \"/srv/app\"",
+      "    repo = \"https://example.com/app.git\"",
+      "    branch = \"main\"",
+      "  directory \"/srv\"",
+      "  package \"python3.12-venv\"",
+      "  user \"app\"",
+      "  group \"web\""
+    ]
+  )
+  val v = g.indexOf(". venv \"/srv/app/venv\"")
+  assert(v >= 0)
+  for before in [
+    "lineInFile \"/etc/app/requirements.txt\"",
+    "file \"/etc/app/requirements.txt\"",
+    "directory \"/etc/app\"",
+    "gitCheckout \"/srv/app\"",
+    "directory \"/srv\"",
+    "package \"python3.12-venv\"",
+    "user \"app\"",
+    "group \"web\""
+  ]
+    assert(g.indexOf(s". $before") < v)
+  assert(g.contains("it installs what a file of that one lists"))
+  assert(g.contains("it runs the program that package installs"))
+
+@test("a service restarts on a venv, whose reference is a Venv")
+venvTriggers()
+  val g = graphText(
+    [
+      "role r()",
+      "  venv \"/srv/app/venv\"",
+      "    packages = [\"gunicorn==23.0.0\"]",
+      "  service \"app\"",
+      "    running = true",
+      "    on Venv(\"/srv/app/venv\") -> restart"
+    ]
+  )
+  assert(g.contains("restart"))
+
+@test("a root login installs as the owner, and without one as the account the directory belongs to; goldens")
+venvAsOwner()
+  val p = VenvProvider()
+  val fields = [packagesOf(["gunicorn==23.0.0"]), ("requirements", PathV("/srv/app/requirements.txt"))].toList
+  val owned = venv("/srv/app/venv", ("owner", StrV("app")) :: ("group", StrV("web")) :: fields)
+  val absent = "login=root\ntype=absent\nabove=root\nfile=yes\ntool=3.11\nensure=yes\n"
+  assertGolden("venv_probe.txt", probeText(p, owned))
+  assertGolden("venv_owner.txt", stepsText(p, owned, deltaOf(p, owned, [printed(absent)])))
+  val bare = venv("/srv/app/venv", [packagesOf(["a"])])
+  val scripts = (probe: string) -> stepsText(p, bare, deltaOf(p, bare, [printed(probe)]))
+  assert(scripts(absent.replace("above=root", "above=app")).contains("su -s /bin/sh app -c"))
+  assert(!scripts(absent).contains("su -s"))
+  assert(scripts(venvReady("state=done\nneed=- a *\n")).contains("su -s /bin/sh app -c"))
+  // Only the owner changes: pip does not run.
+  val handed = stepsText(p, owned, deltaOf(p, owned, [printed(venvReady("state=done abc\nhash=abc\n"))]))
+  assert(handed.contains("chgrp -hR web"))
+  assert(!handed.contains("pip install"))
+
+// Packages for pip, made in `dir/wheels` with this machine's Python: `fettle-a` 1.0 and 2.0, whose
+// extra `more` needs `fettle-b`; and `fettle-b` 1.0.
+private wheelsIn(dir: string)
+  put(
+    dir,
+    "wheels.py",
+    [
+      "import os, sys, zipfile",
+      "os.makedirs(sys.argv[1])",
+      "for name, version, more in [('fettle_a', '1.0', True), ('fettle_a', '2.0', True), ('fettle_b', '1.0', False)]:",
+      "    info = '%s-%s.dist-info/' % (name, version)",
+      "    meta = 'Metadata-Version: 2.1\\nName: %s\\nVersion: %s\\n' % (name.replace('_', '-'), version)",
+      "    if more: meta += 'Provides-Extra: more\\nRequires-Dist: fettle-b; extra == \"more\"\\n'",
+      "    with zipfile.ZipFile('%s/%s-%s-py3-none-any.whl' % (sys.argv[1], name, version), 'w') as z:",
+      "        z.writestr(name + '.py', 'version = %r\\n' % version)",
+      "        z.writestr(info + 'METADATA', meta)",
+      "        z.writestr(info + 'WHEEL', 'Wheel-Version: 1.0\\nGenerator: t\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')",
+      "        z.writestr(info + 'RECORD', '')"
+    ].mkString("\n")
+  )
+  _ = shOut(s"python3 ${sq(dir)}/wheels.py ${sq(dir)}/wheels")
+
+// The version of the module `name` in the environment `v`, or `none`.
+private versionIn(v: string, name: string) -> string =
+  shOut(s"${sq(v)}/bin/python -c 'import $name; print($name.version)' 2>/dev/null || echo none").trim
+
+@test("environments are made, changed, finished, rebuilt and removed with this machine's Python", timeout: 300)
+venvLife()
+  if shOut("python3 -c 'import venv, ensurepip' 2>/dev/null && echo yes").trim != "yes"
+    println("skipped: this machine's python3 cannot make a virtual environment")
+    return
+  val dir = scratchDir("venv")
+  wheelsIn(dir)
+  val v = s"$dir/app/venv"
+  _ = fs.createDirAll(s"$dir/app")
+  val exports = s"export PIP_NO_INDEX=1 PIP_FIND_LINKS=${sq(dir)}/wheels"
+  val engine = () -> engineIn(dir, Exporting(exports))
+  val shown = (g: Graph) ->
+    val all = planText(planWith(engine(), g), dir).lines
+    all.slice(1, all.length - 2).mkString("\n")
+  val applied = (g: Graph) -> outcomesOf(applyWith(engine(), g))
+  val listing = (ps: Vector[string]) -> graphOf([venv(v, [packagesOf(ps)])])
+
+  // Made, then nothing to do; `1.0.0` is `1.0`, and a name is the same however it is spelled.
+  assertEq(applied(listing(["fettle-a==1.0"])), "changed")
+  assertEq(versionIn(v, "fettle_a"), "1.0")
+  for same in ["fettle-a==1.0", "Fettle_A==1.0.0", "fettle.a>=1,<2", "fettle-a", "fettle-a==1.*"]
+    assertEq(shown(listing([same])), " no changes")
+  // The probe writes nothing, not even Python's compiled files.
+  val before = shOut(s"find ${sq(v)} -newer ${sq(v)}/.fettle | wc -l").trim
+  assertEq(before, "0")
+
+  // Another version, and an extra that its package was installed without.
+  assertEq(shown(listing(["fettle-a==2.0"])), s" ~ venv /T/app/venv fettle-a 1.0 -> 2.0")
+  assertEq(applied(listing(["fettle-a==2.0"])), "changed")
+  assertEq(versionIn(v, "fettle_a"), "2.0")
+  assertEq(shown(listing(["fettle-a[more]"])), " ~ venv /T/app/venv fettle-a[more] needs fettle-b")
+  assertEq(applied(listing(["fettle-a[more]"])), "changed")
+  assertEq(shown(listing(["fettle-a[more]"])), " no changes")
+
+  // A version no index has fails, and the install is found unfinished until one succeeds.
+  assertEq(applied(listing(["fettle-a==9.9"])), "failed")
+  assertEq(shown(listing(["fettle-a==2.0"])), " ~ venv /T/app/venv finish an interrupted install")
+  assertEq(applied(listing(["fettle-a==2.0"])), "changed")
+
+  // A requirements file, with a comment, a condition and another file it includes.
+  put(dir, "app/requirements.txt", "# ours\nfettle-a==1.0  # old\n-r more.txt\nnone-such==1; python_version < '3'\n")
+  put(dir, "app/more.txt", "fettle-b\n")
+  val listed = graphOf([venv(v, [("requirements", PathV(s"$dir/app/requirements.txt"))])])
+  assertEq(shown(listed), " ~ venv /T/app/venv fettle-a 2.0 -> 1.0, install requirements.txt")
+  assertEq(applied(listed), "changed")
+  assertEq(versionIn(v, "fettle_a"), "1.0")
+  assertEq(shown(listed), " no changes")
+  put(dir, "app/more.txt", "fettle-b==1.0\n")
+  assertEq(shown(listed), " ~ venv /T/app/venv requirements.txt changed")
+  assertEq(applied(listed), "changed")
+  // A package removed by hand is missed, though the file is the same.
+  _ = shOut(s"${sq(v)}/bin/python -m pip uninstall -q -y fettle-b")
+  assertEq(shown(listed), " ~ venv /T/app/venv install fettle-b==1.0")
+  assertEq(applied(listed), "changed")
+
+  // Its Python gone, it is made anew with all it declares.
+  _ = shOut(s"rm ${sq(v)}/bin/python* && ln -s /nonexistent/python3 ${sq(v)}/bin/python")
+  assert(shown(listed).contains("rebuild: its Python"))
+  assertEq(applied(listed), "changed")
+  assertEq(versionIn(v, "fettle_a"), "1.0")
+  assertEq(shown(listed), " no changes")
+  // So is one whose making was cut short before it was an environment at all.
+  _ = shOut(s"rm -rf ${sq(v)}/* && echo making >${sq(v)}/.fettle")
+  assertEq(shown(listed), " ~ venv /T/app/venv rebuild: it was not finished")
+  assertEq(applied(listed), "changed")
+  assertEq(shown(listed), " no changes")
+
+  val gone = graphOf([venv(v, [("present", BoolV(false))])])
+  assertEq(applied(gone), "changed")
+  assertEq(shown(gone), " no changes")
+  assertEq(entriesOf(s"$dir/app"), "more.txt\nrequirements.txt\n")
+  _ = fs.removeDirAll(dir)
