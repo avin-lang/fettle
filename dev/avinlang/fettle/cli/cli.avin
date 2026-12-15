@@ -15,6 +15,7 @@ import dev.avinlang.fettle.fmt.{format}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{factsJson, gather, readFacts, showFacts}
 import dev.avinlang.fettle.graph.{showGraph}
+import dev.avinlang.fettle.select.{AppliedRoles}
 import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, loginOf, reachOf as hostReach}
 
 import dev.avinlang.fettle.transport.{
@@ -49,6 +50,11 @@ val commands: Vector[Command] = [
     true
   ),
   Command(
+    "roles",
+    ["fettle roles [dir]"],
+    "Lists the roles the project in `dir` (the current directory by default) applies, under the target\nof each `apply`, each role with the roles it calls below it: the names --only and --skip of plan\nand apply take. No host is reached."
+  ),
+  Command(
     "facts",
     [
       "fettle facts --local [--json]",
@@ -64,19 +70,19 @@ val commands: Vector[Command] = [
   Command(
     "plan",
     [
-      "fettle plan <targets> [--parallel n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]",
-      "fettle plan --local [--host <name>] [--host-timeout d] [<vault options>] [dir]"
+      "fettle plan <targets> [--only names] [--skip names] [--parallel n] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]",
+      "fettle plan --local [--host <name>] [--only names] [--skip names] [--host-timeout d] [<vault options>] [dir]"
     ],
-    "Prints what differs between the program and each host the targets name in the inventory in --dir\n(the current directory by default), reached over SSH, or with --local this machine as the host\n--host names. Targets are hosts and groups by name (`all` is every host), several words or a comma\nlist (`web,db`), and exclusions (`web:!web2`, `!web2`). Up to --parallel hosts (32 by default) are\nat work at once; each host's text is printed whole, in the inventory's order, as --parallel 1 (one\nhost after another) prints it. A host not planned within --host-timeout (`30s`, `10m`; none by\ndefault) has timed out. Exit status 0 when nothing would change, 2 when something would, 1 on an\nerror or a host not reached or timed out.",
+    "Prints what differs between the program and each host the targets name in the inventory in --dir\n(the current directory by default), reached over SSH, or with --local this machine as the host\n--host names. Targets are hosts and groups by name (`all` is every host), several words or a comma\nlist (`web,db`), and exclusions (`web:!web2`, `!web2`). --only plans part of the program: the roles\nnamed (`nginx,php`; `fettle roles` lists them), each with the roles it calls, or one resource\n(`--only 'file /etc/hosts'`); --skip leaves such a part out. Both may be repeated, and the whole\nprogram is still evaluated. A line marked `?` names what a selected resource needs that is not\nselected. Up to --parallel hosts (32 by default) are at work at once; each host's text is printed\nwhole, in the inventory's order, as --parallel 1 (one host after another) prints it. A host not\nplanned within --host-timeout (`30s`, `10m`; none by default) has timed out. Exit status 0 when\nnothing would change, 2 when something would, 1 on an error or a host not reached or timed out.",
     true
   ),
   Command(
     "apply",
     [
-      "fettle apply <targets> [--yes] [--parallel n] [--max-failures n] [--stop-on-failure] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]",
-      "fettle apply --local [--host <name>] [--yes] [--stop-on-failure] [--host-timeout d] [<vault options>] [dir]"
+      "fettle apply <targets> [--only names] [--skip names] [--yes] [--parallel n] [--max-failures n] [--stop-on-failure] [--host-timeout d] [--dir d] [--ssh-config f] [--known-hosts f] [--accept-new] [<vault options>]",
+      "fettle apply --local [--host <name>] [--only names] [--skip names] [--yes] [--stop-on-failure] [--host-timeout d] [<vault options>] [dir]"
     ],
-    "Prints the plan of every host the targets name (as for plan) and, once confirmed at a terminal\n(--yes skips the question), applies it, up to --parallel hosts (32 by default) at once, each\nhost's lines printed whole and in the inventory's order; a host not reached does not stop the\nothers. The inventory's `rollout = Batches(size, maxFailures)` applies the hosts a batch at a time,\neach batch ending before the next starts. Once more hosts have failed (or were not reached) than\nthe rollout's maxFailures or --max-failures allows, no further host starts; those left are `not\nrun`. --stop-on-failure stops a host at its first failed resource. A host's planning, and its\napplying, each have --host-timeout (`30s`, `10m`; none by default), and a resource its `timeout`\n(10m by default). Exit status 0 when everything applied, 1 when anything failed, a host was not\nreached, not applied, timed out or not run, or on an error.",
+    "Prints the plan of every host the targets name, of the part of the program --only and --skip leave\n(both as for plan), and, once confirmed at a terminal (--yes skips the question), applies it, up to\n--parallel hosts (32 by default) at once, each host's lines printed whole and in the inventory's\norder; a host not reached does not stop the others. The inventory's `rollout = Batches(size,\nmaxFailures)` applies the hosts a batch at a time, each batch ending before the next starts. Once\nmore hosts have failed (or were not reached) than the rollout's maxFailures or --max-failures\nallows, no further host starts; those left are `not run`. --stop-on-failure stops a host at its\nfirst failed resource. A host's planning, and its applying, each have --host-timeout (`30s`, `10m`;\nnone by default), and a resource its `timeout` (10m by default). Exit status 0 when everything\napplied, 1 when anything failed, a host was not reached, not applied, timed out or not run, or on\nan error.",
     true
   ),
   Command(
@@ -179,6 +185,7 @@ main(args: Vector[string]) -> int
     "check" -> check(rest)
     "fmt" -> fmt(rest)
     "graph" -> graph(rest)
+    "roles" -> say(rolesAnswer(rest))
     "facts" -> facts(rest)
     "trust" -> trust(rest)
     "plan" -> plan(rest)
@@ -268,6 +275,23 @@ checkAnswer(args: Vector[string]) -> Answer
   val vaults = Vaults(dir, opts.sources, false)
   val (text, errors) = rendered(p, checkProject(p, f -> vaults.names(f)))
   if errors > 0 then Answer(1, "", text) else Answer(0, checkedLine(dir, p), text)
+
+// What `fettle roles` answers for `args`: the roles the project applies (`AppliedRoles.shown`), or the
+// errors it has.
+rolesAnswer(args: Vector[string]) -> Answer
+  args.find(a -> a.startsWith("-")) match
+    Some(a) -> return Answer(2, "", refused("roles", s"unknown argument `$a`") + "\n")
+    None -> ()
+  if args.length > 1 then return Answer(
+    2,
+    "",
+    refused("roles", s"one directory at a time, not `${args(0)}` and `${args(1)}`") + "\n"
+  )
+  val p = load(args.headOption.getOrElse(".")) match
+    Ok(x) -> x
+    Err(e) -> return Answer(1, "", s"fettle: $e\n")
+  val (text, errors) = rendered(p, checkProject(p))
+  if errors > 0 then Answer(1, "", text) else Answer(0, AppliedRoles(p.files).shown)
 
 // The arguments of a package command `command`: at most `most` words, and the project's directory
 // (`--dir`, the current directory by default); or the usage error.

@@ -1,0 +1,35 @@
+module dev.avinlang.fettle.syntax
+
+import avin.collections.mutable.{Map as Table}
+
+// The top-level name `n` of the module `m` as the whole program names it: `ufw.allow`, or `n` alone
+// in the root module.
+qualified(m: string, n: string) -> string = if m.isEmpty then n else s"$m.$n"
+
+// What each file of a program sees of its modules' top-level names: those of its own module, and
+// those it imports. A name used in an expression is looked up where the expression is written, so
+// two modules may each declare a role, a function or a value of one name.
+class Scopes(files: List[SourceFile], templates: List[Template] = [])
+  // The modules whose files stand at each path, one for a file of a project.
+  private val modules = Table[string, Buffer[string]]()
+  // The modules each file imports each name from.
+  private val imports = Table[(string, string), Buffer[string]]()
+
+  for f in files
+    modules.getOrElseUpdate(f.path, Buffer[string]()) += f.moduleName
+    for i in f.imports
+      for (n, _) in i.names
+        imports.getOrElseUpdate((f.path, n), Buffer[string]()) += i.moduleName
+  for t in templates
+    modules.getOrElseUpdate(t.path, Buffer[string]()) += t.moduleName
+
+  // The qualified names `n` may have where it is used in the file `path`: in the file's own module,
+  // then in the module it is imported from.
+  candidates(n: string, path: string) -> Vector[string] =
+    val own = modules.get(path).map(b -> b.toVector).getOrElse([])
+    val from = imports.get((path, n)).map(b -> b.toVector).getOrElse([])
+    (own ++ from).map(m -> qualified(m, n))
+
+  // The qualified name of `n`, used in the file `path`, among those `declared` accepts.
+  resolve(n: string, path: string, declared: (string) -> bool) -> Option[string] =
+    candidates(n, path).find(declared)

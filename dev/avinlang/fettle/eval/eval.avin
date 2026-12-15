@@ -26,8 +26,8 @@ import dev.avinlang.fettle.syntax.{
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
   FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
-  ResourceS, RoleD, RoleDecl, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE, TupleP,
-  TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
+  ResourceS, RoleD, RoleDecl, Scopes, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE,
+  TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, qualified
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -80,6 +80,9 @@ class Evaluator(
 ): OwnKinds
   private val diagnostics = Buffer[Diagnostic]()
   private val builder = GraphBuilder()
+  // The roles, functions and values the program declares, by their qualified names (`ufw.allow`), as
+  // two modules may each declare one of the same name.
+  private val scopes = Scopes(files, templates)
   private val roles = Table[string, RoleDecl]()
   private val ownKinds = Table[string, KindDecl]()
   private val fns = Table[string, FnDecl]()
@@ -97,6 +100,8 @@ class Evaluator(
   private val touched = Buffer[ResourceId]()
   // The resources the role being called has declared, for `after` and `val g = role(…)`.
   private var made = Buffer[ResourceId]()
+  // The qualified names of the roles being called, the outermost first.
+  private var calling: List[string] = []
   // For each block being run, innermost last, the triggers written in it or in a block inside it
   // that name a value the block binds after them (decision 233), made once the block has bound it.
   private val laterOns = Buffer[Buffer[LaterOn]]()
@@ -294,11 +299,11 @@ class Evaluator(
       for d in f.decls
         d match
           DataD(x) -> register(x)
-          FnD(x) -> fns(x.name) = x
-          RoleD(x) -> roles(x.name) = x
+          FnD(x) -> fns(qualified(f.moduleName, x.name)) = x
+          RoleD(x) -> roles(qualified(f.moduleName, x.name)) = x
           KindD(x) -> ownKinds(x.name) = x
           ValD(x) -> x.pattern match
-            BindP(n, _) -> vals(n) = x
+            BindP(n, _) -> vals(qualified(f.moduleName, n)) = x
             _ -> ()
           GroupD(x) -> groups += x
           _ -> ()
@@ -429,14 +434,24 @@ class Evaluator(
 
   // --- Statements ------------------------------------------------------------------------------
 
+  // The qualified name of the role `n` names where it is written, at `at`.
+  private roleAt(n: string, at: Span) -> Option[string] = scopes.resolve(n, at.file, q -> roles.contains(q))
+
+  // The qualified name of the value `n` names where it is written, at `at`.
+  private valAt(n: string, at: Span) -> Option[string] = scopes.resolve(n, at.file, q -> vals.contains(q))
+
   // A role call in statement position; answers the resources it declared.
   private callStatement(call: Expr, env: List[(string, Value)], user: string) -> List[ResourceId] = call match
-    CallE(NameE(n, _), args, s) -> roles.get(n) match
-      Some(r) ->
+    CallE(NameE(n, ns), args, s) -> roleAt(n, ns) match
+      Some(q) ->
+        val r = roles(q)
         val outer = made
         made = Buffer[ResourceId]()
         val bound = bindArgs(r.params, args, env)
+        val callers = calling
+        calling = callers ++ [q]
         block(r.body, bound, user)
+        calling = callers
         val mine = made.toList
         outer ++= mine
         made = outer
@@ -510,16 +525,17 @@ class Evaluator(
     val later = Buffer[string]()
     for x in sources
       x match
-        NameE(n, _) if !laterOns.isEmpty && !visible(n, env) -> later += n
+        NameE(n, ns) if !laterOns.isEmpty && !visible(n, ns, env) -> later += n
         _ -> now ++= refsOf(expr(x, env))
     if later.isEmpty then builder.trigger(now.toList.flatMap(x -> builder.find(x).toList), target, action, span)
     else laterOns.last += LaterOn(now.toList, later.toList, target, action, span)
 
-  // Whether the name `n` has a value in `env`, as `name` finds it.
-  private visible(n: string, env: List[(string, Value)]) -> bool =
-    env.exists((k, _) -> k == n) || ["host", "none", "true", "false"].contains(n) || variants.contains(n) || vals.contains(
-      n
-    )
+  // Whether the name `n`, written at `at`, has a value in `env`, as `name` finds it.
+  private visible(n: string, at: Span, env: List[(string, Value)]) -> bool =
+    env.exists((k, _) -> k == n) || ["host", "none", "true", "false"].contains(n) || variants.contains(n) || valAt(
+      n,
+      at
+    ).isDefined
 
   // Runs a statement, answering the scope after it.
   private stmt(s: Stmt, env: List[(string, Value)], user: string) -> List[(string, Value)] = s match
@@ -610,7 +626,7 @@ class Evaluator(
         _ -> ()
     val fields = spec.allFields.flatMap(f -> given.get(f.name).map((v, _) -> (f.name, v)).toList)
     val id = identityOf(r.kind, title, fields)
-    val index = builder.add(Node(id, fields, r.span, user))
+    val index = builder.add(Node(id, fields, r.span, user, calls = [calling]))
     made += id
     for t in titleRefs
       builder.find(t).foreach(from -> builder.order(from, index, Reference("title"), r.span))
@@ -691,7 +707,7 @@ class Evaluator(
       bound = bound ++ [(p.name, value)]
     val fields = bound ++ given.get("timeout").map(v -> ("timeout", v)).toList
     val id = ResourceId(r.kind, title)
-    val index = builder.add(Node(id, fields, r.span, user))
+    val index = builder.add(Node(id, fields, r.span, user, calls = [calling]))
     made += id
     for (field, t) in refs
       builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))
@@ -823,14 +839,13 @@ class Evaluator(
     variants.get(n) match
       Some((owner, v)) -> return VariantV(owner, n, [])
       None -> ()
-    valCache.get(n) match
-      Some(v) -> return v
-      None -> ()
-    vals.get(n) match
-      Some(d) ->
-        val v = expr(d.value, [])
-        valCache(n) = v
-        v
+    valAt(n, s) match
+      Some(q) -> valCache.get(q) match
+        Some(v) -> v
+        None ->
+          val v = expr(vals(q).value, [])
+          valCache(q) = v
+          v
       None ->
         error("E0311", s"there is no value `$n`", s)
         NoneV
@@ -1047,11 +1062,11 @@ class Evaluator(
       else SecretV(s"$fn ${given.map(v -> text(v)).mkString(" ")}", [])
     FieldE(target, method, ms) -> methodCall(expr(target, env), method, args, ms, env)
     NameE(n, ns) ->
-      fns.get(n) match
+      scopes.resolve(n, ns.file, q -> fns.contains(q)).flatMap(q -> fns.get(q)) match
         Some(f) ->
           return expr(f.body, bindArgs(f.params, args, env))
         None -> ()
-      if roles.contains(n)
+      if roleAt(n, ns).isDefined
         return GroupV(callStatement(CallE(callee, args, s), env, ""))
       variants.get(n) match
         Some((owner, v)) -> return VariantV(owner, n, bindArgs(v.params, args, env).reverse)

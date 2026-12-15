@@ -4,7 +4,8 @@ import avin.fs
 
 import dev.avinlang.fettle.syntax.{
   ApplyD, AsS, BindP, CallE, CallS, ConnectD, Decl, Diagnostic, ForS, GroupD, IfS, Import, MatchS, NameE, Parsed, Pos,
-  ResourceDecl, ResourceS, RoleD, RoleDecl, SourceFile, Span, Stmt, StmtArm, Template, ValS, parseSource, parseTemplate
+  ResourceDecl, ResourceS, RoleD, RoleDecl, Scopes, SourceFile, Span, Stmt, StmtArm, Template, ValS, parseSource,
+  parseTemplate, qualified
 }
 
 import dev.avinlang.fettle.check.{Unopened, VaultNames, check, leavesPackage}
@@ -266,21 +267,24 @@ resolveRoleCalls(files: List[SourceFile]) -> List[SourceFile]
   for f in files
     for d in f.decls
       d match
-        RoleD(r) -> roles += r.name
+        RoleD(r) -> roles += qualified(f.moduleName, r.name)
         _ -> ()
-  val names = roles.toVector
-  files.map(f -> SourceFile(f.path, f.moduleName, f.imports, f.decls.map(d -> d match
-    RoleD(r) -> RoleD(RoleDecl(r.name, r.params, stmts(r.body, names), r.isPrivate, r.span))
-    other -> other), f.comments, f.blankLines, f.trailingCommas))
+  val scopes = Scopes(files)
+  files.map(f ->
+    val isRole = (n: string) -> scopes.resolve(n, f.path, q -> roles.contains(q)).isDefined
+    SourceFile(f.path, f.moduleName, f.imports, f.decls.map(d -> d match
+      RoleD(r) -> RoleD(RoleDecl(r.name, r.params, stmts(r.body, isRole), r.isPrivate, r.span))
+      other -> other), f.comments, f.blankLines, f.trailingCommas)
+  )
 
-private stmts(body: List[Stmt], roles: Vector[string]) -> List[Stmt] = body.map(s -> resolved(s, roles))
+private stmts(body: List[Stmt], isRole: (string) -> bool) -> List[Stmt] = body.map(s -> resolved(s, isRole))
 
-private resolved(s: Stmt, roles: Vector[string]) -> Stmt = s match
+private resolved(s: Stmt, isRole: (string) -> bool) -> Stmt = s match
   ValS(BindP(n, _), CallE(NameE(r, rs), args, cs), sp) ->
-    if roles.contains(r) then CallS(CallE(NameE(r, rs), args, cs), [], n, sp) else s
-  ResourceS(d, n, sp) -> ResourceS(ResourceDecl(d.kind, d.title, stmts(d.body, roles), d.span), n, sp)
-  IfS(c, t, e, sp) -> IfS(c, stmts(t, roles), stmts(e, roles), sp)
-  ForS(p, over, body, sp) -> ForS(p, over, stmts(body, roles), sp)
-  MatchS(x, arms, sp) -> MatchS(x, arms.map(a -> StmtArm(a.pattern, stmts(a.body, roles), a.span)), sp)
-  AsS(u, body, sp) -> AsS(u, stmts(body, roles), sp)
+    if isRole(r) then CallS(CallE(NameE(r, rs), args, cs), [], n, sp) else s
+  ResourceS(d, n, sp) -> ResourceS(ResourceDecl(d.kind, d.title, stmts(d.body, isRole), d.span), n, sp)
+  IfS(c, t, e, sp) -> IfS(c, stmts(t, isRole), stmts(e, isRole), sp)
+  ForS(p, over, body, sp) -> ForS(p, over, stmts(body, isRole), sp)
+  MatchS(x, arms, sp) -> MatchS(x, arms.map(a -> StmtArm(a.pattern, stmts(a.body, isRole), a.span)), sp)
+  AsS(u, body, sp) -> AsS(u, stmts(body, isRole), sp)
   other -> other

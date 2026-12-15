@@ -13,6 +13,8 @@ import dev.avinlang.fettle.pkg.{
 
 import dev.avinlang.fettle.project.{Project, checkProject, load}
 
+import dev.avinlang.fettle.select.{AppliedRoles, RoleT, Selected, Selection}
+
 // fettle's packages: git repositories, chosen by minimum version selection, recorded in fettle.sum
 // and checked against it on every load. The repositories are bare ones made here, so nothing reaches
 // the network.
@@ -663,4 +665,20 @@ noManifest()
   assertEq(pathsOf(p), ["site.fettle"])
   assertEq(p.packages.length, 0)
   assertEq(fs.exists(s"$dir/cache"), false)
+  done(dir)
+
+@test("a package's role is named by its own name, or by the package's and its own")
+packageRoleSelected()
+  val dir = base("pkg-select")
+  val root = project(dir, [("site.fettle", siteText)])
+  val cache = s"$dir/cache"
+  assertEq(getAnswer([ufwRepo(dir), "--dir", root], cache).code, 0)
+  val p = loaded(root, cache)
+  val g = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates, packages = p.mounts).graph
+  assertEq(g.nodes.length, 2)
+  for name in ["banner", "ufw.banner"]
+    val s = Selection([RoleT(name)])
+    assertEq((name, g.nodes.filter(n -> s.standing(n) == Selected).map(n -> n.id.title)), (name, ["/etc/banner"]))
+    assertEq((name, AppliedRoles(p.files).unknown(s, (_, _) -> None)), (name, None))
+  assertEq(AppliedRoles(p.files).shown, "apply all\n  allow\n  banner\n")
   done(dir)

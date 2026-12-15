@@ -1,0 +1,127 @@
+module dev.avinlang.fettle.select
+
+import dev.avinlang.fettle.graph.{Graph, Node}
+
+// Part of a program: `--only` and `--skip` name roles, or single resources, and a run plans and
+// applies the resources they leave (decision 248). The whole program is evaluated and its whole
+// graph built whatever they say; only what is planned and applied narrows.
+
+// What a name selects.
+data Term
+  // Everything declared by the role `name`, and by the roles it calls, at any remove: a role's own
+  // name, in whichever modules declare one, or its module's and its own (`ufw.allow`).
+  RoleT(name: string)
+  // One resource, by its kind and title as a plan names it (`file /etc/hosts`).
+  ResourceT(kind: string, title: string)
+
+impl Term
+  // The term as it is written.
+  shown -> string = self match
+    RoleT(n) -> n
+    ResourceT(k, t) -> s"$k $t"
+
+// How a resource of the graph stands in a run.
+data Standing
+  // It is planned and applied.
+  Selected
+  // `--only` does not name it. It is left as it is, but an action a selected change triggers on it
+  // still runs.
+  Unnamed
+  // `--skip` names it. It is left as it is, and an action triggered on it stays pending.
+  SetAside
+
+// The terms of `--only` and of `--skip`. With no `--only` everything is wanted; what `--skip` names
+// is left out of what is wanted.
+data Selection(only: Vector[Term] = [], skip: Vector[Term] = [])
+
+// The terms `value`, an option's, holds: role names with commas between them, then at most one
+// resource, which runs to the end of the value, as a title may hold a comma
+// (`nginx,php,file /etc/hosts`); or what is wrong with it.
+termsOf(value: string) -> Result[Vector[Term], string]
+  val out = Buffer[Term]()
+  var rest = value.trim
+  while true
+    val comma = rest.indexOf(",")
+    val space = rest.indexOf(" ")
+    if space >= 0 && (comma < 0 || space < comma) && !rest.slice(space, rest.byteLength).trim.startsWith(",")
+      out += ResourceT(rest.slice(0, space), rest.slice(space, rest.byteLength).trim)
+      return Ok(out.toVector)
+    val word = (if comma < 0 then rest else rest.slice(0, comma)).trim
+    if word.isEmpty then return Err(if value.trim.isEmpty then "an empty name" else s"an empty name in `$value`")
+    out += RoleT(word)
+    if comma < 0 then return Ok(out.toVector)
+    rest = rest.slice(comma + 1, rest.byteLength).trim
+  Ok(out.toVector)
+
+// Whether the role `name` names the role whose qualified name is `role`: its own name, or its
+// module's and its own.
+namesRole(name: string, role: string) -> bool = role == name || !name.contains(".") && role.endsWith(s".$name")
+
+// The name a plan and `--only` give a resource: its kind and title, without what tells apart several
+// resources of one title.
+plainName(n: Node) -> string = s"${n.id.kind} ${n.id.title}"
+
+impl Term
+  // Whether it names `n` as a resource: by kind and title, all of them where one title holds several
+  // (the lines of a file), or by the whole name a plan shows; or it names the `directory` whose
+  // `source` or `purge` made `n`.
+  namesResource(n: Node) -> bool = self match
+    RoleT(_) -> false
+    ResourceT(k, t) ->
+      val written = s"$k $t"
+      written == plainName(n) || written == n.id.shown || k == "directory" && n.tree.nonEmpty && n.tree == t
+
+  // Whether it names `n` where the roles `calls`, outermost first, declare it.
+  names(n: Node, calls: List[string]) -> bool = self match
+    RoleT(r) -> calls.exists(c -> namesRole(r, c))
+    _ -> namesResource(n)
+
+  // Whether it names any declaration of `n`.
+  namesAny(n: Node) -> bool = namesResource(n) || n.calls.exists(c -> names(n, c))
+
+impl Selection
+  // Whether it selects everything.
+  whole -> bool = only.isEmpty && skip.isEmpty
+
+  // How `n` stands. Each call that declares a resource is judged by itself, and one that is wanted
+  // and not skipped selects it: a package two roles declare is still planned when one is skipped.
+  standing(n: Node) -> Standing
+    if whole then return Selected
+    val calls: List[List[string]] = if n.calls.isEmpty then [[]] else n.calls
+    val skipped = (c: List[string]) -> skip.exists(t -> t.names(n, c))
+    if calls.exists(c -> (only.isEmpty || only.exists(t -> t.names(n, c))) && !skipped(c)) then Selected
+    else if calls.exists(skipped) then SetAside
+    else Unnamed
+
+  // Why it cannot be meant, over the graphs of the hosts planned: the first name of `--only` that
+  // names nothing on any of them, or resource of `--skip` that none has, or that the two options
+  // together leave nothing. A role of `--skip` that declares nothing there is no mistake. `near`
+  // answers the known name nearest to one, if any is near. `None` where no host was planned.
+  mistaken(graphs: Vector[Graph], near: (string, Vector[string]) -> Option[string]) -> Option[string]
+    if whole || graphs.isEmpty then return None
+    val has = (t: Term) -> graphs.exists(g -> g.nodes.exists(n -> t.namesAny(n)))
+    for t in only ++ skip.filter(x -> x.isResource)
+      if !has(t)
+        return Some(t match
+          RoleT(r) -> s"the role `$r` declares nothing on the hosts planned"
+          ResourceT(k, _) ->
+            val known = Buffer[string]()
+            for g in graphs
+              for n in g.nodes
+                if n.id.kind == k && !known.contains(plainName(n)) then known += plainName(n)
+            val hint = near(t.shown, known.toVector) match
+              Some(x) -> s"; did you mean `$x`?"
+              None if t.shown.contains(
+                ","
+              ) -> "; a resource runs to the end of its option, so give each an option of its own"
+              None -> ""
+            s"no host planned has the resource `${t.shown}`$hint"
+        )
+    if graphs.exists(g -> g.nodes.exists(n -> standing(n) == Selected)) then None
+    else Some("--only and --skip together leave no resource on the hosts planned")
+
+impl Term
+  // Whether it names a resource rather than a role.
+  isResource -> bool = self match
+    ResourceT(_, _) -> true
+    RoleT(_) -> false

@@ -6,7 +6,8 @@ import dev.avinlang.fettle.graph.{Node, ResourceId, removal}
 // program a package installs, a file a command makes, a user, a repository's package (decision 229).
 // While such a supplier is still to apply, the plan defers the resource to the apply; once the apply
 // reaches the resource and what it needs is still missing, a supplier that failed or was skipped is
-// named as the cause. Every provider asks here, so the rule is the same for every kind.
+// named as the cause; and so is one that a run of part of the program leaves out (decision 248), by
+// the plan already, as it is not to come. Every provider asks here, so the rule is the same for every kind.
 
 // Something a resource lacks: `what` says so in a failure (`ufw is not installed`), `by` whether a
 // resource may supply it, and `likely` whether one that may is the one expected to, by its name.
@@ -44,8 +45,8 @@ stillToCome(node: Node, ctx: Context, lack: Lack) -> bool =
   before(node, ctx).exists(n -> lack.by(n) && ctx.toApply.contains(n.id))
 
 // Why `node` cannot go on without what `lack` says: the resource that may have supplied it and
-// failed or was skipped in this run, as ``ufw is not installed, and `package ufw` failed``, if one
-// did. Where a resource before `node` is the likely supplier, only such a one is blamed: when it
+// failed, was skipped or was left out in this run, as ``ufw is not installed, and `package ufw`
+// failed``, if one did. Where a resource before `node` is the likely supplier, only such a one is blamed: when it
 // applied, another's failure is not the cause.
 lackCause(node: Node, ctx: Context, lack: Lack) -> Option[string]
   val may = before(node, ctx).filter(n -> lack.by(n))
@@ -53,15 +54,20 @@ lackCause(node: Node, ctx: Context, lack: Lack) -> Option[string]
   blockedAmong((if likely.isEmpty then may else likely).map(n -> n.id), ctx).map(b -> s"${lack.what}, and $b")
 
 // Leaves what `node` lacks to a resource still to apply before it. With none, the error says which
-// supplier failed or was skipped in this run, or `otherwise`.
+// supplier failed, was skipped or was left out in this run, or `otherwise`.
 leftToEarlier(node: Node, ctx: Context, lack: Lack, otherwise: string) -> Result[unit, string] =
   if stillToCome(node, ctx, lack) then Ok(()) else Err(lackCause(node, ctx, lack).getOrElse(otherwise))
 
 // Those of `ids` that failed in this run, in words: `` `package a` and `command b` failed``; when
-// none failed, those that were skipped. More than three are named by the first and the last.
+// none failed, those that were skipped; when none was, those left out of this run (`--only`,
+// `--skip`) that the plan did not find as declared. More than three are named by the first and the last.
 blockedAmong(ids: Vector[ResourceId], ctx: Context) -> Option[string]
   val failed = ids.filter(id -> ctx.blocked.get(id) == Some(true))
-  val named = if failed.nonEmpty then failed else ids.filter(id -> ctx.blocked.get(id).isDefined)
+  val skipped = ids.filter(id -> ctx.blocked.get(id) == Some(false))
+  val named =
+    if failed.nonEmpty then failed
+    else if skipped.nonEmpty then skipped
+    else ids.filter(id -> ctx.left.get(id) == Some(true))
   if named.isEmpty then return None
   val quoted = named.map(id -> s"`${id.shown}`")
   val n = quoted.length
@@ -69,5 +75,7 @@ blockedAmong(ids: Vector[ResourceId], ctx: Context) -> Option[string]
     if n == 1 then quoted(0)
     else if n <= 3 then s"${quoted.take(n - 1).mkString(", ")} and ${quoted(n - 1)}"
     else s"${quoted(0)} … ${quoted(n - 1)} ($n earlier resources)"
-  val ended = if failed.nonEmpty then "failed" else if n == 1 then "was skipped" else "were skipped"
+  val were = if n == 1 then "was" else "were"
+  val ended =
+    if failed.nonEmpty then "failed" else if skipped.nonEmpty then s"$were skipped" else s"$were left out of this run"
   Some(s"$who $ended")

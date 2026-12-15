@@ -858,9 +858,10 @@ fettle check [path]              parse, check, evaluate every host against cache
 fettle fmt [--check] [path…]     format in place
 fettle lsp                       language server on standard input and output
 fettle facts <targets>           gather, print and cache facts
-fettle plan <targets> [-o file] [--json] [--parallel n] [--host-timeout d]
+fettle roles [dir]               the roles the program applies (decision 248)
+fettle plan <targets> [--only names] [--skip names] [-o file] [--json] [--parallel n] [--host-timeout d]
                                  plans hosts concurrently as apply does (decisions 113, 175, 176)
-fettle apply <targets> | <plan file> [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
+fettle apply <targets> | <plan file> [--only names] [--skip names] [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
 fettle run <targets> [--become] [--parallel n] [--max-failures n] -- <command> [args…]
                                  one command on every host, not a resource (decisions 151-156)
 fettle test [filter] [--integration]
@@ -3934,6 +3935,48 @@ user.
     nothing unless the resource is declared again, when it runs once. An action of a declared
     resource whose kind no longer offers it is still dropped and said so (214), since the program
     that declares the resource is the one that decides its actions.
+248. **Part of a program is planned and applied by naming roles: `--only` and `--skip`** (2026-12-15;
+    Ansible's `--tags` and `--skip-tags`). (a) **Shape**: `fettle apply web1 --only nginx`, `--skip
+    backups`, on `plan` and `apply`, each a comma list and repeatable; `--skip` takes away from what
+    `--only` names, or from everything. `only` and `skip` say what the run does with a name, where
+    `--tags` would name something a program does not have. (b) **No tags in the program**: a role
+    is already a named part that nests, so every program can be narrowed without preparing it; a tag
+    would add only groups that cut across roles, which a list of names gives, at the cost of a second
+    naming to keep true. (c) **A role** names what it declares and what every role it calls
+    declares, at any remove and in every call. It is written by its own name, which means every
+    module's role of that name, or as `module.role` (`ufw.allow` for a package's). Each call that
+    declares a resource is judged alone and one is enough to select it, so `--skip backups` leaves
+    a package another role declares too. (d) **A resource** is written as a plan shows it,
+    `--only 'file /etc/hosts'`; a title that holds several names all of them, and a whole name one; a
+    `directory` names what its `source` and `purge` made. It runs to the end of its argument, as a
+    title may hold a comma. A kind alone is refused: "every `file`" is no part of a program anyone
+    reruns. (e) **Evaluation stays whole**: the program is checked and evaluated and the whole graph
+    built, so no value, order, identity or `purge` depends on the selection; each node carries the
+    role calls that declare it. (f) **Needed and not selected**: the plan probes unselected
+    resources only where they go before a selected one, or before one a selected resource triggers
+    an action on. One that is out of date, where the plan does something after it or to it, is a
+    line marked `?` (`needed, but not selected: would be created`), never applied and not counted as
+    a change. No provider counts on an unselected resource being applied: a file whose directory is
+    unselected and not on the host cannot be planned, nor can a resource whose program, user or file
+    an unselected one was to supply (229), and the reason says that one `was left out of this run`,
+    which is neither a failure nor a skip. A command that runs every time is never out
+    of date. A failure still skips what comes after it through an unselected resource. (g)
+    **Triggers**: an action a selected change fires on a resource `--only` does not name runs, since
+    the change is not in effect without it. On one `--skip` names it does not run, since the operator
+    said to leave that alone; it stays in the pending record, and the plan and the apply's ending say
+    so. Actions already pending on unselected resources stay pending, shown with `?` (247 for those of
+    undeclared ones). (h) **Counts and statuses** are the selected part's; the summary adds `6
+    resources not selected.` `plan` exits 0 when the part is as declared, whatever the rest is.
+    Rollouts, batches and failure limits are by host and unchanged. (i) **Names that match
+    nothing**: a role no `apply` reaches, or a kind there is none of, is a usage error before any
+    host is reached, with the near name. A name that some hosts have and others do not is fine; one
+    of `--only`, or a resource of `--skip`, that no planned host has, or a selection that leaves
+    nothing, ends the run with status 1 after the plan and before anything is applied. These are
+    errors of the command line, with no diagnostic code. (j) **`fettle roles [dir]`** lists the roles
+    each `apply` is given and those they call, as `--list-tags` does, from the program alone. `check`
+    and `graph` take neither option, as both are about the whole program. (k) A role, a function or a
+    value is looked up in the module its use is written in and then in that file's imports, in
+    evaluation as in the checker, so two modules may each have one of the same name.
 249. **Network, disk and machine facts on `host`: Ansible's `ansible_default_ipv4`, `ansible_mounts`
     and their neighbours** (2026-12-15). (a) **The short forms**: `host.ipv4` and `host.ipv6` are the
     first address of the interface the default route leaves by, and `host.defaultInterface` is its
