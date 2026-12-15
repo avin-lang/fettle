@@ -1,0 +1,86 @@
+d=/srv/app
+if command -v git >/dev/null 2>&1; then echo git=yes; else echo git=no; fi
+printf 'login=%s\n' "$(id -un 2>/dev/null)"
+if ! id -u app >/dev/null 2>&1; then echo account=missing; fi
+if [ -L "$d" ]; then echo type=link
+elif [ -d "$d" ]; then
+  if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then echo type=repo
+  elif [ -n "$(ls -A "$d" 2>/dev/null | head -n 1)" ]; then echo type=dir
+  else echo type=empty; fi
+  printf 'owner=%s\n' "$(stat -c '%U:%G' "$d" 2>/dev/null || stat -f '%Su:%Sg' "$d" 2>/dev/null)"
+elif [ -e "$d" ]; then echo type=file
+else echo type=absent; fi
+if [ -d "$d" ] && [ ! -L "$d" ] && [ -e "$d/.git" ] && command -v git >/dev/null 2>&1; then
+  g() { GIT_OPTIONAL_LOCKS=0 git -c safe.directory='*' -c core.fsmonitor=false -C "$d" "$@"; }
+  if [ "$(g rev-parse --is-inside-work-tree 2>/dev/null)" = true ] && [ -z "$(g rev-parse --show-cdup 2>/dev/null)" ]; then
+    echo checkout=yes
+    printf 'head=%s\n' "$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"
+    printf 'origin=%s\n' "$(g config --get remote.origin.url 2>/dev/null)"
+    if s=$(g status --porcelain --untracked-files=normal 2>/dev/null); then
+      printf 'changed=%s\n' "$(printf '%s\n' "$s" | grep -c -v -e '^??' -e '^$')"
+      printf 'untracked=%s\n' "$(printf '%s\n' "$s" | grep -c '^??')"
+    else echo 'changed=?'; fi
+    printf 'local=%s\n' "$(g rev-list -n 1 HEAD --not --remotes --tags --glob='refs/fettle/*' 2>/dev/null)"
+    printf 'unpushed=%s\n' "$(g rev-list -n 1 --branches --not --remotes --tags --glob='refs/fettle/*' 2>/dev/null)"
+    if g rev-parse -q --verify refs/stash >/dev/null 2>&1; then echo stash=yes; else echo stash=no; fi
+  else echo checkout=no; fi
+fi
+if command -v git >/dev/null 2>&1; then
+  o=app
+  if [ -n "$o" ] && [ "$(id -un 2>/dev/null)" != "$o" ]; then
+    if [ "$(id -u)" = 0 ] && id -u "$o" >/dev/null 2>&1; then r=$(su -s /bin/sh "$o" -c 'cd / && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='\''ssh -o BatchMode=yes'\'' git ls-remote git@example.com:team/app.git refs/tags/v1.4 '\''refs/tags/v1.4^{}'\''' 2>&1); c=$?; else r=; c=-; fi
+  else r=$( (cd / && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' git ls-remote git@example.com:team/app.git refs/tags/v1.4 'refs/tags/v1.4^{}') 2>&1); c=$?; fi
+  if [ "$c" = 0 ]; then
+    printf 'remote=%s\n' "$(printf '%s\n' "$r" | awk -v a=refs/tags/v1.4 -v b='refs/tags/v1.4^{}' '$2 == a { t = $1 } b != "" && $2 == b { p = $1 } END { print (p != "" ? p : t) }')"
+  elif [ "$c" != - ]; then
+    printf 'unread=%s\n' "$(printf '%s\n' "$r" | grep -v '^[[:space:]]*$' | head -n 1)"
+    n=${o:-$(id -un)}
+    if command -v getent >/dev/null 2>&1; then e=$(getent passwd "$n" | head -n 1)
+    else e=$(awk -F: -v n="$n" '$1 == n { print; exit }' /etc/passwd); fi
+    h=$(printf '%s\n' "$e" | cut -d: -f6)
+    printf 'home=%s\n' "${h:-$HOME}"
+  fi
+fi
+====
+d=/srv/app
+if command -v git >/dev/null 2>&1; then echo git=yes; else echo git=no; fi
+printf 'login=%s\n' "$(id -un 2>/dev/null)"
+if [ -L "$d" ]; then echo type=link
+elif [ -d "$d" ]; then
+  if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then echo type=repo
+  elif [ -n "$(ls -A "$d" 2>/dev/null | head -n 1)" ]; then echo type=dir
+  else echo type=empty; fi
+  printf 'owner=%s\n' "$(stat -c '%U:%G' "$d" 2>/dev/null || stat -f '%Su:%Sg' "$d" 2>/dev/null)"
+elif [ -e "$d" ]; then echo type=file
+else echo type=absent; fi
+if [ -d "$d" ] && [ ! -L "$d" ] && [ -e "$d/.git" ] && command -v git >/dev/null 2>&1; then
+  g() { GIT_OPTIONAL_LOCKS=0 git -c safe.directory='*' -c core.fsmonitor=false -C "$d" "$@"; }
+  if [ "$(g rev-parse --is-inside-work-tree 2>/dev/null)" = true ] && [ -z "$(g rev-parse --show-cdup 2>/dev/null)" ]; then
+    echo checkout=yes
+    printf 'head=%s\n' "$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)"
+    printf 'origin=%s\n' "$(g config --get remote.origin.url 2>/dev/null)"
+    if s=$(g status --porcelain --untracked-files=normal 2>/dev/null); then
+      printf 'changed=%s\n' "$(printf '%s\n' "$s" | grep -c -v -e '^??' -e '^$')"
+      printf 'untracked=%s\n' "$(printf '%s\n' "$s" | grep -c '^??')"
+    else echo 'changed=?'; fi
+    printf 'local=%s\n' "$(g rev-list -n 1 HEAD --not --remotes --tags --glob='refs/fettle/*' 2>/dev/null)"
+    printf 'unpushed=%s\n' "$(g rev-list -n 1 --branches --not --remotes --tags --glob='refs/fettle/*' 2>/dev/null)"
+    if g rev-parse -q --verify refs/stash >/dev/null 2>&1; then echo stash=yes; else echo stash=no; fi
+  else echo checkout=no; fi
+fi
+if command -v git >/dev/null 2>&1 && [ ! -e "$d/.git" ] && [ ! -L "$d/.git" ]; then
+  o=''
+  if [ -n "$o" ] && [ "$(id -un 2>/dev/null)" != "$o" ]; then
+    if [ "$(id -u)" = 0 ] && id -u "$o" >/dev/null 2>&1; then r=$(su -s /bin/sh "$o" -c 'cd / && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='\''ssh -o BatchMode=yes'\'' git ls-remote https://e.com/a.git refs/heads/release/1.4' 2>&1); c=$?; else r=; c=-; fi
+  else r=$( (cd / && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' git ls-remote https://e.com/a.git refs/heads/release/1.4) 2>&1); c=$?; fi
+  if [ "$c" = 0 ]; then
+    printf 'remote=%s\n' "$(printf '%s\n' "$r" | awk -v a=refs/heads/release/1.4 -v b='' '$2 == a { t = $1 } b != "" && $2 == b { p = $1 } END { print (p != "" ? p : t) }')"
+  elif [ "$c" != - ]; then
+    printf 'unread=%s\n' "$(printf '%s\n' "$r" | grep -v '^[[:space:]]*$' | head -n 1)"
+    n=${o:-$(id -un)}
+    if command -v getent >/dev/null 2>&1; then e=$(getent passwd "$n" | head -n 1)
+    else e=$(awk -F: -v n="$n" '$1 == n { print; exit }' /etc/passwd); fi
+    h=$(printf '%s\n' "$e" | cut -d: -f6)
+    printf 'home=%s\n' "${h:-$HOME}"
+  fi
+fi
