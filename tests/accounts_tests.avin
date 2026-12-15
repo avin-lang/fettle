@@ -294,6 +294,27 @@ userCreates()
     "## useradd -m ana\nset -e\nuseradd -m ana\n## input\n## end\n"
   )
 
+@test("a new user's home that a checkout is made at is left empty, without the skeleton files")
+userHomeIsCheckout()
+  val steps = (fixture: string, fields: List[(string, Value)], co: string, more: List[(string, Value)]) ->
+    val g = graphOf([user("app", fields), node("gitCheckout", co, 2, more)])
+    val n = g.nodes.find(n -> n.id.kind == "user").get
+    val ctx = contextOn("debian12", g)
+    stepsText(UserProvider(), n, deltaOf(UserProvider(), n, [probeFixture(fixture)], ctx), ctx).lines(0)
+  val debian = "debian12-user-absent"
+  val alpine = "alpine320-user-absent"
+  val home: List[(string, Value)] = [("home", PathV("/srv/app"))]
+  val system = ("system", BoolV(true)) :: home
+  assertEq(steps(debian, home, "/srv/app", []), "## useradd -d /srv/app -m -k /dev/null app")
+  assertEq(steps(debian, system, "/srv/app", []), "## useradd -r -d /srv/app -m -k /dev/null app")
+  assertEq(steps(debian, [], "/home/app", []), "## useradd -m -k /dev/null app")
+  assertEq(steps(alpine, home, "/srv/app", []), "## adduser -D -h /srv/app -k /dev/null app")
+  assertEq(steps(alpine, system, "/srv/app", []), "## adduser -D -S -h /srv/app -k /dev/null app")
+  // Any other home keeps its files: a checkout elsewhere, in the home, or declared absent.
+  assertEq(steps(debian, home, "/srv/app/src", []), "## useradd -d /srv/app -m app")
+  assertEq(steps(debian, home, "/srv/app", [("present", BoolV(false))]), "## useradd -d /srv/app -m app")
+  assertEq(steps(debian, [("system", BoolV(true))], "/home/app", []), "## useradd -r -M app")
+
 @test("a system user gets no home directory unless it declares one or keys")
 systemUsers()
   assertEq(userPlan("debian12-user-absent", "caddy", [("system", BoolV(true))]), "+ system")
