@@ -4,11 +4,11 @@ import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
-  cronVariableValueError, failTextEmpty, gitRevisionError, hostnameError, iniFieldCode, iniFieldError, kindNamed,
-  linePatternError, localeBuiltin, localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError,
-  mountPointError, mountWordError, mountedAbsent, normalAbsolute, okStatusError, PathWait, refusedPurge, RegexT,
-  ReplacementT, retriesError, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
-  waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
+  cronVariableValueError, failTextEmpty, gitRefNameError, gitRevisionError, gitTargetFields, hostnameError,
+  iniFieldCode, iniFieldError, kindNamed, linePatternError, localeBuiltin, localeBuiltinAbsent, localeDefaultAbsent,
+  localeError, mountNumberError, mountPointError, mountWordError, mountedAbsent, normalAbsolute, okStatusError,
+  PathWait, refusedPurge, RegexT, ReplacementT, retriesError, sha256Error, sysctlKeyError, sysctlValueError,
+  timezoneError, upgradeModeError, waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1091,7 +1091,7 @@ class Checker(
     if r.kind == "archive" && !set.contains("url") && !set.contains("source")
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
-    if r.kind == "gitCheckout" then gitCheckout(r)
+    if r.kind == "gitCheckout" then gitCheckout(r, set.toVector)
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
@@ -1341,10 +1341,33 @@ class Checker(
         )
       _ -> ()
 
-  // A `gitCheckout`'s `revision` written out (without interpolation) as anything but a commit's full
-  // SHA-1, and its `depth` written out as less than 1. Computed ones are checked when the host is
-  // planned (decisions 169 and 170).
-  private gitCheckout(r: ResourceDecl)
+  // A `gitCheckout` that sets none of `revision`, `branch` and `tag` (`E0245`) or more than one
+  // (`E0440`); its `revision` written out (without interpolation) as anything but a commit's full
+  // SHA-1, its `branch` or `tag` as a name git does not take (`E0441`), and its `depth` written out
+  // as less than 1. Computed ones are checked when the host is planned (decisions 169, 170 and 244).
+  private gitCheckout(r: ResourceDecl, set: Vector[string])
+    if !gitTargetFields.exists(f -> set.contains(f))
+      error(
+        "E0245",
+        "a `gitCheckout` needs the field `revision`, `branch` or `tag`",
+        r.span,
+        "no `revision`, `branch` or `tag`"
+      )
+    var first: Option[string] = None
+    for s in r.body
+      s match
+        FieldS(name, _, sp) if gitTargetFields.contains(name) -> first match
+          Some(f) if f != name ->
+            error(
+              "E0440",
+              s"a `gitCheckout` checks out one commit, and this sets both `$f` and `$name`",
+              sp,
+              s"`$f` is set above",
+              "keep `revision` to pin a commit, `branch` to follow a branch or `tag` to follow a tag"
+            )
+          Some(_) -> ()
+          None -> first = Some(name)
+        _ -> ()
     for s in r.body
       s match
         FieldS("revision", StrE(parts, _, sp), _) ->
@@ -1353,6 +1376,12 @@ class Checker(
             [] -> Some("")
             _ -> None
           written.flatMap(t -> gitRevisionError(t)).foreach(e -> error("E0265", e, sp, "not a full commit SHA-1"))
+        FieldS(name, StrE(parts, _, sp), _) if name == "branch" || name == "tag" ->
+          val written: Option[string] = parts match
+            [TextP(text)] -> Some(text)
+            [] -> Some("")
+            _ -> None
+          written.flatMap(t -> gitRefNameError(name, t)).foreach(e -> error("E0441", e, sp, s"not a $name's name"))
         FieldS("depth", UnaryE("-", IntE(n, _), sp), _) ->
           error("E0266", s"`depth` is 1 or more, and this is -$n", sp, "less than 1")
         FieldS("depth", IntE(n, sp), _) if n < 1 ->

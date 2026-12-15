@@ -2493,13 +2493,13 @@ private val gitDir: string = named("/srv/fettle-git")
 private val gitAccount: string = account("fettlegit")
 
 // A checkout of `gitDir/app` from the bare repository `gitDir/origin.git` on the target itself (no
-// network for the repository), at `revision`, one commit deep, owned by `gitAccount`, after the
-// package `git`.
-private gitBody(revision: string, present: bool = true) -> Vector[string] = [
+// network for the repository), at `revision` (or the branch or tag that `field` names), one commit
+// deep, owned by `gitAccount`, after the package `git`.
+private gitBody(revision: string, present: bool = true, field: string = "revision") -> Vector[string] = [
   "package \"git\"",
   s"gitCheckout \"$gitDir/app\"",
   s"  repo = \"$gitDir/origin.git\"",
-  s"  revision = \"$revision\"",
+  s"  $field = \"$revision\"",
   s"  owner = \"$gitAccount\"",
   s"  group = \"$gitAccount\"",
   "  depth = 1",
@@ -2563,8 +2563,21 @@ private gitCheckoutOn(alias: string)
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   assertEq(outOf(root, s"cat $gitDir/app/f; $head"), s"mine\n${commits(1)}\n")
 
-  // Clean again, declared absent, it is removed.
+  // Clean again, following the branch `main`: read on the host as the owner, moved to its new tip.
   _ = root.run(asOwner(s"git -C $gitDir/app checkout -q -- f"), Array.empty[byte]())
+  val tip = outOf(
+    root,
+    asOwner(
+      s"set -e; cd $gitDir/src; echo v3 >f; git add f; $gitCfg commit -q -m c3; git push -q ../origin.git HEAD:refs/heads/main; git rev-parse HEAD"
+    )
+  )
+  writeProject(dir, target, "Sudo", gitBody("main", true, "branch"))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, head), tip)
+  assertEq(planCommand(args), 0)
+
+  // Declared absent, it is removed.
   writeProject(dir, target, "Sudo", gitBody(commits(1), false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)

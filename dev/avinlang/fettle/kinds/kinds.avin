@@ -533,16 +533,20 @@ val cronKind: KindSpec = KindSpec(
   ]
 )
 
-// A git working tree at its path, checked out at the commit `revision` names by its full SHA-1, fetched
-// from `repo` (section 10, decisions 169 to 174), owned by `owner` and `group` when declared, fetched
-// `depth` commits deep when declared.
+// A git working tree at its path, checked out at the commit `revision` names by its full SHA-1, or at
+// the commit the branch `branch` or the tag `tag` names when the host is planned, fetched from `repo`
+// (section 10, decisions 169 to 174 and 244); with `update = false`, a checkout once made is not moved.
+// It is owned by `owner` and `group` when declared, fetched `depth` commits deep when declared.
 val gitCheckoutKind: KindSpec = KindSpec(
   "gitCheckout",
   PathT,
   "GitCheckout",
   [
     FieldSpec("repo", StringT, required = true),
-    FieldSpec("revision", StringT, required = true),
+    FieldSpec("revision", StringT),
+    FieldSpec("branch", StringT),
+    FieldSpec("tag", StringT),
+    FieldSpec("update", BoolT, false, "true"),
     FieldSpec("owner", StringT),
     FieldSpec("group", StringT),
     FieldSpec("depth", IntT),
@@ -625,7 +629,26 @@ waitAddressError(text: string) -> Option[string] =
 gitRevisionError(revision: string) -> Option[string] =
   if revision.byteLength == 40 && revision.forall(c -> '0' <= c <= '9' || 'a' <= c <= 'f' || 'A' <= c <= 'F') then None
   else Some(
-    s"`revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$revision` is not one: a branch or a tag moves, and a checkout is pinned"
+    s"`revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$revision` is not one: a branch is followed with `branch`, a tag with `tag`"
+  )
+
+// The fields of a `gitCheckout` that each say which commit it checks out, of which it sets exactly one
+// (decision 244).
+val gitTargetFields: Vector[string] = ["revision", "branch", "tag"]
+
+// Why `name`, the `branch` or `tag` (`field`) of a `gitCheckout`, is not a name git gives a branch or
+// a tag, or `None` when it is one (decision 244): git's own rules for a ref's name, as `git
+// check-ref-format --branch` reads them.
+gitRefNameError(field: string, name: string) -> Option[string]
+  val parts = name.split('/')
+  val refused =
+    name.isEmpty || name == "@" || name.startsWith("-") || name.startsWith("/") || name.endsWith("/")
+      || name.endsWith(".") || name.endsWith(".lock") || name.contains("..") || name.contains("//")
+      || name.contains("@{") || parts.exists(p -> p.startsWith(".") || p.endsWith(".lock"))
+      || name.exists(c -> int(c) <= 32 || int(c) == 127 || "~^:?*[\\".exists(x -> x == c))
+  if !refused then None
+  else Some(
+    s"`$field` is the name of a $field as git writes it (`main`, `release/1.4`, `v1.4.0`), and `$name` is not one"
   )
 
 // Why an `archive`'s or a `download`'s `sha256` is not a SHA-256 digest (64 hexadecimal digits, in

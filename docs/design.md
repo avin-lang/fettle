@@ -611,7 +611,7 @@ preview, the per-resource probe is the truth.
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key`, `keySha256`, `present`; a deb822 `.sources` file and its key (53) |
 | `rpmRepository` | id | `description`, `baseurl`/`metalink`/`mirrorlist`, `enabled`, `gpgcheck`, `repoGpgcheck`, `key`, `keySha256`, `present`; a `.repo` file and its imported key (241) |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
-| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
+| `gitCheckout` | path | `repo` (required); one of `revision` (a full commit SHA-1), `branch`, `tag`; `update`, `owner`, `group`, `depth`, `present` (169–174, 244) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
 | `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
 | `sysctl` | key | `value`, `present`; the running value and a drop-in in `/etc/sysctl.d` (236) |
@@ -2300,8 +2300,9 @@ user.
     `git@host:path`, `file://`, an absolute path) and `revision` are required (`E0245`); `owner`,
     `group`, `depth` and `present` (`true`) are optional. `revision` is a commit's full SHA-1, 40
     hexadecimal digits in either case (read in lower case), never a branch, a tag or an abbreviated
-    SHA-1 (the user's decision of 2026-12-12): a branch or a tag moves under the program, and a
-    short SHA-1 can become ambiguous, so two runs of one program could check out different trees. A
+    SHA-1 (the user's decision of 2026-12-12): a short SHA-1 can become ambiguous, so two runs of one
+    program could check out different trees. A checkout that follows a branch or a tag says so with
+    `branch` or `tag` instead (244), and one of the three is required. A
     revision written out that is not one is `E0265` at `fettle check`; a computed one cannot be
     planned, in the same words. `repo` is checked when the host is planned: one line, no blank, and
     not beginning with `-` (git would read it as an option). Submodules and Git LFS objects are
@@ -3733,3 +3734,46 @@ user.
     a `file` with only `mode` (and `owner`) before the setting makes the empty file it fills, and
     plans the setting as `setting added (no such file yet)`. A file under `/etc/yum.repos.d/` or
     `/etc/apt/` counts among what may add packages to the repositories (232).
+244. **A checkout follows a branch or a tag: `branch`, `tag` and `update`, Ansible's `version` and
+    `update: no`** (2026-12-14). (a) **Shape**: `branch = "main"` follows a branch and `tag =
+    "v1.4"` a tag, beside `revision` (169), which stays the pinned form; a checkout sets exactly one
+    of the three: none is `E0245` (`needs the field revision, branch or tag`), two are `E0440` at the
+    second. There is no default: the remote's default branch is the repository's to change, so a
+    checkout that followed it would move to another branch with no line of the program changed.
+    The field names say which ref namespace is read (`refs/heads/` or `refs/tags/`), so a tag and a
+    branch of one name are never confused, as Ansible's single `version` can be. A name written out
+    that git would not take as a ref (empty, beginning with `-` or `/`, ending with `/`, `.` or
+    `.lock`, holding `..`, `//`, `@{`, a component beginning with `.`, a space, a control character
+    or one of `~^:?*[\`, or `@` alone) is `E0441`; a computed one cannot be planned, in the same
+    words. `update` (`true`) is Ansible's `update`; `depth` (170) applies to every form. (b)
+    **Where a branch or tag is read**: on the host, by `git ls-remote <repo> refs/heads/<name>` (a
+    tag also asks for `refs/tags/<name>^{}`, and the peeled commit wins, so an annotated tag
+    is checked out at its commit), run in the probe as the account git runs as (172: the owner
+    through `su` from a root login), with 174's `GIT_TERMINAL_PROMPT=0` and SSH in batch mode.
+    The host is where the commit is fetched, with its network and its deploy key; reading the
+    remote from the control machine would need the operator to reach a repository only the host
+    may reach, with credentials fettle never carries, and could see a different answer than the
+    host's fetch. The output's line for exactly that ref is taken, as `ls-remote` matches patterns
+    by their tail. (c) **What the plan says**: a new checkout `from <repo> branch main at <commit>`
+    (`tag v1.4 at`), a move `revision <old> -> <new> (branch main)`, each commit's first twelve
+    digits; a checkout at the commit the branch names is as declared, so a second plan with the
+    branch where it was shows no change. A `repo` that holds no such branch or tag (one deleted
+    upstream) cannot be planned (`<repo> has no branch main`), nor one that cannot be read (`the
+    branch main of <repo> cannot be read: <git's first line>`); the checkout stays as it is and the
+    host's other resources go on, as with any resource that cannot be planned. Without `git` on the
+    host, 173's deferral shows the commit as `?`; the apply's probe, made again once the package is
+    in, reads it. (d) **The apply checks out what the plan showed**: the commit a branch or tag is
+    first found to name in a run is kept in the run's context (`Context.pin`), and the probes made
+    again before the step and after it (to verify) take it instead of reading anew, so a commit
+    pushed between the plan and the step is not checked out, and the verifying probe does not
+    report the newer tip as not converged; the next run plans the move to it. Taking the newer one
+    would apply a change no one read in the plan. (e) **A move is a change**: a re-tagged tag
+    moves the checkout as a pushed branch does, through 170's fetch by SHA-1 (whose whole-fetch
+    fallback forces tags); the checkout is counted changed and fires the actions its triggers name
+    (restarting the app). (f) **Local work** is 171's: changed tracked files cannot be planned,
+    and commits only HEAD holds keep a moving checkout from being planned. (g) **`update =
+    false`** makes a missing checkout (at the commit read then, or the `revision`) and afterwards
+    leaves it: the remote is not read, the checkout neither moves nor has `origin` set, and its
+    files and commits are its own, so changed tracked files do not keep it from being planned;
+    only `owner` and `group` are still compared, and given without git. A checkout declared absent
+    reads nothing from the remote.

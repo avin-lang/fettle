@@ -3,7 +3,7 @@ module tests
 import avin.fs
 import dev.avinlang.fettle.engine.{Applied, GitCheckoutProvider, Modify, Plan}
 import dev.avinlang.fettle.graph.{After, BoolV, Graph, GraphBuilder, IntV, Node, StrV, Value}
-import dev.avinlang.fettle.kinds.{IntT, PathT, StringT, kindNamed}
+import dev.avinlang.fettle.kinds.{BoolT, IntT, PathT, StringT, kindNamed}
 import dev.avinlang.fettle.shell.{Output}
 
 // The `gitCheckout` kind: its schema and checks, and checkouts made, moved, refused and removed on a
@@ -65,15 +65,19 @@ private gitHost(name: string) -> (string, Origin)
   val dir = stubHost(name)
   (dir, originIn(dir))
 
-@test("a gitCheckout's title is a path; `repo` and `revision` must be set; it offers no action")
+@test("a gitCheckout's title is a path; `repo` must be set, `update` is true unless said; it offers no action")
 gitCheckoutSchema()
   val k = kindNamed("gitCheckout").get
   assertEq(k.title == PathT, true)
   assertEq(k.refType, "GitCheckout")
-  assertEq(k.fields.map(f -> f.name).mkString(" "), "repo revision owner group depth present")
-  assertEq(k.fields.filter(f -> f.required).map(f -> f.name).mkString(" "), "repo revision")
+  assertEq(k.fields.map(f -> f.name).mkString(" "), "repo revision branch tag update owner group depth present")
+  assertEq(k.fields.filter(f -> f.required).map(f -> f.name).mkString(" "), "repo")
   assertEq(k.field("depth").get.kind == IntT, true)
   assertEq(k.field("repo").get.kind == StringT, true)
+  assertEq(k.field("branch").get.kind == StringT, true)
+  assertEq(k.field("tag").get.kind == StringT, true)
+  assertEq(k.field("update").get.kind == BoolT, true)
+  assertEq(k.field("update").get.default, "true")
   assertEq(k.field("present").get.default, "true")
   assertEq(k.actions.isEmpty, true)
 
@@ -92,7 +96,7 @@ gitCheckoutChecked()
   assertEq(errorsIn(checkoutLines(sha.toUpper)), "")
   assertEq(errorsIn(checkoutLines(sha, ["    depth = 1", "    owner = \"app\"", "    group = \"app\""])), "")
   val notSha = (r: string) ->
-    s"main.fettle:4:16 E0265 `revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$r` is not one: a branch or a tag moves, and a checkout is pinned"
+    s"main.fettle:4:16 E0265 `revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$r` is not one: a branch is followed with `branch`, a tag with `tag`"
   for r in ["main", "v1.2.0", sha.slice(0, 12), sha + "8", sha.slice(0, 39) + "g", ""]
     assertEq(errorsIn(checkoutLines(r)), notSha(r))
   // An interpolated revision is checked when the host is planned.
@@ -122,7 +126,79 @@ gitCheckoutChecked()
   )
   assertEq(
     errorsIn(["role r()", "  gitCheckout \"/srv/app\"", "    repo = \"/srv/git/app.git\""]),
-    "main.fettle:2:3 E0245 a `gitCheckout` needs the field `revision`"
+    "main.fettle:2:3 E0245 a `gitCheckout` needs the field `revision`, `branch` or `tag`"
+  )
+
+// The lines of a checkout of `/srv/app` with `fields`, each a line of its block.
+private checkoutWith(fields: Vector[string]) -> Vector[string] =
+  ["role r()", "  gitCheckout \"/srv/app\"", "    repo = \"https://example.com/app.git\""] ++ fields.map(f -> s"    $f")
+
+@test("a branch or a tag written out must be a name git takes (E0441); `update` takes a bool")
+gitCheckoutRefChecked()
+  for f in [
+    "branch = \"main\"",
+    "branch = \"release/1.4\"",
+    "tag = \"v1.4.0\"",
+    "tag = \"v1.4\"",
+    "branch = \"main\"\nupdate = false",
+    "tag = \"v1\"\ndepth = 1"
+  ]
+    assertEq(errorsIn(checkoutWith(f.split('\n').toVector)), "")
+  val bad = (field: string, name: string) ->
+    s"main.fettle:4:${8 + field.byteLength} E0441 `$field` is the name of a $field as git writes it (`main`, `release/1.4`, `v1.4.0`), and `$name` is not one"
+  for name in [
+    "",
+    "-main",
+    "/main",
+    "main/",
+    "main.",
+    "main.lock",
+    "a..b",
+    "a//b",
+    "a@{1}",
+    "@",
+    "a b",
+    "a~1",
+    "a^",
+    "a:b",
+    "a?",
+    "a*",
+    "a[b",
+    ".hidden",
+    "a/.b",
+    "a/b.lock/c"
+  ]
+    assertEq(errorsIn(checkoutWith([s"branch = \"$name\""])), bad("branch", name))
+    assertEq(errorsIn(checkoutWith([s"tag = \"$name\""])), bad("tag", name))
+  // An interpolated name is checked when the host is planned.
+  assertEq(
+    errorsIn(
+      [
+        "role r()",
+        "  val b = \"a..b\"",
+        "  gitCheckout \"/srv/app\"",
+        "    repo = \"https://e.com/a.git\"",
+        "    branch = \"$b\""
+      ]
+    ),
+    ""
+  )
+  assertEq(
+    errorsIn(checkoutWith(["branch = \"main\"", "update = \"no\""])).contains("`update`"),
+    true
+  )
+
+@test("a gitCheckout sets one of revision, branch and tag (E0440)")
+gitCheckoutOneTarget()
+  val sha = "0123456789abcdef0123456789abcdef01234567"
+  val both = (line: int, first: string, second: string) ->
+    s"main.fettle:$line:5 E0440 a `gitCheckout` checks out one commit, and this sets both `$first` and `$second`"
+  assertEq(errorsIn(checkoutWith([s"revision = \"$sha\"", "branch = \"main\""])), both(5, "revision", "branch"))
+  assertEq(errorsIn(checkoutWith(["branch = \"main\"", "tag = \"v1\""])), both(5, "branch", "tag"))
+  assertEq(errorsIn(checkoutWith(["tag = \"v1\"", s"revision = \"$sha\""])), both(5, "tag", "revision"))
+  assertEq(
+    errorsIn(checkoutWith([s"revision = \"$sha\"", "branch = \"main\"", "tag = \"v1\""])),
+    both(5, "revision", "branch") + "\n" + both(6, "revision", "tag")
   )
 
 @test("a gitCheckout's computed fields are checked when it is planned")
@@ -136,7 +212,7 @@ gitCheckoutPlanChecks()
   assertEq(plan("https://e.com/a.git", sha.toUpper, []), s"+ from https://e.com/a.git at ${abbrev(sha)}")
   assertEq(
     plan("https://e.com/a.git", "main", []),
-    "error: `revision` is a commit's full SHA-1, 40 hexadecimal digits, and `main` is not one: a branch or a tag moves, and a checkout is pinned"
+    "error: `revision` is a commit's full SHA-1, 40 hexadecimal digits, and `main` is not one: a branch is followed with `branch`, a tag with `tag`"
   )
   assertEq(plan("https://e.com/a.git", sha, [("depth", IntV(0))]), "error: `depth` is 1 or more, not 0")
   assertEq(plan("https://e.com/a.git", sha, [("depth", IntV(1))]), s"+ from https://e.com/a.git at ${abbrev(sha)}")
@@ -539,3 +615,362 @@ gitCheckoutOrdering()
     ]
   )
   assert(above.indexOf("directory \"/srv\"") < above.indexOf("gitCheckout \"/srv/www/app\""))
+
+// A `gitCheckout` of `path` from `repo` following the branch or tag `name` (`field`), with `more`.
+private following(path: string, repo: string, field: string, name: string, more: List[(string, Value)] = []) -> Node =
+  node("gitCheckout", path, 1, ("repo", StrV(repo)) :: (field, StrV(name)) :: more)
+
+// A new commit on `main` of the origin under `dir`, pushed there; answers its SHA-1.
+private pushed(dir: string, content: string) -> string
+  val src = s"$dir/src"
+  _ = gitIn(src, "checkout -q main")
+  _ = fs.writeText(s"$src/f", content)
+  _ = gitIn(src, "add f && git -c user.name=t -c user.email=t@example.com commit -q -m more")
+  _ = gitIn(src, "push -q ../origin.git main")
+  gitIn(src, "rev-parse HEAD")
+
+// The tag `name` at `commit` in the origin under `dir`, annotated when `annotated`, moved there if it
+// was elsewhere.
+private tagged(dir: string, name: string, commit: string, annotated: bool = false)
+  val src = s"$dir/src"
+  val how = if annotated then s"-a -m $name" else ""
+  _ = gitIn(src, s"tag -f $how $name $commit")
+  _ = gitIn(src, s"push -q -f ../origin.git refs/tags/$name")
+
+@test("a followed branch or tag is planned from what the probe read of the repo, and kept for the run")
+gitCheckoutFollowedPlanned()
+  val p = GitCheckoutProvider()
+  val a = "1111111111111111111111111111111111111111"
+  val b = "2222222222222222222222222222222222222222"
+  val absent = (more: string) -> [printed(s"git=yes\nlogin=ed\ntype=absent\n$more")]
+  val main = following("/srv/app", "https://e.com/a.git", "branch", "main")
+  val v1 = following("/srv/app", "https://e.com/a.git", "tag", "v1")
+  assertEq(planned(deltaOf(p, main, absent(s"remote=$a\n"))), s"+ from https://e.com/a.git branch main at ${abbrev(a)}")
+  assertEq(
+    planned(deltaOf(p, v1, absent(s"remote=${a.toUpper}\n"))),
+    s"+ from https://e.com/a.git tag v1 at ${abbrev(a)}"
+  )
+  assertEq(planned(deltaOf(p, main, absent("remote=\n"))), "error: https://e.com/a.git has no branch `main`")
+  assertEq(planned(deltaOf(p, v1, absent("remote=\n"))), "error: https://e.com/a.git has no tag `v1`")
+  assertEq(
+    planned(deltaOf(p, main, absent("unread=fatal: unable to access 'https://e.com/a.git/': Could not resolve host\n"))),
+    "error: the branch `main` of https://e.com/a.git cannot be read: fatal: unable to access 'https://e.com/a.git/': Could not resolve host"
+  )
+  assertEq(
+    planned(deltaOf(p, main, absent("unread=\n"))),
+    "error: the branch `main` of https://e.com/a.git cannot be read: git printed nothing"
+  )
+  assertEq(
+    planned(deltaOf(p, main, absent("remote=abc\n"))),
+    "error: the branch `main` of https://e.com/a.git names `abc`, which is not a commit's full SHA-1"
+  )
+  // The commit read first in a run is the one kept, whatever a later probe reads.
+  val ctx = rootContext()
+  assertEq(
+    planned(deltaOf(p, main, absent(s"remote=$a\n"), ctx)),
+    s"+ from https://e.com/a.git branch main at ${abbrev(a)}"
+  )
+  assertEq(
+    planned(deltaOf(p, main, absent(s"remote=$b\n"), ctx)),
+    s"+ from https://e.com/a.git branch main at ${abbrev(a)}"
+  )
+  assertEq(
+    planned(deltaOf(p, main, absent("unread=fatal: gone\n"), ctx)),
+    s"+ from https://e.com/a.git branch main at ${abbrev(a)}"
+  )
+  // Another checkout of the same branch keeps its own.
+  val other = following("/srv/other", "https://e.com/a.git", "branch", "main")
+  assertEq(
+    planned(deltaOf(p, other, absent(s"remote=$b\n"), ctx)),
+    s"+ from https://e.com/a.git branch main at ${abbrev(b)}"
+  )
+  // A checkout there moves, saying what it follows; at the commit, it is as declared.
+  val there = (head: string, more: string) -> [
+    printed(
+      s"git=yes\nlogin=ed\ntype=repo\nowner=ed:ed\ncheckout=yes\nhead=$head\norigin=https://e.com/a.git\nchanged=0\nuntracked=0\nlocal=\nunpushed=\nstash=no\n$more"
+    )
+  ]
+  assertEq(
+    planned(deltaOf(p, main, there(a, s"remote=$b\n"))),
+    s"~ revision ${abbrev(a)} -> ${abbrev(b)} (branch main)"
+  )
+  assertEq(planned(deltaOf(p, v1, there(a, s"remote=$b\n"))), s"~ revision ${abbrev(a)} -> ${abbrev(b)} (tag v1)")
+  assertEq(planned(deltaOf(p, main, there(a, s"remote=$a\n"))), "=")
+  // An empty directory, and git not on the host yet.
+  assertEq(
+    planned(deltaOf(p, main, [printed(s"git=yes\nlogin=ed\ntype=empty\nowner=ed:ed\nremote=$a\n")])),
+    s"~ check out https://e.com/a.git branch main at ${abbrev(a)} into the empty directory"
+  )
+  // A branch or a tag computed as a name git does not take, or computed beside another.
+  assertEq(
+    planned(deltaOf(p, following("/srv/app", "https://e.com/a.git", "branch", "a..b"), absent(""))),
+    "error: `branch` is the name of a branch as git writes it (`main`, `release/1.4`, `v1.4.0`), and `a..b` is not one"
+  )
+  assertEq(
+    planned(
+      deltaOf(p, following("/srv/app", "https://e.com/a.git", "tag", "v1", [("branch", StrV("main"))]), absent(""))
+    ),
+    "error: a `gitCheckout` checks out one commit, and this sets both `branch` and `tag`"
+  )
+  assertEq(
+    planned(deltaOf(p, node("gitCheckout", "/srv/app", 1, [("repo", StrV("https://e.com/a.git"))]), absent(""))),
+    "error: a `gitCheckout` needs the field `revision`, `branch` or `tag`"
+  )
+
+@test("without git, a followed branch plans as `?` after a package still to apply")
+gitCheckoutFollowedNoGit()
+  val p = GitCheckoutProvider()
+  val b = GraphBuilder()
+  val k = b.add(node("package", "git", 1))
+  val c = b.add(following("/srv/app", "https://e.com/a.git", "branch", "main"))
+  b.order(k, c, After, at(2))
+  val g = b.finish()
+  val co = g.nodes.find(n -> n.id.kind == "gitCheckout").get
+  val ctx = contextOn("debian12", g)
+  ctx.toApply += g.nodes.find(n -> n.id.kind == "package").get.id
+  assertEq(
+    planned(deltaOf(p, co, [printed("git=no\nlogin=root\ntype=absent\n")], ctx)),
+    "+ from https://e.com/a.git branch main at ? (git is not installed yet)"
+  )
+  assertEq(
+    planned(deltaOf(p, co, [printed("git=no\nlogin=root\ntype=repo\nowner=root:root\n")], ctx)),
+    "~ revision ? -> ? (branch main) (git is not installed yet)"
+  )
+
+@test("the probe of a followed branch or tag reads it on the host as git's account; goldens of probe and steps")
+gitCheckoutFollowedGolden()
+  val p = GitCheckoutProvider()
+  val tag = following("/srv/app", "git@example.com:team/app.git", "tag", "v1.4", [("owner", StrV("app"))])
+  val branch = following("/srv/app", "https://e.com/a.git", "branch", "release/1.4", [("update", BoolV(false))])
+  val pinned = checkout("/srv/app", "https://e.com/a.git", "0123456789abcdef0123456789abcdef01234567")
+  assertGolden("git-follow-probe.txt", probeText(p, tag) + "====\n" + probeText(p, branch))
+  // A pinned checkout reads nothing from the repo.
+  assert(!probeText(p, pinned).contains("ls-remote"))
+  // Declared absent, it reads nothing either.
+  assert(
+    !probeText(
+      p,
+      following("/srv/app", "https://e.com/a.git", "branch", "main", [("present", BoolV(false))])
+    ).contains("ls-remote")
+  )
+  val sha = "0123456789abcdef0123456789abcdef01234567"
+  val there = [
+    printed(
+      "git=yes\nlogin=root\ntype=repo\nowner=app:app\ncheckout=yes\nhead=1111111111111111111111111111111111111111\n" + s"origin=git@example.com:team/app.git\nchanged=0\nuntracked=0\nlocal=\nunpushed=\nstash=no\nremote=$sha\n"
+    )
+  ]
+  val ctx = rootContext()
+  val moved = deltaOf(p, tag, there, ctx)
+  assertEq(planned(moved), s"~ revision 111111111111 -> ${abbrev(sha)} (tag v1.4)")
+  assertGolden("git-follow-steps.txt", stepsText(p, tag, moved, ctx))
+
+@test("a followed branch checks out its tip, moves when it moves, and plans no change while it stays")
+gitCheckoutFollowsBranch()
+  val (dir, o) = gitHost("git-branch")
+  val app = s"$dir/app"
+  val g = graphOf([following(app, o.url, "branch", "main")])
+  assertEq(gitShown(dir, g), s" + gitCheckout /T/app from /T/origin.git branch main at ${abbrev(o.commits(2))}")
+  assertEq(outcomesOf(gitApply(dir, g)), "changed")
+  assertEq(headOf(app), o.commits(2))
+  assertEq(gitIn(app, "rev-parse refs/fettle/revision"), o.commits(2))
+  assertEq(gitShown(dir, g), " no changes")
+  assertEq(outcomesOf(gitApply(dir, g)), "ok")
+  val next = pushed(dir, "v4\n")
+  assertEq(gitShown(dir, g), s" ~ gitCheckout /T/app revision ${abbrev(o.commits(2))} -> ${abbrev(next)} (branch main)")
+  assertEq(outcomesOf(gitApply(dir, g)), "changed")
+  assertEq(headOf(app), next)
+  assertEq(textAt(s"$app/f"), "v4\n")
+  assertEq(gitShown(dir, g), " no changes")
+  // Another branch, then back.
+  val side = graphOf([following(app, o.url, "branch", "side")])
+  assertEq(gitShown(dir, side), s" ~ gitCheckout /T/app revision ${abbrev(next)} -> ${abbrev(o.side)} (branch side)")
+  assertEq(outcomesOf(gitApply(dir, side)), "changed")
+  assertEq(headOf(app), o.side)
+  assertEq(outcomesOf(gitApply(dir, g)), "changed")
+  assertEq(headOf(app), next)
+  // A pinned revision takes over from a branch.
+  assertEq(outcomesOf(gitApply(dir, graphOf([checkout(app, o.url, o.commits(0))]))), "changed")
+  assertEq(headOf(app), o.commits(0))
+  _ = fs.removeDirAll(dir)
+
+@test("the apply checks out the commit the plan showed, though the branch moved in between")
+gitCheckoutPlannedCommit()
+  val (dir, o) = gitHost("git-planned")
+  val app = s"$dir/app"
+  val g = graphOf([following(app, o.url, "branch", "main")])
+  val e = stubEngine(dir, StubTransport(dir))
+  val plan = stubPlan(e, g, "debian12")
+  val next = pushed(dir, "v4\n")
+  assertEq(outcomesOf(e.apply(plan)), "changed")
+  assertEq(headOf(app), o.commits(2))
+  // An existing checkout too: planned to the tip, applied there though another commit came.
+  val f = stubEngine(dir, StubTransport(dir))
+  val again = stubPlan(f, g, "debian12")
+  _ = pushed(dir, "v5\n")
+  assertEq(outcomesOf(f.apply(again)), "changed")
+  assertEq(headOf(app), next)
+  // The next run takes the newest.
+  assertEq(outcomesOf(gitApply(dir, g)), "changed")
+  assertEq(textAt(s"$app/f"), "v5\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a followed tag checks out its commit, an annotated tag peeled to it, and moves when re-tagged")
+gitCheckoutFollowsTag()
+  val (dir, o) = gitHost("git-tag")
+  tagged(dir, "v1", o.commits(0))
+  tagged(dir, "v2", o.commits(1), true)
+  val app = s"$dir/app"
+  val v1 = graphOf([following(app, o.url, "tag", "v1")])
+  assertEq(gitShown(dir, v1), s" + gitCheckout /T/app from /T/origin.git tag v1 at ${abbrev(o.commits(0))}")
+  assertEq(outcomesOf(gitApply(dir, v1)), "changed")
+  assertEq(headOf(app), o.commits(0))
+  assertEq(gitShown(dir, v1), " no changes")
+  val v2 = graphOf([following(app, o.url, "tag", "v2")])
+  assertEq(
+    gitShown(dir, v2),
+    s" ~ gitCheckout /T/app revision ${abbrev(o.commits(0))} -> ${abbrev(o.commits(1))} (tag v2)"
+  )
+  assertEq(outcomesOf(gitApply(dir, v2)), "changed")
+  assertEq(headOf(app), o.commits(1))
+  assertEq(gitShown(dir, v2), " no changes")
+  // Re-tagged upstream, annotated, the checkout follows.
+  tagged(dir, "v2", o.commits(2), true)
+  assertEq(
+    gitShown(dir, v2),
+    s" ~ gitCheckout /T/app revision ${abbrev(o.commits(1))} -> ${abbrev(o.commits(2))} (tag v2)"
+  )
+  assertEq(outcomesOf(gitApply(dir, v2)), "changed")
+  assertEq(headOf(app), o.commits(2))
+  // A tag of the same name as a branch is the tag.
+  tagged(dir, "main", o.commits(0))
+  assertEq(
+    gitShown(dir, graphOf([following(app, o.url, "tag", "main")])),
+    s" ~ gitCheckout /T/app revision ${abbrev(o.commits(2))} -> ${abbrev(o.commits(0))} (tag main)"
+  )
+  // A shallow checkout of a tag holds its commit alone.
+  val shallow = s"$dir/shallow"
+  assertEq(
+    outcomesOf(gitApply(dir, graphOf([following(shallow, o.url, "tag", "v2", [("depth", IntV(1))])]))),
+    "changed"
+  )
+  assertEq(headOf(shallow), o.commits(2))
+  assertEq(gitIn(shallow, "rev-list --count HEAD"), "1")
+  _ = fs.removeDirAll(dir)
+
+@test("a branch or tag the repo lacks, or a repo that cannot be read, cannot be planned; the checkout stays")
+gitCheckoutFollowedMissing()
+  val (dir, o) = gitHost("git-missing")
+  val app = s"$dir/app"
+  assertEq(outcomesOf(gitApply(dir, graphOf([following(app, o.url, "branch", "side")]))), "changed")
+  assertEq(
+    gitShown(dir, graphOf([following(app, o.url, "tag", "v9")])),
+    " x gitCheckout /T/app cannot be planned: /T/origin.git has no tag `v9`"
+  )
+  // The branch deleted upstream.
+  _ = gitIn(s"$dir/src", "push -q ../origin.git :side")
+  val side = graphOf([following(app, o.url, "branch", "side")])
+  assertEq(gitShown(dir, side), " x gitCheckout /T/app cannot be planned: /T/origin.git has no branch `side`")
+  assertEq(outcomesOf(gitApply(dir, side)), "failed")
+  assertEq(headOf(app), o.side)
+  // A repo that is not there.
+  val gone = gitShown(dir, graphOf([following(app, s"$dir/none.git", "branch", "main")]))
+  assert(gone.startsWith(" x gitCheckout /T/app cannot be planned: the branch `main` of /T/none.git cannot be read: "))
+  assert(gone.contains("none.git"))
+  _ = fs.removeDirAll(dir)
+
+@test("local changes keep a followed checkout from being planned, as a pinned one; local commits too when it moves")
+gitCheckoutFollowedDirty()
+  val (dir, o) = gitHost("git-follow-dirty")
+  val app = s"$dir/app"
+  val g = graphOf([following(app, o.url, "branch", "main")])
+  assertEq(outcomesOf(gitApply(dir, g)), "changed")
+  _ = fs.writeText(s"$app/f", "edited\n")
+  val why = "/T/app has local changes to tracked files, which fettle never discards: commit, stash or undo them"
+  assertEq(gitShown(dir, g), s" x gitCheckout /T/app cannot be planned: $why")
+  _ = pushed(dir, "v4\n")
+  assertEq(gitShown(dir, g), s" x gitCheckout /T/app cannot be planned: $why")
+  assertEq(outcomesOf(gitApply(dir, g)), "failed")
+  assertEq(textAt(s"$app/f"), "edited\n")
+  assertEq(headOf(app), o.commits(2))
+  _ = gitIn(app, "checkout -q -- f")
+  _ = gitIn(app, "commit -q --allow-empty -m mine")
+  val mine = headOf(app)
+  assert(gitShown(dir, g).startsWith(s" x gitCheckout /T/app cannot be planned: /T/app has commits (${abbrev(mine)})"))
+  assertEq(headOf(app), mine)
+  _ = fs.removeDirAll(dir)
+
+@test("with `update = false` a checkout is made once and then left: no move, no read of the repo, its own work kept")
+gitCheckoutNoUpdate()
+  val (dir, o) = gitHost("git-no-update")
+  val app = s"$dir/app"
+  val kept = (repo: string, more: List[(string, Value)]) ->
+    graphOf([following(app, repo, "branch", "main", ("update", BoolV(false)) :: more)])
+  val g = kept(o.url, [])
+  assertEq(gitShown(dir, g), s" + gitCheckout /T/app from /T/origin.git branch main at ${abbrev(o.commits(2))}")
+  assertEq(outcomesOf(gitApply(dir, g)), "changed")
+  assertEq(headOf(app), o.commits(2))
+  _ = pushed(dir, "v4\n")
+  assertEq(gitShown(dir, g), " no changes")
+  assertEq(outcomesOf(gitApply(dir, g)), "ok")
+  assertEq(headOf(app), o.commits(2))
+  // A repo that cannot be read, a changed one, and local changes are left alone.
+  assertEq(gitShown(dir, kept(s"$dir/none.git", [])), " no changes")
+  _ = fs.writeText(s"$app/f", "edited\n")
+  assertEq(gitShown(dir, g), " no changes")
+  assertEq(outcomesOf(gitApply(dir, g)), "ok")
+  assertEq(textAt(s"$app/f"), "edited\n")
+  assertEq(gitIn(app, "config --get remote.origin.url"), o.url)
+  // A pinned revision with `update = false` is made at it, and left there too.
+  val pin = s"$dir/pin"
+  val p0 = graphOf([checkout(pin, o.url, o.commits(0), [("update", BoolV(false))])])
+  assertEq(outcomesOf(gitApply(dir, p0)), "changed")
+  assertEq(headOf(pin), o.commits(0))
+  assertEq(gitShown(dir, graphOf([checkout(pin, o.url, o.commits(1), [("update", BoolV(false))])])), " no changes")
+  _ = fs.removeDirAll(dir)
+
+@test("with `update = false` a changed owner or group is the only change, made without git")
+gitCheckoutNoUpdateOwner()
+  val p = GitCheckoutProvider()
+  val kept = following(
+    "/srv/app",
+    "https://e.com/a.git",
+    "branch",
+    "main",
+    [("update", BoolV(false)), ("owner", StrV("app")), ("group", StrV("web"))]
+  )
+  val there = [
+    printed(
+      "git=yes\nlogin=root\ntype=repo\nowner=root:root\ncheckout=yes\nhead=1111111111111111111111111111111111111111\n" + "origin=https://e.com/a.git\nchanged=3\nuntracked=0\nlocal=\nunpushed=\nstash=no\n"
+    )
+  ]
+  val d = deltaOf(p, kept, there)
+  assertEq(planned(d), "~ owner root -> app, group root -> web")
+  assertEq(
+    stepsText(p, kept, d),
+    "## give the checkout /srv/app its owner and group\nset -e\nd=/srv/app\nchown -hR app:web \"$d\"\nchgrp -hR web \"$d\"\n## input\n## end\n"
+  )
+  assertEq(
+    planned(deltaOf(p, kept, [printed("git=yes\nlogin=root\ntype=repo\nowner=app:web\ncheckout=no\n")])),
+    "error: /srv/app holds a `.git` that git does not read as the top of a checkout"
+  )
+
+@test("a checkout that moves fires its triggers; one that stays does not")
+gitCheckoutTriggers()
+  val (dir, o) = gitHost("git-trigger")
+  val app = s"$dir/app"
+  val log = s"$dir/log"
+  val b = GraphBuilder()
+  val c = b.add(following(app, o.url, "branch", "main"))
+  val r = b.add(command("restart", [("run", shc(s"echo ran >>${sq(log)}"))]))
+  b.trigger([c], r, "run", at(2))
+  val g = b.finish()
+  // The command's own outcome is `ok`, as a triggered command's is; the log says whether it ran.
+  assertEq(outcomesOf(gitApply(dir, g)), "changed ok")
+  assertEq(textAt(log), "ran\n")
+  assertEq(outcomesOf(gitApply(dir, g)), "ok ok")
+  assertEq(textAt(log), "ran\n")
+  _ = pushed(dir, "v4\n")
+  assert(planText(gitPlan(dir, g), dir).contains(" > command restart run (gitCheckout /T/app)"))
+  assertEq(outcomesOf(gitApply(dir, g)), "changed ok")
+  assertEq(textAt(log), "ran\nran\n")
+  _ = fs.removeDirAll(dir)

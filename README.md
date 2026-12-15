@@ -526,7 +526,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `rpmRepository` | id | `description` (the id), `baseurl`, `metalink` or `mirrorlist` (one needed), `enabled` (`true`), `gpgcheck` (`true`), `repoGpgcheck` (`false`), `key` (URL), `keySha256`, `present` | dnf (a `.repo` file in `/etc/yum.repos.d` and its key, imported with `rpm --import`) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
-| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
+| `gitCheckout` | path | `repo` (required); one of `revision` (a full commit SHA-1), `branch` or `tag`; `update` (`true`), `owner`, `group`, `depth`, `present` | `git` |
 | `waitFor` | `port <n>`, an `http://` or `https://` URL, or an absolute path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` is `5m`, `delay` `1s` | `bash`, `/proc/net/tcp` or `nc` for a port; `curl` or `wget` for a URL |
 | `sysctl` | key (`net.ipv4.ip_forward`) | `value` (needed unless `present = false`), `present` | `/proc/sys` and a drop-in in `/etc/sysctl.d` |
 | `hostname` | the host name | none | `hostnamectl` (systemd), else `/etc/hostname` and `hostname` |
@@ -611,7 +611,7 @@ or a strip deeper than the archive, fails before `into` is touched. Changing `ow
 `stripComponents` unpacks the kept archive again without fetching it; a strip other than 0 is
 recorded in a file beside the kept archive, `<path>.unpacked`.
 
-A `gitCheckout` is a git working tree pinned to one commit:
+A `gitCheckout` is a git working tree at one commit, pinned or followed:
 
 ```
 package "git"
@@ -623,9 +623,29 @@ gitCheckout "/srv/app"
   depth = 1
 ```
 
-`revision` is the commit's full 40-digit SHA-1, never a branch or a tag, so every run checks out
-the same tree; anything else is `E0265` at `fettle check`. The plan shows a move as `revision
-<old> -> <new>`. A new checkout is fetched beside its path and moved there once checked out (an
+`revision` is the commit's full 40-digit SHA-1, so every run checks out the same tree; anything
+else is `E0265` at `fettle check`. `branch = "main"` follows a branch instead, and `tag = "v1.4"` a
+tag (Ansible's `version`): exactly one of the three is set (`E0245` for none, `E0440` for two), and
+a name git would not take is `E0441`. The plan reads the branch or tag on the host with `git
+ls-remote` — the host's network, and the key of the account git runs as — and shows the commit it
+names, an annotated tag peeled to its commit; the apply checks out that commit, never a newer one
+pushed in between, and the next run follows. A branch or tag the repository lacks (deleted
+upstream), or a repository that cannot be read, cannot be planned and leaves the checkout as it is.
+`update = false` (Ansible's `update: no`) makes a missing checkout and then leaves it at its commit
+for good: no read of the repository, no move, its files its own; only `owner` and `group` are kept.
+
+```
+val app = gitCheckout "/srv/app"
+  repo = "https://github.com/example/app.git"
+  branch = "main"
+  owner = "app"
+
+service "app"
+  on app -> restart
+```
+
+The plan shows a move as `revision <old> -> <new>`, followed by `(branch main)` or `(tag v1.4)`
+for one followed; a move is a change, so the checkout's triggers fire. A new checkout is fetched beside its path and moved there once checked out (an
 empty directory at the path is used where it stands); the commit is checked out detached, recorded
 as `refs/fettle/revision`, and fetched by its SHA-1, `depth` commits deep when declared (1 or more,
 `E0266`); a server that will not give a commit by its SHA-1 is fetched from whole. A changed `repo`

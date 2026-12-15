@@ -1,11 +1,19 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{IntV, Node, removal}
-import dev.avinlang.fettle.kinds.{gitRevisionError}
+import dev.avinlang.fettle.graph.{BoolV, IntV, Node, removal}
+import dev.avinlang.fettle.kinds.{gitRefNameError, gitRevisionError, gitTargetFields}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The provider of `gitCheckout`: a git working tree at its path, checked out at the commit its
-// `revision` names by its full SHA-1, fetched from `repo` (decisions 169 to 174).
+// `revision` names by its full SHA-1, or that its `branch` or `tag` names on `repo` when the host is
+// planned, fetched from `repo` (decisions 169 to 174 and 244).
+//
+// A branch or a tag is read with `git ls-remote` on the host, as the account git runs as, so the
+// host's own network and credentials answer it; the probe prints `remote=` (the commit, a tag peeled
+// to it, empty when `repo` has no such branch or tag) or `unread=` (the first line git printed when
+// `repo` could not be read). The commit read first in a run is kept in the context and is the one
+// the steps check out and the probe after them verifies, so the apply makes what the plan showed.
+// With `update = false` a checkout once made is left at its commit, and nothing is read from `repo`.
 //
 // The probe runs as the login and changes nothing: git reads the checkout with `safe.directory`
 // open to it, `core.fsmonitor` off and optional locks off, so planning never writes the index of a
@@ -25,8 +33,10 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 // checkout where it stands. Nothing a checkout holds that git does not have is ever discarded: changed
 // tracked files, and commits nothing but HEAD holds, cannot be planned, and the apply checks again.
 
-// The probe of the path `d`: what is there and, for a checkout, its state.
-private gitProbe(d: string) -> Result[Command, string]
+// The probe of `node`'s path: what is there and, for a checkout, its state; then, for a checkout
+// following a branch or a tag, the commit it names on `repo`.
+private gitProbe(node: Node, spec: GitSpec) -> Result[Command, string]
+  val d = node.id.title
   val out = StringWriter()
   out.write(s"d=${quote(d)?}\n")
   out.write("if command -v git >/dev/null 2>&1; then echo git=yes; else echo git=no; fi\n")
@@ -58,7 +68,38 @@ private gitProbe(d: string) -> Result[Command, string]
   out.write("    if g rev-parse -q --verify refs/stash >/dev/null 2>&1; then echo stash=yes; else echo stash=no; fi\n")
   out.write("  else echo checkout=no; fi\n")
   out.write("fi")
+  spec.target match
+    Followed(field, name) if present(node) -> out.write("\n" + remoteLines(node, spec, field, name)?)
+    _ -> ()
   Ok(Shell(out.text))
+
+// The probe's lines that read the commit the branch or tag `name` (`field`) names on `repo`, as the
+// account git runs as: the owner through `su` when the login is root and another account, nothing
+// when it is not root (the plan refuses that), the login otherwise. With `update = false` they read
+// it only where there is no checkout yet.
+private remoteLines(node: Node, spec: GitSpec, field: string, name: string) -> Result[string, string]
+  val r = if field == "branch" then s"refs/heads/$name" else s"refs/tags/$name"
+  val peeled = if field == "branch" then "" else r + "^{}"
+  val patterns = if field == "branch" then quote(r)? else s"${quote(r)?} ${quote(peeled)?}"
+  val read = s"cd / && GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' git ls-remote ${quote(spec.repo)?} $patterns"
+  val out = StringWriter()
+  val guard = if spec.update then "" else " && [ ! -e \"$d/.git\" ] && [ ! -L \"$d/.git\" ]"
+  out.write(s"if command -v git >/dev/null 2>&1$guard; then\n")
+  out.write(s"  o=${quote(text(node, "owner").getOrElse(""))?}\n")
+  out.write("  if [ -n \"$o\" ] && [ \"$(id -un 2>/dev/null)\" != \"$o\" ]; then\n")
+  out.write(
+    s"    if [ \"$$(id -u)\" = 0 ]; then r=$$(su -s /bin/sh \"$$o\" -c ${quote(read)?} 2>&1); c=$$?; else r=; c=-; fi\n"
+  )
+  out.write(s"  else r=$$( ($read) 2>&1); c=$$?; fi\n")
+  out.write("  if [ \"$c\" = 0 ]; then\n")
+  out.write(
+    s"    printf 'remote=%s\\n' \"$$(printf '%s\\n' \"$$r\" | awk -v a=${quote(r)?} -v b=${quote(peeled)?} '$$2 == a { t = $$1 } b != \"\" && $$2 == b { p = $$1 } END { print (p != \"\" ? p : t) }')\"\n"
+  )
+  out.write("  elif [ \"$c\" != - ]; then\n")
+  out.write("    printf 'unread=%s\\n' \"$(printf '%s\\n' \"$r\" | grep -v '^[[:space:]]*$' | head -n 1)\"\n")
+  out.write("  fi\n")
+  out.write("fi")
+  Ok(out.text)
 
 // The refs whose commits are not a checkout's own: every remote-tracking ref, every tag and fettle's
 // record of the revision it checked out, as `git rev-list` excludes them.
@@ -85,13 +126,78 @@ private depthOf(node: Node) -> Result[Option[long], string] = node.field("depth"
   Some(IntV(n)) -> Err(s"`depth` is 1 or more, not $n")
   _ -> Ok(None)
 
-// What a checkout declares, checked.
-private data GitSpec(repo: string, revision: string, depth: Option[long])
+// Which commit a checkout declares: one pinned by its full SHA-1, or the one a branch or a tag names
+// (`field` is `branch` or `tag`) when the host is planned.
+private data GitTarget
+  Pinned(commit: string)
+  Followed(field: string, name: string)
 
-private gitSpecOf(node: Node) -> Result[GitSpec, string] = Ok(GitSpec(repoOf(node)?, revisionOf(node)?, depthOf(node)?))
+// The one of `revision`, `branch` and `tag` that `node` sets, checked.
+private targetOf(node: Node) -> Result[GitTarget, string]
+  val set = gitTargetFields.filter(f -> node.field(f).isDefined)
+  if set.isEmpty then return Err("a `gitCheckout` needs the field `revision`, `branch` or `tag`")
+  if set.length > 1 then return Err(
+    s"a `gitCheckout` checks out one commit, and this sets both `${set(0)}` and `${set(1)}`"
+  )
+  val field = set(0)
+  if field == "revision" then return Ok(Pinned(revisionOf(node)?))
+  val name = text(node, field).getOrElse("")
+  gitRefNameError(field, name) match
+    Some(e) -> Err(e)
+    None -> Ok(Followed(field, name))
+
+// What a checkout declares, checked. `update` is false when a checkout once made is not moved.
+private data GitSpec(repo: string, target: GitTarget, depth: Option[long], update: bool)
+
+private gitSpecOf(node: Node) -> Result[GitSpec, string] =
+  Ok(GitSpec(repoOf(node)?, targetOf(node)?, depthOf(node)?, node.field("update") != Some(BoolV(false))))
 
 // The first twelve digits of a commit's SHA-1, or `none` for a checkout with no commit.
 private shortCommit(c: string) -> string = if c.isEmpty then "none" else shortHash(c)
+
+// The first twelve digits of the commit to check out, or `?` when it is not known yet.
+private shortWanted(c: string) -> string = if c.isEmpty then "?" else shortHash(c)
+
+// How the plan names the commit `c` that `spec` checks out: `at <commit>` for a pinned one, `branch
+// <name> at <commit>` or `tag <name> at <commit>` for one followed.
+private atText(spec: GitSpec, c: string) -> string = spec.target match
+  Pinned(_) -> s"at ${shortWanted(c)}"
+  Followed(f, n) -> s"$f $n at ${shortWanted(c)}"
+
+// What the plan adds to a move for a followed branch or tag: ` (branch main)`.
+private followedText(spec: GitSpec) -> string = spec.target match
+  Pinned(_) -> ""
+  Followed(f, n) -> s" ($f $n)"
+
+// The key under which the commit `node`'s branch or tag names is kept for the run.
+private pinKey(node: Node, spec: GitSpec, field: string, name: string) -> string =
+  s"gitCheckout\n${node.id.title}\n${spec.repo}\n$field\n$name"
+
+// The commit `node` checks out, from what its probe `p` printed: its `revision`, or the commit its
+// branch or tag named when it was first read in this run, which is then kept. Empty when it is not
+// known yet: git is not on the host, or `update = false` left `repo` unread. A `repo` that could
+// not be read, or holds no such branch or tag, cannot be planned.
+private wantedCommit(node: Node, spec: GitSpec, p: Probed, ctx: Context) -> Result[string, string] = spec.target match
+  Pinned(c) -> Ok(c)
+  Followed(f, n) ->
+    val key = pinKey(node, spec, f, n)
+    ctx.pinned(key) match
+      Some(c) -> return Ok(c)
+      None -> ()
+    p.get("unread") match
+      Some(why) -> return Err(
+        s"the $f `$n` of ${spec.repo} cannot be read: ${if why.isEmpty then "git printed nothing" else why}"
+      )
+      None -> ()
+    p.get("remote") match
+      Some("") -> Err(s"${spec.repo} has no $f `$n`")
+      Some(c) ->
+        if gitRevisionError(c).isDefined then return Err(
+          s"the $f `$n` of ${spec.repo} names `$c`, which is not a commit's full SHA-1"
+        )
+        ctx.pin(key, c.toLower)
+        Ok(c.toLower)
+      None -> Ok("")
 
 // Why a checkout cannot go on without `git` on the host (decision 173).
 private val noGitError: string =
@@ -129,8 +235,7 @@ private ownerChanges(node: Node, found: string) -> Vector[FieldChange]
 
 class GitCheckoutProvider(): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
-    _ = gitSpecOf(node)?
-    Ok([gitProbe(node.id.title)?])
+    Ok([gitProbe(node, gitSpecOf(node)?)?])
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val spec = gitSpecOf(node)?
@@ -145,40 +250,48 @@ class GitCheckoutProvider(): Provider
     // Without `git`, the checkout goes on only when a package still to apply comes before it.
     val gitMissing = () -> if hasGit || gitBefore(node, ctx) then Ok(()) else Err(noGitError)
     if present(node) || kind == "repo" then _ = runAs(node, p.value("login"), ctx)?
+    // The commit to check out where one is made or moved; a checkout kept as it is needs none.
+    val wanted = () -> if present(node) then wantedCommit(node, spec, p, ctx) else Ok("")
     kind match
       "absent" ->
         if !present(node) then return Ok(Delta(InSync, "", [], None, p))
         gitMissing()?
+        val c = wanted()?
         val owned = declaredAttributes(node)
         val more = if owned.isEmpty then "" else s", ${owned.mkString(", ")}"
-        Ok(Delta(Create, s"from ${spec.repo} at ${shortCommit(spec.revision)}$more$note", [], None, p))
+        Ok(Delta(Create, s"from ${spec.repo} ${atText(spec, c)}$more$note", [], None, p))
       "empty" ->
         if !present(node) then return Err(
           s"$d is an empty directory, not a checkout, and fettle removes only a checkout"
         )
         gitMissing()?
-        val changes = [FieldChange("revision", "", spec.revision)] ++ ownerChanges(node, p.value("owner"))
+        val c = wanted()?
+        val changes = [FieldChange("revision", "", c)] ++ ownerChanges(node, p.value("owner"))
         Ok(
           Delta(
             Modify,
-            s"check out ${spec.repo} at ${shortCommit(spec.revision)} into the empty directory$note",
+            s"check out ${spec.repo} ${atText(spec, c)} into the empty directory$note",
             changes,
             None,
             p
           )
         )
       "repo" ->
+        if present(node) && !spec.update then return keptDelta(node, p)
         if !hasGit
           gitMissing()?
           if !present(node) then return Ok(
             Delta(Remove, s"at an unknown commit$note", [FieldChange("present", "true", "false")], None, p)
           )
-          val changes = [FieldChange("revision", "?", spec.revision)] ++ ownerChanges(node, p.value("owner"))
-          return Ok(Delta(Modify, s"revision ? -> ${shortCommit(spec.revision)}$note", changes, None, p))
+          val c = wanted()?
+          val changes = [FieldChange("revision", "?", c)] ++ ownerChanges(node, p.value("owner"))
+          return Ok(
+            Delta(Modify, s"revision ? -> ${shortWanted(c)}${followedText(spec)}$note", changes, None, p)
+          )
         if p.value("checkout") != "yes" then return Err(
           s"$d holds a `.git` that git does not read as the top of a checkout"
         )
-        gitRepoDelta(node, spec, p)
+        gitRepoDelta(node, spec, wanted()?, p)
       "dir" -> Err(s"$d holds files and is not a git checkout; fettle never checks out over them")
       "file" -> Err(s"$d is a file, not a git checkout")
       "link" -> Err(s"$d is a symlink, and a `gitCheckout` does not follow one")
@@ -192,15 +305,26 @@ class GitCheckoutProvider(): Provider
     val user = runAs(node, p.value("login"), ctx)?
     val body = StringWriter()
     body.write(s"d=$q\n")
+    val ownerFixed = ownerChanges(node, p.value("owner")).exists(c -> c.field == "owner")
+    val kind = p.value("type")
+    if kind == "repo" && delta.op != Remove && !spec.update
+      // A checkout kept at its commit: only its owner and group change.
+      if ownerFixed then body.write(ownerTreeLines(node, "-hR ", "\"$d\"", true)?)
+      body.write(groupTreeLines(node, "\"$d\"")?)
+      return Ok([Step(script(body.text), Array.empty[byte](), s"give the checkout $q its owner and group")])
     body.write(
       s"if ! command -v git >/dev/null 2>&1; then printf '%s\\n' ${quote(noGitError)?} >&2; exit 1; fi\n"
     )
-    val ownerFixed = ownerChanges(node, p.value("owner")).exists(c -> c.field == "owner")
     if delta.op == Remove
       body.write(asAccount(user, s"w=$q\n" + safeToRemoveLines())?)
       body.write("rm -rf \"$d\"\n")
       return Ok([Step(script(body.text), Array.empty[byte](), s"remove the checkout $q")])
-    val kind = p.value("type")
+    val commit = wantedCommit(node, spec, p, ctx)?
+    val at = spec.target match
+      Pinned(_) -> s"at $commit"
+      Followed(f, n) ->
+        if commit.isEmpty then return Err(s"the $f `$n` of ${spec.repo} was not read when the host was planned")
+        s"$f $n at $commit"
     if kind == "absent"
       // A new checkout is made beside its path, given to its owner, and moved there once checked out.
       body.write(s"p=${quote(parentOf(d))?}\n")
@@ -212,24 +336,32 @@ class GitCheckoutProvider(): Provider
       body.write("chmod \"$(umask -S)\" \"$t\"\n")
       body.write(ownerTreeLines(node, "", "\"$t\"", user.isDefined)?)
       body.write("cd \"$t\"\n")
-      body.write(asAccount(user, "w=$(pwd)\ngit init -q \"$w\"\n" + checkoutLines(spec, false)?)?)
+      body.write(asAccount(user, "w=$(pwd)\ngit init -q \"$w\"\n" + checkoutLines(spec, commit, false)?)?)
       body.write("cd /\n")
       body.write(groupTreeLines(node, "\"$t\"")?)
       body.write("mv \"$t\" \"$d\"\n")
       body.write("trap - EXIT\n")
-      return Ok(
-        [Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} at ${spec.revision} into $q")]
-      )
+      return Ok([Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} $at into $q")])
     // A checkout there, or an empty directory: given to its owner first when it is another's, then
     // moved by git as the owner.
     if ownerFixed then body.write(ownerTreeLines(node, "-hR ", "\"$d\"", true)?)
     val start = if kind == "empty" then "git init -q \"$w\"\n" else ""
-    body.write(asAccount(user, s"w=$q\n" + start + checkoutLines(spec, kind != "empty")?)?)
+    body.write(asAccount(user, s"w=$q\n" + start + checkoutLines(spec, commit, kind != "empty")?)?)
     body.write(groupTreeLines(node, "\"$d\"")?)
-    Ok([Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} at ${spec.revision} in $q")])
+    Ok([Step(script(body.text), Array.empty[byte](), s"check out ${quote(spec.repo)?} $at in $q")])
 
-// What a checkout git reads needs, from the probe `p`.
-private gitRepoDelta(node: Node, spec: GitSpec, p: Probed) -> Result[Delta, string]
+// What a checkout made with `update = false` needs: its owner and group alone, as it stays at its
+// commit with its own work, and `repo` is not read (decision 244).
+private keptDelta(node: Node, p: Probed) -> Result[Delta, string]
+  if p.value("git") == "yes" && p.value("checkout") != "yes" then return Err(
+    s"${node.id.title} holds a `.git` that git does not read as the top of a checkout"
+  )
+  val owned = ownerChanges(node, p.value("owner"))
+  if owned.isEmpty then Ok(Delta(InSync, "", [], None, p))
+  else Ok(Delta(Modify, changesText(owned), owned, None, p))
+
+// What a checkout git reads needs, from the probe `p`, to be at the commit `wanted`.
+private gitRepoDelta(node: Node, spec: GitSpec, wanted: string, p: Probed) -> Result[Delta, string]
   val d = node.id.title
   val head = p.value("head")
   val changed = p.value("changed")
@@ -247,10 +379,10 @@ private gitRepoDelta(node: Node, spec: GitSpec, p: Probed) -> Result[Delta, stri
     return Ok(Delta(Remove, s"at ${shortCommit(head)}", [FieldChange("present", "true", "false")], None, p))
   val changes = Buffer[FieldChange]()
   val words = Buffer[string]()
-  if head != spec.revision
+  if head != wanted
     if p.value("local").nonEmpty then return Err(localCommitsError(d, p.value("local")))
-    changes += FieldChange("revision", head, spec.revision)
-    words += s"revision ${shortCommit(head)} -> ${shortCommit(spec.revision)}"
+    changes += FieldChange("revision", head, wanted)
+    words += s"revision ${shortCommit(head)} -> ${shortWanted(wanted)}${followedText(spec)}"
   val origin = p.value("origin")
   if origin != spec.repo
     changes += FieldChange("repo", origin, spec.repo)
@@ -281,11 +413,11 @@ private asAccount(user: Option[string], lines: string) -> Result[string, string]
 
 // The lines, run as the checkout's account with its work tree in `"$w"`, that refuse a checkout with
 // changed tracked files, or commits of its own when HEAD is to move, set `origin`, fetch the commit
-// `"$r"` when it is not there yet, record it and check it out. `existing` says the work tree was a
-// checkout before, whose state is checked again.
-private checkoutLines(spec: GitSpec, existing: bool) -> Result[string, string]
+// `"$r"` (`commit`) when it is not there yet, record it and check it out. `existing` says the work
+// tree was a checkout before, whose state is checked again.
+private checkoutLines(spec: GitSpec, commit: string, existing: bool) -> Result[string, string]
   val out = StringWriter()
-  out.write(s"r=${spec.revision}\n")
+  out.write(s"r=${quote(commit)?}\n")
   out.write(s"u=${quote(spec.repo)?}\n")
   out.write("g() { git -c safe.directory='*' -C \"$w\" \"$@\"; }\n")
   if existing
