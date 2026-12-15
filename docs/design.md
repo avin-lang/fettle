@@ -764,7 +764,13 @@ checks which tools exist with `command -v`. The result is typed:
 ```fettle
 data Host[V](name: string, address: string, vars: V, os: Os, distro: Distro, arch: Arch,
              init: Init, cpus: int, memory: size, hostname: string, user: string, login: string,
-             root: bool)
+             root: bool, kernel: string, swap: size, vm: string?, container: string?,
+             defaultInterface: string?, ipv4: string?, ipv6: string?, allIpv4: [string],
+             allIpv6: [string], interfaces: {string: HostInterface}, mounts: {string: HostMount})
+data HostInterface(name: string, mac: string?, ipv4: string?, ipv6: string?,
+                   ipv4Addresses: [HostAddress], ipv6Addresses: [HostAddress])
+data HostAddress(ip: string, prefix: int)
+data HostMount(path: path, device: string, fstype: string, size: size, free: size)
 data Distro
   Debian(version: int)
   Ubuntu(version: string)
@@ -780,6 +786,9 @@ data Distro
 `login` is the account fettle logs in as, which is not a fact the script gathers but the
 connection's: the inventory's `user`, else the SSH configuration's `User`, else the local user. On
 `--local`, and on a host with no `become`, `login` is `user` (decision 187).
+
+`host.interface(name)` and `host.mount(path)` give one entry of the two maps, or stop the host's
+plan (decision 249).
 
 `fettle facts <targets>` prints and caches them in `.fettle/facts/` (git-ignored), which `fettle check`
 and the language server use. Custom facts (a typed probe) come later.
@@ -3925,3 +3934,37 @@ user.
     nothing unless the resource is declared again, when it runs once. An action of a declared
     resource whose kind no longer offers it is still dropped and said so (214), since the program
     that declares the resource is the one that decides its actions.
+249. **Network, disk and machine facts on `host`: Ansible's `ansible_default_ipv4`, `ansible_mounts`
+    and their neighbours** (2026-12-15). (a) **The short forms**: `host.ipv4` and `host.ipv6` are the
+    first address of the interface the default route leaves by, and `host.defaultInterface` is its
+    name (IPv4's where the two differ). Each is a `string?`: an IPv6-only host, or one with no
+    default route, is ordinary, and `host.ipv4.orElse("127.0.0.1")` is short, where a `string` that
+    stopped the plan would hide the case from `check`. (b) **One of many** is
+    `host.interface("eth1")` and `host.mount("/var")`, which give the record itself and stop the
+    host's plan where there is none (E0491, E0492), naming those there are: a role that names an
+    interface needs it, and `host.interfaces.get("eth1")`, a `HostInterface?`, would need a `match`
+    before each field. `host.interfaces` and `host.mounts` are maps by name and by path, for
+    `contains`, `get`, `keys` and `values`. A mount is the one at exactly the path given, not the
+    one holding it. The record types are `HostInterface`, `HostAddress` and `HostMount`, names a
+    program is unlikely to have taken (`Mount` is the kind's reference). (c) **The machine**:
+    `kernel`, `swap`, and `vm` and `container`, each a `string?` with `systemd-detect-virt`'s names;
+    two facts, as a container on a virtual machine is both, and strings, as the set is open. (d)
+    **What does not drift**: lists are in the order of their names, paths or addresses rather than
+    the kernel's; IPv6's temporary, deprecated and tentative addresses are left out, and a `veth…`
+    with no address, renamed at each start of a container. `free` does change between runs, and is
+    offered because asserting on room before an install is everyday; the documentation says to keep
+    it out of a file's content. Link-local addresses are left out, useless without their interface.
+    (e) **Mounts** are those on a device of the host, a zfs dataset, and whatever is at `/`. A
+    network file system is never asked its size, as `df` on a dead server hangs for ever; `tmpfs`,
+    the kernel's own, images (`squashfs`), files mounted over files, and what container managers
+    mount under `/var/lib` are left out. (f) **Gathering** stays in the one script: `/sys/class/net`,
+    `ip -o -4 addr` (iproute2's and busybox's print alike), `/proc/net/route`, `if_inet6` and
+    `ipv6_route`, `/proc/self/mounts` and `df -Pk`. An image with no `ip` has its local addresses in
+    `/proc/net/fib_trie`, placed by the routes of the networks they are in. The script prints those
+    lines as they are and the parser reads them, so the reading is tested without a host. macOS uses
+    `ifconfig`, `route` and `mount`; its swap, made as needed, is 0. (g) **Older facts load**: a
+    fixture lacking these is read, and only a program that reads one it lacks is refused (E0490),
+    naming it and `fettle facts <host> --json`; `none` in its place would be a wrong answer. (h)
+    **Left out**: `ansible_devices`, as a role names its disk by a path the inventory gives, and
+    listing disks needs `lsblk`, which minimal images lack; gateways, DNS servers, MTUs, routes and
+    mount options, which roles rarely read.

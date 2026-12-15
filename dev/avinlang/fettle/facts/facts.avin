@@ -1,7 +1,7 @@
 module dev.avinlang.fettle.facts
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.json.{parse as parseJson, quote as jsonQuote}
+import dev.avinlang.json.{Json, parse as parseJson, quote as jsonQuote}
 import dev.avinlang.fettle.transport.{Transport}
 
 // A host's facts: what one read-only script finds out about it in one round trip, typed. The same
@@ -10,7 +10,11 @@ import dev.avinlang.fettle.transport.{Transport}
 // The facts of one host. `os`, `distro`, `arch` and `init` hold the variant names of `Os`, `Distro`,
 // `Cpu` and `Init`; `version` is the distribution's version (a whole number for Debian, Fedora and
 // RHEL, `24.04` for Ubuntu, `3.20` for Alpine, empty for Arch) or, for `Other`, its id; `memory` is in
-// bytes; `user` is the login user and `root` whether it is root.
+// bytes; `user` is the login user and `root` whether it is root. `kernel` is the kernel's release,
+// `swap` in bytes; `vm` and `container` name the hypervisor and the container the host runs in, if
+// any. `ipv4` and `ipv6` are the main addresses of the interface the default route of each leaves
+// by, `defaultInterface` that interface, IPv4's before IPv6's. `missing` names the facts a fixture
+// does not hold, which the program may not read.
 data Facts(
     os: string,
     distro: string,
@@ -21,8 +25,23 @@ data Facts(
     memory: long,
     hostname: string,
     user: string,
-    root: bool
+    root: bool,
+    kernel: string = "",
+    swap: long = 0,
+    vm: Option[string] = None,
+    container: Option[string] = None,
+    defaultInterface: Option[string] = None,
+    ipv4: Option[string] = None,
+    ipv6: Option[string] = None,
+    interfaces: List[Interface] = [],
+    mounts: List[FileSystem] = [],
+    missing: List[string] = omissible
 )
+
+// The facts a fixture may leave out, as one written by an earlier fettle does.
+val omissible: List[string] = [
+  "kernel", "swap", "vm", "container", "defaultInterface", "ipv4", "ipv6", "interfaces", "mounts"
+]
 
 private val oses: Vector[string] = ["Linux", "Darwin", "FreeBsd"]
 private val distros: Vector[string] = ["Debian", "Ubuntu", "Fedora", "Rhel", "Alpine", "Arch", "Macos", "Other"]
@@ -44,7 +63,8 @@ private validated(f: Facts) -> Result[Facts, string]
 private wholeVersion(distro: string) -> bool = distro == "Debian" || distro == "Fedora" || distro == "Rhel"
 
 // Reads facts written as JSON, as a fixture or `fettle facts --json` writes them: an object with
-// `os`, `distro`, `version`, `arch`, `init`, `cpus`, `memory` (bytes), `hostname`, `user` and `root`.
+// `os`, `distro`, `version`, `arch`, `init`, `cpus`, `memory` (bytes), `hostname`, `user` and `root`,
+// and the `omissible` ones, those it lacks recorded as missing.
 readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
   Err(e) -> Err(s"$e")
   Ok(j) ->
@@ -52,6 +72,8 @@ readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
     val num = (k: string) -> j.get(k).flatMap(v -> v.asLong).getOrElse(0)
     for k in ["os", "distro", "arch", "init"]
       if str(k).isEmpty then return Err(s"the facts have no `$k`")
+    val missing = omissible.filter(k -> !j.has(k))
+    val at = (k: string) -> j.get(k).getOrElse(Json.Null)
     validated(
       Facts(
         str("os"),
@@ -63,9 +85,76 @@ readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
         num("memory"),
         str("hostname"),
         str("user"),
-        j.get("root").flatMap(v -> v.asBool).getOrElse(false)
+        j.get("root").flatMap(v -> v.asBool).getOrElse(false),
+        textAt(at("kernel"), "kernel")?.getOrElse(""),
+        bytesAt(j, "swap")?,
+        textAt(at("vm"), "vm")?,
+        textAt(at("container"), "container")?,
+        textAt(at("defaultInterface"), "defaultInterface")?,
+        textAt(at("ipv4"), "ipv4")?,
+        textAt(at("ipv6"), "ipv6")?,
+        listAt(j, "interfaces", x -> interfaceIn(x))?,
+        listAt(j, "mounts", x -> mountIn(x))?,
+        missing
       )
     )
+
+// The string `j`, or `None` where it is null; `what` names it in the error for anything else.
+private textAt(j: Json, what: string) -> Result[Option[string], string]
+  if j.isNull then return Ok(None)
+  j.asString match
+    Some(s) -> Ok(Some(s))
+    None -> Err(s"the fact `$what` is not a string")
+
+// The member `k` of `j`, a whole number of at least zero, 0 where there is none.
+private bytesAt(j: Json, k: string) -> Result[long, string] = j.get(k) match
+  None -> Ok(0)
+  Some(v) -> v.asLong match
+    Some(n) if n >= 0 -> Ok(n)
+    _ -> Err(s"the fact `$k` is not a number of at least 0")
+
+// The member `k` of `j`, a list each of whose elements `of` reads, empty where there is none.
+private listAt[T](j: Json, k: string, of: Json -> Result[T, string]) -> Result[List[T], string]
+  var out = Vector.empty[T]()
+  if j.get(k) is Some(v)
+    v.asVector match
+      None -> return Err(s"the fact `$k` is not a list")
+      Some(xs) ->
+        for x in xs
+          out = out :+ of(x)?
+  Ok(out.toList)
+
+// The member `k` of `j`, a string that is not empty, or an error saying `what` lacks it.
+private named(j: Json, k: string, what: string) -> Result[string, string] = j.get(k).flatMap(v -> v.asString) match
+  Some(s) if s.nonEmpty -> Ok(s)
+  _ -> Err(s"$what of the facts has no `$k`")
+
+private interfaceIn(j: Json) -> Result[Interface, string]
+  val name = named(j, "name", "an interface")?
+  Ok(
+    Interface(
+      name,
+      textAt(j.get("mac").getOrElse(Json.Null), "mac")?,
+      listAt(j, "ipv4", x -> addressIn(x))?,
+      listAt(j, "ipv6", x -> addressIn(x))?
+    )
+  )
+
+private addressIn(j: Json) -> Result[IpAddress, string] =
+  Ok(IpAddress(named(j, "ip", "an address")?, bytesAt(j, "prefix")?))
+
+private mountIn(j: Json) -> Result[FileSystem, string]
+  val path = named(j, "path", "a mount")?
+  if !path.startsWith("/") then return Err(s"the mount `$path` of the facts is not an absolute path")
+  Ok(
+    FileSystem(
+      path,
+      named(j, "device", s"the mount `$path`")?,
+      named(j, "fstype", s"the mount `$path`")?,
+      bytesAt(j, "size")?,
+      bytesAt(j, "free")?
+    )
+  )
 
 // The facts as JSON on one line, in the form `readFacts` reads and the fixtures are written in.
 factsJson(f: Facts) -> string
@@ -83,9 +172,36 @@ factsJson(f: Facts) -> string
     s"\"user\": ${jsonQuote(f.user)}",
     s"\"root\": ${f.root}"
   ]
-  s"{${(strings ++ rest).mkString(", ")}}"
+  val later = [
+    ("kernel", jsonQuote(f.kernel)),
+    ("swap", s"${f.swap}"),
+    ("vm", jsonText(f.vm)),
+    ("container", jsonText(f.container)),
+    ("defaultInterface", jsonText(f.defaultInterface)),
+    ("ipv4", jsonText(f.ipv4)),
+    ("ipv6", jsonText(f.ipv6)),
+    ("interfaces", jsonList(f.interfaces.map(i -> interfaceJson(i)))),
+    ("mounts", jsonList(f.mounts.map(m -> mountJson(m))))
+  ].filter((k, _) -> !f.missing.contains(k)).map((k, v) -> s"\"$k\": $v")
+  s"{${(strings ++ rest ++ later).mkString(", ")}}"
 
-// The facts as a person reads them, one a line.
+private jsonText(t: Option[string]) -> string = t.map(x -> jsonQuote(x)).getOrElse("null")
+
+private jsonList(items: List[string]) -> string = s"[${items.mkString(", ")}]"
+
+private addressesJson(list: List[IpAddress]) -> string =
+  jsonList(list.map(a -> s"{\"ip\": ${jsonQuote(a.ip)}, \"prefix\": ${a.prefix}}"))
+
+private interfaceJson(i: Interface) -> string
+  val start = s"{\"name\": ${jsonQuote(i.name)}, \"mac\": ${jsonText(i.mac)}"
+  s"$start, \"ipv4\": ${addressesJson(i.ipv4)}, \"ipv6\": ${addressesJson(i.ipv6)}}"
+
+private mountJson(m: FileSystem) -> string
+  val start = s"{\"path\": ${jsonQuote(m.path)}, \"device\": ${jsonQuote(m.device)}"
+  s"$start, \"fstype\": ${jsonQuote(m.fstype)}, \"size\": ${m.size}, \"free\": ${m.free}}"
+
+// The facts as a person reads them, one a line, each named as the program names it; then the
+// interfaces and the mounts, a table each.
 showFacts(f: Facts) -> string
   val distro = if f.version.isEmpty || f.distro == "Other" then f.distro else s"${f.distro} ${f.version}"
   val shown = if f.distro == "Other" then s"Other(${f.version})" else distro
@@ -100,16 +216,60 @@ showFacts(f: Facts) -> string
     ("user", f.user),
     ("root", s"${f.root}")
   ]
-  rows.map((k, v) -> s"${k.padEnd(9)}$v\n").mkString("")
+  val later = [
+    ("kernel", f.kernel),
+    ("swap", s"${f.swap} bytes"),
+    ("vm", f.vm.getOrElse("none")),
+    ("container", f.container.getOrElse("none")),
+    ("defaultInterface", f.defaultInterface.getOrElse("none")),
+    ("ipv4", f.ipv4.getOrElse("none")),
+    ("ipv6", f.ipv6.getOrElse("none"))
+  ].filter((k, _) -> !f.missing.contains(k))
+  val interfaces = f.interfaces.map(
+    i -> [i.name, i.mac.getOrElse("-"), (i.ipv4 ++ i.ipv6).map(a -> s"${a.ip}/${a.prefix}").mkString(", ")]
+  )
+  val mounts = f.mounts.map(m -> [m.fstype, roundSize(m.size), s"${roundSize(m.free)} free", m.device, m.path])
+  (rows ++ later).map((k, v) -> s"${k.padEnd(17)}$v\n").mkString("") + table("interfaces", interfaces) + table(
+    "mounts",
+    mounts
+  )
+
+// `rows` under the heading `title`, their columns lined up; nothing where there are none.
+private table(title: string, rows: List[Vector[string]]) -> string
+  if rows.isEmpty then return ""
+  val widths = (0 ..< rows.head.length).map(n -> rows.map(r -> r(n).charCount).max).toVector
+  val lines = rows.map(r -> r.zipWithIndex.map((cell, n) -> cell.padEnd(widths(n) + 2)).mkString("").stripTrailing)
+  s"$title\n${lines.map(l -> s"  $l\n").mkString("")}"
+
+// `bytes` in the largest binary unit it holds one of, to a tenth: `38.6GiB`.
+private roundSize(bytes: long) -> string
+  var step = long(1)
+  var name = "B"
+  for n in ["KiB", "MiB", "GiB", "TiB", "PiB"]
+    if bytes / step >= 1024
+      step = step * 1024
+      name = n
+  val tenths = (bytes / step) * 10 + (bytes % step) * 10 / step
+  if tenths % 10 == 0 then s"${tenths / 10}$name" else s"${tenths / 10}.${tenths % 10}$name"
 
 // The facts script: POSIX `sh` with `uname`, `id`, `getconf` and `/etc/os-release`, read-only, printing
 // one `key=value` line a fact. `init` is what is running as the init system: systemd when
 // `/run/systemd/system` exists, OpenRC when `/run/openrc` does, launchd on Darwin. (`$$` is how the
 // literal writes the shell's `$` before a name.)
+//
+// The network is read from `/sys/class/net`, `ip` (iproute2's or busybox's) and `/proc/net`; where
+// there is no `ip`, the IPv4 addresses come from the kernel's table of local ones, and its routes
+// place them. An ordinary user's `PATH` may lack the directories `ip` is in, so they are added.
+// A mount is asked for its size only when it is the root or is on a disk of the host: one of a
+// server that does not answer would hold the script for ever. Those that container managers make
+// for themselves are passed over, and so are single files mounted over others. macOS and FreeBSD
+// have `ifconfig`, `route` and `mount` instead.
 val factsScript: string = raw"""
   LC_ALL=C
-  export LC_ALL
+  PATH=$$PATH:/usr/sbin:/sbin:/usr/bin:/bin
+  export LC_ALL PATH
   printf 'kernel=%s\n' "$(uname -s)"
+  printf 'release=%s\n' "$(uname -r)"
   printf 'machine=%s\n' "$(uname -m)"
   printf 'hostname=%s\n' "$(uname -n)"
   printf 'user=%s\n' "$(id -un)"
@@ -119,6 +279,7 @@ val factsScript: string = raw"""
   if [ -r /proc/meminfo ]; then
     while read -r fettle_k fettle_v fettle_u; do
       if [ "$$fettle_k" = MemTotal: ]; then printf 'memory=%s\n' "$((fettle_v * 1024))"; fi
+      if [ "$$fettle_k" = SwapTotal: ]; then printf 'swap=%s\n' "$((fettle_v * 1024))"; fi
     done </proc/meminfo
   else
     printf 'memory=%s\n' "$(sysctl -n hw.memsize 2>/dev/null)"
@@ -137,20 +298,107 @@ val factsScript: string = raw"""
       break
     fi
   done
+  if [ "$(uname -s)" = Linux ]; then
+    for fettle_d in /sys/class/net/*; do
+      if [ -r "$$fettle_d/address" ]; then
+        fettle_m=
+        read -r fettle_m 2>/dev/null <"$$fettle_d/address"
+        printf 'net.link=%s %s\n' "$${fettle_d##*/}" "$$fettle_m"
+      fi
+    done
+    fettle_a=$(ip -o -4 addr show 2>/dev/null)
+    if [ -n "$$fettle_a" ]; then
+      printf '%s\n' "$$fettle_a" | while IFS= read -r fettle_l; do printf 'net.ip4=%s\n' "$$fettle_l"; done
+    elif [ -r /proc/net/fib_trie ]; then
+      fettle_p=
+      while read -r fettle_x fettle_y fettle_z; do
+        if [ "$$fettle_x $$fettle_y $$fettle_z" = '/32 host LOCAL' ]; then printf 'net.local4=%s\n' "$$fettle_p"; fi
+        fettle_p=$$fettle_y
+      done </proc/net/fib_trie
+    fi
+    if [ -r /proc/net/route ]; then
+      while read -r fettle_x fettle_y fettle_z; do
+        if [ "$$fettle_x" = Iface ]; then continue; fi
+        if [ -z "$$fettle_a" ] || [ "$$fettle_y" = 00000000 ]; then
+          printf 'net.route4=%s %s %s\n' "$$fettle_x" "$$fettle_y" "$$fettle_z"
+        fi
+      done </proc/net/route
+    fi
+    if [ -r /proc/net/if_inet6 ]; then
+      while IFS= read -r fettle_l; do printf 'net.ip6=%s\n' "$$fettle_l"; done </proc/net/if_inet6
+    fi
+    if [ -r /proc/net/ipv6_route ]; then
+      while read -r fettle_x fettle_y fettle_z; do
+        if [ "$$fettle_x $$fettle_y" = '00000000000000000000000000000000 00' ]; then
+          printf 'net.route6=%s %s %s\n' "$$fettle_x" "$$fettle_y" "$$fettle_z"
+        fi
+      done </proc/net/ipv6_route
+    fi
+    while read -r fettle_x fettle_p fettle_t fettle_z; do
+      case "$$fettle_p $$fettle_t $$fettle_x" in
+        *' rootfs '*|*' autofs '*) continue ;;
+        '/ '*) ;;
+        /var/lib/docker/*|/var/lib/containerd/*|/var/lib/containers/*|/var/lib/kubelet/*) continue ;;
+        *' squashfs '*|*' erofs '*|*' 9p '*|*' virtiofs '*|*' fuse.'*|*' //'*) continue ;;
+        *' zfs '*|*' /'*) ;;
+        *) continue ;;
+      esac
+      fettle_y=$(printf '%b' "$$fettle_p")
+      if [ -d "$$fettle_y" ]; then
+        printf 'disk.mount=%s %s %s\n' "$$fettle_t" "$$fettle_x" "$$fettle_p"
+        df -Pk "$$fettle_y" 2>/dev/null | sed -n '2s/^/disk.df=/p'
+      fi
+    done </proc/self/mounts
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+      printf 'virt.vm=%s\n' "$(systemd-detect-virt --vm 2>/dev/null)"
+      printf 'virt.container=%s\n' "$(systemd-detect-virt --container 2>/dev/null)"
+    else
+      printf 'virt.vendor=%s\n' "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)"
+      printf 'virt.product=%s\n' "$(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+      if grep -q '^flags.* hypervisor' /proc/cpuinfo 2>/dev/null; then printf 'virt.guest=1\n'; fi
+    fi
+    if [ -e /run/.containerenv ]; then printf 'virt.mark=podman\n'
+    elif [ -e /.dockerenv ]; then printf 'virt.mark=docker\n'
+    elif [ -r /run/systemd/container ]; then printf 'virt.mark=%s\n' "$(cat /run/systemd/container)"
+    elif [ -r /proc/1/environ ]; then
+      printf 'virt.mark=%s\n' "$(tr '\0' '\n' </proc/1/environ 2>/dev/null | sed -n 's/^container=//p')"
+    fi
+  else
+    ifconfig -a 2>/dev/null | while IFS= read -r fettle_l; do printf 'net.ifconfig=%s\n' "$$fettle_l"; done
+    route -n get default 2>/dev/null | sed -n 's/^ *interface: */net.default4=/p'
+    route -n get -inet6 default 2>/dev/null | sed -n 's/^ *interface: */net.default6=/p'
+    mount 2>/dev/null | while IFS= read -r fettle_l; do
+      case "$$fettle_l" in
+        /dev/*' on /'*'('*', local'*) ;;
+        *) continue ;;
+      esac
+      fettle_y=$${fettle_l#* on }
+      fettle_y=$${fettle_y% (*}
+      fettle_t=$${fettle_l##* (}
+      printf 'disk.mount=%s %s %s\n' "$${fettle_t%%,*}" "$${fettle_l%% on *}" "$$fettle_y"
+      df -Pk "$$fettle_y" 2>/dev/null | sed -n '2s/^/disk.df=/p'
+    done
+    printf 'virt.product=%s\n' "$(sysctl -n hw.model 2>/dev/null)"
+    printf 'virt.guest=%s\n' "$(sysctl -n kern.hv_vmm_present 2>/dev/null)"
+  fi
   if command -v sw_vers >/dev/null 2>&1; then printf 'macos=%s\n' "$(sw_vers -productVersion)"; fi
   """
 
 // The facts in the output of `factsScript`. Every line is `key=value`; keys it does not know are
-// passed over, and a key given twice keeps its last value. A missing or garbled fact, and an operating
+// passed over, and a key given twice keeps its last value, but for those of the network and the
+// mounts, which have a line for each. A missing or garbled fact, and an operating
 // system or architecture fettle does not manage, are each an error saying which.
 parseFacts(text: string) -> Result[Facts, string]
   val kv = Table[string, string]()
+  val many = Buffer[(string, string)]()
   for (whole, n) in text.split('\n').zipWithIndex
     val line = whole.stripSuffix("\r")
     if line.isEmpty then continue
     val eq = line.indexOf('=')
     if eq <= 0 then return Err(s"line ${n + 1} of the facts is not `key=value`: `$line`")
-    kv(line.slice(0, eq)) = line.slice(eq + 1, line.byteLength)
+    val key = line.slice(0, eq)
+    val value = line.slice(eq + 1, line.byteLength)
+    if key.startsWith("net.") || key.startsWith("disk.") then many += (key, value) else kv(key) = value
   val os = osOf(need(kv, "kernel")?)?
   val arch = cpuOf(need(kv, "machine")?)?
   val cpus = number(need(kv, "cpus")?, "cpus")?
@@ -158,7 +406,32 @@ parseFacts(text: string) -> Result[Facts, string]
   val uid = number(need(kv, "uid")?, "uid")?
   val init = initOf(need(kv, "init")?)?
   val (distro, version) = distroOf(os, kv)?
-  validated(Facts(os, distro, version, arch, init, cpus, memory, need(kv, "hostname")?, need(kv, "user")?, uid == 0))
+  val net = networkOf(many.toVector)
+  val of = (k: string) -> kv.get(k).getOrElse("")
+  validated(
+    Facts(
+      os,
+      distro,
+      version,
+      arch,
+      init,
+      cpus,
+      memory,
+      need(kv, "hostname")?,
+      need(kv, "user")?,
+      uid == 0,
+      need(kv, "release")?,
+      number(kv.get("swap").getOrElse("0"), "swap")?,
+      hypervisor(of),
+      containerOf(of),
+      net.defaultInterface,
+      net.ipv4,
+      net.ipv6,
+      net.interfaces,
+      fileSystemsOf(many.toVector, os == "Linux"),
+      []
+    )
+  )
 
 // The value of the fact `k` in `kv`, or an error when it is missing or empty.
 private need(kv: Table[string, string], k: string) -> Result[string, string] = kv.get(k) match

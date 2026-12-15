@@ -6,6 +6,12 @@ import dev.avinlang.fettle.facts.{Facts, factsJson, factsScript, gather, parseFa
 import dev.avinlang.fettle.transport.{LocalTransport}
 import dev.avinlang.fettle.cli.{factsText, remoteArgs}
 
+// The systems whose facts are recorded.
+private val systems: Vector[string] = [
+  "debian12", "ubuntu2404", "ubuntu2604", "alpine320", "fedora40", "rhel94", "rocky93", "arch", "macos15",
+  "container-debian12"
+]
+
 // The recorded output of the facts script `tests/fixtures/facts/<name>.txt`, parsed, as JSON.
 recorded(name: string) -> string = fs.readText(
   s"tests/fixtures/facts/$name.txt"
@@ -22,54 +28,16 @@ factsOf(ls: Vector[string]) -> string = parseFacts(ls.map(l -> s"$l\n").mkString
 // the keys in `dropped` left out.
 debianWith(changed: Vector[string], dropped: Vector[string] = []) -> Vector[string]
   val base = [
-    "kernel=Linux", "machine=x86_64", "hostname=web1", "user=deploy", "uid=1000", "cpus=2", "memory=2147483648",
-    "init=systemd", "os-release.ID=debian", "os-release.VERSION_ID=\"12\""
+    "kernel=Linux", "release=6.1.0", "machine=x86_64", "hostname=web1", "user=deploy", "uid=1000", "cpus=2",
+    "memory=2147483648", "init=systemd", "os-release.ID=debian", "os-release.VERSION_ID=\"12\""
   ]
   val keyOf = (l: string) -> l.slice(0, l.indexOf('='))
   base.filter(l -> !dropped.contains(keyOf(l)) && !changed.exists(c -> keyOf(c) == keyOf(l))) ++ changed
 
 @test("recorded facts of each supported system parse into typed facts")
 recordedFacts()
-  assertEq(
-    recorded("debian12"),
-    "{\"os\": \"Linux\", \"distro\": \"Debian\", \"version\": \"12\", \"arch\": \"Amd64\", \"init\": \"Systemd\", \"cpus\": 2, \"memory\": 2147483648, \"hostname\": \"web1\", \"user\": \"deploy\", \"root\": false}"
-  )
-  assertEq(
-    recorded("ubuntu2404"),
-    "{\"os\": \"Linux\", \"distro\": \"Ubuntu\", \"version\": \"24.04\", \"arch\": \"Arm64\", \"init\": \"Systemd\", \"cpus\": 4, \"memory\": 8323002368, \"hostname\": \"vps-7f3a\", \"user\": \"ubuntu\", \"root\": false}"
-  )
-  assertEq(
-    recorded("ubuntu2604"),
-    "{\"os\": \"Linux\", \"distro\": \"Ubuntu\", \"version\": \"26.04\", \"arch\": \"Amd64\", \"init\": \"Systemd\", \"cpus\": 2, \"memory\": 4110417920, \"hostname\": \"srv-26\", \"user\": \"deploy\", \"root\": false}"
-  )
-  assertEq(
-    recorded("alpine320"),
-    "{\"os\": \"Linux\", \"distro\": \"Alpine\", \"version\": \"3.20\", \"arch\": \"Arm64\", \"init\": \"OpenRc\", \"cpus\": 1, \"memory\": 1073741824, \"hostname\": \"edge1\", \"user\": \"root\", \"root\": true}"
-  )
-  assertEq(
-    recorded("fedora40"),
-    "{\"os\": \"Linux\", \"distro\": \"Fedora\", \"version\": \"40\", \"arch\": \"Amd64\", \"init\": \"Systemd\", \"cpus\": 8, \"memory\": 16777216000, \"hostname\": \"build.example.com\", \"user\": \"fedora\", \"root\": false}"
-  )
-  assertEq(
-    recorded("rhel94"),
-    "{\"os\": \"Linux\", \"distro\": \"Rhel\", \"version\": \"9\", \"arch\": \"Amd64\", \"init\": \"Systemd\", \"cpus\": 16, \"memory\": 67108864000, \"hostname\": \"db1\", \"user\": \"root\", \"root\": true}"
-  )
-  assertEq(
-    recorded("rocky93"),
-    "{\"os\": \"Linux\", \"distro\": \"Rhel\", \"version\": \"9\", \"arch\": \"Arm64\", \"init\": \"Systemd\", \"cpus\": 2, \"memory\": 3951591424, \"hostname\": \"rocky\", \"user\": \"rocky\", \"root\": false}"
-  )
-  assertEq(
-    recorded("arch"),
-    "{\"os\": \"Linux\", \"distro\": \"Arch\", \"version\": \"\", \"arch\": \"Amd64\", \"init\": \"Systemd\", \"cpus\": 12, \"memory\": 33554432000, \"hostname\": \"archbox\", \"user\": \"ed\", \"root\": false}"
-  )
-  assertEq(
-    recorded("macos15"),
-    "{\"os\": \"Darwin\", \"distro\": \"Macos\", \"version\": \"15.6.1\", \"arch\": \"Arm64\", \"init\": \"Launchd\", \"cpus\": 12, \"memory\": 34359738368, \"hostname\": \"studio.local\", \"user\": \"ed\", \"root\": false}"
-  )
-  assertEq(
-    recorded("container-debian12"),
-    "{\"os\": \"Linux\", \"distro\": \"Debian\", \"version\": \"12\", \"arch\": \"Amd64\", \"init\": \"NoInit\", \"cpus\": 4, \"memory\": 4112060416, \"hostname\": \"3f9c2a1b7d4e\", \"user\": \"root\", \"root\": true}"
-  )
+  for name in systems
+    assertEq(recorded(name), fs.readText(s"tests/golden/facts/$name.json").getOrElse("").trim)
 
 @test("recorded facts agree with the fixtures the evaluator reads")
 recordedAgreeWithFixtures()
@@ -79,18 +47,7 @@ recordedAgreeWithFixtures()
 
 @test("the JSON form reads back as the same facts")
 jsonRoundTrip()
-  for name in [
-    "debian12",
-    "ubuntu2404",
-    "ubuntu2604",
-    "alpine320",
-    "fedora40",
-    "rhel94",
-    "rocky93",
-    "arch",
-    "macos15",
-    "container-debian12"
-  ]
+  for name in systems
     val f = parseFacts(fs.readText(s"tests/fixtures/facts/$name.txt").getOrElse("")).ok.get
     assertEq(readFacts(factsJson(f)), Ok(f))
   val odd = Facts("Linux", "Other", "nixos", "Amd64", "Systemd", 1, 0, "hôte \"日本\" \\ \n", "", false)
@@ -127,8 +84,8 @@ osReleaseQuoting()
 
 @test("a line without `=`, and a key given twice")
 lineShapes()
-  assertEq(factsOf(debianWith([]) :+ "garbage"), "error: line 11 of the facts is not `key=value`: `garbage`")
-  assertEq(factsOf(debianWith([]) :+ "=x"), "error: line 11 of the facts is not `key=value`: `=x`")
+  assertEq(factsOf(debianWith([]) :+ "garbage"), "error: line 12 of the facts is not `key=value`: `garbage`")
+  assertEq(factsOf(debianWith([]) :+ "=x"), "error: line 12 of the facts is not `key=value`: `=x`")
   assertEq(factsOf(debianWith([]) :+ "cpus=3").contains("\"cpus\": 3"), true)
   assertEq(factsOf(debianWith([]) :+ "unknown.fact=whatever").contains("\"cpus\": 2"), true)
   assertEq(factsOf(debianWith([]) :+ "").contains("\"cpus\": 2"), true)
@@ -138,11 +95,12 @@ lineShapes()
 @test("missing and garbled facts are named")
 brokenFacts()
   assertEq(factsOf([]), "error: the facts have no `kernel`")
-  for k in ["kernel", "machine", "hostname", "user", "uid", "cpus", "memory", "init"]
+  for k in ["kernel", "release", "machine", "hostname", "user", "uid", "cpus", "memory", "init"]
     assertEq(factsOf(debianWith([], [k])), s"error: the facts have no `$k`")
   assertEq(factsOf(debianWith(["memory="])), "error: the facts have no `memory`")
   assertEq(factsOf(debianWith(["cpus=two"])), "error: the fact `cpus` is not a number: `two`")
   assertEq(factsOf(debianWith(["memory=-1"])), "error: the fact `memory` is not a number: `-1`")
+  assertEq(factsOf(debianWith(["swap=some"])), "error: the fact `swap` is not a number: `some`")
   assertEq(factsOf(debianWith(["uid=x"])), "error: the fact `uid` is not a number: `x`")
   assertEq(factsOf(debianWith(["init=upstart"])), "error: the fact `init` is garbled: `upstart`")
   assertEq(factsOf(debianWith(["kernel=SunOS"])), "error: fettle does not manage the operating system `SunOS`")
@@ -190,15 +148,12 @@ fixtureValidation()
 @test("facts shown to a person")
 showingFacts()
   val f = parseFacts(fs.readText("tests/fixtures/facts/debian12.txt").getOrElse("")).ok.get
-  assertEq(
-    showFacts(f),
-    "os       Linux\ndistro   Debian 12\narch     Amd64\ninit     Systemd\ncpus     2\nmemory   2147483648 bytes\nhostname web1\nuser     deploy\nroot     false\n"
-  )
+  assertEq(showFacts(f), fs.readText("tests/golden/facts/debian12.shown").getOrElse(""))
   val a = parseFacts(fs.readText("tests/fixtures/facts/arch.txt").getOrElse("")).ok.get
-  assertEq(showFacts(a).split('\n')(1), "distro   Arch")
+  assertEq(showFacts(a).split('\n')(1), "distro           Arch")
   assertEq(
     showFacts(Facts("Linux", "Other", "nixos", "Amd64", "Systemd", 1, 1, "h", "u", false)).split('\n')(1),
-    "distro   Other(nixos)"
+    "distro           Other(nixos)"
   )
 
 @test("the facts script gathers this machine's facts")
@@ -212,6 +167,15 @@ gatheringLocally()
   assertEq(f.memory > 0, true)
   assertEq(f.hostname.nonEmpty, true)
   assertEq(f.user.nonEmpty, true)
+  assertEq(f.kernel.nonEmpty, true)
+  assertEq(f.missing.isEmpty, true)
+  assertEq(
+    f.interfaces.find(i -> i.name == "lo0").flatMap(i -> i.ipv4.headOption).map(a -> s"${a.ip}/${a.prefix}"),
+    Some("127.0.0.1/8")
+  )
+  val root = f.mounts.find(m -> m.path == "/").get
+  assertEq(root.fstype, "apfs")
+  assertEq(root.size > root.free && root.free > 0, true)
 
 @test("the facts script is POSIX sh that dash and bash both run")
 factsScriptShells()
@@ -229,7 +193,7 @@ factsCommand()
   assertEq(f.os, "Darwin")
   assertEq(f.arch, "Arm64")
   assertEq(factsJson(f) + "\n", text)
-  assertEq(factsText(["--local"]).getOrElse("").startsWith("os       Darwin\n"), true)
+  assertEq(factsText(["--local"]).getOrElse("").startsWith("os               Darwin\n"), true)
 
 @test("fettle facts refuses a missing host, two hosts, a host with --local and arguments it does not know")
 factsCommandErrors()

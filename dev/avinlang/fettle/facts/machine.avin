@@ -1,0 +1,83 @@
+module dev.avinlang.fettle.facts
+
+// A host's file systems, and what it runs in: the `disk.` and `virt.` lines of the facts script.
+
+// A mounted file system: where, the device it is on, its type (`ext4`), its size and what an
+// ordinary user can still write to it, in bytes.
+data FileSystem(path: string, device: string, fstype: string, size: long, free: long)
+
+// `text` with the octal escapes `/proc/mounts` writes blanks, backslashes and `#` as undone.
+private unescaped(text: string) -> string = text.replace("\\040", " ").replace("\\011", "\t").replace(
+  "\\012",
+  "\n"
+).replace("\\043", "#").replace("\\134", "\\")
+
+// The size and free bytes of a line of `df -Pk`: the three numbers before the percentage, of which
+// the second is what is used. The device before them may hold blanks.
+private dfLine(line: string) -> Option[(long, long)]
+  val ws = words(line)
+  for i in 1 ..< ws.length - 3
+    if ws(i + 3).endsWith("%") || ws(i + 3) == "-"
+      (ws(i).toLongOption(), ws(i + 1).toLongOption(), ws(i + 2).toLongOption()) match
+        (Some(size), Some(_), Some(free)) -> return Some((size * 1024, max(free, long(0)) * 1024))
+        _ -> ()
+  None
+
+// The file systems of the facts script's lines `ls`, in the order of their paths. Each
+// `disk.mount` line (`ext4 /dev/vda1 /`) is followed by its `disk.df` line; one without has no size
+// to give and is left out. Of two mounted at one path the later hides the earlier.
+fileSystemsOf(ls: Vector[(string, string)], escaped: bool) -> List[FileSystem]
+  var found = Vector.empty[FileSystem]()
+  var mount = ""
+  for (k, v) in ls
+    if k == "disk.mount"
+      mount = v
+    elif k == "disk.df" && mount.nonEmpty
+      val parts = mount.split(' ')
+      val plain = (t: string) -> if escaped then unescaped(t) else t
+      if parts.length >= 3 && dfLine(v) is Some((size, free))
+        val path = plain(parts.drop(2).mkString(" "))
+        found = found.filter(f -> f.path != path) :+ FileSystem(path, plain(parts(1)), parts(0), size, free)
+      mount = ""
+  found.sortBy(f -> f.path).toList
+
+// The hypervisor the firmware's vendor and product name, in the names `systemd-detect-virt` uses.
+private hypervisorOf(vendor: string, product: string) -> Option[string]
+  val known = [
+    ("KVM", "kvm"),
+    ("QEMU", "kvm"),
+    ("OpenStack", "kvm"),
+    ("DigitalOcean", "kvm"),
+    ("Hetzner", "kvm"),
+    ("Google Compute Engine", "google"),
+    ("VMware", "vmware"),
+    ("VMW", "vmware"),
+    ("innotek", "oracle"),
+    ("VirtualBox", "oracle"),
+    ("Xen", "xen"),
+    ("HVM domU", "xen"),
+    ("Parallels", "parallels"),
+    ("BHYVE", "bhyve"),
+    ("Apple Virtualization", "apple"),
+    ("VirtualMac", "apple")
+  ]
+  val both = s"$vendor $product"
+  if vendor == "Microsoft Corporation" && product == "Virtual Machine" then return Some("microsoft")
+  if vendor == "Amazon EC2" then return if product.contains(".metal") then None else Some("amazon")
+  known.find((k, _) -> both.contains(k)).map((_, v) -> v)
+
+// The hypervisor the host is a guest of, or `None`: what `systemd-detect-virt` says where there is
+// one, else the firmware's names, else `vm-other` where the processor says it is a guest's.
+hypervisor(of: string -> string) -> Option[string] = of("virt.vm") match
+  "none" -> None
+  "" -> hypervisorOf(of("virt.vendor"), of("virt.product")).orElse(
+    if of("virt.guest") == "1" then Some("vm-other") else None
+  )
+  name -> Some(name)
+
+// The container the host is, or `None`: what `systemd-detect-virt` says, else the mark the
+// container's manager leaves, else `wsl` for the kernel of the Windows Subsystem for Linux.
+containerOf(of: string -> string) -> Option[string]
+  val named = [of("virt.container"), of("virt.mark")].find(n -> n.nonEmpty && n != "none")
+  val release = of("release").toLower
+  named.orElse(if release.contains("microsoft") then Some("wsl") else None)

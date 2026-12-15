@@ -1,7 +1,7 @@
 module dev.avinlang.fettle.eval
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.facts.{Facts}
+import dev.avinlang.fettle.facts.{Facts, FileSystem, Interface, IpAddress}
 import dev.avinlang.fettle.fmt.{showExpr, showPattern}
 import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
 
@@ -361,8 +361,71 @@ class Evaluator(
         ("user", StrV(facts.user)),
         ("login", StrV(login)),
         ("root", BoolV(facts.root))
+      ].toList ++ laterFacts(facts)
+    )
+
+  // The facts a fixture may lack, by name, without those this one lacks: `fieldOf` refuses them.
+  private laterFacts(f: Facts) -> List[(string, Value)]
+    val held: List[(string, string, Value)] = [
+      ("kernel", "kernel", StrV(f.kernel)),
+      ("swap", "swap", SizeV(f.swap)),
+      ("vm", "vm", optional(f.vm)),
+      ("container", "container", optional(f.container)),
+      ("defaultInterface", "defaultInterface", optional(f.defaultInterface)),
+      ("ipv4", "ipv4", optional(f.ipv4)),
+      ("ipv6", "ipv6", optional(f.ipv6)),
+      ("allIpv4", "interfaces", reachable(f.interfaces.flatMap(i -> i.ipv4))),
+      ("allIpv6", "interfaces", reachable(f.interfaces.flatMap(i -> i.ipv6))),
+      ("interfaces", "interfaces", MapV(f.interfaces.map(i -> (StrV(i.name), interfaceValue(i))))),
+      ("mounts", "mounts", MapV(f.mounts.map(m -> (StrV(m.path), mountValue(m)))))
+    ]
+    held.filter((_, source, _) -> !f.missing.contains(source)).map((name, _, v) -> (name, v))
+
+  private optional(t: Option[string]) -> Value = t.map(x -> StrV(x)).getOrElse(NoneV)
+
+  // The addresses others can reach the host at: all but the loopback's, each once.
+  private reachable(list: List[IpAddress]) -> Value =
+    ListV(distinct(list.map(a -> a.ip).filter(ip -> !ip.startsWith("127.") && ip != "::1").map(ip -> StrV(ip))))
+
+  private interfaceValue(i: Interface) -> Value
+    val addresses = (list: List[IpAddress]) -> ListV(
+      list.map(a -> RecordV("HostAddress", [("ip", StrV(a.ip)), ("prefix", IntV(a.prefix))]))
+    )
+    RecordV(
+      "HostInterface",
+      [
+        ("name", StrV(i.name)),
+        ("mac", optional(i.mac)),
+        ("ipv4", optional(i.ipv4.headOption.map(a -> a.ip))),
+        ("ipv6", optional(i.ipv6.headOption.map(a -> a.ip))),
+        ("ipv4Addresses", addresses(i.ipv4)),
+        ("ipv6Addresses", addresses(i.ipv6))
       ]
     )
+
+  private mountValue(m: FileSystem) -> Value = RecordV(
+    "HostMount",
+    [
+      ("path", PathV(m.path)),
+      ("device", StrV(m.device)),
+      ("fstype", StrV(m.fstype)),
+      ("size", SizeV(m.size)),
+      ("free", SizeV(m.free))
+    ]
+  )
+
+  // The entry of the host's map `facts` (`interfaces`, `mounts`) at the key a call gives, or the
+  // error `code`, which names those there are.
+  private hostEntry(host: Value, facts: string, code: string, noun: string, key: string, s: Span) -> Value
+    fieldOf(host, facts, s) match
+      MapV(es) -> es.find((k, _) -> text(k) == key) match
+        Some((_, v)) -> v
+        None ->
+          val name = text(fieldOf(host, "name", s))
+          val known = if es.isEmpty then "it has none" else s"it has ${es.map((k, _) -> s"`${text(k)}`").mkString(", ")}"
+          error(code, s"`$name` has no $noun `$key`: $known", s, s"no such $noun")
+          NoneV
+      _ -> NoneV
 
   // --- Statements ------------------------------------------------------------------------------
 
@@ -773,6 +836,16 @@ class Evaluator(
         NoneV
 
   private fieldOf(target: Value, f: string, s: Span) -> Value = target match
+    RecordV("Host", fs) -> fs.find((k, _) -> k == f) match
+      Some((_, v)) -> v
+      None ->
+        error(
+          "E0490",
+          s"the facts given do not hold `$f`: an earlier fettle wrote them, so write them again with `fettle facts <host> --json`",
+          s,
+          "not in the facts"
+        )
+        NoneV
     RecordV(_, fs) -> fs.find((k, _) -> k == f).map((_, v) -> v).getOrElse(NoneV)
     VariantV(_, _, fs) -> fs.find((k, _) -> k == f).map((_, v) -> v).getOrElse(NoneV)
     RefV(id) ->
@@ -1077,6 +1150,9 @@ class Evaluator(
     (ListV(xs), "mkString") -> StrV(
       xs.map(x -> text(x)).mkString(args.headOption.map(a -> text(expr(a.value, env))).getOrElse(""))
     )
+    (RecordV("Host", _), "interface") -> hostEntry(target, "interfaces", "E0491", "interface", argText(args, 0, env), s)
+    (RecordV("Host", _), "mount") ->
+      hostEntry(target, "mounts", "E0492", "mount", normalAbsolute(argText(args, 0, env)), s)
     (NoneV, "orElse") -> arg(args, 0, env)
     (_, "orElse") -> target
     (_, "toString") -> StrV(text(target))

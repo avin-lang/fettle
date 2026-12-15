@@ -62,7 +62,8 @@ The modules under the front end (the lexer, parser, checker, evaluator, template
 - `shell`: `Command` (a program and its argument words, or `sh"…"` shell text), exact POSIX quoting
   (context-aware for `sh"…"` interpolations), and the probe script that runs many commands in one
   round trip, with its output parser.
-- `facts`: the read-only facts script (`uname`, `id`, `/etc/os-release`), its parser into `Facts`,
+- `facts`: the read-only facts script (`uname`, `id`, `/etc/os-release`, `/proc`, `/sys`), its parser
+  into `Facts` (`network.avin` the interfaces and routes, `machine.avin` the mounts and hypervisor),
   and the JSON form fixtures use.
 - `transport`: the `Transport` trait (run a script with bytes on its standard input, close),
   `LocalTransport`, which runs `/bin/sh` here, `SshTransport`, and `BecomeTransport`, which runs
