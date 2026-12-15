@@ -131,26 +131,27 @@ pendingBeforeChange()
   assertEq(fs.exists(pendingIn(dir)), false)
   _ = fs.removeDirAll(dir)
 
-@test("a pending action whose resource is no longer declared is dropped from the record")
-pendingDropped()
-  val dir = scratchDir("pending-dropped")
+@test("a pending action of a resource the program does not declare stays recorded, neither run nor shown")
+pendingOfAnotherProgram()
+  val dir = scratchDir("pending-other")
   _ = shOut(
     s"mkdir -p ${sq(dir)}/state && printf '%s\\n' '[\"service\",\"gone\",\"reload\"]' 'not json' '[\"command\",\"reload\",\"run\"]' >${sq(pendingIn(dir))}"
   )
   val log = s"$dir/log"
   val providers = withLogging(log, s"$dir/flag")
-  val p = planWith(engineIn(dir, providers = providers), triggered(s"$dir/conf", "x"))
-  assertEq(
-    planText(p, dir).lines.slice(1, 4),
-    [
-      " + file /T/conf 1 line",
-      " > command reload run (file /T/conf; pending from an earlier run)",
-      " > service gone reload (pending, but no longer declared: dropped)"
-    ]
-  )
+  val g = triggered(s"$dir/conf", "x")
+  val p = planWith(engineIn(dir, providers = providers), g)
+  assertEq(p.dropped, [])
+  assertEq(planText(p, dir).contains("gone"), false)
+  assertEq(planText(p, dir).contains(" > command reload run (file /T/conf; pending from an earlier run)"), true)
   _ = engineIn(dir, providers = providers).apply(p)
+  // The program's own action ran and is cleared; the other program's is still owed.
   assertEq(textAt(log), "reload run\n")
-  assertEq(fs.exists(pendingIn(dir)), false)
+  assertEq(textAt(pendingIn(dir)), "[\"service\",\"gone\",\"reload\"]\n")
+  // It is no work of this program's: a second plan is empty.
+  val again = planWith(engineIn(dir, providers = providers), g)
+  assertEq(again.hasWork, false)
+  assertEq(again.recorded.length, 1)
   _ = fs.removeDirAll(dir)
 
 @test("the pending record's lines survive any title")

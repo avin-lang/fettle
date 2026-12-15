@@ -849,9 +849,10 @@ fettle check [path]              parse, check, evaluate every host against cache
 fettle fmt [--check] [path…]     format in place
 fettle lsp                       language server on standard input and output
 fettle facts <targets>           gather, print and cache facts
-fettle plan <targets> [-o file] [--json] [--parallel n] [--host-timeout d]
+fettle roles [dir]               the roles the program applies (decision 248)
+fettle plan <targets> [--only names] [--skip names] [-o file] [--json] [--parallel n] [--host-timeout d]
                                  plans hosts concurrently as apply does (decisions 113, 175, 176)
-fettle apply <targets> | <plan file> [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
+fettle apply <targets> | <plan file> [--only names] [--skip names] [--yes] [--parallel n] [--stop-on-failure] [--max-failures n]
 fettle run <targets> [--become] [--parallel n] [--max-failures n] -- <command> [args…]
                                  one command on every host, not a resource (decisions 151-156)
 fettle test [filter] [--integration]
@@ -1310,7 +1311,7 @@ user.
     resource and its trigger's sources, or right after the resource when no trigger names it,
     together with any trigger of this run so the action runs once; the plan shows a pending action
     there though nothing changes. The record is JSON lines of kind, title and action; one whose
-    resource is no longer declared is shown, dropped and cleared. A change whose steps fail leaves
+    resource the program does not declare stays as it is (247). A change whose steps fail leaves
     its actions pending, since it may have changed part of the file. A failed action fails its
     resource, so its dependents not yet applied are skipped. Review with the user.
 40. **Secrets are read when a run needs them**, not at evaluation: a `SecretV` keeps its source
@@ -1417,8 +1418,10 @@ user.
     Every `package` is ordered after every `aptRepository` (a known relationship, shown as "packages
     and upgrades come after package repositories", 241). Review with the user.
 54. **Services.** systemd's probe reads `LoadState`, `is-enabled`, `is-active` and
-    `NeedDaemonReload`. `enabled`, `enabled-runtime`, `alias`, `linked` and `linked-runtime` are
-    enabled; `static`, `indirect`, `generated` and `transient` units are as declared whichever way
+    `NeedDaemonReload`. `enabled`, `enabled-runtime`, `linked` and `linked-runtime` are enabled.
+    `is-enabled` answers `alias` for another name of a unit whether or not the unit is enabled
+    (Fedora's `dnf-automatic.timer` is `dnf5-automatic.timer`), so the probe then asks about the
+    unit itself, by its `Id`; `enable` and `disable` follow an alias themselves. `static`, `indirect`, `generated` and `transient` units are as declared whichever way
     (systemd decides them); a masked unit declared running or enabled cannot be planned unless it
     is declared `masked = false` (243). A unit not
     installed yet (its package comes in the same run) plans as `start, enable (not installed yet)`.
@@ -3900,3 +3903,52 @@ user.
     the other adding a line to it, so the graph refuses an `authorizedKey` of the default file
     for a present `user` that declares `authorizedKeys` (`E0464`, both positions shown). A key in
     another `path`, and a `user` that leaves `authorizedKeys` unset, are fine.
+247. **A pending action of a resource the program does not declare is kept** (2026-12-15; revises 39).
+    A host may be applied to by more than one program, and they share its pending record: the plan
+    of one used to drop every action whose resource it did not declare, and its apply cleared them,
+    so a restart another program's failed run owed was lost. Such an action now stays in the record,
+    neither run, shown nor counted as work, until a program that declares the resource runs it. The
+    cost is that an action owed by a resource taken out of the only program stays recorded; it does
+    nothing unless the resource is declared again, when it runs once. An action of a declared
+    resource whose kind no longer offers it is still dropped and said so (214), since the program
+    that declares the resource is the one that decides its actions.
+248. **Part of a program is planned and applied by naming roles: `--only` and `--skip`** (2026-12-15;
+    Ansible's `--tags` and `--skip-tags`). (a) **Shape**: `fettle apply web1 --only nginx`, `--skip
+    backups`, on `plan` and `apply`, each a comma list and repeatable; `--skip` takes away from what
+    `--only` names, or from everything. `only` and `skip` say what the run does with a name, where
+    `--tags` would name something a program does not have. (b) **No tags in the program**: a role
+    is already a named part that nests, so every program can be narrowed without preparing it; a tag
+    would add only groups that cut across roles, which a list of names gives, at the cost of a second
+    naming to keep true. (c) **A role** names what it declares and what every role it calls
+    declares, at any remove and in every call. It is written by its own name, which means every
+    module's role of that name, or as `module.role` (`ufw.allow` for a package's). Each call that
+    declares a resource is judged alone and one is enough to select it, so `--skip backups` leaves
+    a package another role declares too. (d) **A resource** is written as a plan shows it,
+    `--only 'file /etc/hosts'`; a title that holds several names all of them, and a whole name one; a
+    `directory` names what its `source` and `purge` made. It runs to the end of its argument, as a
+    title may hold a comma. A kind alone is refused: "every `file`" is no part of a program anyone
+    reruns. (e) **Evaluation stays whole**: the program is checked and evaluated and the whole graph
+    built, so no value, order, identity or `purge` depends on the selection; each node carries the
+    role calls that declare it. (f) **Needed and not selected**: the plan probes unselected
+    resources only where they go before a selected one, or before one a selected resource triggers
+    an action on. One that is out of date, where the plan does something after it or to it, is a
+    line marked `?` (`needed, but not selected: would be created`), never applied and not counted as
+    a change. No provider counts on an unselected resource being applied: a file whose directory is
+    unselected and not on the host cannot be planned. A command that runs every time is never out
+    of date. A failure still skips what comes after it through an unselected resource. (g)
+    **Triggers**: an action a selected change fires on a resource `--only` does not name runs, since
+    the change is not in effect without it. On one `--skip` names it does not run, since the operator
+    said to leave that alone; it stays in the pending record, and the plan and the apply's ending say
+    so. Actions already pending on unselected resources stay pending, shown with `?` (247 for those of
+    undeclared ones). (h) **Counts and statuses** are the selected part's; the summary adds `6
+    resources not selected.` `plan` exits 0 when the part is as declared, whatever the rest is.
+    Rollouts, batches and failure limits are by host and unchanged. (i) **Names that match
+    nothing**: a role no `apply` reaches, or a kind there is none of, is a usage error before any
+    host is reached, with the near name. A name that some hosts have and others do not is fine; one
+    of `--only`, or a resource of `--skip`, that no planned host has, or a selection that leaves
+    nothing, ends the run with status 1 after the plan and before anything is applied. These are
+    errors of the command line, with no diagnostic code. (j) **`fettle roles [dir]`** lists the roles
+    each `apply` is given and those they call, as `--list-tags` does, from the program alone. `check`
+    and `graph` take neither option, as both are about the whole program. (k) A role, a function or a
+    value is looked up in the module its use is written in and then in that file's imports, in
+    evaluation as in the checker, so two modules may each have one of the same name.

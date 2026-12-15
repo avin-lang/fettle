@@ -3,7 +3,7 @@ module tests
 import avin.fs
 import dev.avinlang.fettle.check.{nearest}
 import dev.avinlang.fettle.cli.{apply as applyMain, plan as planMain, rolesAnswer, runArgs}
-import dev.avinlang.fettle.engine.{Pending, Plan, readPending}
+import dev.avinlang.fettle.engine.{Kept, Pending, Plan, readPending}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.graph.{Graph, ResourceId}
 import dev.avinlang.fettle.project.{checkProject}
@@ -258,6 +258,28 @@ triggerSkipped()
   assertEq(fs.exists(pendingIn(dir)), false)
   _ = fs.removeDirAll(dir)
 
+@test("a run that skips a resource keeps its pending action, and one of a resource the program does not declare")
+pendingOfSkipped()
+  val dir = scratchDir("part-pending")
+  val g = triggerGraph(dir)
+  _ = applyPart(dir, planPart(dir, g, part()))
+  _ = fs.remove(s"$dir/log")
+  val owed = [Pending(ResourceId("command", "reload"), "run"), Pending(ResourceId("service", "other"), "restart")]
+  val record = owed.map(p -> p.line + "\n").mkString("")
+  _ = fs.writeText(pendingIn(dir), record, createParents = true)
+  val p = planPart(dir, g, part(skip = ["command reload"]))
+  assertEq((p.actions.length, p.dropped, p.asides), (0, [], [Kept(owed(0))]))
+  _ = applyPart(dir, p)
+  assertEq((textAt(pendingIn(dir)), textAt(s"$dir/log")), (record, "(missing)"))
+  // The change of another resource writes the record again, with both still in it.
+  _ = fs.remove(s"$dir/conf")
+  _ = applyPart(dir, planPart(dir, g, part(skip = ["command reload"])))
+  assertEq(readPending(textAt(pendingIn(dir))), owed)
+  // The resource selected, its action runs and the other program's stays.
+  _ = applyPart(dir, planPart(dir, g, part(only = ["command reload"])))
+  assertEq((readPending(textAt(pendingIn(dir))), textAt(s"$dir/log")), ([owed(1)], "reload run\n"))
+  _ = fs.removeDirAll(dir)
+
 // The directory `<dir>/d` in the role `base`, a file in it and one beside it in the role `app`.
 private neededGraph(dir: string) -> Graph = graphFor(
   [
@@ -371,6 +393,83 @@ partPurge()
   _ = applyPart(dir, planPart(dir, g, part(only = [s"directory $dir/d"])))
   assertEq(entriesOf(s"$dir/d"), "kept\n")
   assertEq(textAt(s"$dir/d/kept"), "k")
+  _ = fs.removeDirAll(dir)
+
+@test("a directory names what its `source` copies, and a role what the directories it declares copy")
+partTree()
+  val dir = scratchDir("part-tree")
+  _ = fs.createDirAll(s"$dir/src")
+  _ = fs.writeText(s"$dir/src/a", "a")
+  val g = graphFor(
+    ["role r()", s"  directory \"$dir/d\"", s"    source = \"$dir/src\"", "  package \"p\""],
+    ["apply web -> r()"]
+  )
+  assertEq(chosen(g, part(only = [s"directory $dir/d"])), s"$dir/d $dir/d/a")
+  assertEq(chosen(g, part(only = ["r"], skip = ["package p"])), s"$dir/d $dir/d/a")
+  assertEq(chosen(g, part(only = [s"file $dir/d/a"])), s"$dir/d/a")
+  _ = fs.removeDirAll(dir)
+
+@test("a selected line is planned from the file as it is, without the unselected lines before it")
+partLines()
+  val dir = scratchDir("part-lines")
+  _ = fs.writeText(s"$dir/c", "z\n")
+  val g = graphFor(
+    ["role r()", s"  lineInFile \"$dir/c\"", "    line = \"a\"", s"  lineInFile \"$dir/c\"", "    line = \"b\""],
+    ["apply web -> r()"]
+  )
+  val p = planPart(dir, g, part(only = [s"lineInFile $dir/c \"b\""]))
+  assertEq(p.asides.length, 1)
+  assertEq(applyPart(dir, p), "ok changed")
+  assertEq(textAt(s"$dir/c"), "z\nb\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a command that runs every time is not out of date when it is not selected, and is not run")
+partAlways()
+  val dir = scratchDir("part-always")
+  val g = graphFor(
+    [
+      "role r()",
+      "  val c = command \"c\"",
+      s"    run = sh\"touch $dir/ran\"",
+      "    always = true",
+      s"  file \"$dir/f\"",
+      "    content = \"f\"",
+      "    after c"
+    ],
+    ["apply web -> r()"]
+  )
+  val p = planWith(engineIn(dir), g)
+  assertEq(p.commandRuns, 1)
+  val q = engineIn(dir).plan("web1", facts("debian12"), g, part(skip = ["command c"])) match
+    Ok(x) -> x
+    Err(m) -> fail(m)
+  assertEq((q.asides, q.commandRuns), ([], 0))
+  assertEq(outcomesOf(engineIn(dir).apply(q)), "ok changed")
+  assertEq((textAt(s"$dir/f"), fs.exists(s"$dir/ran")), ("f", false))
+  _ = fs.removeDirAll(dir)
+
+@test("an action on an unselected resource does not run when what that resource comes after failed")
+partActionBlocked()
+  val dir = scratchDir("part-blocked")
+  val g = graphFor(
+    [
+      "role r()",
+      s"  val bad = file \"$dir/bad\"",
+      "    content = \"x\"",
+      "    validate = cmd\"false\"",
+      s"  val c = file \"$dir/conf\"",
+      "    content = \"c\"",
+      "  command \"reload\"",
+      "    run = cmd\"true\"",
+      "    after bad",
+      "    on c -> run"
+    ],
+    ["apply web -> r()"]
+  )
+  val p = planPart(dir, g, part(only = [s"file $dir/bad", s"file $dir/conf"]))
+  assertEq(applyPart(dir, p), "failed changed ok")
+  assertEq(textAt(s"$dir/log"), "(missing)")
+  assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("command", "reload"), "run")])
   _ = fs.removeDirAll(dir)
 
 // --- The commands -----------------------------------------------------------------------------

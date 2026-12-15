@@ -2,7 +2,7 @@ module tests
 
 import avin.fs
 import dev.avinlang.fettle.engine.{ReplaceInFileProvider, replaceLimit}
-import dev.avinlang.fettle.graph.{BoolV, CommandV, GraphBuilder, IntV, ListV, ModeV, Node, StrV, Value}
+import dev.avinlang.fettle.graph.{BoolV, CommandV, FunctionV, GraphBuilder, IntV, ModeV, Node, StrV, Value}
 
 // The `replaceInFile` kind (decision 239) on a stub host: every match of an Avin regex replaced,
 // groups put into the replacement, bounds, a file of any shape, the order with the lines and blocks
@@ -12,8 +12,8 @@ import dev.avinlang.fettle.graph.{BoolV, CommandV, GraphBuilder, IntV, ListV, Mo
 rif(file: string, pattern: string, replacement: Value, at: int = 1, more: Vector[(string, Value)] = []) -> Node =
   node("replaceInFile", file, at, ("pattern", StrV(pattern)) :: ("replacement", replacement) :: more.toList)
 
-// A replacement made of `parts`: strings, and ints for the groups put in.
-parts(ps: List[Value]) -> Value = ListV(ps)
+// A replacement function made of `parts`: strings, and ints for the groups put in.
+parts(ps: List[Value]) -> Value = FunctionV(["a", "b"], ps)
 
 // `file` after `nodes` are applied once, each changing it.
 replacedOnce(dir: string, file: string, nodes: Vector[Node]) -> string
@@ -34,6 +34,27 @@ replaceEvery()
   // Nothing matching is no change.
   assertEq(linePlan(dir, graphOf([rif(f, "^Banner .*$", StrV("Banner none"))])).hasWork, false)
   _ = fs.removeDirAll(dir)
+
+@test("the graph shows a replacement function as fettle writes it")
+replaceFunctionShown()
+  val shown = (pattern: string, replacement: string) -> graphText(
+    ["role r()", "  replaceInFile \"/etc/a\"", s"    pattern = $pattern", s"    replacement = $replacement"]
+  )
+    .lines
+    .find(l -> l.trim.startsWith("replacement = "))
+    .map(l -> l.trim)
+    .getOrElse("")
+  // Braces only where the text after a parameter would read as part of its name.
+  for (pattern, function) in [
+    ("re\"^(\\s*)#?Port .*$\"", "indent -> \"${indent}Port 22\""),
+    ("re\"^(a) (b)$\"", "(x, y) -> \"$y = $x\""),
+    ("re\"^(a)(b)$\"", "(x, y) -> \"$x$y\""),
+    ("re\"^(a)$\"", "x -> \"$x costs $$5 \\\"now\\\"\"")
+  ]
+    assertEq(shown(pattern, function), s"replacement = $function")
+  // `+` and a value of the program are in the text the function makes.
+  assertEq(shown("re\"^(a)$\"", "x -> x + \"_\" + \"b\""), "replacement = x -> \"${x}_b\"")
+  assertEq(shown("re\"^a$\"", "\"b\""), "replacement = \"b\"")
 
 @test("a replacement function puts each group in; with no group its one parameter is the whole match")
 replaceGroups()
@@ -338,5 +359,5 @@ replaceInLanguage()
         "    replacement = \"Port 2222\""
       ]
     ),
-    "1. replaceInFile \"/etc/ssh/sshd_config\"\n     pattern = \"^(\\\\s*)#?PermitRootLogin (\\\\w+)$\"\n     replacement = [1, \"PermitRootLogin \", \"no\", \" # was \", 2]\n2. replaceInFile \"/etc/ssh/sshd_config\"\n     pattern = \"^Port .*$\"\n     replacement = \"Port 2222\"\nedges:\n  replaceInFile /etc/ssh/sshd_config \"^(\\\\s*)#?PermitRootLogin (\\\\w+)$\" -> replaceInFile /etc/ssh/sshd_config \"^Port .*$\": both edit that file, in the order declared\n"
+    "1. replaceInFile \"/etc/ssh/sshd_config\"\n     pattern = \"^(\\\\s*)#?PermitRootLogin (\\\\w+)$\"\n     replacement = (indent, was) -> \"${indent}PermitRootLogin no # was $was\"\n2. replaceInFile \"/etc/ssh/sshd_config\"\n     pattern = \"^Port .*$\"\n     replacement = \"Port 2222\"\nedges:\n  replaceInFile /etc/ssh/sshd_config \"^(\\\\s*)#?PermitRootLogin (\\\\w+)$\" -> replaceInFile /etc/ssh/sshd_config \"^Port .*$\": both edit that file, in the order declared\n"
   )
