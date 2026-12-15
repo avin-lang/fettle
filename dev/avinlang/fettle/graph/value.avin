@@ -72,8 +72,9 @@ private hexByte(b: int) -> string
 
 // The identity of a resource of `kind` titled `title` with `fields`: a `lineInFile` is its path and
 // its line, a `blockInFile` its path and its name, a `replaceInFile` its path and its pattern, and an
-// `iniSetting` its path, its section and its option, so one path holds several; every other kind is
-// its title alone.
+// `iniSetting` its path, its section and its option, so one path holds several, and an
+// `authorizedKey` its user and its key, so one user holds several; every other kind is its title
+// alone.
 identityOf(kind: string, title: string, fields: List[(string, Value)]) -> ResourceId = identityField(kind) match
   None -> ResourceId(kind, title)
   Some(f) ->
@@ -83,6 +84,11 @@ identityOf(kind: string, title: string, fields: List[(string, Value)]) -> Resour
           Some((_, StrV(s))) -> Some(s)
           _ -> None
         ResourceId(kind, title, Some(iniKey(section, l)))
+      Some((_, StrV(k))) if kind == "authorizedKey" ->
+        val path = fields.find((n, _) -> n == "path") match
+          Some((_, StrV(p))) -> Some(p)
+          _ -> None
+        ResourceId(kind, title, Some(authorizedKeyId(k, path)))
       Some((_, StrV(l))) -> ResourceId(kind, title, Some(l))
       _ -> ResourceId(kind, title)
 
@@ -92,8 +98,19 @@ iniKey(section: Option[string], option: string) -> string = section match
   Some(s) -> s"[$s] $option"
   None -> option
 
+// The key of an `authorizedKey` declaring `key` in the file `path` (decision 245): the key's type and
+// its base64, the first two words of `key`, so a comment or options changed are the same resource;
+// after the file's path when one is given that is not `~/.ssh/authorized_keys`.
+authorizedKeyId(key: string, path: Option[string]) -> string
+  val words = key.replace("\t", " ").trim.split(' ').filter(w -> w.nonEmpty).toVector
+  val id = if words.length > 2 then words.slice(0, 2).mkString(" ") else words.mkString(" ")
+  path match
+    Some(p) if p != ".ssh/authorized_keys" && p != "~/.ssh/authorized_keys" -> s"$p $id"
+    _ -> id
+
 // The field that, beside its title, tells apart the resources of `kind` one title holds.
 identityField(kind: string) -> Option[string] = kind match
+  "authorizedKey" -> Some("key")
   "lineInFile" -> Some("line")
   "blockInFile" -> Some("name")
   "replaceInFile" -> Some("pattern")

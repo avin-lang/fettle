@@ -372,7 +372,8 @@ class GraphBuilder
     )
 
   // Puppet's autorequire: a path after its parent directory, an owner (a path's or an archive's)
-  // after its user and group, a user after its groups, a cron job after the user it runs as, a
+  // after its user and group, a user after its groups, a cron job after the user it runs as, an
+  // authorized key after its user (and the directory of an absolute `path`), a
   // symlink after its managed target, an archive after the directory it unpacks into, a git checkout
   // after the directory at or above its path and the package `git`; a path, and a mount, after the
   // mount whose file system holds it (a directory at its mount point too, decision 236); and a
@@ -445,6 +446,7 @@ class GraphBuilder
         mountAbove(node.id.title, kind == "directory") match
           Some(i) if i != k -> order(i, k, Mounted, node.span)
           _ -> ()
+      if kind == "authorizedKey" then authorizedKeyOrder(k)
       if kind == "cron"
         node.field("user") match
           Some(StrV(name)) -> find(ResourceId("user", name)) match
@@ -474,6 +476,36 @@ class GraphBuilder
             Some(i) -> order(i, k, Member, node.span)
             None -> ()
       k += 1
+
+  // The `authorizedKey` `k` after the `user` it names and, for an absolute `path`, the directory that
+  // holds the file (decision 245). A `user` of the same name declaring `authorizedKeys` owns the whole
+  // of `~/.ssh/authorized_keys`, so a key in that file beside it is `E0464`.
+  private authorizedKeyOrder(k: int)
+    val node = nodes(k)
+    val path = node.field("path") match
+      Some(StrV(p)) -> p
+      _ -> ""
+    if path.startsWith("/")
+      parentDirectory(path) match
+        Some(i) -> order(i, k, Parent, node.span)
+        None -> ()
+    find(ResourceId("user", node.id.title)) match
+      Some(i) ->
+        order(i, k, Owner("user"), node.span)
+        val user = nodes(i)
+        val owned = path.isEmpty || path == ".ssh/authorized_keys" || path == "~/.ssh/authorized_keys"
+        if owned && user.field("authorizedKeys").isDefined && !removal(user)
+          diagnostics += Diagnostic(
+            "E0464",
+            s"`${node.id.shown}` adds a key to the `authorized_keys` that `${user.id.shown}` declares whole with `authorizedKeys`",
+            node.span,
+            "a key of a file declared whole",
+            [],
+            "put the key in the user's `authorizedKeys`, or drop `authorizedKeys` and declare each key",
+            false,
+            [(user.span, s"`${user.id.shown}` declared here")]
+          )
+      None -> ()
 
   // The `lineInFile` or `blockInFile` `k` after the one of its path declared just before it, of
   // either kind, so that the lines of a path are edited in the order declared (decisions 133 and

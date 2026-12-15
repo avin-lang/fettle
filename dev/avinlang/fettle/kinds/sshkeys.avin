@@ -1,0 +1,181 @@
+module dev.avinlang.fettle.kinds
+
+import avin.encoding
+
+// The key of an `authorizedKey` (decision 245) and the lines of an `authorized_keys` file, as the
+// checker (for what a program writes out) and the provider (for what it computes and what the file
+// holds) both read them. A line of the file is OpenSSH's: its options if it has any, the key's type,
+// the key in base64 and a comment if it has one, separated by spaces or tabs. The options end at
+// the first space or tab outside double quotes, in which a backslash escapes the character after
+// it. A blank line, and one whose first character that is not a space or a tab is `#`, hold no key.
+
+// One key line: its options (empty for none), the key's type, the key in base64 and its comment
+// (empty for none).
+data KeyLine(options: string, keyType: string, body: string, comment: string)
+
+impl KeyLine
+  // The line as fettle writes it: each part once, separated by one space.
+  text -> string =
+    (if options.isEmpty then "" else options + " ") + keyType + " " + body + (
+      if comment.isEmpty then "" else " " + comment
+    )
+
+  // Whether `other` is the same key, whatever its options and comment.
+  sameKey(other: KeyLine) -> bool = keyType == other.keyType && body == other.body
+
+// The key types OpenSSH reads in `authorized_keys`.
+private val plainKeyTypes: Vector[string] = [
+  "ssh-ed25519",
+  "ssh-rsa",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "sk-ssh-ed25519@openssh.com",
+  "sk-ecdsa-sha2-nistp256@openssh.com",
+  "ssh-dss"
+]
+
+// Whether `word` is a key type OpenSSH reads: one of `plainKeyTypes`, or its certificate
+// (`ssh-ed25519-cert-v01@openssh.com`).
+keyTypeKnown(word: string) -> bool = plainKeyTypes.exists(
+  t -> t == word || t.stripSuffix("@openssh.com") + "-cert-v01@openssh.com" == word
+)
+
+private blankByte(b: byte) -> bool = b == byte(32) || b == byte(9)
+
+// The first offset at or after `from` of a byte of `text` that is not a space or a tab.
+private skipBlanks(text: string, from: int) -> int
+  var i = from
+  while i < text.byteLength && blankByte(text.byteAt(i))
+    i += 1
+  i
+
+// The offset of the first space or tab of `text` at or after `from`, or its end.
+private wordEnd(text: string, from: int) -> int
+  var i = from
+  while i < text.byteLength && !blankByte(text.byteAt(i))
+    i += 1
+  i
+
+// Where options beginning at `from` of `text` end: the first space or tab outside double quotes,
+// or the end of `text`; -1 when a double quote is left open.
+private optionsEnd(text: string, from: int) -> int
+  var i = from
+  var quoted = false
+  while i < text.byteLength
+    val b = text.byteAt(i)
+    if quoted
+      if b == byte(92)
+        i += 1
+      else if b == byte(34)
+        quoted = false
+    else if b == byte(34)
+      quoted = true
+    else if blankByte(b)
+      return i
+    i += 1
+  if quoted then -1 else text.byteLength
+
+// `line`, a line of an `authorized_keys` file without its line break and a carriage return before
+// it, read as a key line, if it is one.
+keyLineOf(line: string) -> Option[KeyLine]
+  val start = skipBlanks(line, 0)
+  if start >= line.byteLength || line.byteAt(start) == byte(35) then return None
+  var at = start
+  var options = ""
+  if !keyTypeKnown(line.slice(start, wordEnd(line, start)))
+    val end = optionsEnd(line, start)
+    if end < 0 then return None
+    options = line.slice(start, end)
+    at = skipBlanks(line, end)
+  val typeEnd = wordEnd(line, at)
+  val keyType = line.slice(at, typeEnd)
+  if !keyTypeKnown(keyType) then return None
+  val bodyStart = skipBlanks(line, typeEnd)
+  val bodyEnd = wordEnd(line, bodyStart)
+  if bodyEnd == bodyStart then return None
+  val comment = iniTrim(line.slice(bodyEnd, line.byteLength))
+  Some(KeyLine(options, keyType, line.slice(bodyStart, bodyEnd), comment))
+
+// The key the field `key` declares, read from `text` trimmed of white space at its ends, or the
+// diagnostic code and message refusing it: `E0461` for a private key, `E0460` for anything else
+// that is not one public key line with no options, the key's type known and its base64 naming that
+// type.
+declaredKey(text: string) -> Result[KeyLine, (string, string)]
+  val t = text.trim
+  if t.isEmpty then return Err(("E0460", "`key` is empty"))
+  if t.contains("PRIVATE KEY") || t.startsWith("PuTTY-User-Key-File")
+    return Err(("E0461", "`key` is a private key; give the public key, the one line of its `.pub` file"))
+  if t.startsWith("---- BEGIN SSH2 PUBLIC KEY")
+    return Err(
+      ("E0460", "`key` is an RFC 4716 public key; `ssh-keygen -i -f <file>` prints it as the one line OpenSSH reads")
+    )
+  if t.contains("\n") || t.contains("\r") then return Err(("E0460", "`key` is one line, and this holds a line break"))
+  if t.exists(c -> int(c) == 0) then return Err(("E0460", "`key` holds a NUL byte"))
+  val first = t.slice(0, wordEnd(t, 0))
+  if !keyTypeKnown(first)
+    keyLineOf(t) match
+      Some(k) -> return Err(("E0460", s"`key` begins with options (`${k.options}`); put them in `options`"))
+      None -> return Err(
+        (
+          "E0460",
+          s"`key` begins with `$first`, which is not a key type OpenSSH reads (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, …)"
+        )
+      )
+  val k = keyLineOf(t) match
+    Some(k) -> k
+    None -> return Err(("E0460", s"`key` has no key after its type `$first`"))
+  keyBodyError(k) match
+    Some(e) -> Err(("E0460", e))
+    None -> Ok(k)
+
+// Why the base64 of `k` is not a key of its type, if it is not: it does not decode, or what it
+// decodes to does not begin with the type's name, as every OpenSSH public key does.
+private keyBodyError(k: KeyLine) -> Option[string]
+  val bytes = encoding.fromBase64(k.body) match
+    Ok(b) -> b
+    Err(e) -> return Some(s"the key of `key` is not base64: ${e.message}")
+  val wrong = s"the key of `key` is not an `${k.keyType}` key; was it cut short, or copied from another key?"
+  if bytes.length < 4 then return Some(wrong)
+  var n = 0
+  for i in 0 ..< 4
+    n = n * 256 + (int(bytes(i)) + 256) % 256
+  if n != k.keyType.byteLength || bytes.length < 4 + n then return Some(wrong)
+  string.fromUtf8(bytes.slice(4, 4 + n).toArray()) match
+    Ok(name) if name == k.keyType -> None
+    _ -> Some(wrong)
+
+// Why `text` cannot be the `options` of an `authorizedKey` (`E0462`), if it cannot: options are one
+// word of the line, so a space or a tab only inside double quotes, every quote closed, and they may
+// not begin with `#`, which makes the line a comment, or with a key type, which the line would be
+// read as. Empty is no options.
+keyOptionsError(text: string) -> Option[string]
+  if text.isEmpty then return None
+  if text.contains("\n") || text.contains("\r") then return Some(
+    "`options` is part of one line, and this holds a line break"
+  )
+  if text.exists(c -> int(c) == 0) then return Some("`options` holds a NUL byte")
+  if text.startsWith("#") then return Some("`options` begins with `#`, which makes the line a comment")
+  val end = optionsEnd(text, 0)
+  if end < 0 then return Some("`options` leaves a `\"` open")
+  if end != text.byteLength
+    return Some(
+      "`options` holds a space or a tab outside double quotes; options are separated by commas, as in `no-pty,from=\"10.0.0.0/8\"`"
+    )
+  if keyTypeKnown(text.slice(0, wordEnd(text, 0)))
+    return Some(s"`options` is `$text`, a key type; the key goes in `key`")
+  None
+
+// Why `text` cannot be the `path` of an `authorizedKey` (`E0463`), if it cannot: it is empty, holds a
+// line break, ends with `/`, or holds `%`, a token of sshd's `AuthorizedKeysFile` that fettle does
+// not expand.
+keyPathError(text: string) -> Option[string]
+  if text.isEmpty then return Some("`path` is empty; leave it out for `~/.ssh/authorized_keys`")
+  if text.contains("\n") || text.contains("\r") then return Some("`path` holds a line break")
+  if text.exists(c -> int(c) == 0) then return Some("`path` holds a NUL byte")
+  if text.endsWith("/") then return Some("`path` ends with `/`, so it names a directory, not a file")
+  if text.contains("%")
+    return Some(
+      "`path` holds `%`, a token of sshd's `AuthorizedKeysFile` that fettle does not expand; write the user's path out"
+    )
+  None

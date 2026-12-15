@@ -600,6 +600,7 @@ preview, the per-resource probe is the truth.
 | `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
+| `authorizedKey` | user and key | `key` (one public key line), `options`, `path` (another file), `present`; one key of `authorized_keys`, the rest not the program's (245) |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168) |
 | `symlink` | path | `target`, `present` |
@@ -3777,3 +3778,57 @@ user.
     files and commits are its own, so changed tracked files do not keep it from being planned;
     only `owner` and `group` are still compared, and given without git. A checkout declared absent
     reads nothing from the remote.
+245. **One SSH key of a user: the kind `authorizedKey`, Ansible's `authorized_key`** (2026-12-14).
+    (a) **Shape**: `authorizedKey "deploy"` with `key = "ssh-ed25519 AAAA… ci@build"`; the title
+    is the user, `key` (required) the public key line, `options` (`key_options`), `path` and
+    `present`. The name is the frequent form's: a user and one field. `user`'s `authorizedKeys`
+    (exclusive) stays for a user the program declares whole; this kind adds one key without owning
+    the file, for `root`, a cloud image's `ubuntu`, or an account a package made. (b) **Identity**:
+    the user, the key's type and its base64, the first two words of `key`, and `path` when it is
+    given and not `~/.ssh/authorized_keys`; the name is `authorizedKey deploy "ssh-ed25519 AAAA…"`.
+    The comment and the options are not identity: the same key with another comment or other
+    options is a change in place. Two declarations of one key for one user merge when identical and
+    are `E0401` when they differ, as for every kind (the checker's `E0218` in a role), so a key has
+    one comment and one set of options. (c) **`key`** is one line, the `.pub` file's, trimmed of
+    white space at its ends: a known type (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256/384/521`,
+    `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`, `ssh-dss`, and each one's
+    `-cert-v01@openssh.com`), then base64 that decodes to a blob beginning with that type's name,
+    as every OpenSSH key does, which catches a key cut short at its start or a type pasted onto
+    another key; then an optional comment. A private key (`PRIVATE KEY`, a PuTTY file) is `E0461`;
+    anything else, options written before the type among them, is `E0460`, with an RFC 4716 key
+    told to go through `ssh-keygen -i`. `check` refuses written ones, the plan computed ones, in
+    the same words. (d) **`options`** is a string, written as the line holds it
+    (`from="10.0.0.0/8",no-pty`, a `"""…"""` literal for the quotes), not a list: sshd's own
+    syntax, what a reader copies from an existing file, and Ansible's `key_options` string; a list
+    would add a second quoting for `command="…"`. It is one word of the line: a space or a tab only
+    inside double quotes, every quote closed, not beginning with `#` or a key type (each would read
+    back as another line); else `E0462`. Empty is no options. (e) **`path`** is absolute, from the
+    home, or `~/`-relative, as sshd's `AuthorizedKeysFile` reads it; `%u`, `%h` and `%%` are not
+    expanded, since the title is already the user (`E0463`, with an empty path or one ending in
+    `/`). (f) **The file**: the home is the host's `getent` entry, never `/home/<user>`. A missing
+    `~/.ssh` and file are made, owned by the user and its primary group, modes 0700 and 0600, the
+    file staged beside its place and moved over it, exactly as `user`'s keys script does; an
+    existing `~/.ssh` or file of another owner or mode is a change (`ownership and modes`) and
+    the write sets them again. Any other directory of `path` must exist (a `directory` applied
+    before it may make it) and is never changed. A symlink at `~/.ssh` or at the file is refused,
+    as `user` refuses one. No `restorecon` is run, as `user`'s keys script runs none; the two
+    make `~/.ssh` the same way, so an SELinux label is one question for both. (g) **Editing**: on
+    the control machine with 242's probe, swaps, hunks and `cksum` guard. A line of the file is
+    read as sshd reads it: options up to the first space or tab outside double quotes when its
+    first word is not a type, then the type, the base64 and the comment; a blank line, a `#` line
+    and a line that is not a key are never touched, nor are other keys, and the order is kept.
+    Present: the first line holding the key is the key's, rewritten as `options type base64
+    comment` (single spaces) only when its options or comment differ, so spacing alone is no
+    change; later lines of the key are removed (`1 duplicate removed`); with none, the line is
+    added at the end (`key added`), ending as the last line that ends does (`\r\n` or `\n`), a
+    last line with no line break given one first, as a `lineInFile` does. Absent: every line of
+    the key is removed, whatever its options (`key removed`, `key removed (2 lines)`); a missing
+    file or user is in sync. (h) **A user not there yet**: a key comes after the `user` of its
+    name; a user the host lacks cannot be planned (`there is no user deploy on the host, and an
+    authorizedKey does not create one`) unless a present `user` of that name applied before it is
+    still to apply, when the plan says `key added (no user deploy yet)` and the apply's probe,
+    made again, reads the home. (i) **Beside `user`'s `authorizedKeys`**:
+    both would own `~/.ssh/authorized_keys`, one replacing the file with its list on every run and
+    the other adding a line to it, so the graph refuses an `authorizedKey` of the default file
+    for a present `user` that declares `authorizedKeys` (`E0464`, both positions shown). A key in
+    another `path`, and a `user` that leaves `authorizedKeys` unset, are fine.

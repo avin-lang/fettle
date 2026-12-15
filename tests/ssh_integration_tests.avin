@@ -2325,6 +2325,69 @@ accountsUbuntu2604() = accountsOn("fettle-ubuntu2604")
 @test("ssh target: a group and a user in it on alpine3: applied, unchanged, changed, removed")
 accountsAlpine() = accountsOn("fettle-alpine3")
 
+// This run's user of the `authorizedKey` tests.
+private val keyUser: string = account("fettleak")
+
+// A user `keyUser` and one key of it, declared `key` and present as said.
+private keyBody(key: string, present: bool) -> Vector[string] = [
+  s"user \"$keyUser\"",
+  "  shell = \"/bin/sh\"",
+  s"authorizedKey \"$keyUser\"",
+  s"  key = \"$key\"",
+  s"  present = $present"
+]
+
+// A key of a user made in the same apply on the target `alias`: the file and `~/.ssh` made with the
+// user's ownership and modes 0600 and 0700, a line the program does not declare kept, the key's
+// comment changed in place, then the key removed.
+private authorizedKeyOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val gone = s"id $keyUser >/dev/null 2>&1 && { userdel -r $keyUser 2>/dev/null || deluser --remove-home $keyUser; }; true"
+  _ = root.run(gone, Array.empty[byte]())
+  val home = s"h=$$(getent passwd $keyUser | cut -d: -f6); "
+  val show = home + "cat \"$h/.ssh/authorized_keys\"; stat -c '%a %U' \"$h/.ssh\" \"$h/.ssh/authorized_keys\""
+  val attrs = s"700 $keyUser\n600 $keyUser\n"
+
+  // The user and its key in one apply.
+  writeProject(dir, target, "Sudo", keyBody(laptop, true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), s"$laptop\n$attrs")
+  assertEq(planCommand(args), 0)
+
+  // A line the program does not declare is kept, and is no change.
+  _ = root.run(home + "printf '# kept\\n' >>\"$h/.ssh/authorized_keys\"", Array.empty[byte]())
+  assertEq(planCommand(args), 0)
+
+  // Another comment rewrites the key's line in place.
+  writeProject(dir, target, "Sudo", keyBody(s"$laptopBare ana@new", true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), s"$laptopBare ana@new\n# kept\n$attrs")
+  assertEq(planCommand(args), 0)
+
+  // Declared absent, the key's line goes and the rest stays.
+  writeProject(dir, target, "Sudo", keyBody(laptop, false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), s"# kept\n$attrs")
+  assertEq(planCommand(args), 0)
+  _ = root.run(gone, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on debian12")
+authorizedKeyDebian() = authorizedKeyOn("fettle-debian12")
+
+@test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on alpine3")
+authorizedKeyAlpine() = authorizedKeyOn("fettle-alpine3")
+
 @test("ssh target: a user and its primary group both declared absent go in one apply on debian12")
 accountsRemovedTogether() = accountsRemovedTogetherOn("fettle-debian12")
 

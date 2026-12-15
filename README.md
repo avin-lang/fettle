@@ -517,6 +517,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `iniSetting` | path, section and option | `option` (required), `section`, `value`, `separator`, `validate`, `present` | POSIX shell and `cksum` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
+| `authorizedKey` | user and key | `key` (required), `options`, `path`, `present` | POSIX shell and `cksum` |
 | `command` | name | `run` (required), `creates`, `removes`, `unless`, `onlyIf`, `always`, `okStatus` (`[0]`), `failIfOutputHas`; action `run` | POSIX shell |
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
 | `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
@@ -978,6 +979,32 @@ back as written (`E0391` to `E0393`) and a separator that is not `=` with spaces
 the same chain: the settings and replacements of a path apply in the order declared, each planned on
 the text the ones before it leave, after its `lineInFile`s and `blockInFile`s (`E0331`). The file
 is never created: a `file` with only a `mode` before it makes an empty one, which the setting fills.
+
+An `authorizedKey` is one SSH key in a user's `~/.ssh/authorized_keys`, Ansible's
+`authorized_key`, for a user the program may not declare (`root`, a cloud image's `ubuntu`, a
+package's account), without owning the rest of the file:
+
+```
+authorizedKey "deploy"
+  key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGJ5… ci@build"
+  options = """from="10.0.0.0/8",no-pty"""
+```
+
+The title is the user; the home comes from the host's `getent`. `key` is one public key line, the
+`.pub` file's: a private key is `E0461`, and anything else that is not a key line (an unknown type,
+base64 that is not a key of its type, options written before it, more than one line) is `E0460`.
+`options` is what the line holds before the key, as sshd reads it, one word with spaces only inside
+double quotes (`E0462`). `path` is another file than `~/.ssh/authorized_keys`, absolute
+(`/etc/ssh/authorized_keys/deploy`) or from the home (`.ssh/authorized_keys2`); `%u` and sshd's
+other tokens are not expanded (`E0463`). The key is its user, its type and its base64: a changed
+comment or `options` rewrites its line in place, a later copy of the key is removed, and a new key is
+added at the end of the file. Other keys, comments and blank lines are never touched, and a CRLF
+file gets CRLF lines. `present = false` removes every line of the key. A missing `~/.ssh` and file
+are made, owned by the user, modes 0700 and 0600, as a `user`'s keys are; any other directory of
+`path` must exist. A user the host lacks cannot be planned, unless a `user` before the key makes it
+(`key added (no user deploy yet)`); the key comes after the `user` of its name. A `user` that
+declares `authorizedKeys` owns the whole file, so an `authorizedKey` for it is `E0464`: use one or
+the other.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs
