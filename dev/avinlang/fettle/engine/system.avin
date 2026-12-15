@@ -108,7 +108,7 @@ class SysctlProvider(val dir: string = "/etc/sysctl.d", val proc: string = "/pro
     val fileOk = hasFile && content == sysctlFileText(key, value)
     if runningOk && fileOk then return Ok(Delta(InSync, "", [], None, p))
     val absent = s"the running kernel has no setting `$key` (no $proc/${sysctlPath(key)})"
-    if !known && !installsBefore(node, ctx) then return Err(absent)
+    if !known then leftToEarlier(node, ctx, Lack(absent, n -> mayInstall(n)), absent)?
     val changes = Buffer[FieldChange]()
     if !runningOk then changes += FieldChange("value", if known then running else "none", value)
     if !fileOk then changes += FieldChange("file", sysctlFileValue(content, key).getOrElse("none"), value)
@@ -261,8 +261,12 @@ class TimezoneProvider(
     if linkOk && fileOk then return Ok(Delta(InSync, "", [], None, p))
     var note = ""
     if p.value("data") != "yes"
-      if !installsBefore(node, ctx)
-        return Err(s"this host has no time zone data ($zoneinfo): install the package `tzdata` before it")
+      leftToEarlier(
+        node,
+        ctx,
+        programLack(Some("tzdata")),
+        s"this host has no time zone data ($zoneinfo): install the package `tzdata` before it"
+      )?
       note = " (tzdata is not installed yet)"
     else if p.value("zone") != "yes" then return Err(s"there is no time zone `$zone` in $zoneinfo")
     val changes = Buffer[FieldChange]()
@@ -607,18 +611,22 @@ class LocaleProvider(
       if localeBuiltin(name)
         if !available then return Err(s"this host's C library has no locale `$name`")
       else if family == Langpack && !available
-        if !installsBefore(node, ctx)
-          return Err(
-            s"there is no locale `$name` on this host: install the package `glibc-langpack-$language` before it"
-          )
+        leftToEarlier(
+          node,
+          ctx,
+          programLack(Some(s"glibc-langpack-$language")),
+          s"there is no locale `$name` on this host: install the package `glibc-langpack-$language` before it"
+        )?
         note = s" (glibc-langpack-$language is not installed yet)"
         changes += FieldChange("generated", "no", "yes")
       else if family == Generated && !(available && listed)
         if p.value("data") != "yes"
-          if !installsBefore(node, ctx)
-            return Err(
-              s"this host has no locale data to make `$name` from ($supported): install the package `locales` before it"
-            )
+          leftToEarlier(
+            node,
+            ctx,
+            programLack(Some("locales")),
+            s"this host has no locale data to make `$name` from ($supported): install the package `locales` before it"
+          )?
           note = " (locales is not installed yet)"
         else if p.get("charset").isEmpty
           val hint = p.get("alike").map(w -> s": it lists `$w`").getOrElse("")

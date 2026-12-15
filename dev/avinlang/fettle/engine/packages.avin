@@ -263,6 +263,14 @@ addsRepositories(kind: string, title: string) -> bool = kind match
     title.startsWith("/etc/apt/") || title.startsWith("/etc/yum.repos.d/") || title.startsWith("/etc/apk/repositories")
   _ -> false
 
+// The lack, said as `why`, of a package in the host's repositories. A resource that does nothing but
+// add a repository, or a package named as one that does (`epel-release`), is the likely supplier.
+private repositoryLack(why: string) -> Lack = Lack(
+  why,
+  n -> !removal(n) && addsRepositories(n.id.kind, n.id.title),
+  n -> n.id.kind != "command" && (n.id.kind != "package" || n.id.title.endsWith("-release"))
+)
+
 // Whether, while a plan is applied, a resource that may add a package to the repositories changed
 // since the index was last refreshed (or at all, before any refresh), so that apt's or apk's index may
 // not list it yet. A changed `aptRepository` refreshes the index itself.
@@ -399,11 +407,26 @@ class PackageProvider(val root: string = ""): Provider
     val why = unavailable(m, node.id.title, wanted, state, d.current) match
       Some(w) -> w
       None -> return Ok(d)
-    if appliesBefore(node, ctx, n -> !removal(n) && addsRepositories(n.id.kind, n.id.title))
+    val lack = repositoryLack(why)
+    if stillToCome(node, ctx, lack)
       return Ok(Delta(d.op, s"${d.summary} (not in the repositories yet)", d.changes, None, d.current, [], true))
     if m != Dnf && (!ctx.marked("index") && indexStale(d.current, refreshOf(node)) || repositoriesChanged(ctx))
       return Ok(Delta(d.op, s"${d.summary} (not in the index yet; it is refreshed first)", d.changes, None, d.current))
-    Err(why)
+    Err(lackCause(node, ctx, lack).getOrElse(why))
+
+  // The package itself, when the repositories do not hold it: its install refreshes the index first,
+  // which may bring it.
+  override lacks(
+      node: Node,
+      found: Probed,
+      ctx: Context
+  ) -> Vector[Lack] = (managerOf(ctx), declaredVersion(node)) match
+    (Ok(m), Ok(wanted)) if wantsPackage(node) ->
+      val name = node.id.title
+      unavailable(m, name, wanted, packageState(m, name, found), found) match
+        Some(why) -> [repositoryLack(why)]
+        None -> []
+    _ -> []
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = together(
     [(node, delta)],

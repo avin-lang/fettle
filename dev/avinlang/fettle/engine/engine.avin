@@ -56,12 +56,13 @@ runs(op: Op) -> bool = op match
 // One resource of a plan: what it needs, or why it cannot be planned, and the directories its paths
 // are made in that it leaves to resources applied before it (`parentCheck`). One that the run leaves
 // as it is (`standing`) needs nothing done; its `delta` still says what is out of date about it when
-// a selected resource comes after it, and is `InSync` when none does, as it was not probed.
+// a selected resource comes after it, and is `InSync` when none does, as it was not `probed`.
 data Entry(
     node: Node,
     delta: Result[Delta, string],
     awaits: Vector[Awaited] = [],
-    standing: Standing = Selected
+    standing: Standing = Selected,
+    probed: bool = true
 )
 
 impl Entry
@@ -311,7 +312,9 @@ class Engine(
     ctx.facts = Some(facts)
     ctx.graph = Some(graph)
     val standings = graph.nodes.map(n -> selection.standing(n))
-    leave(graph, standings)
+    ctx.left.clear()
+    for (n, s) in graph.nodes.zip(standings)
+      if s != Selected then ctx.left(n.id) = true
     val chosen = standings.zipWithIndex.filter((s, _) -> s == Selected).map((_, k) -> k)
     val acted = graph.triggers.filter(t -> t.sources.exists(s -> standings(s) == Selected)).map(t -> t.target)
     val looked = graph.needed(chosen ++ acted)
@@ -348,10 +351,11 @@ class Engine(
     val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
     ctx.toApply.clear()
+    ctx.blocked.clear()
     var i = 0
     for node in graph.nodes
       if !looked(i)
-        entries += Entry(node, Ok(Delta(InSync, "", [], None, Probed([], None))), [], standings(i))
+        entries += Entry(node, Ok(Delta(InSync, "", [], None, Probed([], None))), [], standings(i), false)
         i += 1
         continue
       val delta = (slots(i), retriesOf(node)) match
@@ -359,7 +363,9 @@ class Engine(
         (Ok(at), _) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
         (Err(e), _) -> Err(e)
       if standings(i) != Selected
-        entries += Entry(node, delta, [], standings(i))
+        val e = Entry(node, delta, [], standings(i))
+        entries += e
+        ctx.left(node.id) = e.outOfDate
         i += 1
         continue
       val checked = delta match
@@ -394,12 +400,6 @@ class Engine(
       a -> standings(a.target) == SetAside
     ).map(a -> Held(a)) ++ kept.map(p -> Kept(p))
     Ok(Plan(host, facts, graph, entries.toVector, actions, recorded, dropped, asides))
-
-  // Tells the providers which resources of `graph` the run leaves as they are.
-  private leave(graph: Graph, standings: Vector[Standing])
-    ctx.left.clear()
-    for (n, s) in graph.nodes.zip(standings)
-      if s != Selected then ctx.left(n.id) = true
 
   // The resources that are not selected and are out of date, and go before one the plan changes or
   // cannot plan, or before one an action of `actions` runs on, or are that one.
@@ -535,8 +535,11 @@ class Engine(
     ctx.facts = Some(plan.facts)
     ctx.graph = Some(plan.graph)
     ctx.toApply.clear()
+    ctx.blocked.clear()
     val g = plan.graph
-    leave(g, plan.entries.map(e -> e.standing))
+    ctx.left.clear()
+    for e in plan.entries
+      if !e.selected then ctx.left(e.node.id) = !e.probed || e.outOfDate
     barred.clear()
     val outcomes = Buffer[Outcome]()
     for _ in 0 ..< g.nodes.length
@@ -562,6 +565,7 @@ class Engine(
           (None, Some(k), _) -> Skipped(k)
           (None, None, Some(k)) -> Skipped(k)
           (None, None, None) -> resource(plan, i, outcomes, record, fired, decided)
+        recordBlocked(node, outcomes(i))
         listener(node, "", outcomes(i))
       else blocker.foreach(k -> barred(i) = k)
       if stopped.isEmpty && halts(outcomes(i)) then stopped = Some(i)
@@ -576,7 +580,9 @@ class Engine(
           runs += ActionRun(j, a, outcome)
           listener(target, a, outcome)
           outcome match
-            Failed(_) -> outcomes(j) = outcome
+            Failed(_) ->
+              outcomes(j) = outcome
+              recordBlocked(target, outcome)
             _ -> ()
           if halts(outcome)
             stopped = Some(j)
@@ -586,6 +592,31 @@ class Engine(
   // Whether what comes after the resource at `k` is skipped: it failed or was skipped, or the run
   // leaves it as it is and it comes after one that did.
   private blocked(outcomes: Buffer[Outcome], k: int) -> bool = outcomes(k).blocks || barred.contains(k)
+
+  // Keeps that `node` failed or was skipped, when its outcome `o` says so, for the resources after it
+  // that lack what it was to supply.
+  private recordBlocked(node: Node, o: Outcome) -> unit = o match
+    Failed(_) -> ctx.blocked(node.id) = true
+    Skipped(_) -> ctx.blocked(node.id) = false
+    _ -> ()
+
+  // The failure `f` of `node`, which `needed` before its steps: the resource that failed or was
+  // skipped is its reason when the plan left something `node` lacks to it (`Provider.lacks`) and a
+  // probe made after the failure still finds it missing; any other failure keeps its own.
+  private explained(provider: Provider, node: Node, needed: Delta, f: Failure) -> Failure
+    val cause = (d: Delta) -> provider.lacks(node, d.current, ctx).flatMap(
+      l -> lackCause(node, ctx, l).toVector
+    ).headOption
+    val before = cause(needed)
+    if f.timedOut || f.stops || before.isEmpty then return f
+    probed.clear()
+    val still = probeOne(provider, node) match
+      Ok(d) -> cause(d)
+      // A package's index, once refreshed, makes the same lack an error.
+      Err(e) -> before.filter(b -> b == e)
+    still match
+      Some(why) -> f with {reason = why}
+      None -> f
 
   // Whether the outcome `o` stops the host: a timeout always, any failure under `stopOnFailure`.
   private halts(o: Outcome) -> bool = o match
@@ -659,9 +690,9 @@ class Engine(
     None
 
   // What the resource at `i` needs now: the plan's finding, or a fresh probe once the host has
-  // changed in this run.
+  // changed in this run or a resource has failed, as the plan may have left something to that one.
   private current(plan: Plan, p: Provider, i: int) -> Result[Delta, string] =
-    if touched then probeOne(p, plan.graph.nodes(i)) else plan.entries(i).delta
+    if touched || !ctx.blocked.isEmpty then probeOne(p, plan.graph.nodes(i)) else plan.entries(i).delta
 
   // Applies the resource at `i`, together with the resources of its kind that follow it with nothing
   // ordering them after it or after a resource that failed, when its provider batches; their
@@ -682,7 +713,8 @@ class Engine(
       None -> return Failed(Failure(s"there is no provider for `${node.id.kind}` yet", "", "", []))
     val delta = current(plan, provider, i) match
       Ok(d) -> d
-      Err(e) -> return Failed(Failure(e, "", "", []))
+      // A `waitFor` that cannot be probed has failed as one that does not hold has: it stops the host.
+      Err(e) -> return Failed(Failure(e, "", "", [], false, node.id.kind == "waitFor"))
     if delta.inSync
       note(i, node, provider, delta)
       return Unchanged
@@ -725,7 +757,8 @@ class Engine(
       Ok(r) ->
         val lines = r.out.lines
         for (a, k) in awaits.zipWithIndex
-          if k >= lines.length || lines(k) != "dir" then return Some(Failure(a.missing, "", "", [], false, true))
+          if k >= lines.length || lines(k) != "dir"
+            return Some(Failure(a.missing(ctx), "", "", [], false, true))
         None
 
   // Waits for the condition `node` declares, which `first` found not to hold: probes it again every
@@ -806,8 +839,10 @@ class Engine(
       left = again.toVector
       attempt += 1
     group.map(
-      (k, _) -> ended(k) match
-        Failed(f) if tries(k) > 1 && retriable(f) -> Failed(triedFailure(f, tries(k)))
+      (k, needed) -> ended(k) match
+        Failed(f) ->
+          val why = explained(provider, g.nodes(k), needed, f)
+          Failed(if tries(k) > 1 && retriable(f) then triedFailure(why, tries(k)) else why)
         o -> o
     )
 

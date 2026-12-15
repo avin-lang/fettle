@@ -3,7 +3,7 @@ module tests
 import avin.fs
 import dev.avinlang.fettle.check.{nearest}
 import dev.avinlang.fettle.cli.{apply as applyMain, plan as planMain, rolesAnswer, runArgs}
-import dev.avinlang.fettle.engine.{Kept, Pending, Plan, readPending}
+import dev.avinlang.fettle.engine.{Kept, Pending, Plan, blockedAmong, readPending}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.graph.{Graph, ResourceId}
 import dev.avinlang.fettle.project.{checkProject}
@@ -303,7 +303,7 @@ neededMissing()
   val text = planText(p, dir)
   assert(
     text.contains(
-      "x file /T/d/x cannot be planned: its directory /T/d does not exist on the host, and `directory /T/d`, which makes it, is not selected"
+      "x file /T/d/x cannot be planned: its directory /T/d does not exist on the host, and `directory /T/d` was left out of this run"
     )
   )
   assert(text.contains("? directory /T/d needed, but not selected: would be created (mode 0700)"))
@@ -471,6 +471,56 @@ partActionBlocked()
   assertEq(textAt(s"$dir/log"), "(missing)")
   assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("command", "reload"), "run")])
   _ = fs.removeDirAll(dir)
+
+@test("what a left-out resource was to supply is said to be left out of this run, not failed or skipped")
+partSupplier()
+  val dir = scratchDir("part-supply")
+  val g = graphFor(
+    [
+      "role tools()",
+      "  package \"fettle-no-such-tool\"",
+      "  package \"jq\"",
+      "",
+      "role app()",
+      "  file \"/etc/fettle-no-such-tool/conf.d/a\"",
+      "    content = \"a\"",
+      "  command \"c\"",
+      "    run = cmd\"true\"",
+      "    unless = cmd\"fettle-no-such-tool --check\""
+    ],
+    ["apply web -> tools()", "apply web -> app()"]
+  )
+  val p = engineIn(dir).plan("web1", facts("debian12"), g, part(only = ["app"])) match
+    Ok(x) -> x
+    Err(m) -> fail(m)
+  val text = planText(p, dir)
+  assert(
+    text.contains(
+      "x command c cannot be planned: fettle-no-such-tool is not installed, and `package fettle-no-such-tool` was left out of this run"
+    )
+  )
+  assert(
+    text.contains(
+      "its directory /etc/fettle-no-such-tool/conf.d does not exist on the host, and `package fettle-no-such-tool` was left out of this run"
+    )
+  )
+  assert(!text.contains("failed"))
+  assert(!text.contains("was skipped"))
+  assertEq(planStatus([p]), 1)
+  _ = fs.removeDirAll(dir)
+
+@test("a left-out resource is named only where none failed or was skipped, and not once found as declared")
+leftOutWords()
+  val ids = ["a", "b", "c"].map(t -> ResourceId("package", t)).toVector
+  val ctx = testContext()
+  ctx.left(ids(0)) = false
+  assertEq(blockedAmong(ids, ctx), None)
+  ctx.left(ids(1)) = true
+  assertEq(blockedAmong(ids, ctx), Some("`package b` was left out of this run"))
+  ctx.left(ids(0)) = true
+  assertEq(blockedAmong(ids, ctx), Some("`package a` and `package b` were left out of this run"))
+  ctx.blocked(ids(2)) = false
+  assertEq(blockedAmong(ids, ctx), Some("`package c` was skipped"))
 
 // --- The commands -----------------------------------------------------------------------------
 

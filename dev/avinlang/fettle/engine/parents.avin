@@ -122,8 +122,11 @@ impl Awaited
   // The words a plan adds after the line of the path that awaits it.
   planned -> string = s"$named is to be made by $makers"
 
-  // Why the path fails when the directory is still missing just before it is made.
-  missing -> string = s"$named does not exist, though $makers, applied before it, was to make it"
+  // Why the path fails when the directory is still missing just before it is made: the likely maker,
+  // or with none likely any of `by`, that failed or was skipped in this run, if one did.
+  missing(ctx: Context) -> string = blockedAmong(if likely.nonEmpty then likely else by, ctx) match
+    Some(b) -> s"$named does not exist, and $b"
+    None -> s"$named does not exist, though $makers, applied before it, was to make it"
 
 // Whether applying `n` may make the directory `dir` as a side effect: a package, a command, an
 // archive (each runs commands fettle cannot see into), a git checkout of `dir`, below it or above it
@@ -178,6 +181,21 @@ private earlierMakers(
     else g.nodes.slice(0, at).filter(n -> makesDirectory(n, dir, providers) && ctx.toApply.contains(n.id))
   None -> []
 
+// The resources this run leaves out that would make the directory `dir` for `node`: the `directory`
+// that declares it, else those before `node` that are likely to make it.
+private leftMakers(
+    node: Node,
+    dir: string,
+    ctx: Context,
+    providers: (string) -> Option[Provider]
+) -> Vector[ResourceId]
+  val declared = ResourceId("directory", dir)
+  if ctx.left.contains(declared) then return [declared]
+  val before = ctx.graph.map(g -> g.nodes.takeWhile(n -> n.id != node.id)).getOrElse([])
+  before.filter(
+    n -> ctx.left.contains(n.id) && likelyMaker(n, dir) && makesDirectory(n, dir, providers)
+  ).map(n -> n.id)
+
 // What `node`, whose plan is `d`, needs of the directories its paths are in: an error when it cannot
 // be applied for them, else the directories it awaits. A directory above a path it keeps that the
 // graph (its resources `declared`) declares removed is an error. The directory of a path it makes
@@ -219,11 +237,10 @@ parentCheck(
       Some("other") -> return Err(s"${m.named(dir)} exists on the host and is not a directory ($place)")
       Some("absent") ->
         val makers = earlierMakers(node, dir, ctx, providers)
-        if makers.isEmpty && declared.contains(ResourceId("directory", dir))
-          return Err(
-            s"${m.named(dir)} does not exist on the host, and `directory $dir`, which makes it, is not selected ($place)"
-          )
         if makers.isEmpty
+          blockedAmong(leftMakers(node, dir, ctx, providers), ctx) match
+            Some(b) -> return Err(s"${m.named(dir)} does not exist on the host, and $b ($place)")
+            None -> ()
           return Err(
             s"${m.named(dir)} does not exist on the host and is not declared ($place); declare it with `directory \"$dir\"`"
           )

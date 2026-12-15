@@ -3185,7 +3185,21 @@ user.
     the resource, needs nothing written. Built-in kinds whose probes need a program keep their own
     rules: `gitCheckout` (173), `cron` and `archive` probe with `command -v` and note a missing
     tool themselves, and `service` plans `(not installed yet)`. No diagnostic code: these are plan
-    outcomes, as 148's.
+    outcomes, as 148's. (g) A resource orders nothing by what it may install, so one that fails
+    skips only what depends on it (4.4), and a deferred resource after it is still probed and goes
+    on if what it needs is there after all. When that is still missing, the resource fails naming
+    the supplier that failed or was skipped in this run: ``ufw is not installed, and `package ufw`
+    failed``. One rule (`engine/supply.avin`) serves every kind that leaves something to an earlier
+    resource: a program (here, 173's git, `archive`'s tools, `cron`, a `waitFor`'s), a service, a
+    user, a file to edit (148), a kernel setting, zone or locale data, a package's repository (232)
+    and a path's directory (220). Those blamed are the resources before it that may supply what is
+    missing, by the kind's own rule; where one is the likely supplier by its name (`package ufw`
+    for `ufw`, `package nginx` for a file under `/etc/nginx`), only that one, so nothing else is
+    blamed when it applied. Failed ones are named before skipped ones, and of more than three the
+    first and the last. A kind whose step finds the lack (`service`, `cron`, `archive`, a package
+    whose index is refreshed first) keeps the command and its error output below the reason, and is
+    given it only if a probe after the failure still finds the lack; every other failure keeps its
+    own words.
 230. **The apply reports a reboot the host needs, and fettle never reboots.** A provider may give
     notes of a resource that ended as declared (`Provider.notes`), from the probe that found it so;
     the apply's ending prints each as `note: <host> <resource>: <text>`, after the failures, and a
@@ -3934,7 +3948,9 @@ user.
     an action on. One that is out of date, where the plan does something after it or to it, is a
     line marked `?` (`needed, but not selected: would be created`), never applied and not counted as
     a change. No provider counts on an unselected resource being applied: a file whose directory is
-    unselected and not on the host cannot be planned. A command that runs every time is never out
+    unselected and not on the host cannot be planned, nor can a resource whose program, user or file
+    an unselected one was to supply (229), and the reason says that one `was left out of this run`,
+    which is neither a failure nor a skip. A command that runs every time is never out
     of date. A failure still skips what comes after it through an unselected resource. (g)
     **Triggers**: an action a selected change fires on a resource `--only` does not name runs, since
     the change is not in effect without it. On one `--skip` names it does not run, since the operator

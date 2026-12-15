@@ -303,6 +303,16 @@ class ServiceProvider(val lingerDir: string = "/var/lib/systemd/linger"): Provid
     if !state.known then note = " (not installed yet)"
     Ok(Delta(Modify, words.mkString(", ") + note, changes.toVector, None, p))
 
+  // The user whose manager runs the service, else the service itself, when the manager that would
+  // know it says it has none.
+  override lacks(node: Node, found: Probed, ctx: Context) -> Vector[Lack] = serviceUser(node) match
+    Ok(Some(who)) if found.value("account") == "missing" -> [userLack(who)]
+    Ok(Some(_)) if found.value("manager") != "active" -> []
+    Ok(_) if !serviceState(found).known ->
+      val title = node.id.title
+      [Lack(s"there is no service `$title`", n -> mayInstall(n), titled([title]))]
+    _ -> []
+
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
     val s = quote(node.id.title)?
     val init = initOf(ctx)?

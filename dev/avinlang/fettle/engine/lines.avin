@@ -129,19 +129,11 @@ private kindArticle(kind: string) -> string = if kind.headOption.exists(
   c -> "aeiou".exists(v -> v == c)
 ) then "an" else "a"
 
-// Whether a resource applied before `node` may still make its file in this run: a `file` of its
-// path, or a `package`, `command`, `archive` or a `gitCheckout` above the path, none of them
-// declared absent, that the plan being made found still to apply (decision 148).
-private madeBefore(node: Node, ctx: Context) -> bool = appliesBefore(node, ctx, n -> makes(n, node.id.title))
-
-// Whether a resource `which` accepts, before `node` in the order apply follows (the graph's order:
-// every ordering, then declaration order), is one the plan being made found still to apply: while a
-// host is planned, what it would still change before `node` (decisions 148, 173 and 229).
-appliesBefore(node: Node, ctx: Context, which: (Node) -> bool) -> bool = ctx.graph match
-  Some(g) ->
-    val at = g.nodes.indexWhere(n -> n.id == node.id)
-    at > 0 && g.nodes.slice(0, at).exists(n -> which(n) && ctx.toApply.contains(n.id))
-  None -> false
+// The lack of the file `path`, which a resource applied before may make: a `file` of its path, or a
+// `package`, `command`, `archive` or a `gitCheckout` above the path, none of them declared absent
+// (decision 148).
+private fileLack(path: string) -> Lack =
+  Lack(s"there is no file `$path` on the host", n -> makes(n, path), n -> likelyMaker(n, path))
 
 // Whether applying `n` may make the file `path`.
 private makes(n: Node, path: string) -> bool =
@@ -217,8 +209,11 @@ private editTrouble(
 ) -> Result[Delta, string] = probed.value("type") match
   "absent" ->
     if !present(node) then Ok(Delta(InSync, "", [], None, probed))
-    else if !madeBefore(node, ctx) then Err(missingFileError(node.id.kind, node.id.title))
-    else Ok(Delta(Modify, deferred, changes, None, probed))
+    else
+      val path = node.id.title
+      leftToEarlier(node, ctx, fileLack(path), missingFileError(node.id.kind, path)).map(
+        _ -> Delta(Modify, deferred, changes, None, probed)
+      )
   "pattern" ->
     val said = probed.rest.getOrElse("").trim.lines.find(l -> l.trim.nonEmpty).getOrElse("").trim
     Err(s"the host's `awk` refuses the pattern of `${probed.value("field")}`: $said")
