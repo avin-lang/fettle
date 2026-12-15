@@ -1,0 +1,230 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node, ResourceId, removal}
+import dev.avinlang.fettle.kinds.{KeyLine, declaredKey, keyLineOf, keyOptionsError, keyPathError}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `authorizedKey`, Ansible's `authorized_key` (decision 245): one SSH key in a
+// user's `authorized_keys`, whose other lines are not the program's. The user's home comes from the
+// host's entry (`getent`), the file is `~/.ssh/authorized_keys` or `path` (absolute, or from the
+// home), and the key is found by its type and its base64 alone. It edits on the control machine, as
+// an `iniSetting` does: the probe sends the file's text, the key is made in it as swaps of whole
+// lines, shown as hunks, and the step writes the text back while the file still has the checksum the
+// probe read.
+//
+// Present: the first line holding the key is the key's, rewritten when its options or comment
+// differ, and every later one is removed; with none, the line is added at the end, ending as the
+// file's last line that ends does (`\r\n` or `\n`), a last line with no line break given one first.
+// Absent: every line holding the key is removed. Comments, blank lines, lines that are not keys and
+// other keys are never touched. The file is made when missing, and `~/.ssh` too, as the keys of a
+// `user` are: owned by the user and its primary group, modes 0700 and 0600; a written file is given
+// them again, and an existing `~/.ssh` and file not owned by the user or not of those modes are a
+// change. Any other directory of `path` must exist. A symlink at `~/.ssh` or at the file is refused.
+
+// What an `authorizedKey` declares: its key line, its `path` (empty for the default file) and
+// whether it is present.
+private data WantedKey(line: KeyLine, path: string, present: bool)
+
+private wantedKey(node: Node) -> Result[WantedKey, string]
+  val key = text(node, "key") match
+    Some(k) -> k
+    None -> return Err("an `authorizedKey` needs the field `key`")
+  val k = declaredKey(key) match
+    Ok(k) -> k
+    Err((_, why)) -> return Err(why)
+  val options = text(node, "options").getOrElse("")
+  keyOptionsError(options) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val path = text(node, "path").getOrElse("")
+  if text(node, "path").isDefined
+    keyPathError(path) match
+      Some(e) -> return Err(e)
+      None -> ()
+  Ok(WantedKey(KeyLine(options, k.keyType, k.body, k.comment), path, present(node)))
+
+// The lines that set `h` to the home of the user whose entry is `$e`, `f` to the file of the path
+// `$f` (empty for `~/.ssh/authorized_keys`, absolute, `~/`-relative or relative to the home), and
+// `d` to its directory.
+private val keyPlace: string =
+  "h=$(printf '%s\\n' \"$e\" | cut -d: -f6)\n"
+    + "case $f in\n"
+    + "  '') f=\"$h/.ssh/authorized_keys\" ;;\n"
+    + "  /*) ;;\n"
+    + "  \"~/\"*) f=\"$h/${f#\"~/\"}\" ;;\n"
+    + "  *) f=\"$h/$f\" ;;\n"
+    + "esac\n"
+    + "d=$(dirname \"$f\")\n"
+
+// The probe of the key of `node`'s user: `passwd=` with the user's entry (empty when there is no
+// such user); then `file=` the file, `own=yes` when its directory is the user's `~/.ssh`, `dir=` and
+// `keys=` the mode, owner and group of that directory and of the file (or `absent`, `link`,
+// `other`), and for a file `sum=` its `cksum` and after `--` its text.
+private keyProbe(name: string, path: string) -> Result[Command, string]
+  val out = StringWriter()
+  out.write(s"n=${quote(accountName(name)?)?}\n")
+  out.write(s"f=${quote(path)?}\n")
+  out.write(entryLines("passwd"))
+  out.write("if [ -z \"$e\" ]; then echo passwd=; exit 0; fi\n")
+  out.write("printf 'passwd=%s\\n' \"$e\"\n")
+  out.write(keyPlace)
+  out.write("printf 'file=%s\\n' \"$f\"\n")
+  out.write("if [ \"$d\" = \"$h/.ssh\" ]; then echo own=yes; else echo own=no; fi\n")
+  out.write("if [ \"$d\" = \"$h/.ssh\" ] && [ -L \"$d\" ]; then echo dir=link\n")
+  out.write(s"elif [ -d \"$$d\" ]; then printf 'dir=%s\\n' \"$$(${statLine("\"$d\"")})\"\n")
+  out.write("elif [ -e \"$d\" ]; then echo dir=other\nelse echo dir=absent; fi\n")
+  out.write("if [ -L \"$f\" ]; then echo keys=link\n")
+  out.write(s"elif [ -f \"$$f\" ]; then printf 'keys=%s\\n' \"$$(${statLine("\"$f\"")})\"\n")
+  out.write("  echo \"sum=$(cksum <\"$f\")\"; echo --; cat \"$f\"\n")
+  out.write("elif [ -e \"$f\" ]; then echo keys=other\nelse echo keys=absent; fi")
+  Ok(Shell(out.text))
+
+// The swaps the key `w` makes in `text`, and what they do in words; none when the file already holds
+// the key as declared.
+private keyChange(w: WantedKey, text: string) -> (Vector[Swap], string)
+  val lines = iniLines(text)
+  val found = Buffer[int]()
+  for i in 0 ..< lines.length
+    keyLineOf(lines(i).text) match
+      Some(k) if k.sameKey(w.line) -> found += i
+      _ -> ()
+  if !w.present
+    val gone = found.toVector.map(i -> Swap(lines(i).start, lines(i).next, ""))
+    if gone.isEmpty then return ([], "")
+    return (gone, if gone.length == 1 then "key removed" else s"key removed (${gone.length} lines)")
+  if found.nonEmpty
+    val first = lines(found(0))
+    val held = keyLineOf(first.text).exists(
+      k -> k.options == w.line.options && k.comment == w.line.comment
+    )
+    val out = Buffer[Swap]()
+    if !held then out += Swap(first.start, first.start + first.text.byteLength, w.line.text)
+    for i in found.toVector.drop(1)
+      out += Swap(lines(i).start, lines(i).next, "")
+    val extra = found.length - 1
+    val words = Buffer[string]()
+    if !held then words += "key changed"
+    if extra == 1 then words += "1 duplicate removed"
+    if extra > 1 then words += s"$extra duplicates removed"
+    return (out.toVector, words.mkString(", "))
+  // The line is added at the end, ending as the last line that ends does.
+  var eol = "\n"
+  for l in lines
+    if l.ended then eol = if text.slice(l.start, l.next).endsWith("\r\n") then "\r\n" else "\n"
+  val end = text.byteLength
+  if lines.isEmpty || lines(lines.length - 1).ended then return ([Swap(end, end, w.line.text + eol)], "key added")
+  ([Swap(end, end, eol + w.line.text + eol)], "key added")
+
+// The text the probe sent, empty for a file that is absent.
+private keysText(p: Probed) -> Result[string, string] = if p.value("keys") == "absent" then Ok("") else probedText(p)
+
+// The directory of the file `file`.
+private dirOf(file: string) -> string
+  val slash = file.lastIndexOf("/")
+  if slash <= 0 then "/" else file.slice(0, slash)
+
+class AuthorizedKeyProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val w = wantedKey(node)?
+    Ok([keyProbe(node.id.title, w.path)?])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = accountProbed(outputs)?
+    val w = wantedKey(node)?
+    val name = node.id.title
+    val entry = p.value("passwd")
+    if entry.isEmpty
+      if !w.present then return Ok(Delta(InSync, "", [], None, p))
+      val made = appliesBefore(
+        node,
+        ctx,
+        n -> n.id.kind == "user" && n.id.title == name && !removal(n)
+      )
+      if !made then return Err(s"there is no user `$name` on the host, and an `authorizedKey` does not create one")
+      return Ok(
+        Delta(Modify, s"key added (no user `$name` yet)", [FieldChange("text", "", w.line.text)], None, p)
+      )
+    val user = passwdEntry(entry)?
+    val file = p.value("file")
+    val dir = dirOf(file)
+    val own = p.value("own") == "yes"
+    val dirAttrs = p.value("dir")
+    val keys = p.value("keys")
+    if dirAttrs == "link" then return Err(s"`$dir` is a symlink, which fettle does not write through")
+    if dirAttrs == "other" then return Err(s"`$dir` is not a directory")
+    if keys == "link" then return Err(s"`$file` is a symlink, which fettle does not write through")
+    if keys == "other" then return Err(s"`$file` is not a file")
+    if !w.present && keys == "absent" then return Ok(Delta(InSync, "", [], None, p))
+    if w.present && dirAttrs == "absent" && !own
+      val made = appliesBefore(node, ctx, n -> n.id == ResourceId("directory", dir) && !removal(n))
+      if !made
+        return Err(s"there is no directory `$dir` on the host; an `authorizedKey` makes only `~/.ssh`")
+    val text = keysText(p)?
+    val (swaps, words) = keyChange(w, text)
+    val attrsWrong = w.present && (
+      (
+        own && dirAttrs != "absent" && !ownedAs(dirAttrs, "700", user.name)
+      ) || (keys != "absent" && !ownedAs(keys, "600", user.name))
+    )
+    if swaps.isEmpty && !attrsWrong then return Ok(Delta(InSync, "", [], None, p))
+    val changes = Buffer[FieldChange]()
+    var hunks: Vector[string] = []
+    if swaps.nonEmpty
+      val (h, lines) = swapHunks(text, swaps)
+      hunks = h
+      for (was, now) in lines
+        changes += FieldChange("text", was, now)
+    val said = Buffer[string]()
+    if words.nonEmpty then said += words
+    if attrsWrong
+      changes += FieldChange("ownership", "ownership and modes", "0700/0600 owned by the user")
+      said += "ownership and modes"
+    Ok(Delta(Modify, said.mkString(", "), changes.toVector, None, p, hunks))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val w = wantedKey(node)?
+    val text = keysText(delta.current)?
+    val (swaps, _) = keyChange(w, text)
+    val name = node.id.title
+    Ok(
+      [
+        Step(
+          keyWrite(name, w.path, delta.current.value("sum"))?,
+          swapped(text, swaps).utf8,
+          s"write the authorized keys of $name"
+        )
+      ]
+    )
+
+// The script writing standard input as the file of the key of the user `name` at `path`, while the
+// file still has the checksum `sum` (empty: while it is absent): `~/.ssh` made if missing and, as
+// that directory, owned by the user and its primary group, mode 0700; the file staged beside its
+// place, given that owner and mode 0600, then moved over it.
+private keyWrite(name: string, path: string, sum: string) -> Result[string, string]
+  val out = StringWriter()
+  out.write(s"n=${quote(accountName(name)?)?}\n")
+  out.write(s"f=${quote(path)?}\n")
+  out.write(s"s=${quote(sum)?}\n")
+  out.write(entryLines("passwd"))
+  out.write("if [ -z \"$e\" ]; then echo \"fettle: there is no user $n\" >&2; exit 1; fi\n")
+  out.write(keyPlace)
+  out.write("g=$(id -gn \"$n\")\n")
+  out.write("if [ \"$d\" = \"$h/.ssh\" ]; then\n")
+  out.write("  if [ ! -d \"$h\" ]; then echo \"fettle: the home directory of $n does not exist\" >&2; exit 1; fi\n")
+  out.write("  if [ -L \"$d\" ]; then echo \"fettle: $d is a symlink\" >&2; exit 1; fi\n")
+  out.write("  if [ ! -d \"$d\" ]; then mkdir \"$d\"; fi\n")
+  out.write("  chown -h \"$n:$g\" \"$d\"\n")
+  out.write("  chmod 0700 \"$d\"\n")
+  out.write("fi\n")
+  out.write("if [ ! -d \"$d\" ]; then echo \"fettle: there is no directory $d\" >&2; exit 1; fi\n")
+  out.write("if [ -L \"$f\" ]; then echo \"fettle: $f is a symlink\" >&2; exit 1; fi\n")
+  out.write("if [ -f \"$f\" ]; then c=$(cksum <\"$f\"); else c=; fi\n")
+  out.write("if [ \"$c\" != \"$s\" ]; then echo 'authorizedKey: the file changed after it was read' >&2; exit 1; fi\n")
+  out.write("t=$(mktemp \"$d/.fettle.XXXXXX\")\n")
+  out.write("trap 'rm -f \"$t\"' EXIT\n")
+  out.write("cat >\"$t\"\n")
+  out.write("chown \"$n:$g\" \"$t\"\n")
+  out.write("chmod 0600 \"$t\"\n")
+  out.write("mv -f \"$t\" \"$f\"\n")
+  out.write("trap - EXIT\n")
+  Ok(script(out.text))

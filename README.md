@@ -514,8 +514,10 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `lineInFile` | path and line | `line` (required), `replaces`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `blockInFile` | path and name | `name` (required), `block` (needed unless `present = false`), `comment` (`"#"`), `commentEnd`, one of `insertAfter`, `insertBefore` and `atStart`, `validate`, `present` | POSIX shell and `awk` |
 | `replaceInFile` | path and pattern | `pattern` and `replacement` (both required), `onlyAfter`, `onlyBefore`, `validate` | POSIX shell and `cksum` |
+| `iniSetting` | path, section and option | `option` (required), `section`, `value`, `separator`, `validate`, `present` | POSIX shell and `cksum` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys` (exclusive), `password` (a crypt hash, string or secret) | shadow utilities or busybox |
 | `group` | name | `present`, `gid`, `system` | shadow utilities or busybox |
+| `authorizedKey` | user and key | `key` (required), `options`, `path`, `present` | POSIX shell and `cksum` |
 | `command` | name | `run` (required), `creates`, `removes`, `unless`, `onlyIf`, `always`, `okStatus` (`[0]`), `failIfOutputHas`; action `run` | POSIX shell |
 | `download` | path | `url`, `sha256` (both required), `owner`, `group`, `mode` | `curl` or `wget` |
 | `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
@@ -525,7 +527,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `rpmRepository` | id | `description` (the id), `baseurl`, `metalink` or `mirrorlist` (one needed), `enabled` (`true`), `gpgcheck` (`true`), `repoGpgcheck` (`false`), `key` (URL), `keySha256`, `present` | dnf (a `.repo` file in `/etc/yum.repos.d` and its key, imported with `rpm --import`) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
-| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` | `git` |
+| `gitCheckout` | path | `repo` (required); one of `revision` (a full commit SHA-1), `branch` or `tag`; `update` (`true`), `owner`, `group`, `depth`, `present` | `git` |
 | `waitFor` | `port <n>`, an `http://` or `https://` URL, or an absolute path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` is `5m`, `delay` `1s` | `bash`, `/proc/net/tcp` or `nc` for a port; `curl` or `wget` for a URL |
 | `sysctl` | key (`net.ipv4.ip_forward`) | `value` (needed unless `present = false`), `present` | `/proc/sys` and a drop-in in `/etc/sysctl.d` |
 | `hostname` | the host name | none | `hostnamectl` (systemd), else `/etc/hostname` and `hostname` |
@@ -629,7 +631,7 @@ or a strip deeper than the archive, fails before `into` is touched. Changing `ow
 `stripComponents` unpacks the kept archive again without fetching it; a strip other than 0 is
 recorded in a file beside the kept archive, `<path>.unpacked`.
 
-A `gitCheckout` is a git working tree pinned to one commit:
+A `gitCheckout` is a git working tree at one commit, pinned or followed:
 
 ```
 package "git"
@@ -641,10 +643,32 @@ gitCheckout "/srv/app"
   depth = 1
 ```
 
-`revision` is the commit's full 40-digit SHA-1, never a branch or a tag, so every run checks out
-the same tree; anything else is `E0265` at `fettle check`. The plan shows a move as `revision
-<old> -> <new>`. A new checkout is fetched beside its path and moved there once checked out (an
-empty directory at the path is used where it stands); the commit is checked out detached, recorded
+`revision` is the commit's full 40-digit SHA-1, so every run checks out the same tree; anything
+else is `E0265` at `fettle check`. `branch = "main"` follows a branch instead, and `tag = "v1.4"` a
+tag (Ansible's `version`): exactly one of the three is set (`E0245` for none, `E0440` for two), and
+a name git would not take is `E0441`. The plan reads the branch or tag on the host with `git
+ls-remote` — the host's network, and the key of the account git runs as — and shows the commit it
+names, an annotated tag peeled to its commit; the apply checks out that commit, never a newer one
+pushed in between, and the next run follows. A branch or tag the repository lacks (deleted
+upstream), or a repository that cannot be read, cannot be planned and leaves the checkout as it is.
+`update = false` (Ansible's `update: no`) makes a missing checkout and then leaves it at its commit
+for good: no read of the repository, no move, its files its own; only `owner` and `group` are kept.
+
+```
+val app = gitCheckout "/srv/app"
+  repo = "https://github.com/example/app.git"
+  branch = "main"
+  owner = "app"
+
+service "app"
+  on app -> restart
+```
+
+The plan shows a move as `revision <old> -> <new>`, followed by `(branch main)` or `(tag v1.4)`
+for one followed; a move is a change, so the checkout's triggers fire.
+
+A new checkout is fetched beside its path and moved there once checked out (an empty directory at
+the path is used where it stands); the commit is checked out detached, recorded
 as `refs/fettle/revision`, and fetched by its SHA-1, `depth` commits deep when declared (1 or more,
 `E0266`); a server that will not give a commit by its SHA-1 is fetched from whole. A changed `repo`
 sets `origin`'s URL. fettle never discards work in a checkout: changed tracked files, or commits on
@@ -939,6 +963,67 @@ showed. A `replaceInFile` is its path and its pattern. It comes after the `lineI
 `blockInFile`s of its path, which the host's `awk` edits first, so one of those declared after it
 is an error (`E0331`). The rest is a line's: the file is never created, `validate` checks the
 staged file, and a path declared whole is `E0403`.
+
+An `iniSetting` is one option of one section of an INI file, Ansible's `ini_file`: `my.cnf`,
+`php.ini`, `dnf.conf`, a systemd unit's drop-in, a `.gitconfig`:
+
+```
+iniSetting "/etc/mysql/my.cnf"
+  section = "mysqld"
+  option = "bind-address"
+  value = "127.0.0.1"
+
+iniSetting "/etc/mysql/my.cnf"
+  section = "mysqld"
+  option = "skip-name-resolve"
+```
+
+With no `value` the option is written bare (`skip-name-resolve`); with no `section` it is one of
+the options before the file's first section header. The first line of the option in its section is
+the setting's: a different value is replaced in place, the line keeping its indent and its own
+spacing (`a=b` stays `a=b`), and any later line of the option in that section is removed. An option
+the section lacks goes after the section's last option, with that option's indent (after the header
+and the comments right below it in a section with none); a section the file lacks is added at its
+end after a blank line. `separator` (`"="`, `" = "`) writes the setting's line with it whatever the
+file has; a line added uses `" = "` without it. `present = false` removes every line of the option
+in its section and leaves the section, even emptied. Comments (`;` and `#` lines) are never edited,
+so `# port = 3306` is not uncommented: the setting's line is added beside it. Section and option
+names are compared exactly, case and all; an option's name ends at its line's first `=`, so a value
+may hold `=`; a value is read trimmed of spaces and tabs. A CRLF file gets CRLF lines and a last line
+with no line break keeps having none. `check` refuses a section, option or value that would not read
+back as written (`E0391` to `E0393`) and a separator that is not `=` with spaces or tabs around it
+(`E0390`). An `iniSetting` is its path, its section and its option (`iniSetting /etc/mysql/my.cnf
+"[mysqld] bind-address"`), so one option in two sections is two settings. It edits as a
+`replaceInFile` does, on the control machine with the file's `cksum` guarding the step, and joins
+the same chain: the settings and replacements of a path apply in the order declared, each planned on
+the text the ones before it leave, after its `lineInFile`s and `blockInFile`s (`E0331`). The file
+is never created: a `file` with only a `mode` before it makes an empty one, which the setting fills.
+
+An `authorizedKey` is one SSH key in a user's `~/.ssh/authorized_keys`, Ansible's
+`authorized_key`, for a user the program may not declare (`root`, a cloud image's `ubuntu`, a
+package's account), without owning the rest of the file:
+
+```
+authorizedKey "deploy"
+  key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGJ5… ci@build"
+  options = """from="10.0.0.0/8",no-pty"""
+```
+
+The title is the user; the home comes from the host's `getent`. `key` is one public key line, the
+`.pub` file's: a private key is `E0461`, and anything else that is not a key line (an unknown type,
+base64 that is not a key of its type, options written before it, more than one line) is `E0460`.
+`options` is what the line holds before the key, as sshd reads it, one word with spaces only inside
+double quotes (`E0462`). `path` is another file than `~/.ssh/authorized_keys`, absolute
+(`/etc/ssh/authorized_keys/deploy`) or from the home (`.ssh/authorized_keys2`); `%u` and sshd's
+other tokens are not expanded (`E0463`). The key is its user, its type and its base64: a changed
+comment or `options` rewrites its line in place, a later copy of the key is removed, and a new key is
+added at the end of the file. Other keys, comments and blank lines are never touched, and a CRLF
+file gets CRLF lines. `present = false` removes every line of the key. A missing `~/.ssh` and file
+are made, owned by the user, modes 0700 and 0600, as a `user`'s keys are; any other directory of
+`path` must exist. A user the host lacks cannot be planned, unless a `user` before the key makes it
+(`key added (no user deploy yet)`); the key comes after the `user` of its name. A `user` that
+declares `authorizedKeys` owns the whole file, so an `authorizedKey` for it is `E0464`: use one or
+the other.
 
 `+` creates, `~` changes (a line diff for text under 256 KiB), `-` removes (`present = false`), `>`
 runs an action a trigger asked for or a command its guards say will run, `!` a command that runs

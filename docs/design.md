@@ -600,17 +600,19 @@ preview, the per-resource probe is the truth.
 | `service` | name (and `user`) | `running`, `enabled`, `masked`, `user` (243); actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
+| `authorizedKey` | user and key | `key` (one public key line), `options`, `path` (another file), `present`; one key of `authorized_keys`, the rest not the program's (245) |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168) |
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `insertAfter`/`insertBefore` or `atStart` (239), `validate`, `present` |
 | `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
 | `replaceInFile` | path and pattern | `pattern` (Avin regex), `replacement` (a string or a function of the groups), `onlyAfter`, `onlyBefore`, `validate` (239) |
+| `iniSetting` | path, section and option | `option`, `section` (none: before the first header), `value` (none: a bare option), `separator`, `validate`, `present` (242) |
 | `archive` | path | `url` or `source`, `sha256` (required), `into`, `creates`, `owner`, `group`, `stripComponents` |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key`, `keySha256`, `present`; a deb822 `.sources` file and its key (53) |
 | `rpmRepository` | id | `description`, `baseurl`/`metalink`/`mirrorlist`, `enabled`, `gpgcheck`, `repoGpgcheck`, `key`, `keySha256`, `present`; a `.repo` file and its imported key (241) |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
-| `gitCheckout` | path | `repo`, `revision` (a full commit SHA-1; both required), `owner`, `group`, `depth`, `present` (169–174) |
+| `gitCheckout` | path | `repo` (required); one of `revision` (a full commit SHA-1), `branch`, `tag`; `update`, `owner`, `group`, `depth`, `present` (169–174, 244) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
 | `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
 | `sysctl` | key | `value`, `present`; the running value and a drop-in in `/etc/sysctl.d` (236) |
@@ -2300,8 +2302,9 @@ user.
     `git@host:path`, `file://`, an absolute path) and `revision` are required (`E0245`); `owner`,
     `group`, `depth` and `present` (`true`) are optional. `revision` is a commit's full SHA-1, 40
     hexadecimal digits in either case (read in lower case), never a branch, a tag or an abbreviated
-    SHA-1 (the user's decision of 2026-12-12): a branch or a tag moves under the program, and a
-    short SHA-1 can become ambiguous, so two runs of one program could check out different trees. A
+    SHA-1 (the user's decision of 2026-12-12): a short SHA-1 can become ambiguous, so two runs of one
+    program could check out different trees. A checkout that follows a branch or a tag says so with
+    `branch` or `tag` instead (244), and one of the three is required. A
     revision written out that is not one is `E0265` at `fettle check`; a computed one cannot be
     planned, in the same words. `repo` is checked when the host is planned: one line, no blank, and
     not beginning with `-` (git would read it as an option). Submodules and Git LFS objects are
@@ -3670,6 +3673,69 @@ user.
     Module streams (`dnf module`) are not part of the kind. A message names the kind with `an`,
     the article of the letter `r` read aloud, as for any name starting with an initialism read
     letter by letter.
+242. **One setting of an INI file: the kind `iniSetting`, Ansible's `ini_file`** (2026-12-14). (a)
+    **Shape**: the title is the path; `option` (required), `section` (unset: the options before
+    the file's first section header), `value` (unset: the option written bare, my.cnf's
+    `skip-name-resolve`, Ansible's `allow_no_value`), `separator`, `validate` and `present`. The
+    identity is the path, the section and the option, the key `[section] option` (or the option
+    alone), so the name is `iniSetting /etc/my.cnf "[mysqld] port"` and one option in two sections
+    is two resources; `check` compares a role's written ones by that key (`E0218`). The name
+    matches `lineInFile`, `blockInFile` and `replaceInFile`: the frequent form is a path and three
+    short fields. (b) **Reading the file**: line by line, each without its line break and a
+    carriage return before it. A line whose text, trimmed of spaces and tabs, begins with `[` and
+    holds `]` is a header naming the trimmed text between (a trailing `; comment` is allowed); one
+    beginning with `;` or `#` is a comment; any other line that is not blank is an option, named by
+    its text up to its first `=`, trimmed, its value the rest, trimmed (none without `=`), so a value
+    may hold `=`. A section is every stretch from a header naming it to the next header, so a section
+    written twice is one. Names are compared exactly, case and all, as my.cnf, systemd and
+    Ansible do; my.cnf's equivalence of `-` and `_` is not modelled. (c) **A present setting**: the
+    first line of the option in its section is the setting's. It changes only when its value differs
+    (or, with `separator`, when the line is not exactly `indent option separator value`), and is
+    rewritten keeping its indent and its own separator, the spaces around its `=` (`a=b` stays
+    `a=b`; a line with nothing after `=` takes the spaces before it on both sides). Every later line
+    of the option in the section is removed, as Ansible's default `exclusive` does; an option
+    listed several times with different values (pip's `extra-index-url`) is a `blockInFile`. With
+    no line of the option, the line is added after the section's last option line, with that line's
+    indent (a `.gitconfig`'s tab); in a section with no option, after its header and the
+    non-blank lines directly below it, so a comment introducing the section stays above and one
+    introducing the next stays below; before the first header, at the top of the file. A
+    section the file lacks is appended at the end after a blank line (none when the file ends with
+    one), with the option under it. A line added uses `" = "` unless `separator` says otherwise.
+    `separator` is `=` with spaces or tabs around it (`E0390`); `:`, which Python's configparser
+    also reads, is not read or written. (d) **Comments are never edited**: `# port = 3306` is a
+    comment, not uncommented, and the setting's line is added as for an absent option, as Ansible
+    does; uncommenting is a `replaceInFile` (`^#\s*port = .*$`). (e) **`present = false`** removes
+    every line of the option in its section; the header stays, even of a section left empty, since
+    it may hold comments and other programs' options, and removing a header is no setting's to do.
+    A missing file, section or option is in sync. (f) **What reads back**: `check` refuses, written
+    out, and the plan refuses, computed, a section that is empty (leave it unset), holds `]` or a
+    line break (`E0392`); an option that is empty, holds `=`, begins with `[`, `;` or `#`, or holds
+    a line break (`E0391`); a value holding a line break (`E0393`); and any of them beginning or
+    ending with a space or a tab (the reading trims them, so it would never converge). A value
+    is a `string`, as `sysctl`'s is (`value = "$port"`); a secret value is a `file`'s content.
+    (g) **Line ends**: lines added end as the file's first line does (`\r\n` or `\n`); a last line
+    with no line break keeps having none, a line added after it put after a line break of its own.
+    (h) **Where it edits**: on the control machine, with 239's probe, guard and step: the probe
+    sends the text as the lines and blocks before it leave it, the setting is made as swaps of
+    whole lines shown as hunks (`1 line changed`, `1 line added`, `section and line added`,
+    `2 lines removed`, `1 duplicate removed`), and the step writes only while the file's `cksum`
+    is the one the plan read; a file over 16 MiB or not UTF-8 cannot be planned, a symlink is not
+    edited through, and `validate` checks the staged file. A swap of whole lines for whole lines
+    (either maybe none) shows only those, for a `replaceInFile` too: lines put in at a line's
+    start are added lines alone (`@@ -6,0 +7 @@`), whole lines taken out removed lines alone
+    (`@@ -2 +1,0 @@`), not joined with the line after them.
+    (i) **Order on a path**: settings join 239's chain. The `replaceInFile`s and `iniSetting`s of a
+    path apply in the order declared, each planned on the text the ones before it leave, after its
+    `lineInFile`s and `blockInFile`s; a line or block declared after a setting is `E0331` (`an
+    iniSetting comes after the lines and blocks of its path`), and a path declared whole `E0403`
+    (`edits a setting of a path that … declares whole`). Several settings of one file are one
+    step and one write each, as several replacements are: merging them into one write would need
+    a provider that plans resources together, and the cost, one small file sent and written once a
+    setting, is a dnf.conf's or my.cnf's handful. (j) **The file is never created**, as a line's
+    is not (148): `create`, Ansible's default, would make a file with no owner or mode declared;
+    a `file` with only `mode` (and `owner`) before the setting makes the empty file it fills, and
+    plans the setting as `setting added (no such file yet)`. A file under `/etc/yum.repos.d/` or
+    `/etc/apt/` counts among what may add packages to the repositories (232).
 243. **systemd's everyday extras: `masked`, an automatic `daemon-reload`, drop-ins as files, and a
     user's own services** (2026-12-14; Ansible's `systemd_service`). (a) **`masked`** is a field
     of `service`. `masked = true` is `systemctl mask --now`: the unit is masked and stopped, so it
@@ -3702,30 +3768,129 @@ user.
     plan shows it on the service that does it (`~ service app daemon-reload`), working out while
     planning which service comes first after the files found to change; a package's own unit files
     are reloaded by its package scripts, so a `package` does not count. Systemd's own
-    `NeedDaemonReload` of the service's unit still reloads too (54). Ansible's `daemon_reload: yes`
-    therefore has no field: there is no case a program must remember it in. A unit file with no
-    `service` after it in the graph is read at the next reload or boot; declaring the unit's
-    `service` (a timer's, for instance), even with no fields, reloads it. (c) **Drop-ins are
-    `file`s.** A `dropIn` field on `service` was weighed and refused: a drop-in is a file, and as a
-    `file` it has every field a file has (`content`, `source`, a template, `mode`, `present =
-    false` to remove it), is the source of an `on … -> restart` by its name, and with (b) needs
-    nothing more; a field would repeat all of that for one directory. The directory
-    `/etc/systemd/system/<unit>.d` is a `directory` as any other (packages rarely ship it). (d)
-    **A user's own services**: `user = "<name>"` runs the service in that user's systemd manager
-    (`systemctl --user`), as Ansible's `scope: user` with `become_user`, the name checked as an
-    account's. It is part of the service's identity, as a `lineInFile`'s line is, so one unit is
-    declared for the system and for several users (`service sync "ana"` in the plan), and the
-    pending record keeps the user beside the title. A user's manager runs while the user is logged
-    in or lingers, and a service a program manages must not stop at a logout, so the user lingers:
-    `loginctl enable-linger <name>` when `/var/lib/systemd/linger/<name>` is missing (`linger` in
-    the plan), and then `systemctl start user@<uid>.service`, which waits for the manager; lingering
-    is never turned off (another service of the user's may need it). The probe asks through the
-    manager (`runuser -u <name> -- systemctl --user …` under become, the login itself when it is
-    the user); when the manager is not running, or the user is not created yet, the unit's state
-    cannot be read, and the plan says so and sets every declared field (`~ service sync "ana"
-    linger, start, enable (the manager of ana not running yet)`): `enable`, `disable`, `mask` and
-    `start` are each harmless when already so. `masked` works the same in a user's manager. A user's
-    service needs systemd and logind's PAM module (`pam_systemd`, Debian's and Ubuntu's
-    `libpam-systemd`, which their server installs have); on OpenRC it cannot be planned. `--global`
-    (enabling a user unit for every user) is not a field: it is rare in roles, and a `symlink` in
-    `/etc/systemd/user/default.target.wants` does it.
+    `NeedDaemonReload` of the service's unit still reloads too (54), except of a masked unit, which
+    is read from no file (systemd 252 says it of a masked unit with a drop-in directory after a
+    reload too). Ansible's `daemon_reload: yes` therefore has no field: there is no case a program
+    must remember it in. A unit file with no `service` after it in the graph is read at the next
+    reload or boot; declaring the unit's `service` (a timer's, for instance), even with no fields,
+    reloads it. (c) **Drop-ins are `file`s.** A `dropIn` field on `service` was weighed and
+    refused: a drop-in is a file, and as a `file` it has every field a file has (`content`,
+    `source`, a template, `mode`, `present = false` to remove it), is the source of an `on … ->
+    restart` by its name, and with (b) needs nothing more; a field would repeat all of that for
+    one directory. The directory `/etc/systemd/system/<unit>.d` is a `directory` as any other
+    (packages rarely ship it). (d) **A user's own services**: `user = "<name>"` runs the service in
+    that user's systemd manager (`systemctl --user`), as Ansible's `scope: user` with
+    `become_user`, the name checked as an account's. It is part of the service's identity, as a
+    `lineInFile`'s line is, so one unit is declared for the system and for several users
+    (`service sync "ana"` in the plan), and the pending record keeps the user beside the title. A
+    user's manager runs while the user is logged in or lingers, and a service a program manages
+    must not stop at a logout, so the user lingers: `loginctl enable-linger <name>` when
+    `/var/lib/systemd/linger/<name>` is missing (`linger` in the plan), and then `systemctl start
+    user@<uid>.service`, which waits for the manager; lingering is never turned off (another
+    service of the user's may need it). The probe asks through the manager (`runuser -u <name> --
+    systemctl --user …` under become, the login itself when it is the user); when the manager is
+    not running, or the user is not created yet, the unit's state cannot be read, and the plan
+    says so and sets every declared field (`~ service sync "ana" linger, start, enable (the
+    manager of ana not running yet)`): `enable`, `disable`, `mask` and `start` are each harmless
+    when already so. A user still missing when the service's turn comes fails it. `masked` works
+    the same in a user's manager. A user's service needs systemd and logind's PAM module
+    (`pam_systemd`, Debian's and Ubuntu's `libpam-systemd`, which their server installs have); on
+    OpenRC it cannot be planned. `--global` (enabling a user unit for every user) is not a field:
+    it is rare in roles, and a `symlink` in `/etc/systemd/user/default.target.wants` does it.
+244. **A checkout follows a branch or a tag: `branch`, `tag` and `update`, Ansible's `version` and
+    `update: no`** (2026-12-14). (a) **Shape**: `branch = "main"` follows a branch and `tag =
+    "v1.4"` a tag, beside `revision` (169), which stays the pinned form; a checkout sets exactly one
+    of the three: none is `E0245` (`needs the field revision, branch or tag`), two are `E0440` at the
+    second. There is no default: the remote's default branch is the repository's to change, so a
+    checkout that followed it would move to another branch with no line of the program changed.
+    The field names say which ref namespace is read (`refs/heads/` or `refs/tags/`), so a tag and a
+    branch of one name are never confused, as Ansible's single `version` can be. A name written out
+    that git would not take as a ref (empty, beginning with `-` or `/`, ending with `/`, `.` or
+    `.lock`, holding `..`, `//`, `@{`, a component beginning with `.`, a space, a control character
+    or one of `~^:?*[\`, or `@` alone) is `E0441`; a computed one cannot be planned, in the same
+    words. `update` (`true`) is Ansible's `update`; `depth` (170) applies to every form. (b)
+    **Where a branch or tag is read**: on the host, by `git ls-remote <repo> refs/heads/<name>` (a
+    tag also asks for `refs/tags/<name>^{}`, and the peeled commit wins, so an annotated tag
+    is checked out at its commit), run in the probe as the account git runs as (172: the owner
+    through `su` from a root login), with 174's `GIT_TERMINAL_PROMPT=0` and SSH in batch mode.
+    The host is where the commit is fetched, with its network and its deploy key; reading the
+    remote from the control machine would need the operator to reach a repository only the host
+    may reach, with credentials fettle never carries, and could see a different answer than the
+    host's fetch. The output's line for exactly that ref is taken, as `ls-remote` matches patterns
+    by their tail. (c) **What the plan says**: a new checkout `from <repo> branch main at <commit>`
+    (`tag v1.4 at`), a move `revision <old> -> <new> (branch main)`, each commit's first twelve
+    digits; a checkout at the commit the branch names is as declared, so a second plan with the
+    branch where it was shows no change. A `repo` that holds no such branch or tag (one deleted
+    upstream) cannot be planned (`<repo> has no branch main`), nor one that cannot be read (`the
+    branch main of <repo> cannot be read: <git's first line>`); the checkout stays as it is and the
+    host's other resources go on, as with any resource that cannot be planned. Without `git` on the
+    host, 173's deferral shows the commit as `?`; the apply's probe, made again once the package is
+    in, reads it. (d) **The apply checks out what the plan showed**: the commit a branch or tag is
+    first found to name in a run is kept in the run's context (`Context.pin`), and the probes made
+    again before the step and after it (to verify) take it instead of reading anew, so a commit
+    pushed between the plan and the step is not checked out, and the verifying probe does not
+    report the newer tip as not converged; the next run plans the move to it. Taking the newer one
+    would apply a change no one read in the plan. (e) **A move is a change**: a re-tagged tag
+    moves the checkout as a pushed branch does, through 170's fetch by SHA-1 (whose whole-fetch
+    fallback forces tags); the checkout is counted changed and fires the actions its triggers name
+    (restarting the app). (f) **Local work** is 171's: changed tracked files cannot be planned,
+    and commits only HEAD holds keep a moving checkout from being planned. (g) **`update =
+    false`** makes a missing checkout (at the commit read then, or the `revision`) and afterwards
+    leaves it: the remote is not read, the checkout neither moves nor has `origin` set, and its
+    files and commits are its own, so changed tracked files do not keep it from being planned;
+    only `owner` and `group` are still compared, and given without git. A checkout declared absent
+    reads nothing from the remote.
+245. **One SSH key of a user: the kind `authorizedKey`, Ansible's `authorized_key`** (2026-12-14).
+    (a) **Shape**: `authorizedKey "deploy"` with `key = "ssh-ed25519 AAAA… ci@build"`; the title
+    is the user, `key` (required) the public key line, `options` (`key_options`), `path` and
+    `present`. The name is the frequent form's: a user and one field. `user`'s `authorizedKeys`
+    (exclusive) stays for a user the program declares whole; this kind adds one key without owning
+    the file, for `root`, a cloud image's `ubuntu`, or an account a package made. (b) **Identity**:
+    the user, the key's type and its base64, the first two words of `key`, and `path` when it is
+    given and not `~/.ssh/authorized_keys`; the name is `authorizedKey deploy "ssh-ed25519 AAAA…"`.
+    The comment and the options are not identity: the same key with another comment or other
+    options is a change in place. Two declarations of one key for one user merge when identical and
+    are `E0401` when they differ, as for every kind (the checker's `E0218` in a role), so a key has
+    one comment and one set of options. (c) **`key`** is one line, the `.pub` file's, trimmed of
+    white space at its ends: a known type (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256/384/521`,
+    `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`, `ssh-dss`, and each one's
+    `-cert-v01@openssh.com`), then base64 that decodes to a blob beginning with that type's name,
+    as every OpenSSH key does, which catches a key cut short at its start or a type pasted onto
+    another key; then an optional comment. A private key (`PRIVATE KEY`, a PuTTY file) is `E0461`;
+    anything else, options written before the type among them, is `E0460`, with an RFC 4716 key
+    told to go through `ssh-keygen -i`. `check` refuses written ones, the plan computed ones, in
+    the same words. (d) **`options`** is a string, written as the line holds it
+    (`from="10.0.0.0/8",no-pty`, a `"""…"""` literal for the quotes), not a list: sshd's own
+    syntax, what a reader copies from an existing file, and Ansible's `key_options` string; a list
+    would add a second quoting for `command="…"`. It is one word of the line: a space or a tab only
+    inside double quotes, every quote closed, not beginning with `#` or a key type (each would read
+    back as another line); else `E0462`. Empty is no options. (e) **`path`** is absolute, from the
+    home, or `~/`-relative, as sshd's `AuthorizedKeysFile` reads it; `%u`, `%h` and `%%` are not
+    expanded, since the title is already the user (`E0463`, with an empty path or one ending in
+    `/`). (f) **The file**: the home is the host's `getent` entry, never `/home/<user>`. A missing
+    `~/.ssh` and file are made, owned by the user and its primary group, modes 0700 and 0600, the
+    file staged beside its place and moved over it, exactly as `user`'s keys script does; an
+    existing `~/.ssh` or file of another owner or mode is a change (`ownership and modes`) and
+    the write sets them again. Any other directory of `path` must exist (a `directory` applied
+    before it may make it) and is never changed. A symlink at `~/.ssh` or at the file is refused,
+    as `user` refuses one. No `restorecon` is run, as `user`'s keys script runs none; the two
+    make `~/.ssh` the same way, so an SELinux label is one question for both. (g) **Editing**: on
+    the control machine with 242's probe, swaps, hunks and `cksum` guard. A line of the file is
+    read as sshd reads it: options up to the first space or tab outside double quotes when its
+    first word is not a type, then the type, the base64 and the comment; a blank line, a `#` line
+    and a line that is not a key are never touched, nor are other keys, and the order is kept.
+    Present: the first line holding the key is the key's, rewritten as `options type base64
+    comment` (single spaces) only when its options or comment differ, so spacing alone is no
+    change; later lines of the key are removed (`1 duplicate removed`); with none, the line is
+    added at the end (`key added`), ending as the last line that ends does (`\r\n` or `\n`), a
+    last line with no line break given one first, as a `lineInFile` does. Absent: every line of
+    the key is removed, whatever its options (`key removed`, `key removed (2 lines)`); a missing
+    file or user is in sync. (h) **A user not there yet**: a key comes after the `user` of its
+    name; a user the host lacks cannot be planned (`there is no user deploy on the host, and an
+    authorizedKey does not create one`) unless a present `user` of that name applied before it is
+    still to apply, when the plan says `key added (no user deploy yet)` and the apply's probe,
+    made again, reads the home. (i) **Beside `user`'s `authorizedKeys`**:
+    both would own `~/.ssh/authorized_keys`, one replacing the file with its list on every run and
+    the other adding a line to it, so the graph refuses an `authorizedKey` of the default file
+    for a present `user` that declares `authorizedKeys` (`E0464`, both positions shown). A key in
+    another `path`, and a `user` that leaves `authorizedKeys` unset, are fine.

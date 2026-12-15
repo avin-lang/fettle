@@ -372,7 +372,8 @@ class GraphBuilder
     )
 
   // Puppet's autorequire: a path after its parent directory, an owner (a path's or an archive's)
-  // after its user and group, a user after its groups, a cron job after the user it runs as, a
+  // after its user and group, a user after its groups, a cron job after the user it runs as, an
+  // authorized key after its user (and the directory of an absolute `path`), a
   // symlink after its managed target, an archive after the directory it unpacks into, a git checkout
   // after the directory at or above its path and the package `git`; a path, and a mount, after the
   // mount whose file system holds it (a directory at its mount point too, decision 236); and a
@@ -424,6 +425,7 @@ class GraphBuilder
         val (what, theWhat) = kind match
           "lineInFile" -> ("a line", "the line")
           "blockInFile" -> ("a block", "the block")
+          "iniSetting" -> ("a setting", "the setting")
           _ -> ("the text", "the replaced text")
         for owner in ["file", "download", "symlink", "directory", "archive"]
           find(ResourceId(owner, node.id.title)) match
@@ -444,6 +446,7 @@ class GraphBuilder
         mountAbove(node.id.title, kind == "directory") match
           Some(i) if i != k -> order(i, k, Mounted, node.span)
           _ -> ()
+      if kind == "authorizedKey" then authorizedKeyOrder(k)
       if kind == "cron"
         node.field("user") match
           Some(StrV(name)) -> find(ResourceId("user", name)) match
@@ -474,15 +477,45 @@ class GraphBuilder
             None -> ()
       k += 1
 
+  // The `authorizedKey` `k` after the `user` it names and, for an absolute `path`, the directory that
+  // holds the file (decision 245). A `user` of the same name declaring `authorizedKeys` owns the whole
+  // of `~/.ssh/authorized_keys`, so a key in that file beside it is `E0464`.
+  private authorizedKeyOrder(k: int)
+    val node = nodes(k)
+    val path = node.field("path") match
+      Some(StrV(p)) -> p
+      _ -> ""
+    if path.startsWith("/")
+      parentDirectory(path) match
+        Some(i) -> order(i, k, Parent, node.span)
+        None -> ()
+    find(ResourceId("user", node.id.title)) match
+      Some(i) ->
+        order(i, k, Owner("user"), node.span)
+        val user = nodes(i)
+        val owned = path.isEmpty || path == ".ssh/authorized_keys" || path == "~/.ssh/authorized_keys"
+        if owned && user.field("authorizedKeys").isDefined && !removal(user)
+          diagnostics += Diagnostic(
+            "E0464",
+            s"`${node.id.shown}` adds a key to the `authorized_keys` that `${user.id.shown}` declares whole with `authorizedKeys`",
+            node.span,
+            "a key of a file declared whole",
+            [],
+            "put the key in the user's `authorizedKeys`, or drop `authorizedKeys` and declare each key",
+            false,
+            [(user.span, s"`${user.id.shown}` declared here")]
+          )
+      None -> ()
+
   // The `lineInFile` or `blockInFile` `k` after the one of its path declared just before it, of
   // either kind, so that the lines of a path are edited in the order declared (decisions 133 and
   // 160); and an error where it and an earlier one would undo each other on every run because one's
   // `replaces` is, as written, the other's line or a line of the other's block, or an absent line is
   // a line of a present block (decisions 134 and 160): only a pattern with no character special to
   // a regular expression is compared, since fettle has no engine of the host's dialect. A
-  // `replaceInFile` is in the same chain, and a `lineInFile` or `blockInFile` declared after one of
-  // its path is an error, since the host's `awk` cannot run a replacement made on the control
-  // machine (decision 239).
+  // `replaceInFile` or an `iniSetting` is in the same chain, and a `lineInFile` or `blockInFile`
+  // declared after one of its path is an error, since the host's `awk` cannot run an edit made on the
+  // control machine (decisions 239 and 242).
   private sameFile(k: int)
     val node = nodes(k)
     var previous = -1
@@ -491,15 +524,17 @@ class GraphBuilder
       val other = nodes(j)
       if editsLines(other.id.kind) && other.id.title == node.id.title
         previous = j
-        if other.id.kind == "replaceInFile" && node.id.kind != "replaceInFile" && !replaced
+        if editsOnControl(other.id.kind) && !editsOnControl(node.id.kind) && !replaced
           replaced = true
+          val later = other.id.kind
+          val a = if later == "iniSetting" then "an" else "a"
           diagnostics += Diagnostic(
             "E0331",
-            s"`${node.id.shown}` is declared after `${other.id.shown}`, and a `replaceInFile` comes after the lines and blocks of its path",
+            s"`${node.id.shown}` is declared after `${other.id.shown}`, and $a `$later` comes after the lines and blocks of its path",
             node.span,
-            "after a replacement",
+            if later == "replaceInFile" then "after a replacement" else "after a setting",
             [],
-            "declare the `replaceInFile` after it",
+            s"declare the `$later` after it",
             false,
             [(other.span, s"`${other.id.shown}` declared here")]
           )
@@ -582,7 +617,11 @@ private upOf(path: string) -> string
   if slash <= 0 then "" else path.slice(0, slash)
 
 // Whether `kind` edits some lines of a file whose other lines are not the program's.
-editsLines(kind: string) -> bool = kind == "lineInFile" || kind == "blockInFile" || kind == "replaceInFile"
+editsLines(kind: string) -> bool = kind == "lineInFile" || kind == "blockInFile" || editsOnControl(kind)
+
+// Whether `kind` edits a file's text on the control machine, from the text the probe sends, rather
+// than with the host's `awk`: a `replaceInFile` (decision 239) or an `iniSetting` (decision 242).
+editsOnControl(kind: string) -> bool = kind == "replaceInFile" || kind == "iniSetting"
 
 // How the `lineInFile` `a` undoes `b`, a present `lineInFile` or `blockInFile` of its path, and what
 // to do about it, if it does: its `replaces`, as written, is `b`'s line, or a line of `b`'s block or
@@ -590,7 +629,7 @@ editsLines(kind: string) -> bool = kind == "lineInFile" || kind == "blockInFile"
 // `b`'s block. A pattern with none of the characters special to a POSIX extended regular expression
 // matches only the line it spells.
 private undoes(a: Node, b: Node) -> Option[(string, string)]
-  if a.id.kind != "lineInFile" || b.id.kind == "replaceInFile" || b.field("present") == Some(BoolV(false)) then
+  if a.id.kind != "lineInFile" || editsOnControl(b.id.kind) || b.field("present") == Some(BoolV(false)) then
     return None
   val line = a.field("line") match
     Some(StrV(l)) -> l

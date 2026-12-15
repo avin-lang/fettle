@@ -1,0 +1,39 @@
+## write the authorized keys of deploy
+set -e
+n=deploy
+f=''
+s='1 2'
+if command -v getent >/dev/null 2>&1; then e=$(getent passwd "$n" | head -n 1)
+else e=$(awk -F: -v n="$n" '$1 == n { print; exit }' /etc/passwd); fi
+if [ -z "$e" ]; then echo "fettle: there is no user $n" >&2; exit 1; fi
+h=$(printf '%s\n' "$e" | cut -d: -f6)
+case $f in
+  '') f="$h/.ssh/authorized_keys" ;;
+  /*) ;;
+  "~/"*) f="$h/${f#"~/"}" ;;
+  *) f="$h/$f" ;;
+esac
+d=$(dirname "$f")
+g=$(id -gn "$n")
+if [ "$d" = "$h/.ssh" ]; then
+  if [ ! -d "$h" ]; then echo "fettle: the home directory of $n does not exist" >&2; exit 1; fi
+  if [ -L "$d" ]; then echo "fettle: $d is a symlink" >&2; exit 1; fi
+  if [ ! -d "$d" ]; then mkdir "$d"; fi
+  chown -h "$n:$g" "$d"
+  chmod 0700 "$d"
+fi
+if [ ! -d "$d" ]; then echo "fettle: there is no directory $d" >&2; exit 1; fi
+if [ -L "$f" ]; then echo "fettle: $f is a symlink" >&2; exit 1; fi
+if [ -f "$f" ]; then c=$(cksum <"$f"); else c=; fi
+if [ "$c" != "$s" ]; then echo 'authorizedKey: the file changed after it was read' >&2; exit 1; fi
+t=$(mktemp "$d/.fettle.XXXXXX")
+trap 'rm -f "$t"' EXIT
+cat >"$t"
+chown "$n:$g" "$t"
+chmod 0600 "$t"
+mv -f "$t" "$f"
+trap - EXIT
+## input
+# ci
+no-pty ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDjmKOdMbPrBx6gx6R9jTePeJS929GPC8pMIH30EkKyJ ana@laptop
+## end

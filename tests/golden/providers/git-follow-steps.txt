@@ -1,0 +1,39 @@
+## check out git@example.com:team/app.git tag v1.4 at 0123456789abcdef0123456789abcdef01234567 in /srv/app
+set -e
+d=/srv/app
+if ! command -v git >/dev/null 2>&1; then printf '%s\n' 'the host has no `git`: declare `package "git"` (a checkout comes after it), or order the package that brings it before this checkout' >&2; exit 1; fi
+su -s /bin/sh app -c 'set -e
+GIT_TERMINAL_PROMPT=0
+export GIT_TERMINAL_PROMPT
+GIT_SSH_COMMAND='\''ssh -o BatchMode=yes'\''
+export GIT_SSH_COMMAND
+w=/srv/app
+r=0123456789abcdef0123456789abcdef01234567
+u=git@example.com:team/app.git
+g() { git -c safe.directory='\''*'\'' -C "$w" "$@"; }
+if [ -n "$(g status --porcelain --untracked-files=no)" ]; then
+  printf '\''fettle: %s has local changes to tracked files, which fettle never discards: commit, stash or undo them\n'\'' "$w" >&2
+  exit 1
+fi
+if [ "$(g rev-parse -q --verify '\''HEAD^{commit}'\'' || true)" != "$r" ] && [ -n "$(g rev-list -n 1 HEAD --not --remotes --tags --glob='\''refs/fettle/*'\'' 2>/dev/null || true)" ]; then
+  printf '\''fettle: %s has commits that no remote-tracking ref, tag or fettle record holds, which checking out another commit would leave behind\n'\'' "$w" >&2
+  exit 1
+fi
+if [ "$(g config --get remote.origin.url || true)" != "$u" ]; then
+  if g config --get remote.origin.url >/dev/null; then g remote set-url origin "$u"; else g remote add origin "$u"; fi
+fi
+if ! g cat-file -e "$r^{commit}" 2>/dev/null; then
+  if ! g fetch -q origin "$r" 2>/dev/null; then
+    if [ -f "$(g rev-parse --absolute-git-dir)/shallow" ]; then s=--unshallow; else s=; fi
+    g fetch -q $s origin '\''+refs/heads/*:refs/remotes/origin/*'\'' '\''+refs/tags/*:refs/tags/*'\''
+  fi
+  if ! g cat-file -e "$r^{commit}" 2>/dev/null; then
+    printf '\''fettle: %s has no commit %s\n'\'' "$u" "$r" >&2
+    exit 1
+  fi
+fi
+g update-ref refs/fettle/revision "$r"
+g -c advice.detachedHead=false checkout -q --detach "$r"
+'
+## input
+## end

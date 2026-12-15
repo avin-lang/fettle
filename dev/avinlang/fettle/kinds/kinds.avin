@@ -272,6 +272,22 @@ val userKind: KindSpec = KindSpec(
   ]
 )
 
+// One SSH key in a user's `authorized_keys`, Ansible's `authorized_key` (decision 245): the title is
+// the user, `key` the public key line, `options` what the line has before it, `path` another file
+// than `~/.ssh/authorized_keys` (absolute, or from the user's home). The file's other lines are not
+// the program's.
+val authorizedKeyKind: KindSpec = KindSpec(
+  "authorizedKey",
+  StringT,
+  "AuthorizedKey",
+  [
+    FieldSpec("key", StringT, required = true),
+    FieldSpec("options", StringT),
+    FieldSpec("path", StringT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
 val groupKind: KindSpec = KindSpec(
   "group",
   StringT,
@@ -507,6 +523,24 @@ val replaceInFileKind: KindSpec = KindSpec(
   ]
 )
 
+// One setting of an INI file whose other lines are not the program's, Ansible's `ini_file`
+// (decision 242): `option` in `section`, or before the file's first section header when `section`
+// is not set, set to `value`, or written bare when `value` is not set; `separator` is how a line it
+// writes joins the two. A path holds several, one a section and an option.
+val iniSettingKind: KindSpec = KindSpec(
+  "iniSetting",
+  PathT,
+  "IniSetting",
+  [
+    FieldSpec("section", StringT),
+    FieldSpec("option", StringT, required = true),
+    FieldSpec("value", StringT),
+    FieldSpec("separator", StringT),
+    FieldSpec("validate", CommandT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
 // A scheduled job (section 4.2): the file `/etc/cron.d/<name>` holding one line, the `schedule`, the
 // `user` the job runs as and the `command`, under the `environment` the job is given. A job that is
 // present needs `schedule` and `command`; one declared `present = false` needs neither, so the schema
@@ -524,16 +558,20 @@ val cronKind: KindSpec = KindSpec(
   ]
 )
 
-// A git working tree at its path, checked out at the commit `revision` names by its full SHA-1, fetched
-// from `repo` (section 10, decisions 169 to 174), owned by `owner` and `group` when declared, fetched
-// `depth` commits deep when declared.
+// A git working tree at its path, checked out at the commit `revision` names by its full SHA-1, or at
+// the commit the branch `branch` or the tag `tag` names when the host is planned, fetched from `repo`
+// (section 10, decisions 169 to 174 and 244); with `update = false`, a checkout once made is not moved.
+// It is owned by `owner` and `group` when declared, fetched `depth` commits deep when declared.
 val gitCheckoutKind: KindSpec = KindSpec(
   "gitCheckout",
   PathT,
   "GitCheckout",
   [
     FieldSpec("repo", StringT, required = true),
-    FieldSpec("revision", StringT, required = true),
+    FieldSpec("revision", StringT),
+    FieldSpec("branch", StringT),
+    FieldSpec("tag", StringT),
+    FieldSpec("update", BoolT, false, "true"),
     FieldSpec("owner", StringT),
     FieldSpec("group", StringT),
     FieldSpec("depth", IntT),
@@ -616,7 +654,26 @@ waitAddressError(text: string) -> Option[string] =
 gitRevisionError(revision: string) -> Option[string] =
   if revision.byteLength == 40 && revision.forall(c -> '0' <= c <= '9' || 'a' <= c <= 'f' || 'A' <= c <= 'F') then None
   else Some(
-    s"`revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$revision` is not one: a branch or a tag moves, and a checkout is pinned"
+    s"`revision` is a commit's full SHA-1, 40 hexadecimal digits, and `$revision` is not one: a branch is followed with `branch`, a tag with `tag`"
+  )
+
+// The fields of a `gitCheckout` that each say which commit it checks out, of which it sets exactly one
+// (decision 244).
+val gitTargetFields: Vector[string] = ["revision", "branch", "tag"]
+
+// Why `name`, the `branch` or `tag` (`field`) of a `gitCheckout`, is not a name git gives a branch or
+// a tag, or `None` when it is one (decision 244): git's own rules for a ref's name, as `git
+// check-ref-format --branch` reads them.
+gitRefNameError(field: string, name: string) -> Option[string]
+  val parts = name.split('/')
+  val refused =
+    name.isEmpty || name == "@" || name.startsWith("-") || name.startsWith("/") || name.endsWith("/")
+      || name.endsWith(".") || name.endsWith(".lock") || name.contains("..") || name.contains("//")
+      || name.contains("@{") || parts.exists(p -> p.startsWith(".") || p.endsWith(".lock"))
+      || name.exists(c -> int(c) <= 32 || int(c) == 127 || "~^:?*[\\".exists(x -> x == c))
+  if !refused then None
+  else Some(
+    s"`$field` is the name of a $field as git writes it (`main`, `release/1.4`, `v1.4.0`), and `$name` is not one"
   )
 
 // Why an `archive`'s or a `download`'s `sha256` is not a SHA-256 digest (64 hexadecimal digits, in
@@ -636,9 +693,10 @@ val failTextEmpty: string = "`failIfOutputHas` is empty, and every output holds 
 
 // Every built-in kind, in the order the design lists them.
 val builtinKinds: List[KindSpec] = [
-  packageKind, upgradeKind, serviceKind, userKind, groupKind, fileKind, directoryKind, symlinkKind, lineInFileKind,
-  blockInFileKind, replaceInFileKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, rpmRepositoryKind,
-  cronKind, gitCheckoutKind, waitForKind, sysctlKind, hostnameKind, timezoneKind, mountKind, localeKind
+  packageKind, upgradeKind, serviceKind, userKind, groupKind, authorizedKeyKind, fileKind, directoryKind, symlinkKind,
+  lineInFileKind, blockInFileKind, replaceInFileKind, iniSettingKind, commandKind, downloadKind, archiveKind,
+  aptRepositoryKind, rpmRepositoryKind, cronKind, gitCheckoutKind, waitForKind, sysctlKind, hostnameKind, timezoneKind,
+  mountKind, localeKind
 ]
 
 // The built-in kind named `name`.

@@ -1,0 +1,71 @@
+module dev.avinlang.fettle.kinds
+
+// The names and the value of an `iniSetting` (decision 242), as the checker (for what a program
+// writes out) and the provider (for what it computes) both read them. A setting is one line of its
+// section, `option`, the separator and `value`, read back with the option and the value trimmed of
+// spaces and tabs, so each part is held to what reads back as written.
+
+// Why `text` cannot be the field `field` (`section`, `option`, `value` or `separator`) of an
+// `iniSetting`, if it cannot.
+iniFieldError(field: string, text: string) -> Option[string] = field match
+  "section" -> iniSectionError(text)
+  "option" -> iniOptionError(text)
+  "value" -> iniValueError(text)
+  "separator" -> iniSeparatorError(text)
+  _ -> None
+
+// The diagnostic code of the field `field` of an `iniSetting`.
+iniFieldCode(field: string) -> string = field match
+  "separator" -> "E0390"
+  "option" -> "E0391"
+  "section" -> "E0392"
+  _ -> "E0393"
+
+// Whether `c` is a space or a tab, which the names and the value are trimmed of.
+private blank(c: char) -> bool = c == ' ' || c == '\t'
+
+// `text` without the spaces and tabs at its start and its end.
+iniTrim(text: string) -> string
+  val from = text.indexWhere(c -> !blank(c))
+  if from < 0 then return ""
+  // A space and a tab are one byte each, never part of another character's bytes.
+  var end = text.byteLength
+  while end > from && (text.byteAt(end - 1) == byte(32) || text.byteAt(end - 1) == byte(9))
+    end -= 1
+  text.slice(from, end)
+
+// Why `text` cannot be a name read back from a line: it holds a line break or a carriage return, or
+// begins or ends with a space or a tab, which reading trims.
+private lineWordError(field: string, text: string) -> Option[string]
+  if text.contains("\n") then return Some(s"`$field` is part of one line, and this holds a line break")
+  if text.contains("\r") then return Some(s"`$field` is part of one line, and this holds a carriage return")
+  if text.exists(c -> c == '\u{0}') then return Some(s"`$field` holds a NUL byte")
+  if text.headOption.exists(blank) || text.lastOption.exists(blank)
+    return Some(s"`$field` begins or ends with a space or a tab, which reading the file trims")
+  None
+
+// Why `text` cannot be a section's name: it is empty (the options before the first section are the
+// ones with no `section`), or holds `]`, which ends the header.
+iniSectionError(text: string) -> Option[string]
+  if text.isEmpty then return Some("`section` is empty; leave it out for the options before the first section")
+  if text.contains("]") then return Some("`section` holds `]`, which ends a section header")
+  lineWordError("section", text)
+
+// Why `text` cannot be an option's name: it is empty, holds `=`, which ends the name, or begins with
+// `[`, `;` or `#`, which make the line a header or a comment.
+iniOptionError(text: string) -> Option[string]
+  if text.isEmpty then return Some("`option` is empty")
+  if text.contains("=") then return Some("`option` holds `=`, which ends an option's name")
+  if text.startsWith("[") then return Some("`option` begins with `[`, which makes the line a section header")
+  if text.startsWith(";") || text.startsWith("#")
+    return Some("`option` begins with `;` or `#`, which makes the line a comment")
+  lineWordError("option", text)
+
+// Why `text` cannot be a value: it holds a line break or a carriage return, or begins or ends with a
+// space or a tab, which reading trims. An empty value is the option with nothing after its separator.
+iniValueError(text: string) -> Option[string] = lineWordError("value", text)
+
+// Why `text` cannot be a separator: it is `=` with spaces or tabs around it or nothing else.
+iniSeparatorError(text: string) -> Option[string] =
+  if text.count(c -> c == '=') == 1 && text.forall(c -> c == '=' || blank(c)) then None
+  else Some(s"`separator` is `=` with spaces or tabs around it, such as `\" = \"` or `\"=\"`, not `${text}`")

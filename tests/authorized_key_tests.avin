@@ -1,0 +1,580 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.engine.{AuthorizedKeyProvider}
+import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, ListV, Node, StrV, Value}
+import dev.avinlang.fettle.kinds.{KeyLine, declaredKey, keyLineOf, keyOptionsError, keyPathError, keyTypeKnown}
+import dev.avinlang.fettle.shell.{Output}
+
+// The `authorizedKey` kind (decision 245): one SSH key in a user's `authorized_keys`, read and
+// refused as a line, added, changed in place and removed on a stub host whose `getent` knows the
+// user, the file's other lines kept byte for byte, and its identity, order and conflicts in the graph
+// and the checker.
+
+val laptop: string = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDjmKOdMbPrBx6gx6R9jTePeJS929GPC8pMIH30EkKyJ ana@laptop"
+val laptopBare: string = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDjmKOdMbPrBx6gx6R9jTePeJS929GPC8pMIH30EkKyJ"
+val phone: string = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHkI9H4YZ532bKfBtYKLIuSI6o+dnYSBKcl9VSay9jwB ana@phone"
+
+val build: string =
+  "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBKt7y+2roBID+4VpzcXqAusC3iIh0kXKrLizGyYll872hLZmQPGAaYEcFL+kF2dIXcbtuav1nr02JPfKq9DfU1Y= ci@build"
+
+// The name a plan gives the laptop key of `ana`.
+val laptopShown: string = "authorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"…"
+
+// An `authorizedKey` of `user` declaring `key`.
+ak(user: string, key: string, at: int = 1, more: List[(string, Value)] = []) -> Node =
+  node("authorizedKey", user, at, ("key", StrV(key)) :: more)
+
+// The same, declared absent.
+noKey(user: string, key: string, at: int = 1) -> Node = ak(user, key, at, [("present", BoolV(false))])
+
+// The stubs of a key host: `getent` knows `ana` (home `$STUB/home/ana`) and `bo` (whose home does
+// not exist), `id -gn` names a user's group after it, `chown` only logs, and `stat` gives a path's
+// real mode with the owner and group in `$STUB/owner` (`ana` when that file is missing).
+val getentStub: string =
+  "#!/bin/sh\n" + "[ \"$1\" = passwd ] || exit 2\n" + "case \"$2\" in\n"
+    + "  ana) echo \"ana:x:1001:1001::$STUB/home/ana:/bin/sh\" ;;\n"
+    + "  bo) echo \"bo:x:1002:1002::$STUB/home/bo:/bin/sh\" ;;\n" + "  *) exit 2 ;;\n" + "esac\n"
+
+val keyIdStub: string = "#!/bin/sh\n"
+  + "if [ \"$1\" = -gn ]; then echo \"$2\"; exit 0; fi\n"
+  + "exec /usr/bin/id \"$@\"\n"
+
+val chownStub: string = "#!/bin/sh\necho \"chown $*\" >>\"$STUB/log\"\n"
+
+val statStub: string =
+  "#!/bin/sh\n" + "p=$3\n" + "[ -e \"$p\" ] || exit 1\n"
+    + "m=$(/usr/bin/stat -c %a \"$p\" 2>/dev/null || /usr/bin/stat -f %Lp \"$p\")\n" + "o=ana\n"
+    + "if [ -f \"$STUB/owner\" ]; then o=$(cat \"$STUB/owner\"); fi\n" + "echo \"$m $o $o\"\n"
+
+// A stub host for keys, `ana`'s home made and empty.
+sshHost(name: string) -> string
+  val dir = stubHost(name)
+  _ = fs.createDirAll(s"$dir/home/ana")
+  for (n, text) in [("getent", getentStub), ("id", keyIdStub), ("chown", chownStub), ("stat", statStub)]
+    _ = fs.writeText(s"$dir/bin/$n", text)
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/*")
+  dir
+
+// A key host whose `~ana/.ssh/authorized_keys` holds `text`; answers the host and the file.
+keysHost(name: string, text: string) -> (string, string)
+  val dir = sshHost(name)
+  _ = fs.createDirAll(s"$dir/home/ana/.ssh")
+  _ = shOut(s"chmod 700 ${sq(dir)}/home/ana/.ssh")
+  val f = s"$dir/home/ana/.ssh/authorized_keys"
+  _ = fs.writeText(f, text)
+  _ = shOut(s"chmod 600 ${sq(f)}")
+  (dir, f)
+
+// `ana`'s keys file after `n` is applied to `text`, having checked that it changed and that a second
+// plan is empty.
+keysEdited(name: string, text: string, n: Node) -> string
+  val (dir, f) = keysHost(name, text)
+  val out = edited(dir, f, [n])
+  _ = fs.removeDirAll(dir)
+  out
+
+// Whether `n` finds `text` already as it declares.
+keysHeld(name: string, text: string, n: Node) -> bool
+  val (dir, _) = keysHost(name, text)
+  val held = !linePlan(dir, graphOf([n])).hasWork
+  _ = fs.removeDirAll(dir)
+  held
+
+// --- reading a line ---------------------------------------------------------------------------------
+
+@test("a line of authorized_keys is read as options, type, key and comment; quoted spaces stay in the options")
+keyLines()
+  val shown = (l: string) -> keyLineOf(l) match
+    Some(k) -> s"[${k.options}|${k.keyType}|${k.body}|${k.comment}]"
+    None -> "none"
+  assertEq(shown("ssh-ed25519 AAAA ana@laptop"), "[|ssh-ed25519|AAAA|ana@laptop]")
+  assertEq(shown("ssh-ed25519 AAAA"), "[|ssh-ed25519|AAAA|]")
+  assertEq(shown("  ssh-ed25519\tAAAA  two words  "), "[|ssh-ed25519|AAAA|two words]")
+  assertEq(shown("no-pty,from=\"10.0.0.0/8\" ssh-rsa BBBB c"), "[no-pty,from=\"10.0.0.0/8\"|ssh-rsa|BBBB|c]")
+  assertEq(
+    shown("command=\"echo a b \\\"q\\\"\",no-pty ssh-ed25519 AAAA"),
+    "[command=\"echo a b \\\"q\\\"\",no-pty|ssh-ed25519|AAAA|]"
+  )
+  assertEq(shown("ssh-ed25519-cert-v01@openssh.com CCCC"), "[|ssh-ed25519-cert-v01@openssh.com|CCCC|]")
+  assertEq(shown("sk-ssh-ed25519@openssh.com DDDD key"), "[|sk-ssh-ed25519@openssh.com|DDDD|key]")
+  for l in [
+    "",
+    "   ",
+    "# ssh-ed25519 AAAA",
+    "  #x",
+    "ssh-ed25519",
+    "ssh-ed25519   ",
+    "unknown AAAA",
+    "opt=\"open ssh-rsa AAAA"
+  ]
+    assertEq(shown(l), "none")
+  for t in ["ssh-rsa", "ssh-dss", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "sk-ecdsa-sha2-nistp256@openssh.com"]
+    assertEq(keyTypeKnown(t), true)
+  assertEq(keyTypeKnown("ssh-rsa-cert-v01@openssh.com"), true)
+  assertEq(keyTypeKnown("sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"), true)
+  assertEq(keyTypeKnown("rsa"), false)
+  assertEq(KeyLine("no-pty", "ssh-ed25519", "AAAA", "").text, "no-pty ssh-ed25519 AAAA")
+  assertEq(KeyLine("", "ssh-ed25519", "AAAA", "a b").text, "ssh-ed25519 AAAA a b")
+
+@test("`key` is one public key line with no options, its base64 naming its type; a private key is E0461")
+keyDeclared()
+  val said = (t: string) -> declaredKey(t) match
+    Ok(k) -> s"ok ${k.text}"
+    Err((code, e)) -> s"$code $e"
+  assertEq(said(laptop), s"ok $laptop")
+  assertEq(said(s"  $laptop\n"), s"ok $laptop")
+  assertEq(said(build), s"ok $build")
+  assertEq(said(laptopBare), s"ok $laptopBare")
+  assertEq(
+    [
+      said(""),
+      said("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----"),
+      said("-----BEGIN RSA PRIVATE KEY-----"),
+      said("PuTTY-User-Key-File-3: ssh-ed25519"),
+      said("---- BEGIN SSH2 PUBLIC KEY ----\nAAAA\n---- END SSH2 PUBLIC KEY ----"),
+      said(s"$laptop\n$phone"),
+      said(s"no-pty $laptop"),
+      said("rsa AAAA"),
+      said("ssh-ed25519"),
+      said("ssh-ed25519 AAAA!!!!"),
+      said("ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIDjmKOdMbPrBx6gx6R9jTePeJS929GPC8pMIH30EkKyJ"),
+      said("ssh-ed25519 AAAA")
+    ],
+    [
+      "E0460 `key` is empty",
+      "E0461 `key` is a private key; give the public key, the one line of its `.pub` file",
+      "E0461 `key` is a private key; give the public key, the one line of its `.pub` file",
+      "E0461 `key` is a private key; give the public key, the one line of its `.pub` file",
+      "E0460 `key` is an RFC 4716 public key; `ssh-keygen -i -f <file>` prints it as the one line OpenSSH reads",
+      "E0460 `key` is one line, and this holds a line break",
+      "E0460 `key` begins with options (`no-pty`); put them in `options`",
+      "E0460 `key` begins with `rsa`, which is not a key type OpenSSH reads (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, …)",
+      "E0460 `key` has no key after its type `ssh-ed25519`",
+      "E0460 the key of `key` is not base64: not a character of the encoding at index 4",
+      "E0460 the key of `key` is not an `ssh-rsa` key; was it cut short, or copied from another key?",
+      "E0460 the key of `key` is not an `ssh-ed25519` key; was it cut short, or copied from another key?"
+    ]
+  )
+
+@test("`options` is one word of the line (E0462); `path` names a file without sshd's tokens (E0463)")
+keyOptionsAndPath()
+  for ok in [
+    "",
+    "no-pty",
+    "from=\"10.0.0.0/8\",no-pty",
+    "command=\"/usr/bin/backup --run a\"",
+    "environment=\"A=\\\"b c\\\"\""
+  ]
+    assertEq(keyOptionsError(ok), None)
+  assertEq(
+    [
+      keyOptionsError("no-pty no-agent-forwarding"),
+      keyOptionsError("command=\"open"),
+      keyOptionsError("#no-pty"),
+      keyOptionsError("no-pty\n"),
+      keyOptionsError("ssh-ed25519"),
+      keyOptionsError("\tno-pty")
+    ],
+    [
+      Some(
+        "`options` holds a space or a tab outside double quotes; options are separated by commas, as in `no-pty,from=\"10.0.0.0/8\"`"
+      ),
+      Some("`options` leaves a `\"` open"),
+      Some("`options` begins with `#`, which makes the line a comment"),
+      Some("`options` is part of one line, and this holds a line break"),
+      Some("`options` is `ssh-ed25519`, a key type; the key goes in `key`"),
+      Some(
+        "`options` holds a space or a tab outside double quotes; options are separated by commas, as in `no-pty,from=\"10.0.0.0/8\"`"
+      )
+    ]
+  )
+  for ok in [".ssh/authorized_keys2", "/etc/ssh/authorized_keys/deploy", "~/.ssh/extra", "keys"]
+    assertEq(keyPathError(ok), None)
+  assertEq(
+    [keyPathError(""), keyPathError("/etc/ssh/keys/"), keyPathError("/etc/ssh/keys/%u"), keyPathError("a\nb")],
+    [
+      Some("`path` is empty; leave it out for `~/.ssh/authorized_keys`"),
+      Some("`path` ends with `/`, so it names a directory, not a file"),
+      Some(
+        "`path` holds `%`, a token of sshd's `AuthorizedKeysFile` that fettle does not expand; write the user's path out"
+      ),
+      Some("`path` holds a line break")
+    ]
+  )
+
+// --- on a host ---------------------------------------------------------------------------------------
+
+@test("a key is added at the end of the file, every other line kept; the plan shows it; a second run changes nothing")
+keyAdded()
+  val text = "# admins\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER bo@desk\n\nnot a key line\n"
+  val (dir, f) = keysHost("key-add", text)
+  val g = graphOf([ak("ana", laptop)])
+  assertEq(lineShown(dir, g), s" ~ $laptopShown key added\n @@ -4,0 +5 @@\n +$laptop")
+  assertEq(outcomesOf(lineApply(dir, g)), "changed")
+  assertEq(textAt(f), text + laptop + "\n")
+  assertEq(lineShown(dir, g), " no changes")
+  assertEq(modeOf(f), "600")
+  _ = fs.removeDirAll(dir)
+  // A second key goes after the first; the order of the file is kept.
+  assertEq(
+    keysEdited("key-add-two", s"$laptop\n# end\n", ak("ana", phone)),
+    s"$laptop\n# end\n$phone\n"
+  )
+
+@test("a missing ~/.ssh and file are made, owned by the user, modes 0700 and 0600")
+keyFileMade()
+  val dir = sshHost("key-made")
+  val g = graphOf([ak("ana", laptop, 1, [("options", StrV("no-pty"))])])
+  assertEq(lineShown(dir, g), s" ~ $laptopShown key added\n @@ -0,0 +1 @@\n +no-pty $laptop")
+  assertEq(outcomesOf(lineApply(dir, g)), "changed")
+  val f = s"$dir/home/ana/.ssh/authorized_keys"
+  assertEq(textAt(f), s"no-pty $laptop\n")
+  assertEq(modeOf(s"$dir/home/ana/.ssh"), "700")
+  assertEq(modeOf(f), "600")
+  assertEq(
+    logOf(dir).replace(dir, "/T").lines.filter(l -> l.startsWith("chown")).map(
+      l -> if l.contains(".fettle.") then l.slice(0, l.indexOf(".fettle.")) + ".fettle" else l
+    ).mkString("\n"),
+    "chown -h ana:ana /T/home/ana/.ssh\nchown ana:ana /T/home/ana/.ssh/.fettle"
+  )
+  assertEq(entriesOf(s"$dir/home/ana/.ssh"), "authorized_keys\n")
+  assertEq(lineShown(dir, g), " no changes")
+  _ = fs.removeDirAll(dir)
+
+@test("the same key with other options or another comment is changed in place; later copies are removed")
+keyChanged()
+  val text = s"# top\n$laptop\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER bo@desk\n"
+  val (dir, f) = keysHost("key-change", text)
+  val n = ak("ana", s"$laptopBare ana@new-laptop", 1, [("options", StrV("from=\"10.0.0.0/8\""))])
+  assertEq(
+    lineShown(dir, graphOf([n])),
+    s" ~ authorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"… key changed\n @@ -2 +2 @@\n -$laptop\n +from=\"10.0.0.0/8\" $laptopBare ana@new-laptop"
+  )
+  assertEq(
+    edited(dir, f, [n]),
+    s"# top\nfrom=\"10.0.0.0/8\" $laptopBare ana@new-laptop\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTHER bo@desk\n"
+  )
+  _ = fs.removeDirAll(dir)
+  // Spacing, tabs and the options of another key are not a change.
+  assertEq(
+    keysHeld("key-held", s"x\n  ssh-ed25519\t${laptop.slice(12, laptop.byteLength)}  \n", ak("ana", laptop)),
+    true
+  )
+  assertEq(keysHeld("key-held-opts", s"no-pty $laptop\n", ak("ana", laptop, 1, [("options", StrV("no-pty"))])), true)
+  assertEq(keysHeld("key-held-opts2", s"no-pty $laptop\n", ak("ana", laptop)), false)
+  // A comment that differs, and one taken away, are changes.
+  assertEq(keysEdited("key-comment", s"$laptopBare old\n", ak("ana", laptop)), s"$laptop\n")
+  assertEq(keysEdited("key-no-comment", s"$laptop\n", ak("ana", laptopBare)), s"$laptopBare\n")
+  // Copies of the key after the first are removed, whatever their options.
+  assertEq(
+    keysEdited("key-dups", s"$laptop\n$phone\nno-pty $laptopBare x\n$laptop\n", ak("ana", laptop)),
+    s"$laptop\n$phone\n"
+  )
+  val (d2, f2) = keysHost("key-dups-plan", s"$laptop\n$laptop\n$laptop\n")
+  assertEq(lineShown(d2, graphOf([ak("ana", laptop)])).lines(0), s" ~ $laptopShown 2 duplicates removed")
+  _ = fs.removeDirAll(d2)
+  assertEq(
+    keysEdited("key-dups-changed", s"$laptopBare a\n$laptop\n", ak("ana", phone.replace("ana@phone", "x"))),
+    s"$laptopBare a\n$laptop\n${phone.replace("ana@phone", "x")}\n"
+  )
+  assertEq(
+    keysEdited("key-change-dup", s"$laptopBare a\n$laptop\n", ak("ana", laptop)),
+    s"$laptop\n"
+  )
+
+@test("`present = false` removes every line of the key; a missing key, file or user is in sync")
+keyRemoved()
+  val text = s"# keep\n$laptop\n$phone\nno-pty $laptopBare other\n"
+  val (dir, f) = keysHost("key-remove", text)
+  assertEq(
+    lineShown(dir, graphOf([noKey("ana", laptop)])),
+    s" ~ $laptopShown key removed (2 lines)\n @@ -2 +1,0 @@\n -$laptop\n @@ -4 +2,0 @@\n -no-pty $laptopBare other"
+  )
+  assertEq(edited(dir, f, [noKey("ana", laptop)]), s"# keep\n$phone\n")
+  assertEq(lineShown(dir, graphOf([noKey("ana", laptop)])), " no changes")
+  assertEq(edited(dir, f, [noKey("ana", s"$phone and another comment")]), "# keep\n")
+  _ = fs.removeDirAll(dir)
+  val bare = sshHost("key-remove-none")
+  for n in [noKey("ana", laptop), noKey("zoe", laptop)]
+    assertEq(lineShown(bare, graphOf([n])), " no changes")
+  _ = fs.removeDirAll(bare)
+
+@test("a CRLF file and a last line with no line break are edited byte for byte")
+keyLineEnds()
+  assertEq(keysEdited("key-crlf", s"# a\r\n$phone\r\n", ak("ana", laptop)), s"# a\r\n$phone\r\n$laptop\r\n")
+  assertEq(keysEdited("key-mixed", s"# a\r\n$phone\n", ak("ana", laptop)), s"# a\r\n$phone\n$laptop\n")
+  assertEq(keysEdited("key-no-end", s"$phone", ak("ana", laptop)), s"$phone\n$laptop\n")
+  assertEq(keysEdited("key-no-end-crlf", s"# a\r\n$phone", ak("ana", laptop)), s"# a\r\n$phone\r\n$laptop\r\n")
+  assertEq(keysEdited("key-crlf-change", s"$laptopBare old\r\n# b\r\n", ak("ana", laptop)), s"$laptop\r\n# b\r\n")
+  assertEq(keysEdited("key-crlf-remove", s"$laptop\r\n# b\r\n", noKey("ana", laptop)), "# b\r\n")
+  assertEq(keysEdited("key-empty", "", ak("ana", laptop)), s"$laptop\n")
+  assertEq(keysHeld("key-crlf-held", s"$laptop\r\n", ak("ana", laptop)), true)
+  assertEq(keysHeld("key-no-end-held", laptop, ak("ana", laptop)), true)
+
+@test("a file or ~/.ssh of another owner or mode is a change, and the write gives them back")
+keyAttributes()
+  val (dir, f) = keysHost("key-attrs", s"$laptop\n")
+  _ = shOut(s"chmod 644 ${sq(f)}")
+  assertEq(lineShown(dir, graphOf([ak("ana", laptop)])), s" ~ $laptopShown ownership and modes")
+  assertEq(edited(dir, f, [ak("ana", laptop)]), s"$laptop\n")
+  assertEq(modeOf(f), "600")
+  _ = shOut(s"chmod 755 ${sq(dir)}/home/ana/.ssh")
+  assertEq(lineShown(dir, graphOf([ak("ana", laptop)])), s" ~ $laptopShown ownership and modes")
+  _ = fs.writeText(s"$dir/owner", "root")
+  assertEq(
+    lineShown(dir, graphOf([ak("ana", phone)])).lines(0),
+    " ~ authorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHk\"… key added, ownership and modes"
+  )
+  // A key declared absent does not mind them.
+  assertEq(lineShown(dir, graphOf([noKey("ana", phone)])), " no changes")
+  _ = fs.removeDirAll(dir)
+
+@test("`path` names another file, from the home or absolute; only ~/.ssh is made, any other directory must exist")
+keyPath()
+  val dir = sshHost("key-path")
+  val rel = ak("ana", laptop, 1, [("path", StrV(".ssh/authorized_keys2"))])
+  assertEq(outcomesOf(lineApply(dir, graphOf([rel]))), "changed")
+  assertEq(textAt(s"$dir/home/ana/.ssh/authorized_keys2"), s"$laptop\n")
+  assertEq(modeOf(s"$dir/home/ana/.ssh"), "700")
+  val tilde = ak("ana", laptop, 1, [("path", StrV("~/.ssh/authorized_keys2"))])
+  assertEq(lineShown(dir, graphOf([tilde])), " no changes")
+  val keysDir = s"$dir/etc/ssh/keys"
+  val abs = ak("ana", laptop, 1, [("path", StrV(s"$keysDir/ana"))])
+  val missing = lineShown(dir, graphOf([abs]))
+  assertEq(
+    missing.slice(missing.indexOf("cannot"), missing.byteLength),
+    "cannot be planned: there is no directory `/T/etc/ssh/keys` on the host; an `authorizedKey` makes only `~/.ssh`"
+  )
+  assertEq(abs.id.key, Some(s"$keysDir/ana $laptopBare"))
+  _ = fs.createDirAll(keysDir)
+  _ = shOut(s"chmod 755 ${sq(keysDir)}")
+  assertEq(outcomesOf(lineApply(dir, graphOf([abs]))), "changed")
+  assertEq(textAt(s"$keysDir/ana"), s"$laptop\n")
+  assertEq(modeOf(s"$keysDir/ana"), "600")
+  // A directory not the user's `~/.ssh` is never changed.
+  assertEq(modeOf(keysDir), "755")
+  assertEq(lineShown(dir, graphOf([abs])), " no changes")
+  // The same key in two files is two resources.
+  assertEq(graphOf([ak("ana", laptop), abs]).nodes.length, 2)
+  _ = fs.removeDirAll(dir)
+
+@test("a symlink at ~/.ssh or at the file, a ~/.ssh that is a file, a file that is a directory, are refused")
+keyRefusedPaths()
+  val dir = sshHost("key-links")
+  val home = s"$dir/home/ana"
+  _ = fs.createDirAll(s"$dir/elsewhere")
+  _ = shOut(s"ln -s ${sq(dir)}/elsewhere ${sq(home)}/.ssh")
+  val shown = () -> lineShown(dir, graphOf([ak("ana", laptop)])).replace(s"$laptopShown ", "K ")
+  assertEq(shown(), " x K cannot be planned: `/T/home/ana/.ssh` is a symlink, which fettle does not write through")
+  _ = shOut(s"rm ${sq(home)}/.ssh")
+  _ = fs.writeText(s"$home/.ssh", "")
+  assertEq(shown(), " x K cannot be planned: `/T/home/ana/.ssh` is not a directory")
+  _ = shOut(s"rm ${sq(home)}/.ssh")
+  _ = fs.createDirAll(s"$home/.ssh/authorized_keys")
+  assertEq(shown(), " x K cannot be planned: `/T/home/ana/.ssh/authorized_keys` is not a file")
+  _ = shOut(s"rmdir ${sq(home)}/.ssh/authorized_keys")
+  _ = fs.writeText(s"$dir/elsewhere/keys", "")
+  _ = shOut(s"ln -s ${sq(dir)}/elsewhere/keys ${sq(home)}/.ssh/authorized_keys")
+  assertEq(
+    shown(),
+    " x K cannot be planned: `/T/home/ana/.ssh/authorized_keys` is a symlink, which fettle does not write through"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "a user the host lacks cannot be planned unless a `user` before the key may make it; a missing home fails the step"
+)
+keyMissingUser()
+  val dir = sshHost("key-no-user")
+  assertEq(
+    lineShown(dir, graphOf([ak("zoe", laptop)])),
+    " x authorizedKey zoe \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"… cannot be planned: there is no user `zoe` on the host, and an `authorizedKey` does not create one"
+  )
+  // `bo` exists with no home: planned, and the step stops before writing.
+  assertEq(outcomesOf(lineApply(dir, graphOf([ak("bo", laptop)]))), "failed")
+  assertEq(fs.exists(s"$dir/home/bo"), false)
+  _ = fs.removeDirAll(dir)
+  // A `user` applied before it may make the user: the key is planned as added.
+  val p = AuthorizedKeyProvider()
+  val user = node("user", "zoe", 1)
+  val key = ak("zoe", laptop, 2)
+  val g = graphOf([user, key])
+  val ctx = contextOn("debian12", g)
+  ctx.toApply += user.id
+  assertEq(planned(deltaOf(p, key, [printed("passwd=\n")], ctx)), "~ key added (no user `zoe` yet)")
+  // One declared absent, or not yet to apply, does not.
+  val absent = node("user", "zoe", 1, [("present", BoolV(false))])
+  val g2 = graphOf([absent, key])
+  val ctx2 = contextOn("debian12", g2)
+  ctx2.toApply += absent.id
+  assertEq(
+    planned(deltaOf(p, key, [printed("passwd=\n")], ctx2)),
+    "error: there is no user `zoe` on the host, and an `authorizedKey` does not create one"
+  )
+  assertEq(
+    planned(deltaOf(p, key, [printed("passwd=\n")], contextOn("debian12", g))),
+    "error: there is no user `zoe` on the host, and an `authorizedKey` does not create one"
+  )
+  // A `directory` applied before it may make another directory of `path`.
+  val keysDir = node("directory", "/etc/ssh/keys", 1)
+  val inDir = ak("ana", laptop, 2, [("path", StrV("/etc/ssh/keys/ana"))])
+  val g3 = graphOf([keysDir, inDir])
+  val ctx3 = contextOn("debian12", g3)
+  ctx3.toApply += keysDir.id
+  val found = "passwd=ana:x:1001:1001::/home/ana:/bin/sh\nfile=/etc/ssh/keys/ana\nown=no\ndir=absent\nkeys=absent\n"
+  assertEq(planned(deltaOf(p, inDir, [printed(found)], ctx3)), "~ key added")
+
+@test("a file changed after the plan fails the step and is left as it is")
+keyChangedAfterPlan()
+  val (dir, f) = keysHost("key-race", s"$phone\n")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([ak("ana", laptop)]), "debian12")
+  _ = fs.writeText(f, s"$phone\n# edited\n")
+  assertEq(outcomesOf(e.apply(p)), "failed")
+  assertEq(textAt(f), s"$phone\n# edited\n")
+  _ = fs.removeDirAll(dir)
+
+@test("the probe and the step of an `authorizedKey`, and what its provider refuses of computed fields")
+keyProvider()
+  val p = AuthorizedKeyProvider()
+  val n = ak("deploy", laptop, 1, [("options", StrV("no-pty"))])
+  assertGolden("authorized-key-probe.txt", probeText(p, n))
+  val found = "passwd=deploy:x:1001:1001::/home/deploy:/bin/bash\nfile=/home/deploy/.ssh/authorized_keys\nown=yes\ndir=700 deploy deploy\nkeys=600 deploy deploy\nsum=1 2\n--\n# ci\n"
+  val d = deltaOf(p, n, [printed(found)])
+  assertEq(planned(d), "~ key added")
+  assertGolden("authorized-key-step.txt", stepsText(p, n, d))
+  val absent = "passwd=deploy:x:1001:1001::/home/deploy:/bin/bash\nfile=/home/deploy/.ssh/authorized_keys\nown=yes\ndir=absent\nkeys=absent\n"
+  assertEq(planned(deltaOf(p, n, [printed(absent)])), "~ key added")
+  val bad = [
+    ak("deploy", "ssh-ed25519 AAAA"),
+    ak("deploy", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+    ak("deploy", laptop, 1, [("options", StrV("a b"))]),
+    ak("deploy", laptop, 1, [("path", StrV("/etc/ssh/%u"))])
+  ]
+  assertEq(
+    bad.map(b -> planned(deltaOf(p, b, [printed(found)]))),
+    [
+      "error: the key of `key` is not an `ssh-ed25519` key; was it cut short, or copied from another key?",
+      "error: `key` is a private key; give the public key, the one line of its `.pub` file",
+      "error: `options` holds a space or a tab outside double quotes; options are separated by commas, as in `no-pty,from=\"10.0.0.0/8\"`",
+      "error: `path` holds `%`, a token of sshd's `AuthorizedKeysFile` that fettle does not expand; write the user's path out"
+    ]
+  )
+  assertEq(planned(deltaOf(p, n, [Output(1, "", "boom")])), "error: the probe failed with status 1: boom")
+
+// --- in the graph and the language -----------------------------------------------------------------
+
+@test(
+  "a key is its user and its type and base64: another comment is the same resource; a user's own authorizedKeys is E0464"
+)
+keyGraph()
+  val b = GraphBuilder()
+  b.add(ak("ana", laptop, 1))
+  b.add(ak("ana", laptop, 2))
+  b.add(ak("ana", s"$laptopBare other", 3))
+  b.add(ak("ana", phone, 4))
+  b.add(ak("bo", laptop, 5))
+  val g = b.finish()
+  assertEq(
+    g.nodes.map(n -> n.id.shown).mkString("\n"),
+    s"$laptopShown\nauthorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHk\"…\nauthorizedKey bo \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"…"
+  )
+  assertEq(errorsOf(b), s"3 E0401 `$laptopShown` is declared twice with different fields")
+  val keys = (u: List[(string, Value)], more: List[(string, Value)]) ->
+    val c = GraphBuilder()
+    c.add(node("user", "ana", 1, u))
+    c.add(ak("ana", laptop, 2, more))
+    _ = c.finish()
+    errorsOf(c)
+  val owned: List[(string, Value)] = [("authorizedKeys", ListV([StrV(phone)]))]
+  assertEq(
+    keys(owned, []),
+    s"2 E0464 `$laptopShown` adds a key to the `authorized_keys` that `user ana` declares whole with `authorizedKeys`"
+  )
+  assertEq(keys(owned, [("path", StrV(".ssh/authorized_keys"))]).contains("E0464"), true)
+  assertEq(keys(owned, [("path", StrV(".ssh/authorized_keys2"))]), "")
+  assertEq(keys([], []), "")
+  assertEq(keys(owned ++ [("present", BoolV(false))], []), "")
+
+@test("a key comes after its user and the directory of an absolute path, whatever the order declared")
+keyOrder()
+  val g = graphOf(
+    [
+      ak("ana", laptop, 1, [("path", StrV("/etc/ssh/keys/ana"))]),
+      node("directory", "/etc/ssh/keys", 2),
+      node("user", "ana", 3)
+    ]
+  )
+  assertEq(g.nodes.map(n -> n.id.kind).mkString(" "), "directory user authorizedKey")
+
+@test("what the checker refuses of an `authorizedKey`, and its identity in a role")
+keyRejected()
+  val head = ["role r(k: string)", "  authorizedKey \"deploy\""]
+  val cases = [
+    head ++ ["    options = \"no-pty\""],
+    head ++ ["    key = \"ssh-ed25519\""],
+    head ++ ["    key = \"-----BEGIN OPENSSH PRIVATE KEY-----\""],
+    head ++ ["    key = k", "    options = \"a b\""],
+    head ++ ["    key = k", "    path = \"/etc/ssh/%u\""],
+    head ++ ["    key = 3"],
+    [
+      "role r()",
+      "  authorizedKey \"deploy\"",
+      s"    key = \"$laptop\"",
+      "  authorizedKey \"deploy\"",
+      s"    key = \"$laptopBare other\""
+    ]
+  ]
+  assertEq(
+    cases.map(c -> errorsIn(c)),
+    [
+      "main.fettle:2:3 E0245 an `authorizedKey` needs the field `key`",
+      "main.fettle:3:11 E0460 `key` has no key after its type `ssh-ed25519`",
+      "main.fettle:3:11 E0461 `key` is a private key; give the public key, the one line of its `.pub` file",
+      "main.fettle:4:15 E0462 `options` holds a space or a tab outside double quotes; options are separated by commas, as in `no-pty,from=\"10.0.0.0/8\"`",
+      "main.fettle:4:12 E0463 `path` holds `%`, a token of sshd's `AuthorizedKeysFile` that fettle does not expand; write the user's path out",
+      "main.fettle:3:11 E0207 the field `key` of `authorizedKey` is a `string`, but this is an `int`",
+      s"main.fettle:4:3 E0218 `$laptopShown` is declared twice in this role with different fields".replace(
+        "authorizedKey ana",
+        "authorizedKey deploy"
+      )
+    ]
+  )
+  // Every field, computed ones, and one key in two files.
+  assertEq(
+    errorsIn(
+      [
+        "role r(k: string, u: string)",
+        "  authorizedKey \"deploy\"",
+        s"    key = \"$laptop\"",
+        "    options = \"\"\"from=\"10.0.0.0/8\",no-pty\"\"\"",
+        "  authorizedKey \"deploy\"",
+        s"    key = \"$laptop\"",
+        "    path = \"/etc/ssh/keys/deploy\"",
+        "  authorizedKey u",
+        "    key = k",
+        "    present = false"
+      ]
+    ),
+    ""
+  )
+
+@test("an `authorizedKey` in the language: its name shows its key, its edge its user")
+keyInLanguage()
+  assertEq(
+    graphText(["role r()", "  user \"deploy\"", "  authorizedKey \"deploy\"", s"    key = \"$laptop\""]),
+    s"1. user \"deploy\"\n2. authorizedKey \"deploy\"\n     key = \"$laptop\"\nedges:\n  user deploy -> authorizedKey deploy \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"…: its `user` names it\n"
+  )
+  // Options holding quotes, written as the reference writes them.
+  assertEq(
+    graphText(
+      [
+        "role r()",
+        "  authorizedKey \"root\"",
+        s"    key = \"$laptop\"",
+        "    options = \"\"\"from=\"10.0.0.0/8\",no-pty,command=\"/usr/bin/backup\"\"\"\""
+      ]
+    ),
+    s"1. authorizedKey \"root\"\n     key = \"$laptop\"\n     options = \"from=\\\"10.0.0.0/8\\\",no-pty,command=\\\"/usr/bin/backup\\\"\"\n"
+  )
