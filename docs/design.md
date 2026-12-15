@@ -603,7 +603,7 @@ before acting on it, because an earlier resource may have changed it (a package 
 | `group` | name | `present`, `gid`, `system` |
 | `authorizedKey` | user and key | `key` (one public key line), `options`, `path` (another file), `present`; one key of `authorized_keys`, the rest not the program's (245) |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
-| `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168) |
+| `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168), `recurse` (hand `owner`, `group`, `mode` and `fileMode` down to all it holds, off by default, 252) |
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `insertAfter`/`insertBefore` or `atStart` (239), `validate`, `present` |
 | `blockInFile` | path and name | `name`, `block`, `comment`, `commentEnd`, `insertAfter`/`insertBefore` (anchored regex) or `atStart`, `validate`, `present` |
@@ -2255,8 +2255,8 @@ user.
     `fileMode` to every file; a mode left out is the local entry's** (as `cp -p` and `rsync -p`
     copy it, so a script stays executable). The directory itself takes `owner`, `group` and `mode`
     as any `directory` (35: a mode left out keeps the existing one, else 0755). `fileMode` without
-    a `source` is E0263 at `fettle check`. The tree's `timeout` is each entry's. A local permission
-    bit set beyond 0777 (setuid, setgid, sticky) is copied with the rest. Review with the user.
+    a `source` or `recurse` (252) is E0263 at `fettle check`. The tree's `timeout` is each entry's.
+    A local permission bit set beyond 0777 (setuid, setgid, sticky) is copied with the rest. Review with the user.
 165. **A tree holds directories and files, and anything else stops it.** A link to a file in the
     tree is the file it names, copied under the link's name with that file's permission bits, as
     the project's walk reads one (108). A link to a directory, a link that names nothing, a FIFO,
@@ -4058,6 +4058,62 @@ user.
     whose version sorts first as text, the same at every probe. (e) apt (`apt-cache policy`) and
     apk (`apk policy`, `apk version`) already take every name in one call, and `upgrade` asks its
     manager once.
+252. **`recurse = true` on a `directory` hands its `owner`, `group` and modes down to all it holds on
+    the host**, Ansible's `recurse=yes`:
+
+    ```fettle
+    directory "/srv/app"
+      owner = "app"
+      group = "app"
+      recurse = true
+    ```
+
+    (a) **Modes**: `mode` is every subdirectory's and `fileMode` every file's, as in a copied tree
+    (164), and either left out is left as it is, so no one number is ever given to both. A `mode`
+    with a read bit and no execute bit beside it (`0o644`), a file's mode written for directories,
+    is E0512. A file that some user may execute is given `fileMode` and an execute bit wherever that
+    has a read bit (`0o640` makes it 0750), as Ansible's `X`, so scripts and programs go on working; a
+    `fileMode` with an execute bit itself is every file's exactly. With a `source` too, the copied
+    files have exactly `fileMode`, their own declaration, and `recurse` sees to the rest. A setuid,
+    setgid or sticky bit is added by a `mode` that has it and never taken away by one that lacks it;
+    `fileMode` may have none (E0512). `recurse` with none of the four fields is E0510, as is one with
+    `present = false`. (b) **A resource of its own**, `recurse <path>`, as a `purge` is (168): it comes
+    after every resource that puts something in the directory (a path in it, an archive's `into`, a
+    `creates`), so one apply settles what that one made as root too, and before what is ordered after
+    the directory, such as the service. A resource the program puts after the directory's followers
+    stays there, so no cycle is made. It is a source of every trigger on the directory. (c) **The
+    plan** has one line and at most five more: `~ recurse /srv/app  40000 entries differ: owner of
+    40000, mode of 3`, the first five paths in order with what changes (`owner root -> app`), and `and
+    39995 more`. The probe is one `find` with the tests POSIX has, so GNU, BusyBox and BSD run it
+    alike; it prints only what differs, and `awk` on the host counts it. The step makes the same tests
+    again and changes what they find: no list of names crosses the connection, and what is right
+    already is not touched. It is not `steady` (253). (d) **What another resource declares wins**: its
+    `owner`, `group` and `mode`, each by itself, at its path; an archive's `owner` and `group` below
+    its `into`. A field it leaves out is the tree's. Left whole: a nested `directory` with `recurse`, a
+    `gitCheckout` (git refuses another account's checkout, so it has its `owner`), the `home` of a
+    `user` other than the owner, an `authorizedKey`'s `path`, a path declared absent, and every
+    `.ssh`, whose modes `sshd` insists on. A checkout of the whole directory, or an archive unpacked
+    into it with another owner, cannot be planned with it, as the two would undo each other. (e)
+    **Links**: a symbolic link is given the owner itself (`chown -h`) and is never followed. A file
+    with another name (a hard link) that `recurse` does not reach cannot be planned, naming it: the
+    change would show outside the tree, which is how a user of the tree could be given a file of
+    root's. One whose names are all in the tree is changed as any other. (f) **What is mounted below**
+    is left whole, the mount point included, and bind mounts too: the mount points come from
+    `/proc/mounts`, or `mount` on macOS, as `find -xdev` sees only another device and GNU `find` and
+    BusyBox differ on the mount point. (g) **setuid and setgid**: a file that is given another owner or
+    group loses both bits first, as the kernel does on Linux, and the plan names these files before
+    the others. They are not put back: a tree's user could otherwise leave a program there to have it
+    made root's. (h) **Refused** (E0511, or when planned where the path is computed or leads there by
+    a link): `/`; the directories directly under it that the system or several programs share
+    (`/etc`, `/home`, `/opt`, `/srv`, `/usr`, `/var`, …; not `/data`); anything in `/bin`, `/boot`,
+    `/dev`, `/lib`, `/proc`, `/sbin` and `/sys`; 167's under `/usr` and `/var`; and `/etc/ssh`,
+    `/etc/pam.d` and `/etc/sudoers.d`, which lock everyone out. `/home/<name>` is taken, being the
+    everyday case. (i) **Entries that vanish** stop nothing: a `find` that fails is run again up to
+    twice, and a command that fails is tried on each entry still there. A program that goes on making
+    files as another account makes every plan differ, and the resource says it did not converge. As
+    with `chown -R`, names are looked up again when they are changed, so a tree its user is
+    rearranging at that moment in bad faith is not safe to hand over. (j) ACLs, `chattr`,
+    capabilities, hard links and timestamps have no field: a `command` with a guard does them.
 253. **After a change, apply probes the resources ahead together and keeps their answers until the
     next change** (2026-12-15; extends 34 and 50: with a round trip of 0.2 s, probing 60 resources
     one at a time takes six times as long as the plan's one script). (a) **The guarantee**: no step

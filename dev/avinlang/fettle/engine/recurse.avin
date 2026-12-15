@@ -167,6 +167,12 @@ private handedTests(node: Node, a: Around) -> Result[Tests, string]
     )
   )
 
+// The part of a `find` after `-name .` that runs `command` on the entries `tests` hold for and goes on
+// to the next part for every entry: it ends in a test that fails, as the starting directory, `.`, is
+// the `-name .` before the parts. Nothing is in parentheses, as BusyBox `find` never runs an
+// `-exec … {} +` that is.
+private findGroup(tests: string, command: string) -> string = s" \\\n  -o $tests -exec $command {} + -name ."
+
 // `tests`, any of which is to hold.
 private anyOf(tests: Vector[string]) -> string = s"\\( ${tests.mkString(" -o ")} \\)"
 
@@ -215,12 +221,16 @@ private val mountLines: string = raw"""
 
 // Reads the entries `find` and `stat` print, and prints shell lines: how many there are in all and
 // for each letter, the first few by name (those that lose a setuid or setgid bit first), and how many
-// hard-linked files have a name that is not among the entries, with one of them.
+// hard-linked files have a name that is not among the entries, with one of them. `quoted` does not
+// `split`, which on macOS takes a line end for a separator too.
 private val entriesProgram: string = raw"""
-  function quoted(s,   k, i, a, o) {
-    k = split(s, a, "\047"); o = "\047" a[1]
-    for (i = 2; i <= k; i++) o = o "\047\"\047\"\047" a[i]
-    return o "\047"
+  function quoted(s,   i, o) {
+    o = "\047"
+    while (i = index(s, "\047")) {
+      o = o substr(s, 1, i - 1) "\047\"\047\"\047"
+      s = substr(s, i + 1)
+    }
+    return o s "\047"
   }
   function entry() {
     if (t == "h") {
@@ -275,11 +285,11 @@ private surveyLines(groups: Vector[(string, string)], links: Vector[string]) -> 
   val out = StringWriter()
   out.write("sf=-c; sv='h %d:%i %h //%n'; sa='%a:%U:%G'\n")
   out.write("stat -c %i . >/dev/null 2>&1 || { sf=-f; sv='h %d:%i %l //%N'; sa='%Mp%Lp:%Su:%Sg'; }\n")
-  out.write("look() {\n  out=$({ find . -xdev \"$@\" ! -name .")
+  out.write("look() {\n  out=$({ find . -xdev \"$@\" -name .")
   for (letter, tests) in groups
-    out.write(s" \\\n    \\( $tests -exec printf '$letter//%s\\n' {} + -o ! -name . \\)")
+    out.write(findGroup(tests, s"printf '$letter//%s\\n'"))
   if !links.isEmpty
-    out.write(s" \\\n    \\( ! -type d -links +1 ${anyOf(links)} -exec stat \"$$sf\" \"$$sv\" {} + -o ! -name . \\)")
+    out.write(findGroup(s"! -type d -links +1 ${anyOf(links)}", "stat \"$sf\" \"$sv\""))
   out.write(s"; echo \"z//$$?\"; } | awk -v most=$namedEntries '\n$entriesProgram')\n}\n")
   out.write("survey() { look \"$@\" 2>/dev/null || look \"$@\" 2>/dev/null || look \"$@\" || exit 1; }\n")
   out.text
@@ -348,6 +358,8 @@ private differingLine(node: Node, d: Differing) -> string
 // The entry `rel` (`./a/b`) of the tree `node` as the plan shows it.
 private handedPath(node: Node, rel: string) -> string = pathShown(node.id.title + rel.slice(1, rel.byteLength))
 
+// It is not `steady` (decision 253): reading a large tree would use up the seconds that the probes run
+// ahead share, and what a running program writes in the tree changes the answer.
 class RecurseProvider(): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     handedRefused(node) match
@@ -425,10 +437,10 @@ class RecurseProvider(): Provider
       // A new owner is never given a program that runs as the account that had it: the bits go first.
       body.write("again find . -xdev \"$@\" ! -name . -type f \\( -perm -4000 -o -perm -2000 \\) ")
       body.write(s"${anyOf(t.owned)} -exec sh -c \"$$each\" sh chmod -- u-s,g-s {} +\n")
-    body.write("again find . -xdev \"$@\" ! -name .")
+    body.write("again find . -xdev \"$@\" -name .")
     val change = (tests: string, command: string, flag: string, word: string) ->
       if tests.nonEmpty
-        body.write(s" \\\n  \\( $tests -exec sh -c \"$$each\" sh $command $flag $word {} + -o ! -name . \\)")
+        body.write(findGroup(tests, s"sh -c \"$$each\" sh $command $flag $word"))
     change(t.owner, "chown", "-h", quote(text(node, "owner").getOrElse(""))?)
     change(t.group, "chgrp", "-h", quote(text(node, "group").getOrElse(""))?)
     for (tests, m) in [

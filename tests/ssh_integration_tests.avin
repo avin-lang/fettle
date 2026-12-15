@@ -3061,6 +3061,87 @@ treeDebian() = treeOn("fettle-debian12")
 @test("ssh target: a directory tree copied and purged on alpine3 (BusyBox)")
 treeAlpine() = treeOn("fettle-alpine3")
 
+// A directory with `recurse` on a target (decision 252), handed to an account the same run makes.
+private val handedDir: string = named("/opt/fettle-recurse")
+
+private val handedUser: string = named("fetrec")
+
+private handedBody() -> Vector[string] = [
+  s"user \"$handedUser\"",
+  "  system = true",
+  s"val app = directory \"$handedDir\"",
+  s"  owner = \"$handedUser\"",
+  "  mode = 0o750",
+  "  fileMode = 0o640",
+  "  recurse = true",
+  s"file \"$handedDir/key\"",
+  "  content = \"k\"",
+  "  owner = \"root\"",
+  "  mode = 0o600",
+  s"file \"$handedDir/conf\"",
+  "  content = \"c\"",
+  "command \"unpack\"",
+  s"  run = sh\"echo x > $handedDir/unpacked\"",
+  s"  creates = \"$handedDir/unpacked\""
+]
+
+// What root left in a tree on the target `alias` handed to its new user in one apply: awkward names,
+// a setuid program (which loses the bit), a link whose target outside keeps its owner, and what the
+// run itself makes; a declared file, `.ssh` and what is mounted below are left. A second plan is
+// empty, and a hard link out of the tree is refused.
+private handedOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val outside = s"$handedDir.outside"
+  val clean = s"umount '$handedDir/mnt a' 2>/dev/null; rm -rf $handedDir $outside; userdel $handedUser 2>/dev/null || deluser $handedUser 2>/dev/null || true"
+  val made = [
+    "set -e",
+    s"mkdir -p $handedDir/bin $handedDir/.ssh '$handedDir/mnt a' '$handedDir/-d e'",
+    s"echo o >$outside",
+    s"cd $handedDir",
+    "ln -s ../$(basename \"$PWD\").outside link",
+    "echo x >bin/run; echo x >bin/su; echo x >.ssh/id; echo x >\"-d e/it's",
+    "odd\"",
+    "chmod 755 bin .ssh './-d e' 'mnt a'",
+    "chmod 700 bin/run; chmod 4755 bin/su; chmod 600 .ssh/id",
+    "mount -t tmpfs tmpfs 'mnt a'; echo x >'mnt a/f'; chmod 755 'mnt a'; chmod 644 'mnt a/f'"
+  ].mkString("\n")
+  _ = root.run(clean, Array.empty[byte]())
+  assertEq(root.run(made, Array.empty[byte]()).map(r -> (r.succeeded, r.err)), Ok((true, "")))
+  writeProject(dir, target, "Sudo", handedBody())
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  val of = (f: string) -> outOf(root, s"stat -c '%a %U' ${sq(s"$handedDir/$f")}").trim
+  for f in ["bin", "-d e"]
+    assertEq((f, of(f)), (f, s"750 $handedUser"))
+  for f in ["bin/run", "bin/su"]
+    assertEq((f, of(f)), (f, s"750 $handedUser"))
+  for f in ["-d e/it's\nodd", "conf", "unpacked"]
+    assertEq((f, of(f)), (f, s"640 $handedUser"))
+  assertEq(of("link").endsWith(s" $handedUser"), true)
+  assertEq(outOf(root, s"stat -c '%a %U' $outside").endsWith(" root\n"), true)
+  assertEq((of("key"), of(".ssh"), of(".ssh/id")), ("600 root", "755 root", "600 root"))
+  assertEq((of("mnt a"), of("mnt a/f")), ("755 root", "644 root"))
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  _ = root.run(s"ln $outside $handedDir/hard", Array.empty[byte]())
+  assertEq(planCommand(args), 1)
+  assertEq(outOf(root, s"stat -c %U $outside"), "root\n")
+  _ = root.run(clean, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a tree handed to its user with recurse on debian12 (GNU find)", timeout: 240)
+handedDebian() = handedOn("fettle-debian12")
+
+@test("ssh target: a tree handed to its user with recurse on alpine3 (BusyBox find)", timeout: 240)
+handedAlpine() = handedOn("fettle-alpine3")
+
 @test(
   "ssh target: plan of four containers, a host nothing answers and a host sudo refuses prints the same at --parallel 1, 2 and 8"
 )
