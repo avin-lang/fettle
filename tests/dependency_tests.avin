@@ -160,8 +160,8 @@ manifestReads()
   val text = "# the project's packages\ndependencies {\n  ufw { git = \"github.com/o/ufw\", version = \"1.2.0\" } // firewall\n  pg: { git: \"github.com/o/postgresql\"\n    version = 2.0.1, name = \"pg\" }\n}\n"
   val m = parseManifest("fettle.hocon", text)
   assertEq(
-    m.map(x -> x.deps.map(d -> s"${d.label} ${d.git} ${d.version.shown} ${d.name}").mkString("; ")),
-    Ok("ufw github.com/o/ufw 1.2.0 ufw; pg github.com/o/postgresql 2.0.1 pg")
+    m.map(x -> x.deps.map(d -> s"${d.label} ${d.git} ${d.version.shown} ${d.name.getOrElse("-")}").mkString("; ")),
+    Ok("ufw github.com/o/ufw 1.2.0 -; pg github.com/o/postgresql 2.0.1 pg")
   )
   assertEq(parseManifest("fettle.hocon", "").map(x -> x.deps.length), Ok(0))
 
@@ -169,8 +169,8 @@ manifestReads()
 manifestRefusals()
   val e = (text: string) -> parseManifest("fettle.hocon", text).map(_ -> "read")
   assertEq(
-    e("package { name = \"x\" }\n"),
-    Err("fettle.hocon:1: `package` is not a setting of fettle.hocon, which holds `dependencies`")
+    e("hosts { name = \"x\" }\n"),
+    Err("fettle.hocon:1: `hosts` is not a setting of fettle.hocon, which holds `package` and `dependencies`")
   )
   assertEq(
     e("dependencies {\n  ufw { git = \"a/ufw\" }\n}\n"),
@@ -189,14 +189,32 @@ manifestRefusals()
     Err("fettle.hocon:2: a dependency takes `git`, `version` and `name`, not `tag`")
   )
   assertEq(
-    e("dependencies {\n  u { git = \"a/fettle-ufw\", version = \"1.0.0\" }\n}\n"),
+    e("dependencies {\n  u { git = \"a/ufw\"\n    version = \"1.0.0\"\n    name = \"my-ufw\" }\n}\n"),
     Err(
-      "fettle.hocon:2: the dependency `u` is named `fettle-ufw` by its URL, which is no module name; give it a `name` of letters, digits and `_`"
+      "fettle.hocon:4: `my-ufw` is no module name, which `name` is: letters, digits and `_`, not starting with a digit, and no reserved word"
     )
   )
   assertEq(
+    e("dependencies {\n  u { git = \"a/ufw\", version = \"1.0.0\", name = \"role\" }\n}\n"),
+    Err(
+      "fettle.hocon:2: `role` is no module name, which `name` is: letters, digits and `_`, not starting with a digit, and no reserved word"
+    )
+  )
+  assertEq(
+    e(
+      "dependencies {\n  a { git = \"x/ufw\", version = \"1.0.0\", name = \"fw\" }\n  b { git = \"y/ufw\", version = \"1.0.0\", name = \"fw\" }\n}\n"
+    ),
+    Err("fettle.hocon:3: `x/ufw` and `y/ufw` are both named `fw`; give one a `name` of its own")
+  )
+  // A name no entry gives is the package's own to give, so these may differ.
+  assertEq(
     e("dependencies {\n  a { git = \"x/ufw\", version = \"1.0.0\" }\n  b { git = \"y/ufw\", version = \"1.0.0\" }\n}\n"),
-    Err("fettle.hocon:3: `x/ufw` and `y/ufw` are both named `ufw`; give one a `name` of its own")
+    Ok("read")
+  )
+  assertEq(e("dependencies { u { git = [\"a/ufw\"] } }\n"), Err("fettle.hocon:1: `u.git` is a string"))
+  assertEq(
+    e("dependencies { u = [1] }\n"),
+    Err("fettle.hocon:1: the dependency `u` is an object: `u { git = \"…\", version = \"…\" }`")
   )
   assertEq(
     e(
@@ -207,7 +225,8 @@ manifestRefusals()
   assertEq(e("dependencies {\n  ufw { git = \"a/ufw\"\n"), Err("fettle.hocon:3: a `{` is never closed"))
   assertEq(e("dependencies { ufw { git = \"a/ufw }\n}\n"), Err("fettle.hocon:1: a string is never closed"))
   assertEq(e("}\n"), Err("fettle.hocon:1: a `}` closes nothing"))
-  assertEq(e("dependencies = [1]\n"), Err("fettle.hocon:1: a list is not a value a manifest takes"))
+  assertEq(e("dependencies = [1]\n"), Err("fettle.hocon:1: `dependencies` is an object, `dependencies { … }`"))
+  assertEq(e("dependencies = [1\n"), Err("fettle.hocon:2: a `[` is never closed"))
   assertEq(e("dependencies {}\ndependencies {}\n"), Err("fettle.hocon:2: `dependencies` is given twice"))
 
 @test("a dependency added or set keeps the rest of the manifest as written")
@@ -436,7 +455,10 @@ vendoring()
   assertEq(tampered.startsWith(s"load: the package `$ufw` v1.2.0 in $root/vendor/ufw does not match fettle.sum"), true)
   assertEq(tampered.contains("Run `fettle vendor` to copy it again"), true)
   _ = fs.removeDirAll(s"$root/vendor/ufw")
-  assertEq(errorsOf(root, cache).contains("`vendor/` holds no `ufw`"), true)
+  assertEq(
+    errorsOf(root, cache),
+    s"load: `vendor/` holds no copy of `$ufw` v1.2.0 with the hash fettle.sum records; run `fettle vendor` to copy the packages again"
+  )
   done(dir)
 
 @test("`get` and `update` copy vendor/ again where a project has one")

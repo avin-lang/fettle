@@ -142,16 +142,18 @@ private dirOf(rel: string) -> string
 // error names it; a directory below it that cannot be listed is an error that names that directory.
 // With a `fettle.hocon`, the packages `fettle.sum` records are read too, from `vendor/` where the
 // project has one and else from `cache`, each checked against its recorded hash (`pkg.recorded`).
+// The manifests are read before any `.fettle` file, so a project or a package that needs a later
+// fettle is refused for that, and not for what this one does not know in it.
 load(root: string, cache: string = defaultCache()) -> Result[Project, string]
   if !fs.isDir(under(root, "")) then return Err(s"`${named(root)}` is not a directory")
   val sources = findFiles(root, ".fettle")?
   if sources.isEmpty then return Err(s"`${named(root)}` holds no `.fettle` files")
+  val packages = projectPackages(root, cache)?
   val texts = Buffer[(string, string)]()
   for rel in sources ++ findFiles(root, ".tmpl")?
     readLocal(under(root, rel)) match
       Ok(t) -> texts += (rel, t)
       Err(e) -> return Err(s"$e")
-  val packages = projectPackages(root, cache)?
   for p in packages
     for rel in findFiles(p.dir, ".fettle")? ++ findFiles(p.dir, ".tmpl")?
       val at = fs.join(p.dir, rel)
@@ -201,7 +203,7 @@ fromTexts(root: string, texts: List[(string, string)], packages: List[Package] =
         first,
         "module named as a package",
         [],
-        s"rename the directory `$top/`, or give the package another `name` in fettle.hocon"
+        s"rename the directory `$top/`, or give the dependency another `name` in fettle.hocon"
       )
     pkg match
       None -> files += SourceFile(f.path, m, f.imports, f.decls, f.comments, f.blankLines, f.trailingCommas)
