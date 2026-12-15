@@ -234,12 +234,14 @@ private installAs(node: Node, found: string, p: Probed, ctx: Context) -> Result[
 private venvAccount(p: Probed) -> string =
   if p.value("type") == "venv" then p.value("owner").split(":")(0) else p.value("above")
 
-// The lines that give the account running them its own home, where pip and npm read their settings and
-// keep their caches: not the login's, which `sudo` may leave in `HOME`, and where the account has
-// none it can write to, one made for the run.
-private val ownHome: string = "ours() { [ -d \"${HOME:-}\" ] && [ -O \"$HOME\" ] && [ -w \"$HOME\" ]; }\n"
-  + "ours || eval \"HOME=~$(id -un)\"\n"
-  + "ours || { HOME=$(mktemp -d); trap 'rm -rf \"$HOME\"' EXIT; }\nexport HOME\n"
+// The lines that set `HOME` to the own home of the account running them, where pip and npm read their
+// settings, when it is another's: `sudo` may leave the login's there.
+private val realHome: string = "ours() { [ -d \"${HOME:-}\" ] && [ -O \"$HOME\" ] && [ -w \"$HOME\" ]; }\n"
+  + "ours || eval \"HOME=~$(id -un)\"\nexport HOME\n"
+
+// The same lines for an install, which keeps its cache there: an account with no home that it can
+// write to is given one for the run.
+private val ownHome: string = realHome + "ours || { HOME=$(mktemp -d); trap 'rm -rf \"$HOME\"' EXIT; }\n"
 
 // The lines `body` run as `user` (through `su`), or as the login in a subshell, in `/`, stopping at
 // the first that fails.
@@ -267,9 +269,8 @@ private rebuildWhy(spec: VenvSpec, p: Probed) -> Option[string]
 private requirementsMissing(node: Node, path: string, ctx: Context) -> Result[unit, string] =
   leftToEarlier(node, ctx, fileLack(path), s"there is no file `$path` on the host to install from")
 
+// It is not `steady`: its probe runs the environment's own Python, as the environment's account.
 class VenvProvider(): Provider
-  override steady(node: Node) -> bool = true
-
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] =
     Ok([venvProbe(node, venvSpecOf(node)?)?])
 
@@ -316,7 +317,7 @@ class VenvProvider(): Provider
       words ++= declaredAttributes(node)
       val changes = listed.map(l -> FieldChange("packages", "", l)) ++ ownerChanges(node, p.value("owner"))
       return Ok(
-        Delta(if kind == "absent" then Create else Modify, words.mkString(", ") + note, changes, None, p)
+        Delta(if kind == "absent" then Create else Modify, (words.mkString(", ") + note).trim, changes, None, p)
       )
     val owned = ownerChanges(node, p.value("owner"))
     rebuild match

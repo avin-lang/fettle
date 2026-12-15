@@ -614,6 +614,9 @@ before acting on it, because an earlier resource may have changed it (a package 
 | `rpmRepository` | id | `description`, `baseurl`/`metalink`/`mirrorlist`, `enabled`, `gpgcheck`, `repoGpgcheck`, `key`, `keySha256`, `present`; a `.repo` file and its imported key (241) |
 | `cron` | name | `schedule`, `user`, `command`, `environment`; one file in `/etc/cron.d` per job |
 | `gitCheckout` | path | `repo` (required); one of `revision` (a full commit SHA-1), `branch`, `tag`; `update`, `owner`, `group`, `depth`, `present` (169–174, 244) |
+| `venv` | path | `packages` (names for pip), `requirements` (a file on the host), `python`, `owner`, `group`, `present` (256) |
+| `nodeModules` | a Node.js project's directory | `dev`, `owner`, `present`; `npm ci` from the lock file (256) |
+| `npmPackage` | name | `version` (exact or `latest`), `present`; installed for the whole host (256) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
 | `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
 | `sysctl` | key | `value`, `present`; the running value and a drop-in in `/etc/sysctl.d` (236) |
@@ -4156,3 +4159,61 @@ user.
     and one slow to install. /etc/shadow has mode 0400 there, not the family's 0000: the AppArmor
     profile of the virtual machine's kernel confines `unix_chkpwd` in a container too, and denies
     it the capability root reads a file of mode 0000 by.
+256. **What pip and npm install: the kinds `venv`, `nodeModules` and `npmPackage`, Ansible's `pip` and
+    `npm`** (2026-12-15).
+
+    ```
+    venv "/srv/app/venv"                          nodeModules "/srv/app"
+      packages = ["gunicorn==23.0.0"]               dev = false
+      requirements = "/srv/app/requirements.txt"    owner = "app"
+      owner = "app"
+                                                  npmPackage "pm2"
+                                                    version = "5.4.2"
+    ```
+
+    (a) **Built in, three kinds.** Each needs what a declared `kind` cannot have: packages compared
+    many at once, a failed install found again, an order after the resource that writes the file it
+    reads, and a missing tool left to the package that brings it. The title is the thing on the
+    host: an environment, a project, a command. Ansible's one module with `virtualenv`, `path` and
+    `global` choosing between them has combinations that mean nothing. `packages` takes pip's own
+    notation, as a version beside each name would need a map where most programs have one or two
+    names; `version` of an `npmPackage` is a `package`'s. (b) **The probe of a `venv`** is one
+    program run by the environment's own Python, with the `packaging` library that pip carries: so
+    names (PEP 503), versions, specifiers, extras and conditions compare as pip compares them, for
+    all packages at once, with no network and nothing written (`-I -B`). An extra is met when the
+    packages it adds are. A requirement with no version is met by any; there is no `latest`, as it
+    would ask the index about every package. Python 3.8 is the least, for `importlib.metadata`.
+    (c) **The record** `.fettle` in the environment is `making`, then `installing`, then `done` with
+    the SHA-256 of the requirements file and those it includes. Another hash installs again, which
+    catches what cannot be compared (a URL, an option, a comment too, harmlessly); `making` is made
+    anew, `installing` finished. An environment made by hand has no record: its `packages` need
+    none, its `requirements` are installed once. What is no longer listed stays, as in pip.
+    (d) **Made anew** when its Python is gone, is another minor version than it was made with, or
+    `python` is set and names another: compiled packages are built for one. The directory is
+    emptied, not replaced, so its owner and place stay. (e) **`nodeModules`** runs `npm ci` when the
+    lock file's SHA-256, `dev` or the major version of Node.js is not the one recorded in
+    `node_modules/.fettle`, or when a direct dependency is not at the lock file's version. `npm ci`
+    empties `node_modules` first, so a record there is gone during an install and after one that
+    failed. The versions are read by `node` from JSON files, running nothing of the project's. A
+    lock file is needed: without one two hosts differ. (f) **`npmPackage`** reads the version in
+    npm's global directory; only `latest` asks the registry, and the version the plan showed is the
+    one installed (244). A mark beside the package, made before an install and removed after, finds
+    one that was cut short. (g) **The account.** Both tools run code of the packages. They run as
+    `owner`, else as the account the environment or the project's directory belongs to, or for a new
+    environment the owner of the directory above; as root only where that is root. A root login also
+    runs the probe's Python as the environment's account, since an environment's owner can put code
+    in it. The account's own home is `HOME`, for its settings and cache; one without a home it can
+    write to has a temporary one. An `npmPackage` is installed by the login. (h) **A missing tool**
+    is deferred to a package before (229), else the error names the package: `python3-venv` or
+    `python3.12-venv` on Debian and Ubuntu, `python3` or `python3.12` on the RHEL family and Fedora,
+    `python3` on Alpine; `npm` on all. (i) **Order**, with no `after`: after the packages of the
+    tool, the `user` and `group`, the directory, checkout or archive that holds the place, and
+    every resource that makes or edits the file that lists the packages. (j) **The system's own
+    Python is refused by having no form**: where the distribution marks it (PEP 668) pip refuses too,
+    and `--break-system-packages` is never passed. A distribution's package, or a `venv` with a
+    `symlink` to its command, does it. (k) **Diagnostics**: E0550 an entry of `packages` that is not
+    a name with extras and versions; E0551 one package twice; E0552 a `python` that is neither a
+    command nor an absolute path; E0553 an `npmPackage`'s name; E0554 its `version`. Computed ones
+    are refused at plan in the same words. (l) A `recurse` leaves an environment and a
+    `node_modules` whole, and a `purge` keeps them. gem, Composer, cpanm, conda, Poetry, uv, yarn and
+    pnpm have no kind: a `command` with a guard, or with `on` the checkout, runs them.

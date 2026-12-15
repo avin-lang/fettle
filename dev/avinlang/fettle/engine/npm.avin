@@ -178,7 +178,8 @@ class NodeModulesProvider(): Provider
     val body = StringWriter()
     body.write(s"d=$q\n")
     if owned.nonEmpty then body.write(ownerTreeLines(node, "-hR ", "\"$d/node_modules\"", true)?)
-    if delta.changes.length > owned.length
+    val installs = delta.changes.length > owned.length
+    if installs
       val lines = StringWriter()
       lines.write(hashFunction)
       lines.write(s"cd $q\n")
@@ -195,7 +196,15 @@ class NodeModulesProvider(): Provider
       lines.write("n=$(node --version)\nn=${n#v}\nmkdir -p node_modules\n")
       lines.write(s"echo \"lock=$$h dev=${devWord(node)} node=$${n%%.*}\" >node_modules/.fettle\n")
       body.write(asInstaller(user, lines.text)?)
-    Ok([Step(script(body.text), Array.empty[byte](), s"npm ci in $q")])
+    Ok(
+      [
+        Step(
+          script(body.text),
+          Array.empty[byte](),
+          if installs then s"npm ci in $q" else s"give $q/node_modules its owner"
+        )
+      ]
+    )
 
 // --- npmPackage ------------------------------------------------------------------------------------
 
@@ -220,7 +229,7 @@ private npmProbe(node: Node, name: string, latest: bool) -> Result[Command, stri
   val out = StringWriter()
   out.write(s"n=${quote(name)?}\nk=${quote(npmMark(name))?}\n")
   out.write("if command -v npm >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then\n  echo npm=yes\n")
-  out.write("  (cd / || exit\n  c=$(mktemp -d) || exit\n  trap 'rm -rf \"$c\"' EXIT\n")
+  out.write("  (cd / || exit\n" + realHome + "  c=$(mktemp -d) || exit\n  trap 'rm -rf \"$c\"' EXIT\n")
   out.write("  npm_config_cache=$c npm_config_update_notifier=false npm_config_logs_max=0\n")
   out.write("  export npm_config_cache npm_config_update_notifier npm_config_logs_max\n")
   out.write("  r=$(npm root --global 2>/dev/null)\n  printf 'root=%s\\n' \"$r\"\n")

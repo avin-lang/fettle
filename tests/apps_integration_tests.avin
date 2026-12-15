@@ -1,0 +1,298 @@
+module tests
+
+// Integration tests of `venv`, `nodeModules` and `npmPackage` (decision 256) on the targets of
+// `tests/integration/`. What pip and npm install is made by the tests and lies on the target: wheels
+// in a directory, and a registry of one package that listens on the target's loopback. Python and npm
+// themselves come from the target's distribution; PyPI and the npm registry are never asked.
+import avin.fs
+
+import dev.avinlang.fettle.cli.{RunArgs, apply as applyCommand, plan as planCommand, plans as runPlans}
+import dev.avinlang.fettle.localfile.{sourceBytes}
+import dev.avinlang.fettle.report.{showRunPlan}
+import dev.avinlang.fettle.transport.{BecomeTransport, SshTransport, Sudo, Transport}
+
+// A target, with a project in `dir` that runs against it, and an account of this run's own, `who`.
+private class AppHost(val ssh: SshTransport, val alias: string, val dir: string, val kh: string, val who: string)
+  val root: Transport = BecomeTransport(ssh, Sudo)
+
+  // What `script` prints as root.
+  sh(script: string) -> string = outOf(root, script)
+
+  // The role's body, for the runs that follow.
+  body(lines: Vector[string]) = writeProject(dir, direct(alias, kh).get, "Sudo", lines)
+
+  plan() -> int = planCommand(boxArgs(dir, kh))
+  apply() -> int = applyCommand(boxArgs(dir, kh) ++ ["--yes"])
+
+  // The plan as it is printed, each run of blanks one.
+  planned() -> string = runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
+    noVaults()
+  ).map(showRunPlan).getOrElse("").split(" ").filter(w -> w.nonEmpty).mkString(" ")
+
+  // The body applied, and a plan of it afterwards that has nothing to do.
+  converges()
+    assertEq(plan(), 2)
+    assertEq(apply(), 0)
+    assertEq((planned(), plan()).1, 0)
+
+  // Makes the account, and puts what the local directory `from` holds in `to` on the target.
+  ready(from: string, to: string)
+    val tar = s"$dir/up.tar"
+    _ = shOut(s"cd ${sq(from)} && COPYFILE_DISABLE=1 tar -cf ${sq(tar)} .")
+    assertEq(
+      sh(
+        s"rm -rf $to; id $who >/dev/null 2>&1 || useradd -m -s /bin/sh $who 2>/dev/null || adduser -D -s /bin/sh $who; mkdir -p $to && echo made"
+      ),
+      "made\n"
+    )
+    val sent = root.run(s"tar -xf - -C $to && chmod -R a+rX $to", sourceBytes(tar).ok.get)
+    assertEq(sent.map(r -> r.succeeded), Ok(true))
+
+  // Removes the account and `to`.
+  close(to: string)
+    _ = sh(
+      s"rm -rf $to; id $who >/dev/null 2>&1 && { userdel -r $who 2>/dev/null || deluser --remove-home $who; }; true"
+    )
+    _ = ssh.close()
+    _ = fs.removeDirAll(dir)
+
+// The target `alias`, or `None` where it is not up.
+private appHost(alias: string, who: string) -> Option[AppHost] = onTarget(alias).map(t ->
+  val (dir, kh) = scratchKnownHosts()
+  AppHost(t, alias, dir, kh, who)
+)
+
+private val venvDir: string = named("/srv/fettle-venv")
+
+// A project whose requirements file holds `requirements`, its environment with `fettle-b` too, and a
+// command that notes each change of the environment. The package `python` brings Python.
+private venvBody(h: AppHost, python: string, requirements: string) -> Vector[string] = [
+  s"package \"$python\"",
+  s"directory \"$venvDir/app\"",
+  s"  owner = \"${h.who}\"",
+  s"val env = venv \"$venvDir/app/venv\"",
+  s"  requirements = \"$venvDir/app/requirements.txt\"",
+  "  packages = [\"Fettle_B\"]",
+  s"file \"$venvDir/app/requirements.txt\"",
+  s"  content = \"$requirements\\n\"",
+  "command \"note\"",
+  s"  run = sh\"echo ran >>$venvDir/log\"",
+  "  on env -> run"
+]
+
+// An environment's life on the target `alias`, as root for an account that owns its directory: made,
+// left alone, moved with its requirements file, its interpreter broken and mended, an install that
+// fails found again, and removed. `without` first takes Python's package away.
+private venvOn(alias: string, python: string, without: string)
+  val h = appHost(alias, account("fettlevenv")) match
+    Some(x) -> x
+    None -> return
+  val files = scratchDir("venv-it")
+  wheelsIn(files)
+  h.ready(files, venvDir)
+  _ = h.sh(without)
+  // The account's own settings name the only index there is.
+  _ = h.sh(
+    s"su -s /bin/sh ${h.who} -c 'mkdir -p ~/.config/pip && printf \"[global]\\nno-index = true\\nfind-links = $venvDir/wheels\\n\" >~/.config/pip/pip.conf'"
+  )
+  val env = s"$venvDir/app/venv"
+  val version = () -> h.sh(
+    s"$env/bin/python -B -c 'import fettle_a, fettle_b; print(fettle_a.version, fettle_b.version)'"
+  ).trim
+  val notOwned = () -> h.sh(s"find $env ! -user ${h.who} | head -n 3")
+
+  h.body(venvBody(h, python, "fettle-a==1.0"))
+  if without.nonEmpty then assert(h.planned().contains("is not installed yet"), h.planned())
+  h.converges()
+  assertEq(version(), "1.0 1.0")
+  assertEq(notOwned(), "")
+  assertEq(h.sh(s"cat $venvDir/log"), "ran\n")
+
+  // A new requirements file, put there in the same run: the service command notes it.
+  h.body(venvBody(h, python, "fettle-a[more]==2.0"))
+  h.converges()
+  assertEq(version(), "2.0 1.0")
+  assertEq(h.sh(s"cat $venvDir/log"), "ran\nran\n")
+
+  // What pip cannot find fails, and is found again though the file is as it was.
+  h.body(venvBody(h, python, "fettle-a==9.9"))
+  assertEq(h.apply(), 1)
+  h.body(venvBody(h, python, "fettle-a==2.0"))
+  assertEq(h.apply(), 0)
+  assertEq(h.plan(), 0)
+
+  // The interpreter taken away by an upgrade of the distribution.
+  _ = h.sh(s"rm $env/bin/python* && ln -s /usr/bin/python3.0 $env/bin/python")
+  assert(h.planned().contains("rebuild: its Python 3."), h.planned())
+  h.converges()
+  assertEq(version(), "2.0 1.0")
+  assertEq(notOwned(), "")
+
+  h.body([s"venv \"$env\"", "  present = false"])
+  h.converges()
+  assertEq(h.sh(s"ls -A $venvDir/app"), "requirements.txt\n")
+  _ = fs.removeDirAll(files)
+  h.close(venvDir)
+
+@test(
+    "ssh target: a venv on debian12 after python3-venv, as its directory's owner: made, moved, mended, removed",
+    timeout: 400
+)
+venvDebian() = venvOn(
+  "fettle-debian12",
+  "python3-venv",
+  "apt-get remove -y -q python3-venv python3.11-venv >/dev/null 2>&1; true"
+)
+
+@test("ssh target: a venv on alpine3, as its directory's owner: made, moved, mended, removed", timeout: 400)
+venvAlpine() = venvOn("fettle-alpine3", "python3", "")
+
+@test("ssh target: a venv on rocky9 (Python 3.9), as its directory's owner: made, moved, mended, removed", timeout: 400)
+venvRocky() = venvOn("fettle-rocky9", "python3", "")
+
+private val npmDir: string = named("/srv/fettle-npm")
+
+// The package of the test's registry, in a scope of this run's own.
+private val npmName: string = s"@fettle-${token()}/it"
+
+// A registry of the package `$2` on the loopback port `$1`, serving the tar files of the directory `$3`,
+// one for each line of its file `versions`, the last the newest; its pid goes to `$3/pid`.
+private val registry: string = "echo $$ >\"$3/pid\"\nexec python3 -c 'import socket, sys, time\n"
+  + "port, name, top = sys.argv[1:]\n"
+  + "s = socket.socket()\n"
+  + "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+  + "s.bind((\"127.0.0.1\", int(port)))\n"
+  + "s.listen(16)\n"
+  + "s.settimeout(1)\n"
+  + "end = time.time() + 600\n"
+  + "def answer(path):\n"
+  + "  if path.endswith(\".tgz\"): return open(top + \"/\" + path.split(\"/\")[-1], \"rb\").read()\n"
+  + "  vs = open(top + \"/versions\").read().split()\n"
+  + "  one = \"\\\"%s\\\": {\\\"name\\\": \\\"%s\\\", \\\"hasInstallScript\\\": true, \\\"version\\\": \\\"%s\\\", \\\"dist\\\": {\\\"tarball\\\": \\\"http://127.0.0.1:%s/%s.tgz\\\"}}\"\n"
+  + "  all = \", \".join(one % (v, name, v, port, v) for v in vs)\n"
+  + "  return (\"{\\\"name\\\": \\\"%s\\\", \\\"dist-tags\\\": {\\\"latest\\\": \\\"%s\\\"}, \\\"versions\\\": {%s}}\" % (name, vs[-1], all)).encode()\n"
+  + "while time.time() < end:\n"
+  + "  try: c, _ = s.accept()\n"
+  + "  except OSError: continue\n"
+  + "  try:\n"
+  + "    c.settimeout(5)\n"
+  + "    b = answer(c.recv(65536).decode().split()[1])\n"
+  + "    c.sendall(b\"HTTP/1.0 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n\" % len(b) + b)\n"
+  + "  except Exception: c.sendall(b\"HTTP/1.0 404 Not Found\\r\\nContent-Length: 0\\r\\n\\r\\n\")\n"
+  + "  c.close()' \"$1\" \"$2\" \"$3\""
+
+// A Node.js project whose lock file holds `version` of the registry's package, its `node_modules`, the
+// package for the whole host at `global`, and a command that notes each change of the dependencies.
+private npmBody(h: AppHost, port: int, version: string, global: string) -> Vector[string]
+  val n = "\"" + npmName + "\""
+  val at = s"{\"version\": \"$version\", \"hasInstallScript\": true, \"resolved\": \"http://127.0.0.1:$port/$version.tgz\"}"
+  _ = fs.writeText(
+    h.dir + "/package.json",
+    s"{\"name\": \"app\", \"version\": \"1.0.0\", \"dependencies\": {$n: \"$version\"}}\n"
+  )
+  _ = fs.writeText(
+    h.dir + "/package-lock.json",
+    s"{\"name\": \"app\", \"version\": \"1.0.0\", \"lockfileVersion\": 2, \"requires\": true, \"packages\": {" + s"\"\": {\"name\": \"app\", \"version\": \"1.0.0\", \"dependencies\": {$n: \"$version\"}}, "
+      + s"\"node_modules/$npmName\": $at}, \"dependencies\": {$n: $at}}\n"
+  )
+  [
+    s"val deps = nodeModules \"$npmDir/app\"",
+    s"npmPackage \"$npmName\"",
+    s"  version = \"$global\"",
+    s"file \"$npmDir/app/package.json\"",
+    "  content = local(\"package.json\")",
+    s"file \"$npmDir/app/package-lock.json\"",
+    "  content = local(\"package-lock.json\")",
+    s"directory \"$npmDir/app\"",
+    s"  owner = \"${h.who}\"",
+    "package \"npm\"",
+    "command \"note\"",
+    s"  run = sh\"echo ran >>$npmDir/log\"",
+    "  on deps -> run"
+  ]
+
+// What npm installs on the target `alias`: a project's dependencies, as the account that owns the
+// project, and a package for the whole host, as root; moved, the latest followed, an install cut
+// short found again, and both removed. `without` first takes npm away.
+private npmOn(alias: string, without: string)
+  val h = appHost(alias, account("fettlenpm")) match
+    Some(x) -> x
+    None -> return
+  val port = runId(7000)
+  val files = scratchDir("npm-it")
+  for v in ["1.0.0", "2.0.0", "3.0.0"]
+    // Its install script writes who runs it.
+    put(
+      files,
+      "package/package.json",
+      s"{\"name\": \"$npmName\", \"version\": \"$v\", \"scripts\": {\"postinstall\": \"id -un >who\"}}\n"
+    )
+    _ = shOut(s"cd ${sq(files)} && COPYFILE_DISABLE=1 tar -czf $v.tgz package")
+  put(files, "versions", "1.0.0\n2.0.0\n")
+  h.ready(files, npmDir)
+  _ = h.sh(without)
+  val scope = npmName.split("/")(0)
+  val setting = s"$scope:registry=http://127.0.0.1:$port/"
+  _ = h.sh(s"echo '$setting' >>~root/.npmrc; su -s /bin/sh ${h.who} -c \"echo '$setting' >~/.npmrc\"")
+  _ = h.sh(s"setsid sh -c ${sq(registry)} registry $port $npmName $npmDir >/dev/null 2>&1 </dev/null &")
+  val local = (f: string) -> s"$npmDir/app/node_modules/$npmName/$f"
+  val global = (f: string) -> "\"$(npm root -g)/" + npmName + "/" + f + "\""
+  val versionOf = (f: string) -> h.sh(s"sed -n 's/.*\"version\": \"\\([^\"]*\\)\".*/\\1/p' $f").trim
+
+  h.body(npmBody(h, port, "1.0.0", "1.0.0"))
+  if without.nonEmpty then assert(h.planned().contains("(npm is not installed yet)"), h.planned())
+  h.converges()
+  assertEq((versionOf(local("package.json")), versionOf(global("package.json"))), ("1.0.0", "1.0.0"))
+  assertEq(h.sh(s"cat ${local("who")} ${global("who")}"), s"${h.who}\nroot\n")
+  assertEq(h.sh(s"find $npmDir/app/node_modules ! -user ${h.who}"), "")
+
+  // A new lock file in the same run, and the newest version for the host.
+  h.body(npmBody(h, port, "2.0.0", "latest"))
+  h.converges()
+  assertEq((versionOf(local("package.json")), versionOf(global("package.json"))), ("2.0.0", "2.0.0"))
+  assertEq(h.sh(s"cat $npmDir/log"), "ran\nran\n")
+  _ = h.sh(s"echo 3.0.0 >>$npmDir/versions")
+  assert(h.planned().contains(s"npmPackage $npmName 2.0.0 -> 3.0.0"), h.planned())
+  h.converges()
+
+  // A package the registry does not hold fails, and both are found unfinished.
+  h.body(npmBody(h, port, "9.0.0", "latest"))
+  assertEq(h.apply(), 1)
+  h.body(npmBody(h, port, "2.0.0", "latest"))
+  h.converges()
+  h.body([s"npmPackage \"$npmName\"", "  version = \"9.0.0\""])
+  assertEq(h.apply(), 1)
+  h.body([s"npmPackage \"$npmName\"", "  version = \"3.0.0\""])
+  assert(h.planned().contains("finish an interrupted install"), h.planned())
+  h.converges()
+
+  h.body(
+    [
+      s"nodeModules \"$npmDir/app\"",
+      "  present = false",
+      s"npmPackage \"$npmName\"",
+      "  present = false"
+    ]
+  )
+  h.converges()
+  assertEq(
+    // npm keeps the directory of the scope, empty.
+    h.sh(s"ls $npmDir/app; cd \"$$(npm root -g)\" && ls -A $scope && rmdir $scope"),
+    "package-lock.json\npackage.json\n"
+  )
+  _ = h.sh(s"kill $$(cat $npmDir/pid); sed -i '/^$scope:/d' ~root/.npmrc; [ -s ~root/.npmrc ] || rm -f ~root/.npmrc")
+  _ = fs.removeDirAll(files)
+  h.close(npmDir)
+
+@test(
+    "ssh target: nodeModules and npmPackage on debian12: installed as owner and root, moved, finished, removed",
+    timeout: 600
+)
+npmDebian() = npmOn("fettle-debian12", "")
+
+@test(
+    "ssh target: nodeModules and npmPackage on alpine3, after its npm: installed, moved, finished, removed",
+    timeout: 400
+)
+npmAlpine() = npmOn("fettle-alpine3", "apk del -q npm >/dev/null 2>&1; true")
