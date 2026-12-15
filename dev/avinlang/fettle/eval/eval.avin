@@ -100,6 +100,8 @@ class Evaluator(
   private val touched = Buffer[ResourceId]()
   // The resources the role being called has declared, for `after` and `val g = role(…)`.
   private var made = Buffer[ResourceId]()
+  // The qualified names of the roles being called, the outermost first.
+  private var calling: List[string] = []
   // For each block being run, innermost last, the triggers written in it or in a block inside it
   // that name a value the block binds after them (decision 233), made once the block has bound it.
   private val laterOns = Buffer[Buffer[LaterOn]]()
@@ -369,9 +371,8 @@ class Evaluator(
 
   // --- Statements ------------------------------------------------------------------------------
 
-  // The role `n` names where it is written, at `at`.
-  private roleAt(n: string, at: Span) -> Option[RoleDecl] =
-    scopes.resolve(n, at.file, q -> roles.contains(q)).flatMap(q -> roles.get(q))
+  // The qualified name of the role `n` names where it is written, at `at`.
+  private roleAt(n: string, at: Span) -> Option[string] = scopes.resolve(n, at.file, q -> roles.contains(q))
 
   // The qualified name of the value `n` names where it is written, at `at`.
   private valAt(n: string, at: Span) -> Option[string] = scopes.resolve(n, at.file, q -> vals.contains(q))
@@ -379,11 +380,15 @@ class Evaluator(
   // A role call in statement position; answers the resources it declared.
   private callStatement(call: Expr, env: List[(string, Value)], user: string) -> List[ResourceId] = call match
     CallE(NameE(n, ns), args, s) -> roleAt(n, ns) match
-      Some(r) ->
+      Some(q) ->
+        val r = roles(q)
         val outer = made
         made = Buffer[ResourceId]()
         val bound = bindArgs(r.params, args, env)
+        val callers = calling
+        calling = callers ++ [q]
         block(r.body, bound, user)
+        calling = callers
         val mine = made.toList
         outer ++= mine
         made = outer
@@ -558,7 +563,7 @@ class Evaluator(
         _ -> ()
     val fields = spec.allFields.flatMap(f -> given.get(f.name).map((v, _) -> (f.name, v)).toList)
     val id = identityOf(r.kind, title, fields)
-    val index = builder.add(Node(id, fields, r.span, user))
+    val index = builder.add(Node(id, fields, r.span, user, calls = [calling]))
     made += id
     for t in titleRefs
       builder.find(t).foreach(from -> builder.order(from, index, Reference("title"), r.span))
@@ -639,7 +644,7 @@ class Evaluator(
       bound = bound ++ [(p.name, value)]
     val fields = bound ++ given.get("timeout").map(v -> ("timeout", v)).toList
     val id = ResourceId(r.kind, title)
-    val index = builder.add(Node(id, fields, r.span, user))
+    val index = builder.add(Node(id, fields, r.span, user, calls = [calling]))
     made += id
     for (field, t) in refs
       builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))

@@ -3,8 +3,8 @@ module dev.avinlang.fettle.report
 import avin.diff.{diffLines, renderUnified}
 
 import dev.avinlang.fettle.engine.{
-  Applied, Changed, Create, Entry, Failed, Modify, Op, Outcome, Plan, PlannedAction, Remove, Retry, Run, Skipped,
-  Unchanged, Wait, Waited
+  Applied, Aside, Changed, Create, Entry, Failed, Held, Kept, Modify, Needed, Op, Outcome, Plan, PlannedAction, Remove,
+  Retry, Run, Skipped, Unchanged, Wait, Waited
 }
 
 import dev.avinlang.fettle.facts.{Facts}
@@ -68,6 +68,25 @@ private actionText(p: Plan, a: PlannedAction) -> string
   if a.pending then why += "pending from an earlier run"
   s"${a.action} (${why.mkString("; ")})"
 
+// What applying a resource would do, as the line of one that is not selected says it.
+private wouldDo(op: Op) -> string = op match
+  Create -> "would be created"
+  Remove -> "would be removed"
+  Run(_) -> "would run"
+  Wait -> "would be waited for"
+  _ -> "would change"
+
+// The line of something a run of part of the program leaves undone.
+private asideLine(p: Plan, a: Aside) -> string = a match
+  Needed(k) ->
+    val e = p.entries(k)
+    val why = e.delta match
+      Ok(d) -> if d.summary.isEmpty then wouldDo(d.op) else s"${wouldDo(d.op)} (${d.summary})"
+      Err(x) -> s"cannot be planned: $x"
+    planLine("?", e.node.id, s"needed, but not selected: $why")
+  Held(x) -> planLine("?", p.graph.nodes(x.target).id, s"${actionText(p, x)}: skipped, so it stays pending")
+  Kept(x) -> planLine("?", x.id, s"${x.action} (pending from an earlier run): not selected, so it stays pending")
+
 // One host's part of the plan text.
 showHostPlan(p: Plan) -> string
   val out = StringWriter()
@@ -76,6 +95,7 @@ showHostPlan(p: Plan) -> string
   var i = 0
   for e in p.entries
     e.delta match
+      _ if !e.selected -> ()
       Err(why) ->
         out.write(planLine("x", e.node.id, s"cannot be planned: $why"))
         lines += 1
@@ -98,6 +118,8 @@ showHostPlan(p: Plan) -> string
     out.write(planLine(">", d.id, s"${d.action} (pending, but no longer declared: dropped)"))
     lines += 1
   if lines == 0 then out.write("  no changes\n")
+  for a in p.asides
+    out.write(asideLine(p, a))
   out.text
 
 // `n` and a noun, plural unless `n` is 1.
@@ -132,7 +154,8 @@ showHost(Ok(p)) = showHostPlan(p)
 showHost(Err(u)) = s"${u.host}\n  ${u.why}\n"
 
 // The summary line of a run's plan: every host counted, the changes of those that have a plan, the
-// resources that cannot be planned, and the hosts that were not reached or have no plan.
+// resources that cannot be planned, those a run of part of the program leaves out, and the hosts that
+// were not reached or have no plan.
 planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   val plans = hosts.flatMap(h -> h.toOption.toVector)
   val creates = plans.map(p -> p.count(Create)).sum
@@ -150,6 +173,8 @@ planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   val waits = plans.map(p -> p.count(Wait)).sum
   if waits > 0 then out.write(s" ${counted(waits, "condition")} to wait for.")
   if errors > 0 then out.write(s" ${counted(errors, "resource")} cannot be planned.")
+  val unselected = plans.map(p -> p.unselected).sum
+  if unselected > 0 then out.write(s" ${counted(unselected, "resource")} not selected.")
   if unreachable > 0 then out.write(s" ${counted(unreachable, "host")} unreachable.")
   if unplanned > 0 then out.write(s" ${counted(unplanned, "host")} not planned.")
   if late > 0 then out.write(s" ${counted(late, "host")} timed out.")
@@ -301,6 +326,12 @@ showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> stri
   for a in results
     for (k, n) in a.notes
       out.write(s"\nnote: ${a.plan.host} ${resourceLabel(a.plan.graph.nodes(k).id)}: $n\n")
+    for x in a.plan.asides
+      x match
+        Held(h) if h.sources.exists(s -> a.outcomes(s) == Changed) ->
+          val on = resourceLabel(a.plan.graph.nodes(h.target).id)
+          out.write(s"\nnote: ${a.plan.host} $on: ${h.action}: skipped, so it stays pending\n")
+        _ -> ()
   out.text
 
 // The apply's ending for hosts that were all applied.

@@ -8,8 +8,16 @@ import dev.avinlang.fettle.syntax.{Diagnostic, Span}
 // One resource of a host's desired state: its identity, its fields in the order its kind declares
 // them, where it was declared, the user it runs as (`as "postgres"`), empty for the default, and the
 // path of the `directory` whose `source` or `purge` made it, empty for a resource declared itself
-// (decisions 163 and 166).
-data Node(id: ResourceId, fields: List[(string, Value)], span: Span, user: string, tree: string = "")
+// (decisions 163 and 166). `calls` holds, for each place the program declares it, the qualified names
+// of the roles being called there, the outermost first (decision 248).
+data Node(
+    id: ResourceId,
+    fields: List[(string, Value)],
+    span: Span,
+    user: string,
+    tree: string = "",
+    calls: List[List[string]] = []
+)
 
 impl Node
   // The field `name`, if the resource sets it.
@@ -73,6 +81,23 @@ impl Graph
 
   // The resource `e` makes wait for `earlier(e)`.
   later(e: Edge) -> int = if reversed(e) then e.from else e.to
+
+  // For each resource, whether it is one of `of` or goes before one of them, at any remove.
+  needed(of: Vector[int]) -> Vector[bool]
+    val out = nodes.map(_ -> false).toBuffer()
+    val left = Buffer[int]()
+    for k in of
+      if !out(k)
+        out(k) = true
+        left += k
+    while !left.isEmpty
+      val k = left.remove(left.length - 1)
+      for e in edges
+        val before = earlier(e)
+        if later(e) == k && !out(before)
+          out(before) = true
+          left += before
+    out.toVector
 
 // Whether applying `n` removes: it is declared absent (`present = false`), or it is a directory's
 // `purge` (decision 168). What must exist before a resource to create it is removed after it, so an
@@ -151,6 +176,7 @@ class GraphBuilder
             false,
             [(earlier.span, "first declared here")]
           )
+        nodes(i) = earlier with {calls = earlier.calls ++ node.calls.filter(c -> !earlier.calls.contains(c))}
         i
       None ->
         val i = nodes.length
@@ -213,7 +239,9 @@ class GraphBuilder
         _ -> ()
       if root.field("purge") == Some(BoolV(true))
         val timeout = root.field("timeout").map(v -> [("timeout", v)]).getOrElse([])
-        val purge = add(Node(ResourceId("purge", root.id.title), timeout.toList, root.span, root.user, root.id.title))
+        val purge = add(
+          Node(ResourceId("purge", root.id.title), timeout.toList, root.span, root.user, root.id.title, root.calls)
+        )
         order(k, purge, Purges, root.span)
         fresh += purge
       if fresh.isEmpty then continue
@@ -240,7 +268,7 @@ class GraphBuilder
       ] ++ shared ++ [("mode", mode)] ++ timeout
     ).toList
     val kind = if entry.dir then "directory" else "file"
-    Node(identityOf(kind, path, fields), fields, root.span, root.user, root.id.title)
+    Node(identityOf(kind, path, fields), fields, root.span, root.user, root.id.title, root.calls)
 
   // The graph: known relationships added, every resource ordered after what it needs and otherwise
   // in declaration order (what a directory's declaration made right after it), the resources

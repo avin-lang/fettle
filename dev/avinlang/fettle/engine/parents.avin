@@ -40,8 +40,8 @@ private mayMake(node: Node) -> Vector[Made]
     _ -> []
 
 // The paths `node` makes this run, by what its plan `d` found: its own path when it is created, and
-// an archive's `into` when it is missing and no `directory` of the graph makes it.
-private madeNow(node: Node, d: Delta, declared: Table[ResourceId, Node]) -> Vector[Made]
+// an archive's `into` when it is missing and no `directory` this run applies makes it.
+private madeNow(node: Node, d: Delta, declared: Table[ResourceId, Node], ctx: Context) -> Vector[Made]
   if d.op == Remove then return []
   val out = Buffer[Made]()
   for (m, i) in mayMake(node).zipWithIndex
@@ -49,7 +49,7 @@ private madeNow(node: Node, d: Delta, declared: Table[ResourceId, Node]) -> Vect
       if d.op == Create then out += m
     else if d.op != InSync && d.current.value("into") == "absent"
       declared.get(ResourceId("directory", m.file)) match
-        Some(n) if !removed(n) -> ()
+        Some(n) if !removed(n) && !ctx.left.contains(n.id) -> ()
         _ -> out += m
   out.toVector
 
@@ -60,17 +60,24 @@ declaredIn(graph: Graph) -> Table[ResourceId, Node]
     out(n.id) = n
   out
 
+// Whether a `directory` of the graph (its resources `declared`) declares `dir` and this run applies it.
+private appliesDirectory(declared: Table[ResourceId, Node], dir: string, ctx: Context) -> bool
+  val id = ResourceId("directory", dir)
+  declared.contains(id) && !ctx.left.contains(id)
+
 // The directories the plan of `graph` probes on the host, each with its shell word: the directory of
 // every path a resource may make, unless every host has it or a `directory` of the graph declares
 // it, once each, in the order the graph first names them. A path that is no shell word is left out;
-// its resource's own probe says why.
-parentsToProbe(graph: Graph) -> Vector[(string, string)]
+// its resource's own probe says why. The resources `ctx` leaves as they are make nothing and
+// declare nothing here.
+parentsToProbe(graph: Graph, ctx: Context) -> Vector[(string, string)]
   val declared = declaredIn(graph)
   val out = Buffer[(string, string)]()
   for node in graph.nodes
+    if ctx.left.contains(node.id) then continue
     for m in mayMake(node)
       val dir = parentOf(m.file)
-      if !given(dir) && !declared.contains(ResourceId("directory", dir)) && !out.exists((d, _) -> d == dir)
+      if !given(dir) && !appliesDirectory(declared, dir, ctx) && !out.exists((d, _) -> d == dir)
         hostPath(dir) match
           Ok(word) -> out += (dir, word)
           Err(_) -> ()
@@ -174,7 +181,7 @@ private earlierMakers(
 // What `node`, whose plan is `d`, needs of the directories its paths are in: an error when it cannot
 // be applied for them, else the directories it awaits. A directory above a path it keeps that the
 // graph (its resources `declared`) declares removed is an error. The directory of a path it makes
-// this run must be declared by a `directory` of the graph or be a directory on the host, as `found`
+// this run must be declared by a `directory` the run applies or be a directory on the host, as `found`
 // (from `readParents`) says; one missing from the host is awaited when resources before `node` that
 // still apply may make it (`earlierMakers`, asking `providers` of the kinds the program declares),
 // and an error otherwise. `ctx` holds the graph and what the plan found still to apply before `node`.
@@ -199,9 +206,9 @@ parentCheck(
         _ -> ()
       val up = parentOf(dir)
       dir = if up == dir then "" else up
-  for m in madeNow(node, d, declared)
+  for m in madeNow(node, d, declared, ctx)
     val dir = parentOf(m.file)
-    if given(dir) || declared.contains(ResourceId("directory", dir)) then continue
+    if given(dir) || appliesDirectory(declared, dir, ctx) then continue
     for k in ["file", "download", "archive"]
       declared.get(ResourceId(k, dir)) match
         Some(n) if !removed(n) -> return Err(
@@ -212,6 +219,10 @@ parentCheck(
       Some("other") -> return Err(s"${m.named(dir)} exists on the host and is not a directory ($place)")
       Some("absent") ->
         val makers = earlierMakers(node, dir, ctx, providers)
+        if makers.isEmpty && declared.contains(ResourceId("directory", dir))
+          return Err(
+            s"${m.named(dir)} does not exist on the host, and `directory $dir`, which makes it, is not selected ($place)"
+          )
         if makers.isEmpty
           return Err(
             s"${m.named(dir)} does not exist on the host and is not declared ($place); declare it with `directory \"$dir\"`"

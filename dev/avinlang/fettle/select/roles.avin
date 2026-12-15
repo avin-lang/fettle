@@ -1,0 +1,146 @@
+module dev.avinlang.fettle.select
+
+import avin.collections.mutable.{Map as Table}
+import dev.avinlang.fettle.kinds.{builtinKinds}
+
+import dev.avinlang.fettle.syntax.{
+  AfterS, ApplyD, AsS, AssertS, CallE, CallS, Expr, FieldS, ForS, IfS, KindD, MatchS, NameE, OnS, ResourceS, RoleD,
+  Scopes, SourceFile, Stmt, ValS, qualified, subExprs
+}
+
+// The roles a program applies, read from the program alone: no host is asked, so a call only some
+// hosts make (under an `if`) is among them. They are the names `--only` and `--skip` take, and what
+// `fettle roles` lists.
+class AppliedRoles(files: List[SourceFile])
+  private val scopes = Scopes(files)
+  private val roles = Buffer[string]()
+  // The roles each role calls, and those each `apply` target is given, each once, in the order written.
+  private val calls = Table[string, Vector[string]]()
+  private val targets = Buffer[(string, Vector[string])]()
+  private val kinds = Buffer[string]()
+
+  for f in files
+    for d in f.decls
+      d match
+        RoleD(r) -> roles += qualified(f.moduleName, r.name)
+        KindD(k) -> kinds += k.name
+        _ -> ()
+  for f in files
+    for d in f.decls
+      d match
+        RoleD(r) ->
+          val found = Buffer[string]()
+          calledIn(r.body, f.path, found)
+          calls(qualified(f.moduleName, r.name)) = found.toVector
+        ApplyD(a) ->
+          val found = Buffer[string]()
+          for c in a.calls
+            calledBy(c, f.path, found)
+          val at = targets.indexWhere((t, _) -> t == a.target)
+          if at < 0 then targets += (a.target, found.toVector)
+          else targets(at) = (a.target, (targets(at).1 ++ found).distinct)
+        _ -> ()
+
+  private calledBy(e: Expr, path: string, out: Buffer[string])
+    e match
+      CallE(NameE(n, _), _, _) -> scopes.resolve(n, path, q -> roles.contains(q)) match
+        Some(q) -> if !out.contains(q) then out += q
+        None -> ()
+      _ -> ()
+    for x in subExprs(e)
+      calledBy(x, path, out)
+
+  private calledIn(body: List[Stmt], path: string, out: Buffer[string])
+    for s in body
+      s match
+        CallS(c, after, _, _) ->
+          for x in c :: after
+            calledBy(x, path, out)
+        ValS(_, v, _) -> calledBy(v, path, out)
+        ResourceS(r, _, _) ->
+          calledBy(r.title, path, out)
+          calledIn(r.body, path, out)
+        FieldS(_, v, _) -> calledBy(v, path, out)
+        IfS(c, t, e, _) ->
+          calledBy(c, path, out)
+          calledIn(t, path, out)
+          calledIn(e, path, out)
+        ForS(_, over, b, _) ->
+          calledBy(over, path, out)
+          calledIn(b, path, out)
+        MatchS(x, arms, _) ->
+          calledBy(x, path, out)
+          for a in arms
+            calledIn(a.body, path, out)
+        AsS(_, b, _) -> calledIn(b, path, out)
+        OnS(xs, _, _) ->
+          for x in xs
+            calledBy(x, path, out)
+        AfterS(xs, _) ->
+          for x in xs
+            calledBy(x, path, out)
+        AssertS(c, _, _) -> calledBy(c, path, out)
+        _ -> ()
+
+  // The qualified name of every role an `apply` calls, at any remove, each once, a role before those
+  // it calls.
+  names -> Vector[string]
+    val out = Buffer[string]()
+    for (_, rs) in targets
+      for r in rs
+        reach(r, out)
+    out.toVector
+
+  private reach(role: string, out: Buffer[string])
+    if out.contains(role) then return
+    out += role
+    for r in calls(role)
+      reach(r, out)
+
+  // The name `--only` takes for the role `role`, as short as tells it from the others in `all`: its
+  // own, or its module's and its own where another module's role is applied by the same name.
+  private short(role: string, all: Vector[string]) -> string
+    val own = role.slice(role.lastIndexOf(".") + 1, role.byteLength)
+    if all.count(r -> namesRole(own, r)) > 1 then role else own
+
+  // The names `--only` takes for the roles applied.
+  shortNames -> Vector[string]
+    val all = names
+    all.map(r -> short(r, all))
+
+  // What `fettle roles` prints: each `apply` target, in the order written, and under it the roles it
+  // is given, each with the roles it calls indented below it.
+  shown -> string
+    val out = StringWriter()
+    val all = names
+    for (t, rs) in targets
+      out.write(s"apply $t\n")
+      for r in rs
+        tree(r, 1, all, out)
+    out.text
+
+  private tree(role: string, depth: int, all: Vector[string], out: StringWriter)
+    out.write(s"${"  ".repeat(depth)}${short(role, all)}\n")
+    for r in calls(role)
+      tree(r, depth + 1, all, out)
+
+  // Why a name of `s` can name nothing on any host: a role the program does not apply, or a resource
+  // of a kind there is none of. `near` answers the known name nearest to one, if any is near.
+  unknown(s: Selection, near: (string, Vector[string]) -> Option[string]) -> Option[string]
+    val all = names
+    val known = builtinKinds.map(k -> k.name).toVector ++ kinds ++ ["purge"]
+    val hint = (n: string, among: Vector[string], other: string) -> near(n, among) match
+      Some(x) -> s"; did you mean `$x`?"
+      None -> other
+    for t in s.only ++ s.skip
+      t match
+        RoleT(n) ->
+          if !all.exists(r -> namesRole(n, r))
+            if known.contains(n)
+              return Some(s"`$n` is a resource kind, not a role; name one resource with its title, as '$n <title>'")
+            return Some(
+              s"the program applies no role `$n`${hint(n, shortNames, "; `fettle roles` lists those it applies")}"
+            )
+        ResourceT(k, _) -> if !known.contains(k)
+          return Some(s"there is no resource kind `$k`, in `${t.shown}`${hint(k, known, "")}")
+    None
