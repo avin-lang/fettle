@@ -13,13 +13,13 @@ import dev.avinlang.fettle.project.{Project, checkProject}
 import dev.avinlang.fettle.graph.{durationText}
 
 import dev.avinlang.fettle.report.{
-  NotPlanned, NotRun, TimedOut, Unplanned, Unreached, progressLine, rebootLine, retryLine, runApplyStatus,
-  runPlanStatus, showRunApplied, showRunPlan
+  NotPlanned, NotRun, TimedOut, Unplanned, Unreached, applyTimedOut, progressLine, rebootLine, retryLine,
+  runApplyStatus, runPlanStatus, showRunApplied, showRunPlan
 }
 
 import dev.avinlang.fettle.syntax.{GroupD}
 import dev.avinlang.fettle.hosts.{Reach, reachOf as inventoryReach, selectedHosts, selectionTerms}
-import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn, fanOut}
+import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn, fanOut, printed}
 
 import dev.avinlang.fettle.transport.{
   BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Passphrases, RenewableTransport,
@@ -437,6 +437,14 @@ rolloutOf(ts: Vector[Target], maxFailures: Option[int]) -> Rollout
   val limits = asked.flatMap(r -> r.maxFailures.toVector) ++ maxFailures.toVector
   Rollout(batches.minOption.getOrElse(0), limits.minOption)
 
+// What applying `plan` gave, in at most `limit` where there is one: a host that takes longer is cut
+// off, `TimedOut`, with the limit and what it was at work on then.
+appliedWithin(engine: Engine, plan: Plan, limit: Option[Duration]) -> Result[Applied, Unplanned] = limit match
+  None -> Ok(engine.apply(plan))
+  Some(d) -> withTimeout(d, _ -> engine.apply(plan)) match
+    Some(x) -> Ok(x)
+    None -> Err(Unplanned(plan.host, TimedOut, applyTimedOut(d.toMillis, engine.atWork, engine.restarting)))
+
 // The work of the host `t` in a run (`fanOut`): reached as `config` says, planned, and applied
 // once its turn says so. Its transport is made, used and closed on the host's own thread, and is
 // closed when the host has no plan, once it is applied, when it is told not to go on, and when it
@@ -459,28 +467,17 @@ private hostWork(
         Err(why) ->
           _ = transport.close()
           Err(Unplanned(t.name, NotPlanned, why))
-  val late = (d: Duration, doing: string) -> Unplanned(
-    t.name,
-    TimedOut,
-    s"it did not finish $doing in ${durationText(d.toMillis)}"
-  )
   val made: Result[(Engine, Plan), Unplanned] = a.hostTimeout match
     None -> reachAndPlan()
     Some(d) -> withTimeout(d, _ -> reachAndPlan()) match
       Some(x) -> x
       None ->
         opened.foreach(x -> _ = x.close())
-        Err(late(d, "planning"))
+        Err(Unplanned(t.name, TimedOut, s"it did not finish planning in ${durationText(d.toMillis)}"))
   val rest = (_: Out, turn: Turn) -> made match
     Ok((engine, plan)) ->
       val applied: HostApplied = turn match
-        Go -> a.hostTimeout match
-          None -> Some(Ok(engine.apply(plan)))
-          Some(d) -> withTimeout(d, _ -> engine.apply(plan)) match
-            Some(x) -> Some(Ok(x))
-            None ->
-              val waiting = if engine.restarting then ", and was waiting for it to come back from a reboot" else ""
-              Some(Err(late(d, s"applying$waiting")))
+        Go -> Some(appliedWithin(engine, plan, a.hostTimeout))
         Held -> Some(Err(Unplanned(t.name, NotRun, "it was not run: more hosts failed than the run allows")))
         Stop -> None
       _ = engine.transport.close()
@@ -634,7 +631,7 @@ apply(args: Vector[string]) -> int
 // neither is one with no plan. When no host that may be applied has work, the run ends, and so it does
 // when `--only` and `--skip` name nothing on the hosts planned.
 private confirmed(ps: Vector[HostPlan], a: RunArgs) -> Option[int]
-  print(showRunPlan(ps))
+  printed(false, showRunPlan(ps))
   misselected(a, ps) match
     Some(e) -> return Some(failed(e))
     None -> ()
