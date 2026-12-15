@@ -72,3 +72,7 @@ shows the same plan, asks once, and changes only what differs.
 
 The language is specified in [`docs/design.md`](docs/design.md). Building from source and running
 the tests are in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## License
+
+fettle is released under the [ISC License](LICENSE).
