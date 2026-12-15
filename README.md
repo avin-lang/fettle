@@ -996,9 +996,11 @@ base64 that is not a key of its type, options written before it, more than one l
 `options` is what the line holds before the key, as sshd reads it, one word with spaces only inside
 double quotes (`E0462`). `path` is another file than `~/.ssh/authorized_keys`, absolute
 (`/etc/ssh/authorized_keys/deploy`) or from the home (`.ssh/authorized_keys2`); `%u` and sshd's
-other tokens are not expanded (`E0463`). The key is its user, its type and its base64: a changed
-comment or `options` rewrites its line in place, a later copy of the key is removed, and a new key is
-added at the end of the file. Other keys, comments and blank lines are never touched, and a CRLF
+other tokens are not expanded (`E0463`). The key is its user and its fingerprint, and the plan names
+it as `ssh-keygen -l` and sshd's log do, by the fingerprint whole, then the comment:
+`authorizedKey deploy SHA256:Cb8JLjGLBnK0fP0Xkpke2tZbgLMEMTvNSnO6b9PKhuA (ci@build)`. A changed
+comment or `options` rewrites its line in place, a later copy of the key is removed, and a new key
+is added at the end of the file. Other keys, comments and blank lines are never touched, and a CRLF
 file gets CRLF lines. `present = false` removes every line of the key. A missing `~/.ssh` and file
 are made, owned by the user, modes 0700 and 0600, as a `user`'s keys are; any other directory of
 `path` must exist. A user the host lacks cannot be planned, unless a `user` before the key makes it

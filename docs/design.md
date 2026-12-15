@@ -3784,9 +3784,15 @@ user.
     `present`. The name is the frequent form's: a user and one field. `user`'s `authorizedKeys`
     (exclusive) stays for a user the program declares whole; this kind adds one key without owning
     the file, for `root`, a cloud image's `ubuntu`, or an account a package made. (b) **Identity**:
-    the user, the key's type and its base64, the first two words of `key`, and `path` when it is
-    given and not `~/.ssh/authorized_keys`; the name is `authorizedKey deploy "ssh-ed25519 AAAA…"`.
-    The comment and the options are not identity: the same key with another comment or other
+    the user, the key's SHA-256 fingerprint, and `path` when it is given and not
+    `~/.ssh/authorized_keys`. The name is OpenSSH's for a key (`ssh-keygen -l`, sshd's `Accepted
+    publickey` log line): the fingerprint whole, `SHA256:` and 43 base64 characters, unquoted, so
+    an operator can grep sshd's log for it, then the comment in parentheses when the line has one,
+    after a non-default path:
+    `authorizedKey deploy SHA256:Cb8JLjGLBnK0fP0Xkpke2tZbgLMEMTvNSnO6b9PKhuA (ci@build)`. The
+    first characters of a key line cannot name it, since every key of one type begins with the same
+    encoded header. A key that does not read is named by its first two words until the checker
+    refuses it. The comment and the options are not identity: the same key with another comment or other
     options is a change in place. Two declarations of one key for one user merge when identical and
     are `E0401` when they differ, as for every kind (the checker's `E0218` in a role), so a key has
     one comment and one set of options. (c) **`key`** is one line, the `.pub` file's, trimmed of
