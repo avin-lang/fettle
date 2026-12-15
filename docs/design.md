@@ -4223,8 +4223,8 @@ user.
     command, as one upgrade cures them all. `get` and `update` then write nothing, and never pick an
     older tag in silence: `get <url>@<version>` asks for one. A host named in a
     directory whose `fettle.hocon` is refused is not taken for an ad hoc one. (b) **`fettle` is read
-    first**: the refusal comes before any other error in the manifest, so one with fields of a later fettle says to upgrade and not that a field
-    is unknown. A list is read though no field takes one, and the need holds although what follows
+    first**: the refusal comes before any other error in the manifest, so one with fields of a later
+    fettle says to upgrade and not that a field is unknown. A list is read though no field takes one, and the need holds although what follows
     it cannot be read; so it is best written early. (c) **A development build** is the version its
     tree states, the last release's, as avin's is: a package that names a release not yet made is
     refused by it. A version means something once it is released, and a suffix such as `-dev` would be
