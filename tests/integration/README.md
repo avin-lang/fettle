@@ -93,7 +93,7 @@ The state directory is inside the git directory, and `.state/` is git-ignored; n
 committed.
 
 fettle's own SSH tests (`tests/ssh_integration_tests.avin`, and `tests/dnf_integration_tests.avin` for
-the dnf targets; every test named `ssh target: …`) read
+the dnf targets, `tests/apps_integration_tests.avin` for what pip and npm install; every test named `ssh target: …`) read
 the state directory's `ssh_config`, finding it as `targets.zsh` does. Without it, or with a target that does not answer, each says it is skipped and
 passes. To run them for real, from the repository root:
 

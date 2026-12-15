@@ -1,0 +1,85 @@
+## install into the virtual environment /srv/app/venv
+set -e
+d=/srv/app/venv
+mkdir "$d"
+chown app "$d"
+su -s /bin/sh app -c 'set -e
+cd /
+ours() { [ -d "${HOME:-}" ] && [ -O "$HOME" ] && [ -w "$HOME" ]; }
+ours || eval "HOME=~$(id -un)"
+export HOME
+ours || { HOME=$(mktemp -d); trap '\''rm -rf "$HOME"'\'' EXIT; }
+d=/srv/app/venv
+echo making >"$d/.fettle"
+find "$d" -mindepth 1 -maxdepth 1 ! -name .fettle -exec rm -rf {} +
+python3 -m venv "$d"
+echo installing >"$d/.fettle"
+if ! "$d/bin/python" -I -c '\''import pip'\'' 2>/dev/null; then "$d/bin/python" -I -m ensurepip; fi
+h=
+h=$("$d/bin/python" -I -B -c '\''import hashlib, os, re, sys
+def say(k, v): sys.stdout.write("%s=%s\n" % (k, v))
+say("python", "%d.%d" % sys.version_info[:2])
+if sys.version_info < (3, 8): sys.exit()
+try:
+    from importlib import metadata
+    from pip._vendor.packaging.requirements import Requirement
+    from pip._vendor.packaging.utils import canonicalize_name as canon
+except ImportError:
+    say("pip", "no")
+    sys.exit()
+say("pip", "yes")
+digest, wanted, seen = hashlib.sha256(), [], set()
+def read(name, listed):
+    name = os.path.abspath(name)
+    if name in seen: return
+    seen.add(name)
+    with open(name, "rb") as f: data = f.read()
+    digest.update(b"%d\n" % len(data) + data)
+    for line in re.sub(r"\\\r?\n", "", data.decode("utf-8", "replace")).splitlines():
+        line = re.sub(r"(^|\s)#.*", "", line).strip()
+        more = re.match(r"(-r|--requirement|-c|--constraint)[\s=]*(.+)", line)
+        if more:
+            if "://" not in more.group(2):
+                read(os.path.join(os.path.dirname(name), more.group(2)), listed and "r" in more.group(1)[:3])
+        elif listed and not line.startswith("-"):
+            wanted.append(re.split(r"\s--", line)[0])
+if sys.argv[1]:
+    try:
+        read(sys.argv[1], True)
+        say("hash", digest.hexdigest())
+    except OSError as e: say("unread", e.filename)
+have = {}
+for d in metadata.distributions():
+    try: have.setdefault(canon(d.metadata["Name"]), d)
+    except Exception: pass
+def holds(q, names): return any(q.marker.evaluate({"extra": n}) for n in names)
+def gap(r, met):
+    d = have.get(canon(r.name))
+    if d is None: return "-", ""
+    if not r.specifier.contains(d.version, prereleases=True): return d.version, ""
+    for extra in r.extras:
+        key = canon(r.name), canon(extra)
+        if key in met: continue
+        met.add(key)
+        for line in d.requires or []:
+            q = Requirement(line)
+            if q.marker and holds(q, (extra, canon(extra))) and not holds(q, ("",)) and gap(q, met):
+                return d.version, q.name
+told = set()
+for text in wanted + sys.argv[2:]:
+    try:
+        r = Requirement(text)
+        found = None if r.marker and not r.marker.evaluate() else gap(r, set())
+    except Exception: continue
+    name = r.name + ("[%s]" % ",".join(sorted(r.extras)) if r.extras else "")
+    if found and name not in told:
+        told.add(name)
+        say("need", " ".join((found[0], name, str(r.specifier).replace(" ", "") or "*", found[1])))'\'' /srv/app/requirements.txt | sed -n '\''s/^hash=//p'\'')
+cd /srv/app
+"$d/bin/python" -m pip install --disable-pip-version-check --no-input -r /srv/app/requirements.txt '\''gunicorn==23.0.0'\''
+cd /
+echo "done $h" >"$d/.fettle"
+'
+chgrp -hR web "$d"
+## input
+## end

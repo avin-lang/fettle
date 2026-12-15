@@ -7,9 +7,10 @@ import dev.avinlang.fettle.kinds.{
   cronVariableValueError, declaredKey, failTextEmpty, gitRefNameError, gitRevisionError, gitTargetFields, hostnameError,
   iniFieldCode, iniFieldError, keyOptionsError, keyPathError, kindNamed, linePatternError, localeBuiltin,
   localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError, mountPointError, mountWordError,
-  mountedAbsent, normalAbsolute, okStatusError, PathWait, rebootOnChange, rebootRetriesError, rebootWhenError,
-  recurseFileModeError, recurseModeError, recurseNothing, refusedPurge, refusedRecurse, RegexT, ReplacementT,
-  retriesError, serviceMaskedConflict, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
+  mountedAbsent, normalAbsolute, npmNameError, npmVersionError, okStatusError, PathWait, pythonError, rebootOnChange,
+  rebootRetriesError, rebootWhenError, recurseFileModeError, recurseModeError, recurseNothing, refusedPurge,
+  refusedRecurse, RegexT, ReplacementT, requirementError, requirementName, requirementTwice, retriesError,
+  serviceMaskedConflict, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
   waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
 }
 
@@ -1118,6 +1119,8 @@ class Checker(
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
     if r.kind == "gitCheckout" then gitCheckout(r, set.toVector)
+    if r.kind == "venv" then venvFields(r)
+    if r.kind == "npmPackage" then npmPackage(r)
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
@@ -1496,6 +1499,51 @@ class Checker(
           error("E0266", s"`depth` is 1 or more, and this is -$n", sp, "less than 1")
         FieldS("depth", IntE(n, sp), _) if n < 1 ->
           error("E0266", s"`depth` is 1 or more, and this is $n", sp, "less than 1")
+        _ -> ()
+
+  // A `venv`'s `packages` written out: each a package's name with its extras and versions (`E0550`),
+  // none of them twice (`E0551`); and its `python` a command or a path (`E0552`). Computed ones are
+  // checked when the host is planned, in the same words (decision 256).
+  private venvFields(r: ResourceDecl)
+    for s in r.body
+      s match
+        FieldS("packages", ListE(items, _), _) ->
+          val names = Buffer[string]()
+          for item in items
+            item match
+              StrE(parts, _, sp) -> literalText(parts).foreach(
+                t -> requirementError(t) match
+                  Some(e) -> error("E0550", e, sp, "not a package for pip")
+                  None ->
+                    val name = requirementName(t)
+                    if names.contains(name)
+                      error("E0551", requirementTwice(name), sp, "listed above", "keep one of them")
+                    names += name
+              )
+              _ -> ()
+        FieldS("python", StrE(parts, _, sp), _) ->
+          literalText(parts).flatMap(t -> pythonError(t)).foreach(e -> error("E0552", e, sp, "not a Python"))
+        _ -> ()
+
+  // An `npmPackage`'s name (`E0553`) and `version` (`E0554`) written out. Computed ones are checked
+  // when the host is planned, in the same words (decision 256).
+  private npmPackage(r: ResourceDecl)
+    r.title match
+      StrE(parts, _, sp) ->
+        literalText(parts).flatMap(t -> npmNameError(t)).foreach(e -> error("E0553", e, sp, "not a package's name"))
+      _ -> ()
+    for s in r.body
+      s match
+        FieldS("version", StrE(parts, _, sp), _) ->
+          literalText(parts).flatMap(t -> npmVersionError(t)).foreach(
+            e -> error(
+              "E0554",
+              e,
+              sp,
+              "not one version",
+              "the program names the version it wants, so that every run installs the same"
+            )
+          )
         _ -> ()
 
   // An `archive`'s or a `download`'s `sha256` written out (without interpolation) as anything but 64
