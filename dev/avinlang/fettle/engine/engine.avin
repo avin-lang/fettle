@@ -10,12 +10,13 @@ import dev.avinlang.fettle.facts.{Facts}
 import dev.avinlang.fettle.graph.{DurationV, Graph, IntV, Node, ResourceId, TriggerEdge, durationText}
 import dev.avinlang.fettle.kinds.{retriesError}
 import dev.avinlang.fettle.select.{Selected, Selection, SetAside, Standing, Unnamed}
-import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbe, probeScript, quote}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbe, parseProbeAhead, probeScript, quote}
 import dev.avinlang.fettle.transport.{ExitCode, KilledBy, Transport}
 
 // The engine: a host's graph probed in one round trip and compared with what it declares (the
-// plan), then applied in the graph's order, each resource probed again just before it is changed and
-// once more after, to verify it. A resource that fails skips what depends on it and nothing else.
+// plan), then applied in the graph's order, each resource probed again before its turn once anything
+// on the host has changed, with no change between that probe and its turn, and once more after it is
+// changed, to verify it. A resource that fails skips what depends on it and nothing else.
 // Triggers keep a pending record on the host, written before the change that triggers an action and
 // cleared once the action has run, so an action a failed run left behind runs on the next.
 
@@ -274,7 +275,8 @@ private hostPath(file: string) -> Result[string, string] =
 // after it is skipped. With `stopOnFailure`, the first failure of any kind does the same (5.5). A
 // change or an action that fails otherwise is tried again as its resource's `retries` says, after
 // its `delay`, and `onRetry` hears of each try that failed before another; `clock` is the time it
-// waits by, and a `waitFor` polls by (decision 235).
+// waits by, and a `waitFor` polls by (decision 235). The probes run ahead of their resources' turns
+// in one script may take `aheadSeconds` in all (decision 253).
 class Engine(
     val transport: Transport,
     val ctx: Context,
@@ -283,7 +285,8 @@ class Engine(
     val listener: (Node, string, Outcome) -> unit = (_, _, _) -> (),
     val stopOnFailure: bool = false,
     val onRetry: (Retry) -> unit = _ -> (),
-    val clock: Clock = SystemClock()
+    val clock: Clock = SystemClock(),
+    val aheadSeconds: int = 5
 )
   // Whether the host has been changed during this apply, so that a plan's probe may be stale.
   private var touched = false
@@ -293,6 +296,24 @@ class Engine(
 
   // The outputs of the probes run since the host last changed, by their commands.
   private val probed = Table[string, Vector[Output]]()
+
+  // The outputs of the probes run ahead of their resources' turns since the host last changed, by
+  // their commands (`probeFrom`). Only the turn of a steady resource is answered from them.
+  private val held = Table[string, Vector[Output]]()
+
+  // The probes, by their commands, that did not end in the time given to probes run ahead: each is
+  // run only at its resource's turn.
+  private val slow = Table[string, bool]()
+
+  // How many resources one script may probe, the one whose turn it is included.
+  private var span = 1
+
+  // Whether probes are run ahead: not once a script that did so gave no answer.
+  private var lookAhead = true
+
+  // For each resource of the plan being applied, whether no probe is run ahead past it: the plan
+  // changes the host at it or right after it, or it is a `waitFor`.
+  private val ends = Buffer[bool]()
 
   // The notes of the resources applied so far, each with the resource's index.
   private val noted = Buffer[(int, string)]()
@@ -480,7 +501,7 @@ class Engine(
   // host last changed is answered from that run (every package of a host shares one probe).
   private probeOne(p: Provider, node: Node) -> Result[Delta, string]
     val commands = p.probes(node, ctx)?
-    val key = commands.map(c -> c.render.getOrElse("")).mkString("\n")
+    val key = keyOf(commands)
     val outputs = probed.get(key) match
       Some(o) -> o
       None ->
@@ -489,9 +510,85 @@ class Engine(
         o
     p.delta(node, outputs, ctx)
 
+  // What tells the probe `commands` apart from others.
+  private keyOf(commands: Vector[Command]) -> string = commands.map(c -> c.render.getOrElse("")).mkString("\n")
+
+  // Whether the probe of `node` may be run ahead of its turn: what it prints stays the same while
+  // fettle changes nothing, and the program does not expect to have to try it again.
+  private steady(p: Provider, node: Node) -> bool = p.steady(node) && retriesOf(node) == Ok(0)
+
+  // What the resource at `i` needs at its turn: from the last run of its probe since the host last
+  // changed, at its turn or, if it is steady, ahead of it; else from a probe now.
+  private probeAt(plan: Plan, p: Provider, i: int) -> Result[Delta, string]
+    val node = plan.graph.nodes(i)
+    val commands = p.probes(node, ctx)?
+    val key = keyOf(commands)
+    val kept = probed.get(key).orElse(if steady(p, node) then held.get(key) else None)
+    val outputs = kept match
+      Some(o) -> o
+      // Nothing to ask (a `command` without guards) takes no round trip.
+      None if commands.isEmpty -> []
+      None -> probeFrom(plan, i, commands, key)?
+    probed(key) = outputs
+    p.delta(node, outputs, ctx)
+
+  // Runs `commands`, the probe of the resource at `i`, known by `key`, and in the same script the
+  // probes of the steady resources after it that have no answer yet, up to `span` resources in all
+  // and none past one that `ends` it; their outputs go into `held`. Where the script gives no
+  // answer, whatever the reason, the resource is probed alone, so it answers only for itself.
+  private probeFrom(plan: Plan, i: int, commands: Vector[Command], key: string) -> Result[Vector[Output], string]
+    val ahead = Buffer[(string, Vector[Command])]()
+    var j = i
+    while lookAhead && !ends(j) && j + 1 < plan.entries.length && ahead.length + 1 < span
+      j += 1
+      val node = plan.graph.nodes(j)
+      providers(node.id.kind) match
+        Some(p) if plan.entries(j).selected && steady(p, node) -> p.probes(node, ctx) match
+          Ok(cs) if !cs.isEmpty && cs.forall(c -> c.render.isOk) ->
+            val k = keyOf(cs)
+            val known = k == key || probed.contains(k) || held.contains(k) || slow.contains(k)
+            if !known && !ahead.exists((other, _) -> other == k) then ahead += (k, cs)
+          // What cannot be probed says so at its turn.
+          _ -> ()
+        _ -> ()
+    if span < plan.entries.length then span *= 2
+    if ahead.isEmpty then return runProbes(commands)
+    runAhead(commands, ahead.toVector) match
+      Ok(o) -> Ok(o)
+      Err(_) ->
+        lookAhead = false
+        runProbes(commands)
+
+  // Runs `commands` and then each probe of `ahead`, in one script: the outputs of `commands`, those
+  // of each probe that ended in time kept in `held`.
+  private runAhead(
+      commands: Vector[Command],
+      ahead: Vector[(string, Vector[Command])]
+  ) -> Result[Vector[Output], string]
+    val marker = s"fettle${Random.nextLong(9223372036854775807)}"
+    val later = ahead.flatMap((_, cs) -> cs)
+    val script = probeScript(commands, marker, later, aheadSeconds)?
+    val ran = transport.run(script, Array.empty[byte]()).mapErr(e -> e.message)?
+    val (outputs, answers) = parseProbeAhead(ran.stdout, marker, commands.length, later.length)?
+    var at = 0
+    for (key, cs) in ahead
+      val own = answers.slice(at, at + cs.length)
+      at += cs.length
+      if own.exists(o -> o.isEmpty)
+        // The first that did not end kept those after it from running.
+        slow(key) = true
+        break
+      held(key) = own.flatMap(o -> o.toVector)
+    Ok(outputs)
+
+  // Drops every answer of a probe, as the host may no longer be as they found it.
+  private forget()
+    probed.clear()
+    held.clear()
+
   // Runs one step, answering why it failed, if it did.
   private run(step: Step) -> Option[Failure]
-    probed.clear()
+    forget()
     running = step.shown
     transport.run(step.script, step.input) match
       Err(e) -> Some(Failure(e.message, step.shown, "", []))
@@ -529,7 +626,13 @@ class Engine(
   // it (`actionAfter`).
   apply(plan: Plan) -> Applied
     touched = false
-    probed.clear()
+    forget()
+    slow.clear()
+    lookAhead = true
+    span = plan.entries.length.max(1)
+    ends.clear()
+    for (e, k) in plan.entries.zipWithIndex
+      ends += e.changing || e.op.isEmpty || e.node.id.kind == "waitFor" || plan.actions.exists(a -> a.after == k)
     noted.clear()
     // The providers read the host's facts and graph from the plan, whichever engine made it.
     ctx.facts = Some(plan.facts)
@@ -574,6 +677,7 @@ class Engine(
           // An action on a resource that failed, or whose run failed, does not run.
           if blocked(outcomes, j) then continue
           val target = g.nodes(j)
+          if !ends(i) then span = 1
           val outcome = sourceBlocked(g, j, a, outcomes) match
             Some(k) -> Skipped(k)
             None -> retried(target, a, () -> timed(resourceTimeout(target), () -> action(target, a, record)))
@@ -594,9 +698,11 @@ class Engine(
   private blocked(outcomes: Buffer[Outcome], k: int) -> bool = outcomes(k).blocks || barred.contains(k)
 
   // Keeps that `node` failed or was skipped, when its outcome `o` says so, for the resources after it
-  // that lack what it was to supply.
+  // that lack what it was to supply. A failure drops the answers of probes run ahead.
   private recordBlocked(node: Node, o: Outcome) -> unit = o match
-    Failed(_) -> ctx.blocked(node.id) = true
+    Failed(_) ->
+      ctx.blocked(node.id) = true
+      held.clear()
     Skipped(_) -> ctx.blocked(node.id) = false
     _ -> ()
 
@@ -609,7 +715,7 @@ class Engine(
     ).headOption
     val before = cause(needed)
     if f.timedOut || f.stops || before.isEmpty then return f
-    probed.clear()
+    forget()
     val still = probeOne(provider, node) match
       Ok(d) -> cause(d)
       // A package's index, once refreshed, makes the same lack an error.
@@ -690,9 +796,14 @@ class Engine(
     None
 
   // What the resource at `i` needs now: the plan's finding, or a fresh probe once the host has
-  // changed in this run or a resource has failed, as the plan may have left something to that one.
-  private current(plan: Plan, p: Provider, i: int) -> Result[Delta, string] =
-    if touched || !ctx.blocked.isEmpty then probeOne(p, plan.graph.nodes(i)) else plan.entries(i).delta
+  // changed in this run or a resource has failed, as the plan may have left something to that one. A
+  // need the plan did not foresee shows that changes lead to others here, so few probes are run ahead
+  // of the next.
+  private current(plan: Plan, p: Provider, i: int) -> Result[Delta, string]
+    if !touched && ctx.blocked.isEmpty then return plan.entries(i).delta
+    val delta = probeAt(plan, p, i)
+    if !ends(i) && !delta.exists(d -> d.inSync) then span = 1
+    delta
 
   // Applies the resource at `i`, together with the resources of its kind that follow it with nothing
   // ordering them after it or after a resource that failed, when its provider batches; their
@@ -774,7 +885,7 @@ class Engine(
       val spent = clock.now() - began
       if spent >= limit then break
       clock.pause(if limit - spent < every then limit - spent else every)
-      probed.clear()
+      forget()
       last = probeOne(provider, node) match
         Ok(d) -> d
         Err(e) -> return Failed(Failure(e, "", "", [], false, true))
@@ -828,7 +939,7 @@ class Engine(
       for (k, f) in failing
         onRetry(Retry(g.nodes(k), "", attempt, retries + 1, f, delay))
       if !failing.isEmpty then clock.pause(delay)
-      probed.clear()
+      forget()
       // What a failed try left as declared has changed; what still differs is tried again.
       val again = Buffer[(int, Delta)]()
       for (k, _) in failing

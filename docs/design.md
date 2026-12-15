@@ -587,9 +587,10 @@ Each kind is a value in the engine with:
 | **steps** | changes → commands and uploads, run in order |
 | **verify** | the probe again after the steps; still different means `failed: did not converge` |
 
-A probe never changes anything. Apply probes each resource again just before acting on it, because an
-earlier resource may have changed it (a package creates `/etc/nginx`); the plan's batch probe is the
-preview, the per-resource probe is the truth.
+A probe never changes anything. Once apply has changed the host it probes each later resource again
+before acting on it, because an earlier resource may have changed it (a package creates
+`/etc/nginx`), and nothing changes the host between that probe and the resource's turn (decision
+253); the plan's batch probe is the preview, the probe at apply is the truth.
 
 ### 4.2 The vocabulary (v1)
 
@@ -1291,9 +1292,9 @@ user.
     takes a lookup from kind to provider, so later kinds slot in, and a kind with no provider is a
     resource that cannot be planned, not a failed run. Review with the user.
 34. **One round trip plans a host**: the pending record is read as the first command of the batch
-    probe. Apply re-probes a resource just before changing it only once something on the host has
-    changed in this run, so an apply with nothing to do costs no more round trips. Review with the
-    user.
+    probe. Apply probes a resource again before its turn only once something on the host has changed
+    in this run, so an apply with nothing to do costs no more round trips; those probes share round
+    trips too (decision 253). Review with the user.
 35. **Files**: the probe reads type, mode, owner and group with GNU `stat -c` falling back to BSD
     `stat -f`, and the hash with whichever of `sha256sum`, `shasum -a 256` and `openssl dgst` the
     host has, chosen by the probe itself rather than from facts; a symlink's target travels in
@@ -4057,3 +4058,34 @@ user.
     whose version sorts first as text, the same at every probe. (e) apt (`apt-cache policy`) and
     apk (`apk policy`, `apk version`) already take every name in one call, and `upgrade` asks its
     manager once.
+253. **After a change, apply probes the resources ahead together and keeps their answers until the
+    next change** (2026-12-15; extends 34 and 50: with a round trip of 0.2 s, probing 60 resources
+    one at a time takes six times as long as the plan's one script). (a) **The guarantee**: no step
+    runs between a probe and its resource's turn. A step, a trigger's action, a `command` that ran,
+    a write of the pending record, a failed resource and each pause of a `waitFor` or a retry drop
+    every answer. A probe's commands are written again at the turn and an answer is used only for
+    the same commands; what it means is judged at the turn. (b) **What is probed ahead**: a resource
+    whose kind is `steady`, its probe reading files, accounts or settings that change only when
+    something changes them, and whose `retries` is 0. `package` and `upgrade` (the age of the
+    index), `service`, `gitCheckout` (a remote branch), `mount`, a `command` with `unless` or
+    `onlyIf` and every declared kind are probed at their turn, as a state, a network or the user's
+    own program answers; the probe of such a resource takes the steady ones after it along in its
+    script. Programs run as another user are all among these, so none runs ahead. (c) **How far**:
+    up to the next resource the plan changes or cannot plan, the next one a planned action runs
+    after, or the next `waitFor`, as what follows would be probed again anyway; a `waitFor` is
+    probed by itself. Where the plan is right, no probe is run in vain, so the whole stretch is
+    one script rather than 1, 2, 4. A change or failure the plan did not foresee (one resource
+    undoing another) shows it is no guide here: the next script then probes 1 resource, and each
+    one after it twice as many as the last. (d) **The worst case**: a script is only run when the
+    resource at hand has no answer, so an apply takes no more round trips than one probing each
+    alone, but for one more in (f). Where every resource changes as planned, the same round trips
+    and probes; where each change undoes the next resource, the same round trips and one stretch of
+    probes in vain. (e) **A probe that hangs**: those run ahead have five seconds in all, in a
+    subshell the script kills then, so the resource at hand and those before the one that hangs
+    have their answers. That one is not run ahead again in the run; at its turn it is probed as
+    any other, and what it does there is its own. `timeout(1)` is not used, as not every host has
+    it. (f) **A script that gives no answer** (the session broke, its output is cut short) is no
+    resource's failure: the one at hand is probed alone, and nothing is probed ahead for the rest
+    of the run. One that fails ahead of its turn fails its resource at its turn. (g) Resources are
+    reported in the same order and words. A `command` with no guard has nothing to probe and takes
+    no round trip before it runs.
