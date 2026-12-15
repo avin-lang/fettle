@@ -4011,6 +4011,32 @@ user.
     **Left out**: `ansible_devices`, as a role names its disk by a path the inventory gives, and
     listing disks needs `lsblk`, which minimal images lack; gateways, DNS servers, MTUs, routes and
     mount options, which roles rarely read.
+250. **Two modules may each declare a kind or a data type of one name, and they are two things
+    everywhere** (2026-12-15; extends 75 and 248 (k)). (a) **Lookup**: a kind or a type is looked up
+    in the module its use is written in, then in that file's imports, then, for a type, among the
+    language's own; a group's vars type is looked up in the group's file. (b) **One name for the
+    whole program**: a kind or type is known by its own name while no other module declares one of
+    it, and by its module's and its own where one does: `a.mark` and `b.mark`, the root module's
+    staying `mark`. That name is the kind in a resource's identity, so `a.mark x` and `b.mark x` on
+    one host are two resources, each with its own probe, fields and actions, and `E0401` is for one
+    kind's title declared twice. Plans, `fettle graph`, the pending record and messages show it, and
+    a program whose names are all different shows no module anywhere. A module that brings a second
+    kind of a name therefore renames the first one's resources: a pending action recorded before
+    stays in the record under the old name, as one of a resource not declared (decision 247).
+    (c) **`--only` and `--skip`** take the name a plan shows (`--only 'a.mark x'`); the kind's own
+    name (`mark x`) means both modules', as a role's does. (d) **A type named as one of the
+    language's own** (`Os`, `Probe`, `Host`) is the program's where its module or an import names it,
+    and leaves `host.os`, a kind's `probe` and the fields of the language's own records as they are.
+    Where the two meet and a message shows one name for both, its help says which is which.
+    (e) **Variants**: in a pattern, the matched value's type says which variant a name is, and a
+    lone name that is none of that type's binds. Elsewhere a variant's name is one of a type of the
+    file's module, then of one it imports (which uses the import), then of the language's own, then
+    of any type of the program, so a type need not be imported for its variants to be written. Where
+    the first of these that has the name has it in two types, the name is refused, naming them
+    (`E0500`). A value, function, role or type the file sees by that name comes before a variant of
+    any module but the file's own. (f) The checker keeps the types of `val`s and the calls of roles
+    and functions by qualified name too, so two modules' `val`s of one name have each its own type,
+    and calls through two modules' roles of one name are no cycle (`E0215`).
 251. **The dnf probe asks the repositories only what can change the plan, in one call**
     (2026-12-15; `dnf repoquery` takes half a second or more however little it is asked, where
     every other probe takes a few milliseconds). (a) **What is asked**: the candidate of a package

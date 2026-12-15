@@ -1,0 +1,128 @@
+module dev.avinlang.fettle.syntax
+
+import avin.collections.mutable.{Map as Table}
+
+// The kinds and data types of a program, each under the one name the whole program knows it by. It
+// is what a resource, a value and a message carry, so two modules' declarations of one name are two
+// things everywhere and are told apart wherever they are shown (decision 250).
+
+// The program-wide name of each of `declared`, a module and a name in it, by its qualified name: its
+// own name while nothing else is called so, or else its qualified name (`ufw.rule`). One of the root
+// module, whose qualified name is its own, keeps it, with a `.` before it where it is one of
+// `builtin`.
+private programNames(declared: Vector[(string, string)], builtin: Vector[string]) -> Table[string, string]
+  val out = Table[string, string]()
+  val each = declared.distinct
+  for (m, n) in each
+    val taken = builtin.contains(n)
+    out(qualified(m, n)) =
+      if !taken && each.count((_, x) -> x == n) == 1 then n
+      else if m.isEmpty && taken then s".$n"
+      else qualified(m, n)
+  out
+
+// The type whose program-wide name is `id`, as a message names it: the `.` that keeps a type of the
+// root module apart from the language's own of its name is not shown.
+shownType(id: string) -> string = if id.startsWith(".") then id.slice(1, id.byteLength) else id
+
+// The kinds the program of `files` declares.
+class ProgramKinds(files: List[SourceFile], scopes: Scopes)
+  private val named: Table[string, string] = programNames(
+    files.toVector.flatMap(f -> f.decls.toVector.flatMap(d -> d match
+      KindD(k) -> [(f.moduleName, k.name)]
+      _ -> [])),
+    []
+  )
+  private val decls = Table[string, KindDecl]()
+
+  for f in files
+    for d in f.decls
+      d match
+        KindD(k) ->
+          val id = named(qualified(f.moduleName, k.name))
+          if !decls.contains(id) then decls(id) = k
+        _ -> ()
+
+  // The program-wide name of every kind.
+  names -> Vector[string] = named.valuesIterator().toVector
+
+  // The kind whose program-wide name is `id`.
+  get(id: string) -> Option[KindDecl] = decls.get(id)
+
+  // The program-wide name of the kind `n` names in the file `path`.
+  resolve(n: string, path: string) -> Option[string] =
+    scopes.resolve(n, path, q -> named.contains(q)).flatMap(q -> named.get(q))
+
+// The types a variant's name may mean where it is written, each with its variant: one, when the name
+// says which. `own` when they are the file's own module's, whose names come before any import.
+data VariantsFound(owners: Vector[(string, Variant)], own: bool)
+
+// The data types the program of `files` declares, and the language's own, `builtin`.
+class ProgramTypes(files: List[SourceFile], scopes: Scopes, builtin: List[DataDecl])
+  private val named: Table[string, string] = programNames(
+    files.toVector.flatMap(f -> f.decls.toVector.flatMap(d -> d match
+      DataD(x) -> [(f.moduleName, x.name)]
+      _ -> [])),
+    // A host's value is a record of the type `Host`.
+    builtin.toVector.map(d -> d.name) ++ ["Host"]
+  )
+  private val decls = Table[string, DataDecl]()
+  // The qualified name each type has, and the types that have a variant of each name.
+  private val places = Table[string, string]()
+  private val owners = Table[string, Buffer[(string, Variant)]]()
+
+  for d in builtin
+    register(d.name, d)
+  for f in files
+    for d in f.decls
+      d match
+        DataD(x) ->
+          val q = qualified(f.moduleName, x.name)
+          if !decls.contains(named(q))
+            places(named(q)) = q
+            register(named(q), x)
+        _ -> ()
+
+  private register(id: string, d: DataDecl)
+    decls(id) = d
+    for v in d.variants
+      owners.getOrElseUpdate(v.name, Buffer[(string, Variant)]()) += (id, v)
+
+  // The program-wide name of every type.
+  names -> Vector[string] = decls.keysIterator().toVector
+
+  // The name of every variant.
+  variantNames -> Vector[string] = owners.keysIterator().toVector
+
+  // The type whose program-wide name is `id`.
+  get(id: string) -> Option[DataDecl] = decls.get(id)
+
+  // The program-wide name of the type declared as `q`, a qualified name.
+  idOf(q: string) -> Option[string] = named.get(q)
+
+  // The program-wide name of the type `n` names in the file `path`: its module's, an imported one or
+  // the language's own.
+  resolve(n: string, path: string) -> Option[string] =
+    scopes.resolve(n, path, q -> named.contains(q)).flatMap(q -> named.get(q)).orElse(
+      builtin.find(d -> d.name == n).map(d -> d.name)
+    )
+
+  // The variant `n` of the type whose program-wide name is `id`.
+  variantOf(id: string, n: string) -> Option[Variant] =
+    decls.get(id).flatMap(d -> d.variants.find(v -> v.name == n))
+
+  // What the variant name `n` means in the file `path`, where no value says which type it is of: a
+  // variant of a type of the file's module, then of one it imports, then of the language's own, then
+  // of any type of the program.
+  variants(n: string, path: string) -> VariantsFound
+    val all = owners.get(n).map(b -> b.toVector).getOrElse([])
+    val within = (ms: Vector[string]) -> all.filter(
+      (id, _) -> places.get(id).exists(q -> ms.exists(m -> qualified(m, get(id).get.name) == q))
+    )
+    val own = within(scopes.modulesAt(path))
+    if own.nonEmpty then return VariantsFound(own, true)
+    val imported = all.filter(
+      (id, _) -> places.get(id).exists(q -> scopes.importsAt(get(id).get.name, path).contains(q))
+    )
+    val language = all.filter((id, _) -> !places.contains(id))
+    VariantsFound(if imported.nonEmpty then imported else if language.nonEmpty then language else all, false)
