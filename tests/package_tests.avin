@@ -77,37 +77,145 @@ aptProbeShared()
   assertEq(aptProbe("caddy curl", ""), aptGolden)
   assertEq(PackageProvider().probes(g.nodes(0), contextOn("ubuntu2404", g)), Ok([Shell(aptGolden)]))
 
-@test("dnf and apk probes read rpm and dnf's repoquery, and apk's database and `apk version`")
-otherProbes()
+@test("the apk probe reads apk's database, `apk version` and `apk policy`")
+apkProbeText()
   val g = graphOf([pkg("nginx", 1), pkg("git", 2)])
-  assertEq(
-    dnfProbe("nginx git"),
-    "export LC_ALL=C\n" + "command -v rpm >/dev/null 2>&1 || { echo 'rpm is not on this host' >&2; exit 1; }\n"
-      + "for w in nginx git; do rpm -q --whatprovides --qf \"installed:$w=installed %{VERSION}-%{RELEASE}\\nprovider:$w=%{NAME}\\n\" \"$w\" 2>/dev/null | head -n 2; done\n"
-      + "for w in nginx git; do dnf -q repoquery --whatprovides \"$w\" --latest-limit 1 --qf \"candidate:$w=%{version}-%{release}\\n\" 2>/dev/null | head -n 1; done\n"
-      + "exit 0"
-  )
-  assertEq(PackageProvider().probes(g.nodes(1), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git"))]))
   assertEq(PackageProvider().probes(g.nodes(0), contextOn("alpine320", g)), Ok([Shell(apkProbe("nginx git", ""))]))
   assert(apkProbe("nginx git", "").contains("awk -v want=' nginx git ' "))
   assert(apkProbe("nginx git", "").contains("apk version -l '<' nginx git 2>/dev/null"))
   assert(apkProbe("nginx git", "").contains("db=/lib/apk/db/installed\n"))
   assert(apkProbe("nginx git", "").contains("apk policy nginx git 2>/dev/null | awk "))
 
-@test("dnf's probe lists every version of the packages that pin one, and only when one does")
-dnfPinnedVersions()
-  val versions =
-    "for w in git; do dnf -q repoquery --whatprovides \"$w\" --qf \"version:$w=%{version}-%{release}\\n\" 2>/dev/null; done\n"
-  assert(dnfProbe("nginx git", "git").contains(versions))
-  assert(!dnfProbe("nginx git").contains("version:"))
-  val g = graphOf([pkg("nginx", 1, [("version", StrV("latest"))]), pkg("git", 2, [("version", StrV("2.43.5"))])])
-  // Every package shares the one probe, pins and all; `latest` pins nothing.
-  assertEq(PackageProvider().probes(g.nodes(0), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git", "git"))]))
-  assertEq(PackageProvider().probes(g.nodes(1), contextOn("rocky93", g)), Ok([Shell(dnfProbe("nginx git", "git"))]))
-  val unpinned = graphOf([pkg("nginx", 1)])
+@test("every dnf package of a host shares one probe, told what each is declared to be")
+dnfProbeShared()
+  val g = graphOf(
+    [
+      pkg("nginx", 1, [("version", StrV("latest"))]),
+      pkg("git", 2, [("version", StrV("2.43.5"))]),
+      pkg("vim", 3),
+      pkg("nano", 4, [("present", BoolV(false)), ("version", StrV("latest"))]),
+      pkg("jq", 5, [("version", StrV("not a version"))])
+    ]
+  )
+  val ctx = contextOn("rocky93", g)
+  val want = dnfProbe(
+    [("nginx", "latest"), ("git", "=2.43.5"), ("vim", "present"), ("jq", "present"), ("nano", "absent")]
+  )
+  for i in [0, 1, 2, 4]
+    assertEq(PackageProvider().probes(g.nodes(i), ctx), Ok([Shell(want)]))
+  // A package outside the graph is asked about after the graph's own.
+  val one = graphOf([pkg("vim", 1)])
   assertEq(
-    PackageProvider().probes(unpinned.nodes(0), contextOn("rocky93", unpinned)),
-    Ok([Shell(dnfProbe("nginx"))])
+    PackageProvider().probes(pkg("git", 2), contextOn("rocky93", one)),
+    Ok([Shell(dnfProbe([("vim", "present"), ("git", "present")]))])
+  )
+
+// What dnf's probe of `packages` prints, sorted, on a host where `rpm` has `installed` (lines of
+// `<name asked> <version> <package>`) and the repositories hold `held` (lines of `<package>
+// <version> <newest or old> <name provided>...`), with `asked <names>`, and `all` for a call that
+// is not limited to the newest, for each call of dnf.
+dnfPrints(packages: Vector[(string, string)], installed: string, held: string) -> Vector[string]
+  val host = s"have=${sq(installed)}\nheld=${sq(held)}\nlog=$$(mktemp)\n"
+    + "rpm() { for a in \"$@\"; do :; done\n"
+    + "  printf '%s\\n' \"$have\" | awk -v n=\"$a\" '$1 == n { print \"installed:\" n \"=installed \" $2 \"\\nprovider:\" n \"=\" $3; f = 1 } END { if (!f) print \"no package provides \" n }'; }\n"
+    + "dnf() { all=all; [ \"$5\" = --latest-limit ] && all=; echo \"asked $4 $all\" >>\"$log\"\n"
+    + "  printf '%s\\n' \"$held\" | awk -v ask=\"$4\" -v all=\"$all\" 'BEGIN { c = split(ask, a, \",\"); for (i = 1; i <= c; i++) w[a[i]] = 1 }\n"
+    + "    { hit = 0; for (i = 4; i <= NF; i++) if ($i in w) hit = 1; if (!hit) next }\n"
+    + "    all == \"\" && $3 == \"old\" { o[$1] = $0; next }\n"
+    + "    { new[$1] = 1; show($0) }\n"
+    + "    END { for (p in o) if (!(p in new)) show(o[p]) }\n"
+    + "    function show(l, f, k, i) { k = split(l, f, \" \"); print \"package: \" f[1] \" \" f[2]; for (i = 4; i <= k; i++) print f[i] (i == 4 ? \" = 2:\" f[2] : \"\"); print \"\" }'; }\n"
+  shOut(s"$host(${dnfProbe(packages)})\ncat \"$$log\"; rm -f \"$$log\"").lines.map(l -> l.trim).sorted
+
+@test("dnf is not run when every package is installed, at the version it pins, or absent")
+dnfNotAsked()
+  val have = "nginx 1.20.1-14.el9 nginx\ngit 2.43.5-1.el9 git\nvim 8.2-1.el9 vim-enhanced\njq 1.6-1.el9 jq"
+  assertEq(
+    dnfPrints(
+      [("nginx", "present"), ("git", "=2.43.5"), ("vim", "present"), ("jq", "=1.6-1.el9"), ("nano", "absent")],
+      have,
+      "nginx 1.20.1-16.el9 new nginx\nnano 5.6-1.el9 new nano"
+    ),
+    [
+      "installed:git=installed 2.43.5-1.el9",
+      "installed:jq=installed 1.6-1.el9",
+      "installed:nginx=installed 1.20.1-14.el9",
+      "installed:vim=installed 8.2-1.el9",
+      "provider:git=git",
+      "provider:jq=jq",
+      "provider:nginx=nginx",
+      "provider:vim=vim-enhanced"
+    ]
+  )
+
+@test("the packages a dnf host lacks are asked of dnf in one call, each answer under its own name")
+dnfAskedOnce()
+  assertEq(
+    dnfPrints(
+      [("nginx", "present"), ("git", "present"), ("vim", "present"), ("g++", "latest")],
+      "git 2.43.5-1.el9 git",
+      "nginx 1.20.1-14.el9 old nginx webserver\nnginx 1.20.1-16.el9 new nginx webserver\n" + "vim-enhanced 8.2-1.el9 new vim-enhanced vim /usr/bin/vim\ngcc-c++ 11.5-1.el9 new gcc-c++ g++"
+    ),
+    [
+      "asked nginx,vim,g++",
+      "candidate:g++=11.5-1.el9",
+      "candidate:nginx=1.20.1-16.el9",
+      "candidate:vim=8.2-1.el9",
+      "installed:git=installed 2.43.5-1.el9",
+      "provider:git=git"
+    ]
+  )
+
+@test("a name no repository holds is asked once more by itself, and has no answer")
+dnfUnknownName()
+  val held = "nginx 1.20.1-16.el9 new nginx"
+  assertEq(
+    dnfPrints([("nginx", "present"), ("nothere", "present")], "", held),
+    ["asked nginx,nothere", "asked nothere", "candidate:nginx=1.20.1-16.el9"]
+  )
+  assertEq(dnfPrints([("nothere", "present")], "", held), ["asked nothere"])
+
+@test("a name only an older version of a package provides is still found beside the package itself")
+dnfOlderProvider()
+  assertEq(
+    dnfPrints(
+      [("tool", "present"), ("tool-extras", "present")],
+      "",
+      "tool 1.0-1 old tool tool-extras\ntool 2.0-1 new tool"
+    ),
+    ["asked tool,tool-extras", "asked tool-extras", "candidate:tool-extras=1.0-1", "candidate:tool=2.0-1"]
+  )
+
+@test("`latest` takes the version of the package installed under the name, whatever else provides it")
+dnfLatestProvider()
+  val held = "caddy 2.10-1 new caddy webserver\nhttpd 2.4-1 new httpd webserver\nnginx 1.30-1 new nginx webserver"
+  // Installed: the installed provider's newest version.
+  assert(dnfPrints([("webserver", "latest")], "webserver 2.3-1 httpd", held).contains("candidate:webserver=2.4-1"))
+  // Not installed: the same one at every probe, the lowest version as text.
+  assert(dnfPrints([("webserver", "latest")], "", held).contains("candidate:webserver=1.30-1"))
+  // A package of that very name comes before the others that provide it.
+  assert(
+    dnfPrints(
+      [("webserver", "present")],
+      "",
+      held + "\nwebserver 9-1 new webserver"
+    ).contains("candidate:webserver=9-1")
+  )
+
+@test("the versions of a pinned dnf package are listed only where the pin is not installed")
+dnfPinnedVersions()
+  val held = "git 2.43.5-1.el9 new git\ngit 2.43.0-1.el9 old git\nnginx 1.20.1-16.el9 new nginx\nnginx 1.20.1-14.el9 old nginx"
+  assertEq(
+    dnfPrints([("git", "=2.43.0"), ("nginx", "=1.20.1-14.el9"), ("jq", "=1.6")], "git 2.43.05-1.el9 git", held),
+    [
+      "asked git,nginx,jq all",
+      "installed:git=installed 2.43.05-1.el9",
+      "provider:git=git",
+      "version:git=2.43.0-1.el9",
+      "version:git=2.43.5-1.el9",
+      "version:nginx=1.20.1-14.el9",
+      "version:nginx=1.20.1-16.el9"
+    ]
   )
 
 // What the `awk` that reads `program`'s output in the probe `probe` prints when `program` prints
@@ -768,6 +876,35 @@ providedVersions()
     needs(pkg("dnf-automatic", 1), "rocky93", ""),
     "error: there is no package `dnf-automatic` in the host's repositories"
   )
+
+@test("an installed pin on a dnf host lacks nothing, though its versions are not listed")
+installedPinLacksNothing()
+  val n = pkg("git", 1, [("version", StrV("2.43.5"))])
+  val ctx = contextOn("rocky93", graphOf([n]))
+  val have = readProbed("installed:git=installed 2.43.5-1.el9_4\nprovider:git=git\n")
+  assertEq(PackageProvider().lacks(n, have, ctx).length, 0)
+  assertEq(PackageProvider().lacks(n, readProbed("installed:git=installed 2.43.0-1.el9_4\n"), ctx).length, 1)
+
+@test("on a dnf host a plan asks the repositories once for what is missing, and once all is installed never")
+dnfAskedInRun()
+  val dir = stubHost("pkg-asked")
+  put(dir, "repo/git", "2.43.5-1.el9_4")
+  put(dir, "repo/vim", "8.2-1.el9")
+  put(dir, "older/vim", "8.1-1.el9\n")
+  put(dir, "dpkg/curl", "installed 7.76.1-29.el9")
+  val g = graphOf([pkg("git", 1), pkg("curl", 2), pkg("vim", 3, [("version", StrV("8.1"))])])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, g, "rocky93")
+  assertEq(textAt(s"$dir/asked"), "git\nvim\n")
+  assertEq(
+    planText(p, dir).lines.slice(1, 3),
+    [" + package git install 2.43.5-1.el9_4", " + package vim install 8.1"]
+  )
+  assertEq(outcomesOf(e.apply(p)), "changed ok changed")
+  _ = fs.remove(s"$dir/asked")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  assertEq(fs.exists(s"$dir/asked"), false)
+  _ = fs.removeDirAll(dir)
 
 @test("a name nothing provides on a dnf host is still a missing package, and a plain name's removal names no provider")
 providedNamesMissing()

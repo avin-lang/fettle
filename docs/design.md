@@ -1404,7 +1404,7 @@ user.
     -y --no-install-recommends -o Dpkg::Options::=--force-confold` installs and upgrades (with
     `--allow-downgrades` when an installed package is pinned to an exact version, `name=version`);
     `apt-get remove` removes (not `purge`: configuration stays, as `config-files` reads as not
-    installed). dnf: `rpm -q --qf` and `dnf repoquery --latest-limit 1` probe; `dnf install -y`
+    installed). dnf: `rpm -q --qf` and `dnf repoquery` (251) probe; `dnf install -y`
     (`name-version`) and `dnf upgrade -y` for `latest`, `dnf remove -y`; a declared version matches
     the installed one with or without its release. apk: apk's database `/lib/apk/db/installed` and
     `apk version -l '<'` probe (a newer version is keyed by the installed one, so no version
@@ -3243,7 +3243,7 @@ user.
     and `awk` taking no lock, lists the versions the repositories hold as `version:<name>=<v>`: apt
     from `apt-cache policy`'s version table, apk from `apk policy` (a version whose only source is
     `lib/apk/db/installed` is not held), dnf from a second `repoquery` run only when a package of
-    the host pins an exact version. (b) A package to install, by name or `latest`, with no candidate
+    the host pins an exact version that is not installed (251). (b) A package to install, by name or `latest`, with no candidate
     (apt, dnf) or no version held (apk) is `x` with ``there is no package `epel-release` in the
     host's repositories``; on apt a name with a `Candidate: (none)`, a virtual package, says ``package
     `mta` has no version to install in the host's repositories (a virtual package is installed by
@@ -3311,8 +3311,8 @@ user.
     provides its own name, so the one query answers plain and provided names alike. It prints
     `installed:<name>=installed <version>` under the name asked, and `provider:<name>=<package>`
     for the package found (the first, where several provide it). The candidate and the held
-    versions (232) are likewise `dnf repoquery --whatprovides <name>`, printed under the name asked,
-    so a provided name is never planned as missing. (b) `version = "latest"` compares the providing
+    versions (232) are likewise what `dnf repoquery --whatprovides` finds (251), printed under the
+    name asked, so a provided name is never planned as missing. (b) `version = "latest"` compares the providing
     package's installed version with its candidate, and `dnf upgrade <name>` is handed the name as
     declared. An exact `version` is compared with the providing package's installed version; an
     install of a provided name at an exact version is passed to dnf as `name-version`, which dnf
@@ -4011,3 +4011,23 @@ user.
     **Left out**: `ansible_devices`, as a role names its disk by a path the inventory gives, and
     listing disks needs `lsblk`, which minimal images lack; gateways, DNS servers, MTUs, routes and
     mount options, which roles rarely read.
+251. **The dnf probe asks the repositories only what can change the plan, in one call**
+    (2026-12-15; `dnf repoquery` takes half a second or more however little it is asked, where
+    every other probe takes a few milliseconds). (a) **What is asked**: the candidate of a package
+    that is missing or declared `latest`, and the held versions of one whose pinned version is not
+    installed. A package that is installed with no `version`, installed at its pin, or declared
+    absent asks nothing, and where none asks dnf is not run, so a clean plan reads only the rpm
+    database. The probe's script decides, from what `rpm -q` has just said, so it stays one round
+    trip and one command for every package of the host. An installed pin lacks nothing, whether or
+    not the repositories still hold it. (b) **One call**: `--whatprovides a,b,c` takes every name
+    on dnf 4 and 5, and does not say which name a line answers, so `--qf` prints each package with
+    `%{provides}`, its whole list, and `awk` gives the package to each name asked that it is or
+    provides. The held versions are a second such call, without `--latest-limit`. (c) **A name left
+    without an answer** is asked again with the others left, until a call answers none:
+    `--latest-limit 1` counts over all the names, so a package whose newest version no longer
+    provides a name would hide the older one that does. A host with every name known takes one
+    call, one with an unknown name two. (d) **Where several packages provide a name**, the
+    candidate is that of the package installed under it, else of the package so named, else the one
+    whose version sorts first as text, the same at every probe. (e) apt (`apt-cache policy`) and
+    apk (`apk policy`, `apk version`) already take every name in one call, and `upgrade` asks its
+    manager once.
