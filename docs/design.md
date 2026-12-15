@@ -597,7 +597,7 @@ preview, the per-resource probe is the truth.
 |---|---|---|
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age) |
 | `upgrade` | mode: `safe` or `full` | `refresh` (index age); every installed package upgraded (228) |
-| `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` |
+| `service` | name (and `user`) | `running`, `enabled`, `masked`, `user` (243); actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
@@ -1417,12 +1417,13 @@ user.
 54. **Services.** systemd's probe reads `LoadState`, `is-enabled`, `is-active` and
     `NeedDaemonReload`. `enabled`, `enabled-runtime`, `alias`, `linked` and `linked-runtime` are
     enabled; `static`, `indirect`, `generated` and `transient` units are as declared whichever way
-    (systemd decides them); a masked unit declared running or enabled cannot be planned. A unit not
+    (systemd decides them); a masked unit declared running or enabled cannot be planned unless it
+    is declared `masked = false` (243). A unit not
     installed yet (its package comes in the same run) plans as `start, enable (not installed yet)`.
     Steps are `systemctl enable --now` or `disable --now` when both change, one command each
     otherwise, after `systemctl daemon-reload` when systemd reports the unit changed on disk or a
-    `file` of the unit (`/etc/systemd/system/<unit>` or a drop-in under `<unit>.d/`) changed in this
-    run since the last reload; an action reloads first under the same rule. On OpenRC, enabled means
+    unit file changed in this run since the last reload (243); an action reloads first under the
+    same rule. On OpenRC, enabled means
     in the `default` runlevel (`rc-update add|del <name> default`), running is `rc-service <name>
     status`, and existence `rc-service --exists`. A host whose `init` is `NoInit` or `Launchd` cannot
     plan a service, and says so. Actions run as named (`systemctl reload`, `rc-service <name>
@@ -3669,3 +3670,62 @@ user.
     Module streams (`dnf module`) are not part of the kind. A message names the kind with `an`,
     the article of the letter `r` read aloud, as for any name starting with an initialism read
     letter by letter.
+243. **systemd's everyday extras: `masked`, an automatic `daemon-reload`, drop-ins as files, and a
+    user's own services** (2026-12-14; Ansible's `systemd_service`). (a) **`masked`** is a field
+    of `service`. `masked = true` is `systemctl mask --now`: the unit is masked and stopped, so it
+    is also `running = false`; `running = true` or `enabled = true` beside it contradict it,
+    `E0410` where both are written out and the same words when the host is planned. `running =
+    false` and `enabled = false` beside it are allowed, the second also removing the unit's links
+    before the mask (`systemctl disable`, then `mask --now`). A unit not installed yet is masked
+    all the same, so no package installs it running. A runtime mask (`/run`, `masked-runtime`)
+    counts as masked. The mask is a link to `/dev/null` at `/etc/systemd/system/<unit>`, and
+    systemctl refuses it, saying so, when the unit's own file is there: masking is for a vendor's
+    unit (under `/usr/lib`), and a unit the program writes there is removed with `present =
+    false` instead. `masked = false` unmasks (`systemctl unmask`, after `unmask --runtime` for
+    a runtime mask) before anything else the service needs, and sets a declared `enabled` either
+    way, since a masked unit's links do not show; it is how a masked unit is declared running, and
+    the error for a masked unit declared running or enabled with no `masked` says so. The plan's
+    words are `mask`, `unmask` and, for the stop a mask makes, `stop`: `~ service cups stop,
+    mask`. OpenRC has no masking: `masked = true` on an OpenRC host cannot be planned (`` `masked`
+    is systemd's, and this host's init is OpenRc, which has no masking``), and `masked = false`
+    always holds there, so a program for both families need not test `host.init` to say it. (b)
+    **`daemon-reload` is fettle's, never the program's.** A resource that writes, links or removes
+    a path under a directory a manager reads units from (`file`, `directory`, `symlink`,
+    `download`, `lineInFile`, `blockInFile` or `replaceInFile`, under `/etc/systemd/system`,
+    `/run/systemd/system`, `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system` or
+    `/lib/systemd/system` for the system's manager; `/etc/systemd/user`, `/etc/xdg/systemd/user`,
+    `/run/systemd/user`, the `lib` ones and any home's `.config/systemd/user` for a user's) makes
+    the next `service` of that manager, its step or its action, reload first, and marks the manager
+    reloaded, so any number of unit files cost one reload and every later service starts the new
+    definitions. Any unit's file counts, not only the service's own: one reload reads every unit,
+    and a timer's drop-in, a socket or a template is read by the next service whichever it is. The
+    plan shows it on the service that does it (`~ service app daemon-reload`), working out while
+    planning which service comes first after the files found to change; a package's own unit files
+    are reloaded by its package scripts, so a `package` does not count. Systemd's own
+    `NeedDaemonReload` of the service's unit still reloads too (54). Ansible's `daemon_reload: yes`
+    therefore has no field: there is no case a program must remember it in. A unit file with no
+    `service` after it in the graph is read at the next reload or boot; declaring the unit's
+    `service` (a timer's, for instance), even with no fields, reloads it. (c) **Drop-ins are
+    `file`s.** A `dropIn` field on `service` was weighed and refused: a drop-in is a file, and as a
+    `file` it has every field a file has (`content`, `source`, a template, `mode`, `present =
+    false` to remove it), is the source of an `on … -> restart` by its name, and with (b) needs
+    nothing more; a field would repeat all of that for one directory. The directory
+    `/etc/systemd/system/<unit>.d` is a `directory` as any other (packages rarely ship it). (d)
+    **A user's own services**: `user = "<name>"` runs the service in that user's systemd manager
+    (`systemctl --user`), as Ansible's `scope: user` with `become_user`, the name checked as an
+    account's. It is part of the service's identity, as a `lineInFile`'s line is, so one unit is
+    declared for the system and for several users (`service sync "ana"` in the plan), and the
+    pending record keeps the user beside the title. A user's manager runs while the user is logged
+    in or lingers, and a service a program manages must not stop at a logout, so the user lingers:
+    `loginctl enable-linger <name>` when `/var/lib/systemd/linger/<name>` is missing (`linger` in
+    the plan), and then `systemctl start user@<uid>.service`, which waits for the manager; lingering
+    is never turned off (another service of the user's may need it). The probe asks through the
+    manager (`runuser -u <name> -- systemctl --user …` under become, the login itself when it is
+    the user); when the manager is not running, or the user is not created yet, the unit's state
+    cannot be read, and the plan says so and sets every declared field (`~ service sync "ana"
+    linger, start, enable (the manager of ana not running yet)`): `enable`, `disable`, `mask` and
+    `start` are each harmless when already so. `masked` works the same in a user's manager. A user's
+    service needs systemd and logind's PAM module (`pam_systemd`, Debian's and Ubuntu's
+    `libpam-systemd`, which their server installs have); on OpenRC it cannot be planned. `--global`
+    (enabling a user unit for every user) is not a field: it is rare in roles, and a `symlink` in
+    `/etc/systemd/user/default.target.wants` does it.

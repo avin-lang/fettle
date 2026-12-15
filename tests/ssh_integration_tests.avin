@@ -1502,6 +1502,107 @@ cronEnvAlpine() = cronEnvOn("fettle-alpine3", false)
 @test("ssh target: cron jobs as files in /etc/cron.d on ubuntu2604: applied, unchanged, changed, removed")
 cronUbuntu2604() = cronOn("fettle-ubuntu2604", true)
 
+// A unit of the system's manager named `name` and one of the user `who`'s, both running `sleep`
+// for `secs` seconds, with `drop` the drop-in's `Environment=` line (none when empty), and the
+// system's unit `masked` or not. `who` is created first, and the PAM module its manager needs.
+private unitsBody(name: string, who: string, secs: int, drop: string, masked: bool) -> Vector[string]
+  val unitText = (
+      wanted: string
+  ) -> s"  content = \"[Service]\\nExecStart=/bin/sleep $secs\\n[Install]\\nWantedBy=$wanted\\n\""
+  val state = if masked then ["  masked = true"] else ["  masked = false", "  running = true", "  enabled = true"]
+  val dropIn: Vector[string] =
+    if drop.isEmpty then []
+    else [
+      s"directory \"/etc/systemd/system/$name.service.d\"",
+      s"val drop = file \"/etc/systemd/system/$name.service.d/fettle.conf\"",
+      s"  content = \"[Service]\\n$drop\\n\""
+    ]
+  val on = if drop.isEmpty then "  on unit -> restart" else "  on unit, drop -> restart"
+  // The unit is a vendor's, under /usr/lib: a mask is a link in /etc/systemd/system, where systemctl
+  // will not put one over a unit file.
+  ["package \"libpam-systemd\"", s"user \"$who\"", s"val unit = file \"/usr/lib/systemd/system/$name.service\"", unitText("multi-user.target")] ++ dropIn ++ [s"service \"$name\""] ++ state ++ [on] ++ [
+    s"file \"/etc/systemd/user/$name.service\"",
+    unitText("default.target"),
+    s"service \"$name\"",
+    s"  user = \"$who\"",
+    "  running = true",
+    "  enabled = true"
+  ]
+
+// systemd's extras on the target `alias` (decision 243): a unit file and a drop-in written and
+// reloaded once without a word in the program, the unit masked and unmasked, and the same unit in a
+// user's own manager, the user lingering.
+private systemdOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val name = named("fettle-unit")
+  val who = account("fu")
+  if !root.run("apt-get update >/dev/null 2>&1", Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
+    _ = t.close()
+    _ = fs.removeDirAll(dir)
+    skipping(s"$alias has no package index (no network?)")
+    return
+  val sys = (what: string) -> outOf(root, s"systemctl $what $name 2>&1; true")
+  val prop = (p: string) -> outOf(root, s"systemctl show -p $p --value $name")
+  val mine = (what: string) -> outOf(
+    root,
+    s"uid=$$(id -u $who); runuser -u $who -- env XDG_RUNTIME_DIR=/run/user/$$uid systemctl --user $what $name 2>&1; true"
+  )
+
+  // The first apply writes both units, reloads, and starts them; the user lingers.
+  writeProject(dir, target, "Sudo", unitsBody(name, who, 1000, "", false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(sys("is-active"), "active\n")
+  assertEq(sys("is-enabled"), "enabled\n")
+  assertEq(mine("is-active"), "active\n")
+  assertEq(mine("is-enabled"), "enabled\n")
+  assertEq(outOf(root, s"ls /var/lib/systemd/linger/$who"), s"/var/lib/systemd/linger/$who\n")
+  assertEq(planCommand(args), 0)
+
+  // A changed unit and a new drop-in: reloaded, so the restart runs the new definition.
+  writeProject(dir, target, "Sudo", unitsBody(name, who, 2000, "Environment=FETTLE=1", false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(prop("NeedDaemonReload"), "no\n")
+  assertEq(prop("Environment"), "FETTLE=1\n")
+  assertEq(prop("ExecStart").contains("argv[]=/bin/sleep 2000 "), true)
+  assertEq(planCommand(args), 0)
+
+  // Masked: stopped, and nothing starts it; then unmasked, started and enabled again.
+  writeProject(dir, target, "Sudo", unitsBody(name, who, 2000, "Environment=FETTLE=1", true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(sys("is-enabled"), "masked\n")
+  assertEq(sys("is-active"), "inactive\n")
+  assertEq(planCommand(args), 0)
+  writeProject(dir, target, "Sudo", unitsBody(name, who, 2000, "Environment=FETTLE=1", false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(sys("is-enabled"), "enabled\n")
+  assertEq(sys("is-active"), "active\n")
+  assertEq(planCommand(args), 0)
+
+  // What the test made goes: the units, the user's manager and lingering, the user.
+  _ = root.run(
+    s"systemctl disable --now $name; uid=$$(id -u $who); loginctl disable-linger $who; systemctl stop user@$$uid.service; " + s"userdel -r $who; rm -rf /usr/lib/systemd/system/$name.service /etc/systemd/system/$name.service.d "
+      + s"/etc/systemd/user/$name.service; systemctl daemon-reload",
+    Array.empty[byte]()
+  )
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: systemd's extras on debian12: unit files reloaded, masked, a user's own service", timeout: 300)
+systemdDebian() = systemdOn("fettle-debian12")
+
+@test("ssh target: systemd's extras on ubuntu2604: unit files reloaded, masked, a user's own service", timeout: 300)
+systemdUbuntu2604() = systemdOn("fettle-ubuntu2604")
+
 @test("ssh target: apply as a user whose sudo needs a password, and what a wrong or missing one says")
 applySudoPassword()
   for alias in ["fettle-debian12-pw", "fettle-ubuntu2604-pw", "fettle-alpine3-pw"]

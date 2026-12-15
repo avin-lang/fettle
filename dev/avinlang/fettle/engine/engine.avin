@@ -26,20 +26,25 @@ pendingRecord(root: bool) -> string = if root then "/var/lib/fettle/pending" els
 data Pending(id: ResourceId, action: string)
 
 impl Pending
-  // The record's line for it: a JSON array of the kind, the title and the action.
-  line -> string = s"[${jsonQuote(id.kind)},${jsonQuote(id.title)},${jsonQuote(action)}]"
+  // The record's line for it: a JSON array of the kind, the title and the action, and the key that
+  // tells it apart from others of its title when it has one (a user's `service`).
+  line -> string = id.key match
+    Some(key) -> s"[${jsonQuote(id.kind)},${jsonQuote(id.title)},${jsonQuote(action)},${jsonQuote(key)}]"
+    None -> s"[${jsonQuote(id.kind)},${jsonQuote(id.title)},${jsonQuote(action)}]"
 
 // The pending record's lines read back; a line that is not one of them is passed over.
 readPending(text: string) -> Vector[Pending]
   val out = Buffer[Pending]()
   for line in text.lines
-    parseJson(line) match
+    val p: Option[Pending] = parseJson(line) match
       Ok(Arr(items)) if items.length == 3 -> (items(0), items(1), items(2)) match
-        (Str(k), Str(t), Str(a)) -> if !out.contains(
-          Pending(ResourceId(k, t), a)
-        ) then out += Pending(ResourceId(k, t), a)
-        _ -> ()
-      _ -> ()
+        (Str(k), Str(t), Str(a)) -> Some(Pending(ResourceId(k, t), a))
+        _ -> None
+      Ok(Arr(items)) if items.length == 4 -> (items(0), items(1), items(2), items(3)) match
+        (Str(k), Str(t), Str(a), Str(key)) -> Some(Pending(ResourceId(k, t, Some(key)), a))
+        _ -> None
+      _ -> None
+    p.foreach(x -> if !out.contains(x) then out += x)
   out.toVector
 
 // Whether `op` runs a command.

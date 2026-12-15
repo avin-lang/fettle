@@ -521,7 +521,7 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 | `archive` | path (the kept archive) | `url` or `source`, `sha256`, `into` (both required), `creates`, `owner`, `group`, `stripComponents` (`0`) | `tar` with `gzip`, `xzcat` or `bzip2`, or `unzip`; `curl` or `wget` for a `url` |
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age, `1h`) | apt (Debian, Ubuntu), dnf (RHEL family, Fedora), apk (Alpine) |
 | `upgrade` | mode: `safe` or `full` | `refresh` (index age, `1h`); `timeout` is `1h` | apt, dnf, apk, as for `package` |
-| `service` | name | `running`, `enabled`; actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
+| `service` | name (and `user`) | `running`, `enabled`, `masked` (systemd), `user` (the user's own systemd manager); actions `start`, `stop`, `restart`, `reload` | systemd, OpenRC |
 | `aptRepository` | name | `uris`, `suites`, `components`, `architectures`, `key` (URL), `keySha256`, `present` | apt (a deb822 `.sources` file and its key) |
 | `rpmRepository` | id | `description` (the id), `baseurl`, `metalink` or `mirrorlist` (one needed), `enabled` (`true`), `gpgcheck` (`true`), `repoGpgcheck` (`false`), `key` (URL), `keySha256`, `present` | dnf (a `.repo` file in `/etc/yum.repos.d` and its key, imported with `rpm --import`) |
 | `cron` | name | `schedule`, `command` (both needed unless `present = false`), `user` (`root`), `environment` (`{string: string}`), `present` | a file in `/etc/cron.d` (Vixie cron, cronie), or the user's crontab (BusyBox crond) |
@@ -535,6 +535,25 @@ The kinds with providers so far (a resource of another kind is an `x` line):
 
 Every kind also takes `timeout` (`10m`), `retries` (`0`) and `delay` (`5s`); see "Waiting and
 retrying" below.
+
+A unit file or a drop-in is a `file`. fettle runs `systemctl daemon-reload` itself, once, before
+the next `service` after any file it writes under a directory systemd reads units from, so a
+program never asks for it; `on` restarts the service with its new definition:
+
+```
+directory "/etc/systemd/system/app.service.d"
+val limits = file "/etc/systemd/system/app.service.d/limits.conf"
+  content = "[Service]\nLimitNOFILE=65536\n"
+service "app"
+  running = true
+  on limits -> restart
+```
+
+`masked = true` masks a unit and stops it (`systemctl mask --now`), so nothing starts it;
+`masked = false` unmasks it before it is started or enabled. OpenRC has no masking, so
+`masked = true` cannot be planned there. `user = "ana"` manages the unit in ana's own systemd
+manager (`systemctl --user`); ana then lingers (`loginctl enable-linger`), so the manager runs
+without a login, and the same unit may be declared for several users (decision 243).
 
 A `directory` with a `source` copies that local directory tree to the host, and with `purge`
 removes what it holds there that nothing declares:

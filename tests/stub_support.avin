@@ -4,7 +4,7 @@ import avin.fs
 
 import dev.avinlang.fettle.engine.{
   AptRepositoryProvider, Context, CronProvider, Engine, PackageProvider, Plan, Provider, RpmRepositoryProvider,
-  UpgradeProvider, builtinProvider
+  ServiceProvider, UpgradeProvider, builtinProvider
 }
 
 import dev.avinlang.fettle.graph.{Graph}
@@ -13,16 +13,18 @@ import dev.avinlang.fettle.transport.{LocalTransport, Ran, Transport, TransportE
 
 // A host played on this machine: the scripts the engine sends run here with a directory of stub
 // programs first on `PATH` (`dpkg-query`, `apt-cache`, `apt-get`, `rpm`, `dnf`, `apk`, `systemctl`,
-// `rc-update`, `rc-service`). Each stub prints what the real program prints on Debian 12, Ubuntu
-// 24.04, Rocky 9 or Alpine 3.20 for the state kept in files under the host's directory, changes that
-// state as the real one would, and appends each changing command to `log`.
+// `rc-update`, `rc-service`, `id`, `runuser`, `loginctl`). Each stub prints what the real program
+// prints on Debian 12, Ubuntu 24.04, Rocky 9 or Alpine 3.20 for the state kept in files under the
+// host's directory, changes that state as the real one would, and appends each changing command to
+// `log`.
 
 // The host's state: `dpkg/<name>` (`<status> <version>`), `repo/<name>` (the candidate version),
 // `older/<name>` (the other versions the repositories hold, one a line), `virtual/<name>` (an apt
 // virtual package, which no version installs), `next/<name>` (the candidate once the index is
 // refreshed), `adds/<name>/<other>` (the repository installing `name` adds: `other`'s candidate, in
 // `repo/` at once for dnf and in `next/` for apt and apk, whose index must be refreshed to see it),
-// `units/<unit>.load|enabled|active|reload`,
+// `units/<unit>.load|enabled|active|reload` (and `user-units/` for a user's manager, `users/<name>`
+// a user's uid, `linger/<name>` a lingering user),
 // `initd/<name>`, `runlevel/<name>`, `started/<name>`, `dist/<name>` and `obsolete/<name>` (what a
 // full upgrade installs and removes), `sim` (a manager's simulated upgrade, printed as it is),
 // `reboot` (`needs-restarting -r` asks for one), and `fail` (every changing apt-get command fails).
@@ -262,32 +264,76 @@ val needsRestartingStub: string = "#!/bin/sh\n"
   + "if [ -f \"$STUB/reboot\" ]; then echo 'Reboot is required to fully utilize these updates.'; exit 1; fi\n"
   + "echo 'No core libraries or services have been updated since boot-up.'\n"
 
+// `systemctl`, the system's units under `units/`, a user's (`systemctl --user`, through `runuser`)
+// under `user-units/`. `mask` keeps the enablement it hides in `<unit>.hidden`, which `unmask` puts
+// back.
 val systemctlStub: string = "#!/bin/sh\n"
   + "unit() { case \"$1\" in *.*) echo \"$1\" ;; *) echo \"$1.service\" ;; esac; }\n"
-  + "get() { cat \"$STUB/units/$1.$2\" 2>/dev/null; }\n"
+  + "U=\"$STUB/units\"; scope=\n"
+  + "if [ \"$1\" = --user ]; then U=\"$STUB/user-units\"; scope='--user '; shift; fi\n"
+  + "get() { cat \"$U/$1.$2\" 2>/dev/null; }\n"
   + "cmd=$1\n"
-  + "case \"$cmd\" in show|is-enabled|is-active) ;; *) echo \"systemctl $*\" >>\"$STUB/log\" ;; esac\n"
+  + "case \"$cmd\" in show|is-enabled|is-active) ;; *) echo \"systemctl $scope$*\" >>\"$STUB/log\" ;; esac\n"
   + "case \"$cmd\" in\n"
   + "  show)\n"
   + "    u=$(unit \"$5\")\n"
   + "    case \"$3\" in\n"
-  + "      LoadState) if [ -f \"$STUB/units/$u.load\" ]; then get \"$u\" load; else echo not-found; fi ;;\n"
-  + "      NeedDaemonReload) if [ -f \"$STUB/units/$u.reload\" ]; then get \"$u\" reload; else echo no; fi ;;\n"
+  + "      LoadState) if [ -f \"$U/$u.load\" ]; then get \"$u\" load; else echo not-found; fi ;;\n"
+  + "      NeedDaemonReload) if [ -f \"$U/$u.reload\" ]; then get \"$u\" reload; else echo no; fi ;;\n"
   + "    esac ;;\n"
   + "  is-enabled)\n"
   + "    u=$(unit \"$2\")\n"
-  + "    if [ -f \"$STUB/units/$u.load\" ]; then get \"$u\" enabled; else echo \"Failed to get unit file state for $u: No such file or directory\" >&2; exit 1; fi ;;\n"
+  + "    if [ -f \"$U/$u.load\" ]; then get \"$u\" enabled; else echo \"Failed to get unit file state for $u: No such file or directory\" >&2; exit 1; fi ;;\n"
   + "  is-active) u=$(unit \"$2\"); w=$(get \"$u\" active); echo \"${w:-inactive}\"; [ \"$w\" = active ] ;;\n"
-  + "  daemon-reload) for f in \"$STUB\"/units/*.reload; do [ -e \"$f\" ] && echo no >\"$f\"; done; true ;;\n"
+  + "  daemon-reload) for f in \"$U\"/*.reload; do [ -e \"$f\" ] && echo no >\"$f\"; done; true ;;\n"
   + "  enable|disable)\n"
   + "    now=; if [ \"$2\" = --now ]; then now=1; shift; fi\n"
   + "    u=$(unit \"$2\")\n"
-  + "    [ -f \"$STUB/units/$u.load\" ] || { echo \"Failed to $cmd unit: Unit file $u does not exist.\" >&2; exit 1; }\n"
-  + "    if [ \"$cmd\" = enable ]; then echo enabled; else echo disabled; fi >\"$STUB/units/$u.enabled\"\n"
-  + "    if [ -n \"$now\" ]; then if [ \"$cmd\" = enable ]; then echo active; else echo inactive; fi >\"$STUB/units/$u.active\"; fi ;;\n"
-  + "  start|restart|reload) u=$(unit \"$2\"); [ -f \"$STUB/fail\" ] && { echo \"Job for $u failed.\" >&2; exit 1; }; echo active >\"$STUB/units/$u.active\" ;;\n"
-  + "  stop) u=$(unit \"$2\"); echo inactive >\"$STUB/units/$u.active\" ;;\n"
+  + "    [ -f \"$U/$u.load\" ] || { echo \"Failed to $cmd unit: Unit file $u does not exist.\" >&2; exit 1; }\n"
+  + "    case $(get \"$u\" enabled) in masked*) [ \"$cmd\" = enable ] && { echo \"Failed to enable unit: Unit file $u is masked.\" >&2; exit 1; } ;; *)\n"
+  + "    if [ \"$cmd\" = enable ]; then echo enabled; else echo disabled; fi >\"$U/$u.enabled\" ;; esac\n"
+  + "    if [ -n \"$now\" ]; then if [ \"$cmd\" = enable ]; then echo active; else echo inactive; fi >\"$U/$u.active\"; fi ;;\n"
+  + "  mask)\n"
+  + "    now=; word=masked; while :; do case \"$2\" in --now) now=1; shift ;; --runtime) word=masked-runtime; shift ;; *) break ;; esac; done\n"
+  + "    u=$(unit \"$2\")\n"
+  + "    case $(get \"$u\" enabled) in masked*) ;; *) get \"$u\" enabled >\"$U/$u.hidden\" ;; esac\n"
+  + "    echo \"$word\" >\"$U/$u.enabled\"; echo masked >\"$U/$u.load\"\n"
+  + "    [ -n \"$now\" ] && echo inactive >\"$U/$u.active\"; true ;;\n"
+  + "  unmask)\n"
+  + "    rt=; if [ \"$2\" = --runtime ]; then rt=1; shift; fi\n"
+  + "    u=$(unit \"$2\")\n"
+  + "    w=$(get \"$u\" enabled)\n"
+  + "    if { [ -n \"$rt\" ] && [ \"$w\" = masked-runtime ]; } || { [ -z \"$rt\" ] && [ \"$w\" = masked ]; }; then\n"
+  + "      if [ -s \"$U/$u.hidden\" ]; then cp \"$U/$u.hidden\" \"$U/$u.enabled\"; echo loaded >\"$U/$u.load\"; else rm -f \"$U/$u.enabled\" \"$U/$u.load\"; fi\n"
+  + "      rm -f \"$U/$u.hidden\"\n"
+  + "    fi ;;\n"
+  + "  start|restart|reload)\n"
+  + "    u=$(unit \"$2\"); [ -f \"$STUB/fail\" ] && { echo \"Job for $u failed.\" >&2; exit 1; }\n"
+  + "    [ \"$(get \"$u\" load)\" = masked ] && { echo \"Failed to start $u: Unit $u is masked.\" >&2; exit 1; }\n"
+  + "    echo active >\"$U/$u.active\" ;;\n"
+  + "  stop) u=$(unit \"$2\"); echo inactive >\"$U/$u.active\" ;;\n"
   + "esac\n"
+
+// `id -u` is 0, the login being root, and `id -u <name>` the uid in `users/<name>`; `id -u` of a
+// name not there, and every other use, is this machine's `id`.
+val uidStub: string = "#!/bin/sh\n"
+  + "if [ \"$1\" = -u ] && [ $# -eq 1 ]; then echo 0; exit 0; fi\n"
+  + "if [ \"$1\" = -u ] && [ -f \"$STUB/users/$2\" ]; then cat \"$STUB/users/$2\"; exit 0; fi\n"
+  + "exec /usr/bin/id \"$@\"\n"
+
+// `runuser -u <name> -- <command>`: the command, as the user.
+val runuserStub: string = "#!/bin/sh\n"
+  + "[ \"$1\" = -u ] && [ \"$3\" = -- ] || exit 2\n"
+  + "shift 3\n"
+  + "exec \"$@\"\n"
+
+// `loginctl enable-linger <name>`: the user lingers (`linger/<name>`) and its manager runs.
+val loginctlStub: string = "#!/bin/sh\n"
+  + "echo \"loginctl $*\" >>\"$STUB/log\"\n"
+  + "[ \"$1\" = enable-linger ] || exit 2\n"
+  + "[ -f \"$STUB/users/$2\" ] || { echo \"Failed to look up user $2: No such process\" >&2; exit 1; }\n"
+  + "touch \"$STUB/linger/$2\"\n"
+  + "echo active >\"$STUB/units/user@$(cat \"$STUB/users/$2\").service.active\"\n"
 
 val rcUpdateStub: string = "#!/bin/sh\n"
   + "case \"$1\" in\n"
@@ -317,6 +363,9 @@ stubHost(name: string) -> string
     "dist",
     "obsolete",
     "units",
+    "user-units",
+    "users",
+    "linger",
     "initd",
     "runlevel",
     "started",
@@ -334,7 +383,10 @@ stubHost(name: string) -> string
     ("needs-restarting", needsRestartingStub),
     ("systemctl", systemctlStub),
     ("rc-update", rcUpdateStub),
-    ("rc-service", rcServiceStub)
+    ("rc-service", rcServiceStub),
+    ("id", uidStub),
+    ("runuser", runuserStub),
+    ("loginctl", loginctlStub)
   ]
   for (n, text) in stubs
     _ = fs.writeText(s"$dir/bin/$n", text)
@@ -379,6 +431,7 @@ stubProviders(dir: string) -> (string) -> Option[Provider] = k -> k match
   "aptRepository" -> Some(AptRepositoryProvider(s"$dir/apt"))
   "rpmRepository" -> Some(RpmRepositoryProvider(s"$dir/yum.repos.d", s"$dir/rpm-gpg"))
   "cron" -> Some(CronProvider(s"$dir/cron.d", s"$dir/tabs"))
+  "service" -> Some(ServiceProvider(s"$dir/linger"))
   _ -> builtinProvider(k)
 
 // An engine on the stub host `dir`, its pending record inside it.

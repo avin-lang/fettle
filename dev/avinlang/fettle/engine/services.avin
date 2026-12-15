@@ -1,14 +1,20 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{BoolV, Node}
+import dev.avinlang.fettle.graph.{BoolV, Node, ResourceId, StrV}
+import dev.avinlang.fettle.kinds.{serviceMaskedConflict}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
-// The provider of `service`, on systemd or OpenRC as the host's `init` fact says. Its probe prints
-// `load=` (`loaded`, `masked` or `not-found`), `enabled=` (systemd's `is-enabled` word, or `enabled`
-// or `disabled` for OpenRC's default runlevel), `active=` (`is-active`'s word, or `active` or
-// `inactive` from `rc-service … status`) and, on systemd, `reload=yes` when the unit's file changed
-// on disk since systemd last read it. A unit file under `/etc/systemd/system` that changed in this
-// run also makes the service reload systemd's units first, once.
+// The provider of `service`, on systemd or OpenRC as the host's `init` fact says (decision 243). Its
+// probe prints `load=` (`loaded`, `masked` or `not-found`), `enabled=` (systemd's `is-enabled` word,
+// or `enabled` or `disabled` for OpenRC's default runlevel), `active=` (`is-active`'s word, or
+// `active` or `inactive` from `rc-service … status`) and, on systemd, `reload=yes` when the unit's
+// file changed on disk since systemd last read it. A service of a user's own manager (`user`) is
+// probed through that manager, after `account=`, `linger=` and `manager=` say whether the user
+// exists, lingers, and has its manager running.
+//
+// A unit file written in the run (a `file`, a drop-in, a link, … under a directory systemd reads
+// units from) makes the next service of the same manager reload its units first, so one reload
+// follows any number of unit files, and a service or action after it starts the new definition.
 
 // The init system of the host whose facts `ctx` holds: `Systemd` or `OpenRc`.
 private initOf(ctx: Context) -> Result[string, string] = ctx.facts match
@@ -24,25 +30,91 @@ private initOf(ctx: Context) -> Result[string, string] = ctx.facts match
 validServiceName(name: string) -> bool =
   name.nonEmpty && !name.startsWith("-") && !name.exists(c -> int(c) <= 32 || int(c) == 127 || c == '/')
 
-// The systemd unit a service's name stands for: the name itself when it has a suffix
-// (`caddy.socket`), else `<name>.service`.
-unitOf(name: string) -> string = if name.contains(".") then name else s"$name.service"
+// The user whose own manager runs the service `node`, or `None` for the system's manager.
+serviceUser(node: Node) -> Result[Option[string], string] = node.field("user") match
+  Some(StrV(who)) -> accountName(who).map(w -> Some(w))
+  _ -> Ok(None)
 
-// Whether the file `file` defines the unit `u` or adds to it, under `/etc/systemd/system`.
-unitFile(file: string, u: string) -> bool =
-  file == s"/etc/systemd/system/$u" || file.startsWith(s"/etc/systemd/system/$u.d/")
+// The directories the system's manager reads units from.
+val systemUnitDirs: Vector[string] = [
+  "/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/", "/usr/lib/systemd/system/",
+  "/lib/systemd/system/"
+]
 
-// Whether a file of the unit `u` changed in this run since systemd's units were last reloaded.
-private unitChanged(ctx: Context, u: string) -> bool =
-  ctx.changedSince("daemon-reload", id -> id.kind == "file" && unitFile(id.title, u))
+// The directories every user's manager reads units from; a user's own are under its home's
+// `.config/systemd/user`.
+val userUnitDirs: Vector[string] = [
+  "/etc/systemd/user/", "/etc/xdg/systemd/user/", "/run/systemd/user/", "/usr/local/lib/systemd/user/",
+  "/usr/lib/systemd/user/", "/lib/systemd/user/"
+]
 
-// The probe of the service `s` (a shell word) on systemd.
-systemdProbe(s: string) -> string =
+// Whether the path `file` is a unit file, a drop-in or anything else a manager reads its units from:
+// the system's when `user` is false, the users' when it is true.
+unitFile(file: string, user: bool) -> bool =
+  if user then userUnitDirs.exists(d -> file.startsWith(d)) || file.contains("/.config/systemd/user/")
+  else systemUnitDirs.exists(d -> file.startsWith(d))
+
+// Whether the resource `id` writes, links or removes a path a manager reads units from.
+private writesUnits(id: ResourceId, user: bool) -> bool = id.kind match
+  "file" | "directory" | "symlink" | "download" | "lineInFile" | "blockInFile" | "replaceInFile" -> unitFile(
+    id.title,
+    user
+  )
+  _ -> false
+
+// The mark of a manager's reload: the system's, or the user `who`'s.
+private reloadMark(user: Option[string]) -> string = user match
+  Some(who) -> s"daemon-reload $who"
+  None -> "daemon-reload"
+
+// Whether the manager of a service of `user` must reload its units before the service is changed:
+// while a plan is applied, when a unit file changed since it last reloaded; while a host is planned,
+// when a resource found to change before this one writes a unit file after the last service of the
+// same manager found to change, which reloads it first.
+private unitsChanged(ctx: Context, user: Option[string]) -> bool
+  val which = (id: ResourceId) -> writesUnits(id, user.isDefined)
+  if ctx.changedSince(reloadMark(user), which) then return true
+  var i = ctx.toApply.length - 1
+  while i >= 0
+    val id = ctx.toApply(i)
+    if id.kind == "service" && id.key == user then return false
+    if which(id) then return true
+    i -= 1
+  false
+
+// The probe of the service `s` (a shell word) on the system's systemd.
+systemdProbe(s: string) -> string = s"export LC_ALL=C\nu=$s\n" + unitLines("systemctl")
+
+// The lines that print a unit's state, `ctl` running systemctl for its manager.
+private unitLines(ctl: string) -> string =
+  s"printf 'load=%s\\n' \"$$($ctl show -p LoadState --value \"$$u\" 2>/dev/null)\"\n"
+    + s"printf 'enabled=%s\\n' \"$$($ctl is-enabled \"$$u\" 2>/dev/null)\"\n"
+    + s"printf 'active=%s\\n' \"$$($ctl is-active \"$$u\" 2>/dev/null)\"\n"
+    + s"printf 'reload=%s\\n' \"$$($ctl show -p NeedDaemonReload --value \"$$u\" 2>/dev/null)\""
+
+// The lines that set `who` (a shell word) and its `uid`, and define `sc`, which runs `systemctl
+// --user` for the user's manager: directly when the login is the user, through `runuser` otherwise.
+// A user the host does not have is `account=missing` to a probe and a failure to a step.
+private userPrelude(who: string, probe: bool) -> string =
+  val missing =
+    if probe then "echo account=missing; exit 0"
+    else "echo \"there is no user $who on this host\" >&2; exit 1"
+  s"who=$who\n"
+    + s"if ! uid=$$(id -u \"$$who\" 2>/dev/null); then $missing; fi\n"
+    + "sc() { if [ \"$(id -u)\" = \"$uid\" ]; then XDG_RUNTIME_DIR=\"/run/user/$uid\" systemctl --user \"$@\"; "
+    + "else runuser -u \"$who\" -- env XDG_RUNTIME_DIR=\"/run/user/$uid\" systemctl --user \"$@\"; fi; }\n"
+
+// The probe of the service `s` of the user `who` (both shell words), whose lingering is recorded in
+// `lingerDir`: the account, its lingering, its manager, and the unit's state when the manager runs.
+userProbe(s: string, who: string, lingerDir: string) -> string =
   s"export LC_ALL=C\nu=$s\n"
-    + "printf 'load=%s\\n' \"$(systemctl show -p LoadState --value \"$u\" 2>/dev/null)\"\n"
-    + "printf 'enabled=%s\\n' \"$(systemctl is-enabled \"$u\" 2>/dev/null)\"\n"
-    + "printf 'active=%s\\n' \"$(systemctl is-active \"$u\" 2>/dev/null)\"\n"
-    + "printf 'reload=%s\\n' \"$(systemctl show -p NeedDaemonReload --value \"$u\" 2>/dev/null)\""
+    + userPrelude(who, true)
+    + "echo account=present\n"
+    + s"if [ -e $lingerDir/\"$$who\" ]; then echo linger=yes; else echo linger=no; fi\n"
+    + "m=$(systemctl is-active \"user@$uid.service\" 2>/dev/null)\n"
+    + "echo \"manager=$m\"\n"
+    + "[ \"$m\" = active ] || exit 0\n"
+    + unitLines("sc")
 
 // The probe of the service `s` on OpenRC: whether its script exists, whether it is in the default
 // runlevel, and whether it is started.
@@ -52,10 +124,11 @@ openrcProbe(s: string) -> string =
     + "if rc-update show default 2>/dev/null | awk -v u=\"$u\" '$1 == u { found = 1 } END { exit !found }'; then echo enabled=enabled; else echo enabled=disabled; fi\n"
     + "if rc-service \"$u\" status >/dev/null 2>&1; then echo active=active; else echo active=inactive; fi"
 
-// What the probe found of a service: whether its unit or script exists, whether it is masked,
-// whether it is enabled (`None` where the init system decides: a static, indirect, generated or
-// transient unit), whether it runs, and whether systemd must reload its units first.
-data ServiceState(known: bool, masked: bool, enabled: Option[bool], running: bool, reload: bool)
+// What the probe found of a service: whether its unit or script exists, whether it is masked and
+// whether only until the next boot (`runtime`, a mask under `/run`), whether it is enabled (`None`
+// where the init system decides: a static, indirect, generated or transient unit), whether it runs,
+// and whether systemd must reload its units first.
+data ServiceState(known: bool, masked: bool, runtime: bool, enabled: Option[bool], running: bool, reload: bool)
 
 // The state of a service in what its probe printed.
 serviceState(p: Probed) -> ServiceState
@@ -69,26 +142,70 @@ serviceState(p: Probed) -> ServiceState
     _ -> Some(false)
   val active = p.value("active")
   val running = active == "active" || active == "reloading" || active == "activating" || active == "refreshing"
-  ServiceState(known, masked, enabled, running, p.value("reload") == "yes")
+  ServiceState(known, masked, word == "masked-runtime", enabled, running, p.value("reload") == "yes")
 
 // The boolean field `field` of `node`, if set.
 private flag(node: Node, field: string) -> Option[bool] = node.field(field) match
   Some(BoolV(b)) -> Some(b)
   _ -> None
 
+// Why the fields of `node` contradict each other: `masked = true` beside `running = true` or
+// `enabled = true` (`E0410` where the values are written out).
+serviceFieldsError(node: Node) -> Option[string]
+  if flag(node, "masked") != Some(true) then return None
+  if flag(node, "running") == Some(true) then return Some(serviceMaskedConflict("running"))
+  if flag(node, "enabled") == Some(true) then return Some(serviceMaskedConflict("enabled"))
+  None
+
 // The words of the plan's line that change `field` to `to`.
 private serviceWord(field: string, to: bool) -> string = (field, to) match
   ("running", true) -> "start"
   ("running", false) -> "stop"
+  ("masked", true) -> "mask"
+  ("masked", false) -> "unmask"
   (_, true) -> "enable"
   _ -> "disable"
 
-class ServiceProvider(): Provider
+// The commands a service's steps and actions run: `script` for the host, `shown` as a failure
+// names them, the manager's `systemctl` being `runs` in the one and `shownAs` in the other.
+private class Lines(val runs: string, val shownAs: string)
+  val script = Buffer[string]()
+  val shown = Buffer[string]()
+
+  // A command run as it is shown.
+  add(line: string)
+    script += line
+    shown += line
+
+  // `systemctl <args>` for the service's manager.
+  ctl(args: string)
+    script += s"$runs $args"
+    shown += s"$shownAs $args"
+
+  // The one step that runs them, after `prelude`.
+  step(prelude: string) -> Step = Step(
+    s"set -e\n$prelude${script.mkString("\n")}\n",
+    Array.empty[byte](),
+    shown.mkString("; ")
+  )
+
+// The lines of a service of `user` (`who` quoted), and what precedes them in a script.
+private linesFor(user: Option[string]) -> Result[(Lines, string), string] = user match
+  None -> Ok((Lines("systemctl", "systemctl"), ""))
+  Some(w) ->
+    val who = quote(w)?
+    Ok((Lines("sc", s"runuser -u $who -- systemctl --user"), userPrelude(who, false)))
+
+// The provider of `service`; a user's lingering is recorded in `lingerDir`, as logind keeps it.
+class ServiceProvider(val lingerDir: string = "/var/lib/systemd/linger"): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     if !validServiceName(node.id.title) then return Err(s"`${node.id.title}` is not a service name")
     val s = quote(node.id.title)?
+    val user = serviceUser(node)?
     initOf(ctx)? match
-      "Systemd" -> Ok([Shell(systemdProbe(s))])
+      "Systemd" -> user match
+        Some(w) -> Ok([Shell(userProbe(s, quote(w)?, quote(lingerDir)?))])
+        None -> Ok([Shell(systemdProbe(s))])
       _ -> Ok([Shell(openrcProbe(s))])
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
@@ -97,67 +214,145 @@ class ServiceProvider(): Provider
     if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
     val p = readProbed(o.stdout)
     val init = initOf(ctx)?
-    val state = serviceState(p)
+    val user = serviceUser(node)?
+    serviceFieldsError(node) match
+      Some(e) -> return Err(e)
+      None -> ()
     val running = flag(node, "running")
     val enabled = flag(node, "enabled")
+    val masked = flag(node, "masked")
     val name = node.id.title
-    if state.masked && (running == Some(true) || enabled == Some(true))
-      return Err(s"`$name` is masked, so it cannot be started or enabled; unmask it first")
+    if init != "Systemd"
+      if user.isDefined
+        return Err(s"`user` runs the service in the user's own systemd manager, and this host's init is $init")
+      if masked == Some(true)
+        return Err(s"`masked` is systemd's, and this host's init is $init, which has no masking")
     val changes = Buffer[FieldChange]()
     val words = Buffer[string]()
-    if init == "Systemd" && state.known && (state.reload || unitChanged(ctx, unitOf(name)))
+    var note = ""
+    // Whether the unit's state is unknown: its user's manager is not running to say.
+    var unknown = false
+    user match
+      Some(who) if p.value("account") == "missing" ->
+        changes += FieldChange("linger", "false", "true")
+        words += "linger"
+        unknown = true
+        note = " (user not created yet)"
+      Some(who) ->
+        val lingers = p.value("linger") == "yes"
+        if !lingers
+          changes += FieldChange("linger", "false", "true")
+          words += "linger"
+        if p.value("manager") != "active"
+          if lingers
+            changes += FieldChange("manager", "stopped", "running")
+            words += "start manager"
+          unknown = true
+          note = s" (the manager of $who not running yet)"
+      None -> ()
+    if unknown
+      // The manager starts in the step and reads every unit afresh; each declared field is set.
+      if masked == Some(true)
+        changes += FieldChange("masked", "unknown", "true")
+        words += "mask"
+      if running == Some(true)
+        changes += FieldChange("running", "false", "true")
+        words += "start"
+      enabled match
+        Some(e) ->
+          changes += FieldChange("enabled", "unknown", s"$e")
+          words += serviceWord("enabled", e)
+        None -> ()
+      return Ok(Delta(Modify, words.mkString(", ") + note, changes.toVector, None, p))
+    val state = serviceState(p)
+    if masked.isEmpty && state.masked && (running == Some(true) || enabled == Some(true))
+      return Err(s"`$name` is masked, so it cannot be started or enabled; declare `masked = false` to unmask it")
+    // A masked unit is read from no file, so what systemd says of its files is not a reason to
+    // reload (systemd 252 says `NeedDaemonReload=yes` of a masked unit with a drop-in directory,
+    // after a reload too).
+    if init == "Systemd" && ((state.known && !state.masked && state.reload) || unitsChanged(ctx, user))
       changes += FieldChange("units", "changed on disk", "reloaded")
       words += "daemon-reload"
-    running match
+    val unmask = masked == Some(false) && state.masked
+    if unmask
+      changes += FieldChange("masked", if state.runtime then "runtime" else "true", "false")
+      words += "unmask"
+    // A masked service is stopped; `masked = true` says `running = false`.
+    val run = if masked == Some(true) then Some(false) else running
+    run match
       Some(r) if r != state.running ->
         changes += FieldChange("running", s"${state.running}", s"$r")
         words += serviceWord("running", r)
       _ -> ()
-    (enabled, state.enabled) match
+    // Unmasked, a unit is as enabled as its links say, which a masked unit's state does not show.
+    (enabled, if unmask then None else state.enabled) match
       (Some(e), Some(now)) if e != now ->
         changes += FieldChange("enabled", s"$now", s"$e")
         words += serviceWord("enabled", e)
+      (Some(e), None) if unmask ->
+        changes += FieldChange("enabled", "masked", s"$e")
+        words += serviceWord("enabled", e)
       _ -> ()
+    if masked == Some(true) && !state.masked
+      changes += FieldChange("masked", "false", "true")
+      words += "mask"
     if changes.isEmpty then return Ok(Delta(InSync, "", [], None, p))
-    val note = if state.known then "" else " (not installed yet)"
+    if !state.known then note = " (not installed yet)"
     Ok(Delta(Modify, words.mkString(", ") + note, changes.toVector, None, p))
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
     val s = quote(node.id.title)?
     val init = initOf(ctx)?
-    val to = (field: string) -> delta.changes.find(c -> c.field == field).map(c -> c.after == "true")
-    val lines = Buffer[string]()
-    if delta.changes.exists(c -> c.field == "units")
-      lines += "systemctl daemon-reload"
-      ctx.mark("daemon-reload")
+    val user = serviceUser(node)?
+    val change = (field: string) -> delta.changes.find(c -> c.field == field)
+    val to = (field: string) -> change(field).map(c -> c.after == "true")
+    val (lines, prelude) = linesFor(user)?
+    if change("linger").isDefined
+      lines.add(s"loginctl enable-linger ${quote(user.getOrElse(""))?}")
+    if change("linger").isDefined || change("manager").isDefined
+      lines.add("systemctl start \"user@$uid.service\"")
+      // A manager that starts reads every unit afresh.
+      ctx.mark(reloadMark(user))
+    if change("units").isDefined
+      lines.ctl("daemon-reload")
+      ctx.mark(reloadMark(user))
+    change("masked") match
+      Some(c) if c.after == "false" ->
+        if c.before == "runtime" then lines.ctl(s"unmask --runtime $s")
+        lines.ctl(s"unmask $s")
+      _ -> ()
     val run = to("running")
     val enable = to("enabled")
-    if init == "Systemd"
+    if to("masked") == Some(true)
+      if enable == Some(false) then lines.ctl(s"disable $s")
+      lines.ctl(if run == Some(false) then s"mask --now $s" else s"mask $s")
+    elif init == "Systemd"
       (enable, run) match
-        (Some(true), Some(true)) -> lines += s"systemctl enable --now $s"
-        (Some(false), Some(false)) -> lines += s"systemctl disable --now $s"
+        (Some(true), Some(true)) -> lines.ctl(s"enable --now $s")
+        (Some(false), Some(false)) -> lines.ctl(s"disable --now $s")
         _ ->
-          enable.foreach(e -> lines += s"systemctl ${if e then "enable" else "disable"} $s")
-          run.foreach(r -> lines += s"systemctl ${if r then "start" else "stop"} $s")
+          enable.foreach(e -> lines.ctl(s"${if e then "enable" else "disable"} $s"))
+          run.foreach(r -> lines.ctl(s"${if r then "start" else "stop"} $s"))
     else
-      enable.foreach(e -> lines += s"rc-update ${if e then "add" else "del"} $s default")
-      run.foreach(r -> lines += s"rc-service $s ${if r then "start" else "stop"}")
-    Ok([Step(s"set -e\n${lines.mkString("\n")}\n", Array.empty[byte](), lines.mkString("; "))])
+      enable.foreach(e -> lines.add(s"rc-update ${if e then "add" else "del"} $s default"))
+      run.foreach(r -> lines.add(s"rc-service $s ${if r then "start" else "stop"}"))
+    Ok([lines.step(prelude)])
 
-  // `start`, `stop`, `restart` or `reload`, after reloading systemd's units when a file of this unit
-  // changed in the run.
+  // `start`, `stop`, `restart` or `reload`, after the manager reloads its units when a unit file
+  // changed in the run since it last did.
   override action(node: Node, action: string, ctx: Context) -> Result[Vector[Step], string]
     if !(action == "start" || action == "stop" || action == "restart" || action == "reload")
       return Err(s"`service` has no action `$action`")
     val s = quote(node.id.title)?
-    val lines = Buffer[string]()
+    val user = serviceUser(node)?
+    val (lines, prelude) = linesFor(user)?
     if initOf(ctx)? == "Systemd"
-      if unitChanged(ctx, unitOf(node.id.title))
-        lines += "systemctl daemon-reload"
-        ctx.mark("daemon-reload")
-      lines += s"systemctl $action $s"
-    else lines += s"rc-service $s $action"
-    Ok([Step(s"set -e\n${lines.mkString("\n")}\n", Array.empty[byte](), lines.mkString("; "))])
+      if unitsChanged(ctx, user)
+        lines.ctl("daemon-reload")
+        ctx.mark(reloadMark(user))
+      lines.ctl(s"$action $s")
+    else lines.add(s"rc-service $s $action")
+    Ok([lines.step(prelude)])
 
   // A restart does what a reload or a start would.
   override subsumes(action: string, other: string) -> bool =
