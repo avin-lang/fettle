@@ -1,0 +1,68 @@
+module tests
+
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.graph.{showGraph}
+import dev.avinlang.fettle.project.{checkProject}
+
+// A top-level name is looked up in the module its use is written in, and then among that file's
+// imports, so two modules may each declare a role, a function or a value of one name.
+
+// The resources `web1` gets from the project of `texts`, one a line with its fields, or its errors.
+private graphOfFiles(texts: List[(string, string)]) -> string
+  val p = projectOf(texts)
+  val found = checkProject(p).filter(d -> !d.warning)
+  if !found.isEmpty then return found.map(d -> shown(d)).mkString("\n")
+  val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  if !e.diagnostics.isEmpty then return e.diagnostics.map(d -> shown(d)).mkString("\n")
+  showGraph(e.graph)
+
+private val scopeGroup: string = "group web\n  host web1 at \"203.0.113.10\"\n\n"
+
+@test("two modules' roles of one name are each their own module's")
+rolesByModule()
+  val a = "module a\n\nrole setup()\n  package \"a\"\n\nrole useA()\n  setup()\n"
+  val b = "module b\n\nrole setup()\n  package \"b\"\n\nrole useB()\n  setup()\n"
+  val main = s"import a.{useA}\nimport b.{useB}\n\n${scopeGroup}apply web -> useA()\napply web -> useB()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", main)]),
+    "1. package \"a\"\n2. package \"b\"\n"
+  )
+
+@test("two modules' functions and values of one name are each their own module's, in a default argument too")
+functionsAndValuesByModule()
+  val module = (m: string) ->
+    s"module $m\n\nval name = \"$m-val\"\n\ntitle(n: int) -> string = \"$m-fn\"\n\nrole use_$m(x: string = title(1))\n  package x\n  package name\n"
+  val main = s"import a.{use_a}\nimport b.{use_b}\n\n${scopeGroup}apply web -> use_a()\napply web -> use_b()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", module("a")), ("b/b.fettle", module("b")), ("main.fettle", main)]),
+    "1. package \"a-fn\"\n2. package \"a-val\"\n3. package \"b-fn\"\n4. package \"b-val\"\n"
+  )
+
+@test(
+  "an imported role is found beside another module's of its name, and `val x = f()` with a role `f` elsewhere is a value"
+)
+importsAndRoleCalls()
+  val a = "module a\n\nrole setup()\n  package \"a\"\n"
+  val b = "module b\n\nsetup(n: int) -> string = \"b\"\n\nrole useB()\n  val x = setup(1)\n  package x\n"
+  val main = s"import a.{setup}\nimport b.{useB}\n\n${scopeGroup}apply web -> setup()\napply web -> useB()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", main)]),
+    "1. package \"a\"\n2. package \"b\"\n"
+  )
+
+@test("a template reads its own module's value where another module has one of its name")
+templateValues()
+  val module = (m: string) ->
+    s"module $m\n\nval name = \"$m\"\n\nrole use_$m()\n  file \"/$m\"\n    content = render(\"t.tmpl\")\n"
+  val main = s"import a.{use_a}\nimport b.{use_b}\n\n${scopeGroup}apply web -> use_a()\napply web -> use_b()\n"
+  val texts: List[(string, string)] = [
+    ("a/a.fettle", module("a")),
+    ("a/t.tmpl", "@params()\nin ${name}\n"),
+    ("b/b.fettle", module("b")),
+    ("b/t.tmpl", "@params()\nin ${name}\n"),
+    ("main.fettle", main)
+  ]
+  assertEq(
+    graphOfFiles(texts),
+    "1. file \"/a\"\n     content = \"in a\\n\"\n2. file \"/b\"\n     content = \"in b\\n\"\n"
+  )
