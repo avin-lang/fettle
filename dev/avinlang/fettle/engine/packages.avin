@@ -10,13 +10,14 @@ import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 // installed package, the version the manager would install as `candidate:<name>=<version>` (apt,
 // dnf) or, for an installed package with a newer one, `upgrade:<name>-<installed>=<version>` (apk),
 // each version the repositories hold as `version:<name>=<version>` (apt and apk for every package,
-// dnf for those that pin a version), and `index-age=<seconds>` since the package index was last
-// refreshed (apt, apk). Packages that stand next to each other in the order install in one
-// transaction. The index is refreshed at most once a run, by a package or an `upgrade`
-// (upgrades.avin), before something is installed or upgraded, when it is older than the resource's
-// `refresh` (one hour unless set); a changed `aptRepository` refreshes it itself. A package the
-// repositories do not hold cannot be planned, unless something before it may still add it
-// (decision 232).
+// dnf for those whose pinned version is not installed), and `index-age=<seconds>` since the package
+// index was last refreshed (apt, apk). On dnf the repositories are asked only about the packages
+// whose plan the answer can change (decision 251). Packages that stand next to each other in the
+// order install in one transaction. The index is refreshed at most once a run, by a package or an
+// `upgrade` (upgrades.avin), before something is installed or upgraded, when it is older than the
+// resource's `refresh` (one hour unless set); a changed `aptRepository` refreshes it itself. A
+// package the repositories do not hold cannot be planned, unless something before it may still add
+// it (decision 232).
 
 // The package manager of a host.
 data Manager
@@ -122,20 +123,21 @@ private packageNames(node: Node, ctx: Context) -> Vector[string]
   if !out.contains(node.id.title) then out += node.id.title
   out.toVector
 
-// Whether `n` is a package that pins an exact version (not `latest`).
-private pins(n: Node) -> bool =
-  if n.id.kind != "package" then false
-  else
-    declaredVersion(n) match
-      Ok(Some(v)) -> v != "latest"
-      _ -> false
-
-// The names among `packageNames` of the packages that pin an exact version, whose versions dnf's
-// probe lists.
-private pinnedNames(node: Node, ctx: Context) -> Vector[string]
+// What the packages `packageNames` gives are declared to be, as dnf's probe is told it: each name with
+// `present`, `latest`, `absent`, or `=<version>` for one that pins an exact version. One whose
+// `version` is not a version is `present`, its own resource's error.
+private declaredStates(node: Node, ctx: Context) -> Vector[(string, string)]
   val nodes = ctx.graph.map(g -> g.nodes).getOrElse([])
-  packageNames(node, ctx).filter(
-    name -> (name == node.id.title && pins(node)) || nodes.exists(n -> n.id.title == name && pins(n))
+  packageNames(node, ctx).map(name ->
+    val n = nodes.find(x -> x.id.kind == "package" && x.id.title == name).getOrElse(node)
+    val state =
+      if !wantsPackage(n) then "absent"
+      else
+        declaredVersion(n) match
+          Ok(Some("latest")) -> "latest"
+          Ok(Some(v)) -> s"=$v"
+          _ -> "present"
+    (name, state)
   )
 
 // The shell line, under `root` (empty on a real host), that prints `index-age=` for the file `f`.
@@ -172,20 +174,62 @@ aptProbe(words: string, root: string) -> string =
     + "/^     [^ ]/ { print \"version:\" p \"=\" $1 } $1 == \"***\" { print \"version:\" p \"=\" $2 }'\n"
     + "exit 0"
 
-// The probe of `words` on a dnf host, listing every version of the `pinned` ones (shell words, or
-// empty). A name counts as the package that provides it (every package provides its own name), so
-// each word is asked of `--whatprovides` and the lines are printed under the word asked, with
-// `provider:` naming the package found. dnf keeps its own metadata fresh, so it prints no index age.
-dnfProbe(words: string, pinned: string = "") -> string =
+// The shell functions of dnf's probe. `pkg <name> <state>` prints what rpm has installed under the
+// name and adds the name to `need`, as `<name>:<installed provider>`, when the plan wants its newest
+// version (it is missing, or declared `latest`), or to `pins` when it wants the versions held (the
+// installed one is not the pinned one). `ask <key> <names> <option>...` asks dnf once for every
+// package that provides any of the names, each with its own list of what it provides, by which awk
+// tells the names an answer belongs to. `version` prints every version of each name; `candidate` one:
+// of the package that is installed under the name, else of the package so named, else of the
+// provider whose version sorts first.
+private val dnfFunctions: string = "nl='\n'\n" + "need=; pins=\n"
+  + "pkg() {\n"
+  + "  s=$(rpm -q --whatprovides --qf \"installed:$1=installed %{VERSION}-%{RELEASE}\\nprovider:$1=%{NAME}\\n\" \"$1\" 2>/dev/null | head -n 2)\n"
+  + "  case \"$s\" in installed:*) printf '%s\\n' \"$s\" ;; *) s= ;; esac\n"
+  + "  case \"$2\" in\n"
+  + "    absent) ;;\n"
+  + "    present) [ -n \"$s\" ] || need=\"$need $1:\" ;;\n"
+  + "    latest) need=\"$need $1:${s##*=}\" ;;\n"
+  + "    *) case \"$s\" in \"installed:$1=installed ${2#=}$nl\"*|\"installed:$1=installed ${2#=}-\"*) ;; *) pins=\"$pins $1:\" ;; esac ;;\n"
+  + "  esac\n"
+  + "}\n"
+  + "ask() {\n"
+  + "  key=$1; asked=$2; shift 2\n"
+  + "  names=; for w in $asked; do names=\"$names,${w%%:*}\"; done\n"
+  + "  dnf -q repoquery --whatprovides \"${names#,}\" \"$@\" --qf 'package: %{name} %{version}-%{release}\\n%{provides}\\n' 2>/dev/null | awk -v key=\"$key\" -v asked=\"$asked\" '\n"
+  + "    function found(x, r) {\n"
+  + "      if (!(x in want)) return\n"
+  + "      if (key == \"version\") { if (!((x, v) in seen)) print \"version:\" x \"=\" v; seen[x, v] = 1; return }\n"
+  + "      r = n == want[x] ? 0 : n == x ? 1 : 2\n"
+  + "      if (!(x in rank) || r < rank[x] || (r == rank[x] && (v \"\") < (best[x] \"\"))) { rank[x] = r; best[x] = v }\n"
+  + "    }\n"
+  + "    BEGIN { c = split(asked, a, \" \"); for (i = 1; i <= c; i++) { split(a[i], b, \":\"); want[b[1]] = b[2] } }\n"
+  + "    $1 == \"package:\" { n = $2; v = $3; found(n); next }\n"
+  + "    NF { found($1) }\n"
+  + "    END { for (x in best) print \"candidate:\" x \"=\" best[x] }'\n"
+  + "}\n"
+
+// The probe of `packages`, each a name and its declared state (`declaredStates`), on a dnf host. A
+// name counts as the package that provides it (every package provides its own name), so rpm and dnf
+// are asked what provides it and the lines are printed under the name declared, with `provider:`
+// naming the installed package found. `dnf repoquery` takes half a second or more, so it runs once
+// for all the names that need it and not at all when none does. `--latest-limit` keeps only a
+// package's newest version, which may no longer provide a name an older one did, so the names left
+// without an answer are asked again by themselves until a call answers none of them. dnf keeps its own
+// metadata fresh, so the probe prints no index age.
+dnfProbe(packages: Vector[(string, string)]) -> string =
   "export LC_ALL=C\n"
     + "command -v rpm >/dev/null 2>&1 || { echo 'rpm is not on this host' >&2; exit 1; }\n"
-    + s"for w in $words; do rpm -q --whatprovides --qf \"installed:$$w=installed %{VERSION}-%{RELEASE}\\nprovider:$$w=%{NAME}\\n\" \"$$w\" 2>/dev/null | head -n 2; done\n"
-    + s"for w in $words; do dnf -q repoquery --whatprovides \"$$w\" --latest-limit 1 --qf \"candidate:$$w=%{version}-%{release}\\n\" 2>/dev/null | head -n 1; done\n"
-    + (
-      if pinned.isEmpty then ""
-      else
-        s"for w in $pinned; do dnf -q repoquery --whatprovides \"$$w\" --qf \"version:$$w=%{version}-%{release}\\n\" 2>/dev/null; done\n"
-    )
+    + dnfFunctions
+    + packages.map((name, state) -> s"pkg '$name' '$state'\n").mkString("")
+    + "while [ -n \"$need\" ]; do\n"
+    + "  got=$(ask candidate \"$need\" --latest-limit 1)\n"
+    + "  [ -n \"$got\" ] || break\n"
+    + "  printf '%s\\n' \"$got\"\n"
+    + "  left=; for w in $need; do case \"$nl$got\" in *\"${nl}candidate:${w%%:*}=\"*) ;; *) left=\"$left $w\" ;; esac; done\n"
+    + "  need=$left\n"
+    + "done\n"
+    + "[ -z \"$pins\" ] || ask version \"$pins\"\n"
     + "exit 0"
 
 // The probe of `words` on an apk host whose files are under `root`: the installed versions from
@@ -237,7 +281,7 @@ private versionsOf(name: string, p: Probed) -> Vector[string] =
 // name, none that can be installed by it (an apt virtual package), or not the exact version
 // `wanted` pins (decision 232).
 private unavailable(m: Manager, name: string, wanted: Option[string], state: PackageState, p: Probed) -> Option[string]
-  if state.installed.isDefined && (wanted.isEmpty || wanted == Some("latest")) then return None
+  if state.installed.exists(i -> wanted.forall(w -> w == "latest" || sameVersion(m, i, w))) then return None
   val versions = versionsOf(name, p)
   val listed = state.candidate.isDefined || (m == Apk && !versions.isEmpty)
   val noPackage =
@@ -343,7 +387,7 @@ class PackageProvider(val root: string = ""): Provider
     val words = wordsOf(packageNames(node, ctx))?
     val text = m match
       Apt -> aptProbe(words, root)
-      Dnf -> dnfProbe(words, wordsOf(pinnedNames(node, ctx))?)
+      Dnf -> dnfProbe(declaredStates(node, ctx))
       Apk -> apkProbe(words, root)
     Ok([Shell(text)])
 
@@ -583,6 +627,8 @@ private val hashFunction: string = "hash() {\n"
 // Repositories next to each other in the order are written together, then the index is refreshed
 // once. `dir` is `/etc/apt` (a scratch directory in tests).
 class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
+  override steady(node: Node) -> bool = true
+
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     _ = repositoryHost("aptRepository", Apt, ctx)?
     if wantsRepo(node)
@@ -806,6 +852,8 @@ class RpmRepositoryProvider(
     val reposDir: string = "/etc/yum.repos.d",
     val keyDir: string = "/etc/pki/rpm-gpg"
 ): Provider
+  override steady(node: Node) -> bool = true
+
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     _ = repositoryHost("rpmRepository", Dnf, ctx)?
     if wantsRepo(node)

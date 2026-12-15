@@ -4,8 +4,8 @@ import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.kinds.{builtinKinds}
 
 import dev.avinlang.fettle.syntax.{
-  AfterS, ApplyD, AsS, AssertS, CallE, CallS, Expr, FieldS, ForS, IfS, KindD, MatchS, NameE, OnS, ResourceS, RoleD,
-  Scopes, SourceFile, Stmt, ValS, qualified, subExprs
+  AfterS, ApplyD, AsS, AssertS, CallE, CallS, Expr, FieldS, ForS, IfS, MatchS, NameE, OnS, ProgramKinds, ResourceS,
+  RoleD, Scopes, SourceFile, Stmt, ValS, qualified, subExprs
 }
 
 // The roles a program applies, read from the program alone: no host is asked, so a call only some
@@ -17,13 +17,12 @@ class AppliedRoles(files: List[SourceFile])
   // The roles each role calls, and those each `apply` target is given, each once, in the order written.
   private val calls = Table[string, Vector[string]]()
   private val targets = Buffer[(string, Vector[string])]()
-  private val kinds = Buffer[string]()
+  private val kinds = ProgramKinds(files, scopes).names
 
   for f in files
     for d in f.decls
       d match
         RoleD(r) -> roles += qualified(f.moduleName, r.name)
-        KindD(k) -> kinds += k.name
         _ -> ()
   for f in files
     for d in f.decls
@@ -136,11 +135,11 @@ class AppliedRoles(files: List[SourceFile])
       t match
         RoleT(n) ->
           if !all.exists(r -> namesRole(n, r))
-            if known.contains(n)
+            if known.exists(k -> namesKind(n, k))
               return Some(s"`$n` is a resource kind, not a role; name one resource with its title, as '$n <title>'")
             return Some(
               s"the program applies no role `$n`${hint(n, shortNames, "; `fettle roles` lists those it applies")}"
             )
-        ResourceT(k, _) -> if !known.contains(k)
+        ResourceT(k, _) -> if !known.exists(x -> namesKind(k, x))
           return Some(s"there is no resource kind `$k`, in `${t.shown}`${hint(k, known, "")}")
     None

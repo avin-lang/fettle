@@ -1,8 +1,10 @@
 module tests
 
+import avin.time
+
 import dev.avinlang.fettle.shell.{
   Bare, Command, EscapedBare, EscapedDouble, InDouble, InSingle, Output, Program, Shell, ShellContext, cmd,
-  contextAfter, parseProbe, probeScript, quote, quoteIn
+  contextAfter, parseProbe, parseProbeAhead, probeScript, quote, quoteIn
 }
 
 import dev.avinlang.fettle.transport.{LocalTransport}
@@ -153,6 +155,60 @@ probingBytes()
 @test("a signal ending a command is its shell code")
 probingSignal()
   assertEq(probed([Shell("kill -9 $$"), cmd("true")]), "137||\n0||")
+
+// The outputs of a probe script that runs `commands` and then `ahead` for at most `seconds`, as
+// `probed` writes them, `-` for one that had not ended.
+aheadOutputs(commands: Vector[Command], ahead: Vector[Command], seconds: int) -> string
+  val m = "fettle-test-7c1e"
+  val script = probeScript(commands, m, ahead, seconds).getOrElse("exit 9")
+  val ran = LocalTransport().run(script, Array.empty[byte]()).ok.get
+  parseProbeAhead(ran.stdout, m, commands.length, ahead.length) match
+    Ok((first, later)) ->
+      (first.map(o -> Some(o)) ++ later).map(o -> o match
+        Some(x) -> s"${x.code}|${x.stdout}|${x.stderr}"
+        None -> "-"
+      ).mkString("\n")
+    Err(e) -> s"error: $e"
+
+@test("commands run ahead give their outputs after the others', each isolated as they are")
+probingAhead()
+  assertEq(
+    aheadOutputs(
+      [cmd("printf", "%s", "first")],
+      [Shell("cd /; printf a; exit 4"), Shell("echo ("), cmd("cat")],
+      5
+    ).replace("\n", " ").split("|").length,
+    9
+  )
+  assertEq(
+    aheadOutputs(
+      [cmd("printf", "x")],
+      [Shell("printf a; printf b >&2; exit 4"), cmd("true"), Shell("printf '\\377'")],
+      5
+    ),
+    "0|x|\n4|a|b\n0||\n0|\u{FFFD}|"
+  )
+
+@test("a command run ahead that hangs is stopped at its time, and only it and those after it have no output")
+probingAheadHangs()
+  val began = time.monotonic()
+  assertEq(
+    aheadOutputs([cmd("printf", "x")], [cmd("printf", "a"), cmd("sleep", "40"), cmd("printf", "b")], 3),
+    "0|x|\n0|a|\n-\n-"
+  )
+  assertEq((time.monotonic() - began).toMillis < 35000, true)
+
+@test("commands run ahead that end early do not wait for their time")
+probingAheadQuick()
+  val began = time.monotonic()
+  assertEq(aheadOutputs([], [cmd("printf", "a")], 40), "0|a|")
+  assertEq((time.monotonic() - began).toMillis < 35000, true)
+
+@test("only a command run ahead may have no output")
+parsingAhead()
+  val text = "m begin\nm 0 - 0 0\nm end\n".utf8
+  assertEq(parseProbe(text, "m", 1).isErr, true)
+  assertEq(parseProbeAhead(text, "m", 0, 1), Ok(([], [None])))
 
 @test("a probe script needs a plain marker")
 probeMarker()

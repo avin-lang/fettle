@@ -126,7 +126,17 @@ private val scratch: string = "fettle_d"
 // a header. The script begins with `<marker> begin` and ends with `<marker> end`; `marker` is a word
 // the output cannot guess, a fresh random one per script. Its scratch directory (from `mktemp -d`) is
 // removed on exit; failing to make one exits with 125 before `begin`.
-probeScript(commands: Vector[Command], marker: string) -> Result[string, string]
+//
+// The commands of `ahead` run after them, for at most `seconds` seconds in all, in a subshell that is
+// killed at that time, so that one that hangs keeps nothing from the others' outputs. Each has its
+// header and output like the rest, numbered on from them, and one that has not ended by then the
+// header `<marker> <index> - 0 0`.
+probeScript(
+    commands: Vector[Command],
+    marker: string,
+    ahead: Vector[Command] = [],
+    seconds: int = 0
+) -> Result[string, string]
   if marker.isEmpty || !marker.forall(c -> plain(c)) then return Err(s"the marker `$marker` is not a plain word")
   val out = StringWriter()
   out.write("umask 077\n")
@@ -143,14 +153,53 @@ probeScript(commands: Vector[Command], marker: string) -> Result[string, string]
       s"printf '%s %s %s %s %s\\n' $marker $i \"$$?\" $$(wc -c <\"$$$scratch/o\") $$(wc -c <\"$$$scratch/e\")\n"
     )
     out.write(s"cat \"$$$scratch/o\" \"$$$scratch/e\"\n")
+  if !ahead.isEmpty then out.write(aheadLines(ahead, commands.length, marker, seconds)?)
   out.write(s"printf '%s end\\n' $marker\n")
+  Ok(out.text)
+
+// The lines of a probe script that run `ahead`, the first of them numbered `from`. The subshell keeps
+// each command's output in files of its own and, once it has ended, its code in `<index>.c`. A second
+// subshell kills the first when the time is up; it is stopped once the first has ended. Neither
+// holds the script's own output open, so nothing they leave behind delays the script's end.
+private aheadLines(ahead: Vector[Command], from: int, marker: string, seconds: int) -> Result[string, string]
+  val d = s"$$$scratch"
+  val out = StringWriter()
+  out.write("(\n")
+  for (c, k) in ahead.zipWithIndex
+    val line = isolated(c)?
+    val i = from + k
+    out.write(s"(\n$line\n) >\"$d/$i.o\" 2>\"$d/$i.e\" </dev/null\necho \"$$?\" >\"$d/$i.c\"\n")
+  out.write(") >/dev/null 2>&1 &\nfettle_p=$!\n")
+  out.write(
+    s"( trap 'kill \"$$fettle_s\"; exit 0' TERM; sleep $seconds & fettle_s=$$!; wait \"$$fettle_s\"; kill -9 \"$$fettle_p\" ) >/dev/null 2>&1 &\n"
+  )
+  out.write("fettle_w=$!\nwait \"$fettle_p\" 2>/dev/null\nkill \"$fettle_w\" 2>/dev/null\n")
+  out.write(s"fettle_i=$from\nwhile [ \"$$fettle_i\" -lt ${from + ahead.length} ]; do\n")
+  out.write(s"  fettle_f=$d/$$fettle_i\n  if [ -s \"$$fettle_f.c\" ]; then\n")
+  out.write(
+    s"    printf '%s %s %s %s %s\\n' $marker \"$$fettle_i\" \"$$(cat \"$$fettle_f.c\")\" $$(wc -c <\"$$fettle_f.o\") $$(wc -c <\"$$fettle_f.e\")\n"
+  )
+  out.write("    cat \"$fettle_f.o\" \"$fettle_f.e\"\n")
+  out.write(s"  else printf '%s %s - 0 0\\n' $marker \"$$fettle_i\"; fi\n  fettle_i=$$((fettle_i + 1))\ndone\n")
   Ok(out.text)
 
 // The outputs of a probe script's `count` commands, read from its standard output `bytes`. Anything
 // before the `<marker> begin` line is ignored (a login banner, say). A missing begin, a header out of
 // place or of the wrong command, a count that runs past the output, and a missing end are each an
 // error naming what was expected.
-parseProbe(bytes: Array[byte], marker: string, count: int) -> Result[Vector[Output], string]
+parseProbe(bytes: Array[byte], marker: string, count: int) -> Result[Vector[Output], string] =
+  parseProbeAhead(bytes, marker, count, 0).map((outputs, _) -> outputs)
+
+// The outputs of a probe script's `first` commands, then those of its `ahead` commands run ahead,
+// `None` for one that had not ended when its time was up; read as `parseProbe` reads them.
+parseProbeAhead(
+    bytes: Array[byte],
+    marker: string,
+    first: int,
+    ahead: int
+) -> Result[(Vector[Output], Vector[Option[Output]]), string]
+  val count = first + ahead
+  val later = Buffer[Option[Output]]()
   val begin = s"$marker begin\n".utf8
   var at = lineStart(bytes, begin)
   if at < 0 then return Err("the probe script printed no begin line")
@@ -163,6 +212,10 @@ parseProbe(bytes: Array[byte], marker: string, count: int) -> Result[Vector[Outp
     val fields = header.split(' ')
     if fields.length != 5 || fields(0) != marker || fields(1) != s"$i"
       return Err(s"expected the header of command $i, found `$header`")
+    if i >= first && header == s"$marker $i - 0 0"
+      later += None
+      at = eol + 1
+      continue
     val code = fields(2).toIntOption()
     val outLen = fields(3).toIntOption()
     val errLen = fields(4).toIntOption()
@@ -172,15 +225,16 @@ parseProbe(bytes: Array[byte], marker: string, count: int) -> Result[Vector[Outp
     val errFrom = outFrom + outLen.get
     val next = errFrom + errLen.get
     if next > bytes.length then return Err(s"the output of command $i is cut off")
-    outputs += Output(
+    val output = Output(
       code.get,
       string.fromUtf8Lossy(bytes.slice(outFrom, errFrom)),
       string.fromUtf8Lossy(bytes.slice(errFrom, next))
     )
+    if i < first then outputs += output else later += Some(output)
     at = next
   val end = s"$marker end\n".utf8
   if !occursAt(bytes, end, at) then return Err(s"the probe output does not end after its $count commands")
-  Ok(outputs.toVector)
+  Ok((outputs.toVector, later.toVector))
 
 // The first offset of `byte` in `bytes` at or after `from`, or -1.
 private indexOfByte(bytes: Array[byte], b: byte, from: int) -> int

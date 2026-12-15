@@ -23,7 +23,8 @@ import dev.avinlang.fettle.syntax.{
   FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, ResourceDecl,
   ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE, TupleP,
-  TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames
+  TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, ProgramKinds, ProgramTypes,
+  Scopes, qualified, shownType
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -119,7 +120,6 @@ class Local(val name: string, val ty: Ty, val span: Span, val warnUnused: bool)
 
 // The declarations of one module.
 class Module(val name: string)
-  val datas = Table[string, DataDecl]()
   val fns = Table[string, FnDecl]()
   val roles = Table[string, RoleDecl]()
   // The resource kinds the module declares itself (`kind`).
@@ -150,9 +150,10 @@ class Checker(
   // The path of the file being checked, for `render`.
   private var currentFile = ""
   private val modules = Table[string, Module]()
-  // Every variant name, with the type it belongs to.
-  private val variantOf = Table[string, (string, Variant)]()
-  private val allData = Table[string, DataDecl]()
+  // The program's kinds and types, each by the one name the whole program knows it by.
+  private val visibleIn = Scopes(files, templates)
+  private val programKinds = ProgramKinds(files, visibleIn)
+  private val types = ProgramTypes(files, visibleIn, builtinData)
   // The module the file being checked is in, and the names it imports, each to its module.
   private var current = Module("")
   private var imported = Table[string, string]()
@@ -162,14 +163,14 @@ class Checker(
   private val scopes = Table[string, (Module, Table[string, string], Table[string, (Span, bool)])]()
   private val ambiguous = Buffer[string]()
   private val byFile = Buffer[(Table[string, string], Table[string, (Span, bool)])]()
-  // Top-level vals' types once worked out, and those being worked out.
+  // Top-level vals' types once worked out, and those being worked out, by their qualified names.
   private val valTypes = Table[string, Ty]()
   private val computing = Buffer[string]()
   // For each block being checked, innermost last, the sources of `on` written in it or in a block
   // inside it that name nothing visible where they stand: each name, its expression and the scope
   // there. A value the block binds later is what such a name means (decision 233).
   private val laterOns = Buffer[Buffer[(string, Expr, List[Local])]]()
-  // The calls each fn and role makes, for the cycle check.
+  // The calls each fn and role makes, for the cycle check, by their qualified names.
   private val calls = Table[string, Buffer[(string, Span)]]()
   // Where the last `.stdin(…)` given a secret stands, so a kind's `probe` can refuse one.
   private var secretStdin: Option[Span] = None
@@ -265,8 +266,6 @@ class Checker(
   // --- Declarations -------------------------------------------------------------------------
 
   run()
-    for d in builtinData
-      registerData(d)
     for f in files
       val m = modules.getOrElseUpdate(f.moduleName, Module(f.moduleName))
       for d in f.decls
@@ -324,11 +323,6 @@ class Checker(
         importUses = savedUses
         r
 
-  private registerData(d: DataDecl)
-    allData(d.name) = d
-    for v in d.variants
-      variantOf(v.name) = (d.name, v)
-
   private declare(m: Module, d: Decl)
     val (name, span) = d match
       DataD(x) -> (x.name, x.span)
@@ -357,10 +351,6 @@ class Checker(
           ValD(_) -> "a value"
           _ -> "a group"
     d match
-      DataD(x) ->
-        if !m.datas.contains(name)
-          m.datas(name) = x
-          registerData(x)
       FnD(x) -> if !m.fns.contains(name) then m.fns(name) = x
       RoleD(x) -> if !m.roles.contains(name) then m.roles(name) = x
       KindD(x) ->
@@ -461,10 +451,35 @@ class Checker(
           modules.get(mn).flatMap(pick)
         None -> None
 
-  private findData(name: string) -> Option[DataDecl]
-    find(name, m -> m.datas.get(name)) match
-      Some(d) -> Some(d)
-      None -> builtinData.find(d -> d.name == name)
+  // The type `name` names in the current file, by its program-wide name.
+  private findType(name: string) -> Option[string] =
+    find(name, m -> types.idOf(qualified(m.name, name))).orElse(builtinData.find(d -> d.name == name).map(d -> d.name))
+
+  private findData(name: string) -> Option[DataDecl] = findType(name).flatMap(id -> types.get(id))
+
+  // The types the variant name `n` may be of in the current file, each with its variant (decision
+  // 250). None where `other`, whether the file sees something else of that name, as only a variant
+  // of the file's own module comes before it.
+  private variantsNamed(n: string, other: bool) -> List[(string, Variant)]
+    val found = types.variants(n, currentFile)
+    if other && !found.own then return []
+    for (id, _) in found.owners
+      for d in types.get(id).toList
+        _ = find(d.name, m -> types.idOf(qualified(m.name, d.name)))
+    found.owners.toList
+
+  // Reports the variant name `n`, written at `s`, that may be of each type of `owners`.
+  private unclearVariant(n: string, owners: List[(string, Variant)], s: Span)
+    val named = owners.map((id, _) -> s"`${shownType(id)}`")
+    error(
+      "E0500",
+      s"`$n` is a variant of ${named.init.mkString(", ")} and ${named.last}, and nothing here says which is meant",
+      s,
+      "more than one variant",
+      "import the type it is of, or give one of the variants another name",
+      [],
+      owners.map((id, v) -> (v.span, s"a variant of `${shownType(id)}`"))
+    )
 
   private findFn(name: string) -> Option[FnDecl] = find(name, m -> m.fns.get(name))
 
@@ -518,7 +533,7 @@ class Checker(
     val out = Buffer[string]()
     out ++= current.declared.keysIterator().toVector
     out ++= imported.keysIterator().toVector
-    out ++= variantOf.keysIterator().toVector
+    out ++= types.variantNames
     out ++= ["host", "secret", "cmd", "lines", "local", "render", "pathJoin", "version", "none", "true", "false"]
     out.toVector
 
@@ -562,9 +577,13 @@ class Checker(
           builtinKinds.find(k -> refName(k.name) == n) match
             Some(k) -> return RefTy(k.name)
             None -> ()
-          // A type is resolved where it is written, whichever file is being checked.
-          inScopeOf(s.file, () -> findData(n)) match
-            Some(d) -> DataTy(d.name)
+          // A type is resolved where it is written, whichever file is being checked: one a type of
+          // the language's own names is the language's own too.
+          val found =
+            if s.file == builtinSpan.file then builtinData.find(d -> d.name == n).map(d -> d.name)
+            else inScopeOf(s.file, () -> findType(n))
+          found match
+            Some(id) -> DataTy(id)
             None ->
               error(
                 "E0201",
@@ -575,7 +594,7 @@ class Checker(
                   n,
                   [
                     "string", "int", "bool", "path", "mode", "duration", "size", "secret", "version", "Set"
-                  ] ++ allData.keysIterator().toVector
+                  ] ++ types.names.map(x -> shownType(x))
                 )
               )
               ErrTy
@@ -596,20 +615,20 @@ class Checker(
           )
         checkParams(v.params)
     FnD(x) ->
-      caller = x.name
+      caller = qualified(current.name, x.name)
       val env = bindParams(x.params)
       val r = resolveType(x.result)
       val t = expr(x.body, env, Some(r))
       mismatch(t, r, x.body, s"`${x.name}` returns")
       caller = ""
     RoleD(x) ->
-      caller = x.name
+      caller = qualified(current.name, x.name)
       val env = bindParams(x.params)
       block(x.body, env, Where(x.name, ""))
       duplicateTitles(x.body)
       caller = ""
     KindD(x) ->
-      caller = x.name
+      caller = qualified(current.name, x.name)
       checkKind(x)
       caller = ""
     ValD(x) -> x.pattern match
@@ -785,17 +804,16 @@ class Checker(
 
   // The type of a top-level `val`, worked out on first use.
   private valType(name: string) -> Ty
-    valTypes.get(name) match
-      Some(t) -> return t
-      None -> ()
-    if computing.contains(name) then return ErrTy
-    val decl = find(name, m -> m.vals.get(name))
-    decl match
-      Some(v) ->
-        computing += name
+    find(name, m -> m.vals.get(name).map(v -> (qualified(m.name, name), v))) match
+      Some((q, v)) ->
+        valTypes.get(q) match
+          Some(t) -> return t
+          None -> ()
+        if computing.contains(q) then return ErrTy
+        computing += q
         val t = inScopeOf(v.span.file, () -> expr(v.value, [], None))
         computing.remove(computing.length - 1)
-        valTypes(name) = t
+        valTypes(q) = t
         t
       None -> ErrTy
 
@@ -809,7 +827,10 @@ class Checker(
   private targetVars(target: string, s: Span) -> Ty
     if target == "all" then return DataTy("")
     find(target, m -> m.groups.get(target)) match
-      Some(g) -> if g.varsType.isEmpty then DataTy("") else DataTy(g.varsType)
+      // A type that is none is reported at the group.
+      Some(g) -> if g.varsType.isEmpty then DataTy("") else inScopeOf(g.span.file, () -> findType(g.varsType)) match
+        Some(id) -> DataTy(id)
+        None -> DataTy(g.varsType)
       None ->
         if hostNamed(target) then return DataTy("")
         error(
@@ -1152,7 +1173,7 @@ class Checker(
       if p.default.isEmpty && !set.contains(p.name)
         error("E0245", s"${article(r.kind)} `${r.kind}` needs the field `${p.name}`", r.span, s"no `${p.name}`")
     retriesField(r)
-    RefTy(r.kind)
+    RefTy(programKinds.resolve(r.kind, currentFile).getOrElse(r.kind))
 
   // A resource's `retries` written out as a negative number (`E0298`, decision 235). A computed one
   // is checked when the host is planned, in the same words.
@@ -1719,9 +1740,12 @@ class Checker(
 
   // Whether the name `n` means something in `env`, as `name` finds it.
   private visible(n: string, env: List[Local]) -> bool =
-    lookupLocal(n, env).isDefined || ["staged", "host", "none", "true", "false"].contains(n) || variantOf.contains(
-      n
-    ) || find(n, m -> m.vals.get(n)).isDefined || findRole(n).isDefined || findFn(n).isDefined
+    lookupLocal(n, env).isDefined
+      || ["staged", "host", "none", "true", "false"].contains(n)
+      || types.variants(n, currentFile).owners.nonEmpty
+      || find(n, m -> m.vals.get(n)).isDefined
+      || findRole(n).isDefined
+      || findFn(n).isDefined
 
   // An expression `on` or `after` names: a resource reference, or for `after` a role's group.
   private refExpr(e: Expr, env: List[Local], what: string)
@@ -1764,7 +1788,8 @@ class Checker(
 
   private noteCall(callee: string, s: Span)
     if !caller.isEmpty
-      calls.getOrElseUpdate(caller, Buffer[(string, Span)]()) += (callee, s)
+      val q = find(callee, m -> if m.roles.contains(callee) || m.fns.contains(callee) then Some(m.name) else None)
+      calls.getOrElseUpdate(caller, Buffer[(string, Span)]()) += (qualified(q.getOrElse(""), callee), s)
 
   // Duplicate literal titles in one role's block: an error unless the declarations are identical.
   private duplicateTitles(stmts: List[Stmt])
@@ -1845,7 +1870,7 @@ class Checker(
   private bindPattern(p: Pattern, t: Ty, warnUnused: bool) -> List[Local] = p match
     WildP(_) -> []
     BindP(n, s) ->
-      if variantOf.contains(n) && enumOf(t) == variantOf(n).0 then [] else [Local(n, t, s, warnUnused)]
+      if types.variantOf(enumOf(t), n).isDefined then [] else [Local(n, t, s, warnUnused)]
     TupleP(items, s) -> t match
       TupleTy(ts) if ts.length == items.length -> items.zip(ts).toList.flatMap(
         (i, it) -> bindPattern(i, it, warnUnused)
@@ -1874,21 +1899,25 @@ class Checker(
       if fields.length != 1
         error("E0237", s"`Some` has 1 field, and this pattern gives ${fields.length}", s, "field count")
       fields.flatMap(f -> bindPattern(f, inner, warnUnused))
-    VariantP(n, fields, s) -> variantOf.get(n) match
+    // The matched value's type says which variant is meant, and only where it has none of the name is
+    // the name looked up by itself.
+    VariantP(n, fields, s) -> types.variantOf(enumOf(t), n).map(v -> (enumOf(t), v)).orElse(
+      variantsNamed(n, false).headOption
+    ) match
       None ->
         error(
           "E0201",
           s"there is no variant `$n`",
           s,
           "unknown variant",
-          didYouMean(n, variantOf.keysIterator().toVector)
+          didYouMean(n, types.variantNames)
         )
         fields.flatMap(f -> bindPattern(f, ErrTy, warnUnused))
       Some((owner, v)) ->
         if t != ErrTy && enumOf(t) != owner
           error(
             "E0203",
-            s"`$n` is a variant of `$owner`, and this matches ${quotedWithArticle(t.shown)}",
+            s"`$n` is a variant of `${shownType(owner)}`, and this matches ${quotedWithArticle(t.shown)}",
             s,
             "wrong variant"
           )
@@ -1939,7 +1968,7 @@ class Checker(
       OptTy(i) -> (true, i)
       _ -> (false, t)
     val variants: List[Variant] = inner match
-      DataTy(n) -> allData.get(n).map(d -> d.variants).getOrElse([])
+      DataTy(n) -> types.get(n).map(d -> d.variants).getOrElse([])
       _ -> []
     val covered = Buffer[string]()
     var all = false
@@ -2012,22 +2041,42 @@ class Checker(
   // `Some` for an optional's absent and present values.
   private coveredBy(p: Pattern, t: Ty) -> List[string] = p match
     WildP(_) -> ["*"]
-    BindP(n, _) -> if variantOf.contains(n) && enumOf(t) == variantOf(n).0 then [n] else ["*"]
+    BindP(n, _) -> if types.variantOf(enumOf(t), n).isDefined then [n] else ["*"]
     VariantP("Some", fields, _) -> t match
-      OptTy(_) if fields.forall(f -> irrefutable(f)) -> ["Some"]
+      OptTy(inner) if fields.forall(f -> irrefutable(f, inner)) -> ["Some"]
       _ -> []
-    VariantP(n, fields, _) -> if fields.forall(f -> irrefutable(f)) then [n] else []
+    VariantP(n, fields, _) ->
+      val ts: List[Ty] = types.variantOf(enumOf(t), n).map(
+        v -> v.params.map(p -> reportedType(p.declared))
+      ).getOrElse([])
+      if fields.zipWithIndex.forall((f, i) -> irrefutable(f, typeAt(ts, i))) then [n] else []
     AltP(alts, _) -> alts.flatMap(a -> coveredBy(a, t))
     LitP(BoolE(b, _), _) -> [s"$b"]
     LitP(NoneE(_), _) -> ["none"]
-    TupleP(items, _) -> if items.forall(i -> irrefutable(i)) then ["*"] else []
+    TupleP(_, _) -> if irrefutable(p, t) then ["*"] else []
     _ -> []
 
-  private irrefutable(p: Pattern) -> bool = p match
+  // Whether `p` matches every value of `t`.
+  private irrefutable(p: Pattern, t: Ty) -> bool = p match
     WildP(_) -> true
-    BindP(n, _) -> !variantOf.contains(n)
-    TupleP(items, _) -> items.forall(i -> irrefutable(i))
+    BindP(n, _) -> types.variantOf(enumOf(t), n).isEmpty
+    TupleP(items, _) ->
+      val ts: List[Ty] = t match
+        TupleTy(xs) -> xs
+        _ -> []
+      items.zipWithIndex.forall((i, at) -> irrefutable(i, typeAt(ts, at)))
     _ -> false
+
+  // The `i`th of `ts`, or a type already reported where a pattern gives more than there are.
+  private typeAt(ts: List[Ty], i: int) -> Ty = ts.drop(i).headOption.getOrElse(ErrTy)
+
+  // The type `t` names, its mistakes left to where its declaration is checked.
+  private reportedType(t: TypeExpr) -> Ty
+    val before = diagnostics.length
+    val r = resolveType(t)
+    while diagnostics.length > before
+      diagnostics.remove(diagnostics.length - 1)
+    r
 
   // --- Expressions --------------------------------------------------------------------------
 
@@ -2038,8 +2087,15 @@ class Checker(
         "E0203",
         s"$what is ${quotedWithArticle(expected.shown)}, but this is ${quotedWithArticle(actual.shown)}",
         e.extent,
-        s"${article(actual.shown)} ${actual.shown}"
+        s"${article(actual.shown)} ${actual.shown}",
+        oneName(actual, expected)
       )
+
+  // What tells `actual` from `expected`, two types a message shows alike: a type of the root module
+  // and the language's own of its name.
+  private oneName(actual: Ty, expected: Ty) -> string =
+    if actual.shown != expected.shown then ""
+    else s"fettle has a `${actual.shown}` of its own, and the program declares another: give the program's another name"
 
   private fieldMismatch(actual: Ty, expected: Ty, e: Expr, kind: string, field: string)
     if fits(actual, expected) then return
@@ -2047,7 +2103,7 @@ class Checker(
       (ModeTy, StrE(_, _, _)) -> "a mode is written as an octal literal: `mode = 0o600`"
       (ModeTy, IntE(v, _)) -> s"a mode is written in octal: `0o…`"
       (PathTy, _) -> "a path is written as a string literal beginning with `/`"
-      _ -> ""
+      _ -> oneName(actual, expected)
     error(
       "E0207",
       s"the field `$field` of `$kind` is ${quotedWithArticle(expected.shown)}, but this is ${quotedWithArticle(actual.shown)}",
@@ -2196,21 +2252,21 @@ class Checker(
     WithE(target, fields, s) ->
       val t = expr(target, env, expected)
       t match
-        DataTy(n) -> allData.get(n) match
+        DataTy(n) -> types.get(n) match
           Some(d) if d.variants.isEmpty ->
             for f in fields
               d.params.find(p -> p.name == f.name) match
                 Some(p) ->
                   val pt = resolveType(p.declared)
-                  mismatch(expr(f.value, env, Some(pt)), pt, f.value, s"the field `${f.name}` of `$n`")
+                  mismatch(expr(f.value, env, Some(pt)), pt, f.value, s"the field `${f.name}` of `${shownType(n)}`")
                 None -> error(
                   "E0202",
-                  s"`$n` has no field `${f.name}`",
+                  s"`${shownType(n)}` has no field `${f.name}`",
                   f.span,
                   "unknown field",
                   didYouMean(f.name, d.params.map(p -> p.name))
                 )
-          _ -> error("E0203", s"`with` copies a record, and `$n` is not one", s, "not a record")
+          _ -> error("E0203", s"`with` copies a record, and `${shownType(n)}` is not one", s, "not a record")
         ErrTy -> ()
         other -> error(
           "E0203",
@@ -2234,10 +2290,11 @@ class Checker(
       val t = expr(x, env, None)
       for l in bindPattern(p, t, false)
         // A lone name that is a variant of another type is a wrong variant here, not a binding.
-        if variantOf.contains(l.name)
+        val owners = types.variants(l.name, currentFile).owners
+        if owners.nonEmpty
           error(
             "E0203",
-            s"`${l.name}` is a variant of `${variantOf(l.name).0}`, and this matches ${quotedWithArticle(t.shown)}",
+            s"`${l.name}` is a variant of `${shownType(owners(0).0)}`, and this matches ${quotedWithArticle(t.shown)}",
             l.span,
             "wrong variant"
           )
@@ -2405,12 +2462,16 @@ class Checker(
     if n == "host" then return HostTy(DataTy(""))
     if n == "none" then return NothingTy
     if n == "true" || n == "false" then return BoolTy
-    variantOf.get(n) match
-      Some((owner, v)) ->
+    val other = find(n, m -> m.vals.get(n)).isDefined || findRole(n).isDefined || findFn(n).isDefined
+    variantsNamed(n, other) match
+      [] -> ()
+      [(owner, v)] ->
         if !v.params.isEmpty
           error("E0237", s"`$n` has fields: write `$n(…)`", s, "needs fields")
         return DataTy(owner)
-      None -> ()
+      owners ->
+        unclearVariant(n, owners, s)
+        return ErrTy
     if find(n, m -> m.vals.get(n)).isDefined then return valType(n)
     if findRole(n).isDefined || findFn(n).isDefined
       error("E0239", s"`$n` is a function value only when called: `$n(…)`", s, "not called")
@@ -2440,20 +2501,20 @@ class Checker(
     val t = expr(target, env, None)
     t match
       ErrTy -> ErrTy
-      DataTy(n) -> allData.get(n) match
+      DataTy(n) -> types.get(n) match
         Some(d) if d.variants.isEmpty -> d.params.find(p -> p.name == field) match
           Some(p) -> resolveType(p.declared)
           None ->
             error(
               "E0202",
-              s"`$n` has no field `$field`",
+              s"`${shownType(n)}` has no field `$field`",
               s,
               "unknown field",
               didYouMean(field, d.params.map(p -> p.name))
             )
             ErrTy
         _ ->
-          error("E0202", s"`$n` has variants, so its fields are reached by `match`", s, "enum")
+          error("E0202", s"`${shownType(n)}` has variants, so its fields are reached by `match`", s, "enum")
           ErrTy
       HostTy(vars) ->
         if field == "vars" then return vars
@@ -2484,7 +2545,7 @@ class Checker(
               )
               ErrTy
         // A resource of a kind the program declares has its parameters as its fields.
-        None -> findKind(k) match
+        None -> programKinds.get(k) match
           Some(kd) -> kd.params.find(p -> p.name == field) match
             Some(p) -> resolveType(p.declared)
             None ->
@@ -2672,18 +2733,24 @@ class Checker(
         noteCall(n, ns)
         roleCall(CallE(callee, args, s), env, s)
         return GroupTy
-      variantOf.get(n) match
-        Some((owner, v)) ->
+      val named = findType(n)
+      variantsNamed(n, named.isDefined) match
+        [] -> ()
+        [(owner, v)] ->
           checkArgs(n, v.params, args, env, s)
           return DataTy(owner)
-        None -> ()
-      findData(n) match
+        owners ->
+          unclearVariant(n, owners, ns)
+          for a in args
+            expr(a.value, env, None)
+          return ErrTy
+      named.flatMap(id -> types.get(id)) match
         Some(d) ->
           if !d.variants.isEmpty
             error("E0237", s"`$n` has variants: construct one of them", ns, "an enum")
             return ErrTy
           checkArgs(n, d.params, args, env, s)
-          DataTy(n)
+          DataTy(named.get)
         None ->
           error("E0201", s"there is no function `$n`", ns, "unknown name", didYouMean(n, visibleNames()))
           for a in args
@@ -3113,7 +3180,7 @@ class Checker(
     _ -> None
 
   // The types of the fields of the data type `n`, of its variants' fields too.
-  private fieldTypes(n: string) -> List[Ty] = allData.get(n) match
+  private fieldTypes(n: string) -> List[Ty] = types.get(n) match
     Some(d) -> (d.params ++ d.variants.flatMap(v -> v.params)).map(p -> resolveType(p.declared))
     None -> []
 
@@ -3129,7 +3196,7 @@ class Checker(
   private tableFields(t: Ty) -> Option[List[(string, Ty)]] = t match
     MapTy(_, v) -> Some([("", v)])
     DataTy("") | ErrTy -> Some([])
-    DataTy(n) -> allData.get(n) match
+    DataTy(n) -> types.get(n) match
       Some(d) if d.variants.isEmpty -> Some(d.params.map(p -> (p.name, resolveType(p.declared))))
       _ -> None
     _ -> None
@@ -3200,7 +3267,7 @@ class Checker(
   // algebraic type none of whose variants has fields.
   private iniPlain(t: Ty) -> bool = t match
     StrTy | IntTy | BoolTy | PathTy | ModeTy | DurationTy | SizeTy | VersionTy | ErrTy | NothingTy -> true
-    DataTy(n) -> allData.get(n) match
+    DataTy(n) -> types.get(n) match
       Some(d) -> d.variants.nonEmpty && d.variants.forall(v -> v.params.isEmpty)
       None -> false
     _ -> false
@@ -3270,7 +3337,8 @@ class Checker(
           val key = cycle.map((n, _) -> n).sorted.mkString(",")
           if !reported.contains(key)
             reported += key
-            val names = (start :: cycle.map((n, _) -> n)).mkString(" -> ")
+            val own = (q: string) -> q.slice(q.lastIndexOf(".") + 1, q.byteLength)
+            val names = (start :: cycle.map((n, _) -> n)).map(q -> own(q)).mkString(" -> ")
             error(
               "E0215",
               s"these calls form a cycle, and fettle programs do not recurse: $names",
@@ -3278,7 +3346,7 @@ class Checker(
               "the cycle begins here",
               "compute it without recursion, or move it into a command on the host",
               [],
-              cycle.drop(1).map((n, sp) -> (sp, s"calls `$n`"))
+              cycle.drop(1).map((n, sp) -> (sp, s"calls `${own(n)}`"))
             )
         None -> ()
 

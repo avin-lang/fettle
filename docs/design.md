@@ -587,9 +587,10 @@ Each kind is a value in the engine with:
 | **steps** | changes → commands and uploads, run in order |
 | **verify** | the probe again after the steps; still different means `failed: did not converge` |
 
-A probe never changes anything. Apply probes each resource again just before acting on it, because an
-earlier resource may have changed it (a package creates `/etc/nginx`); the plan's batch probe is the
-preview, the per-resource probe is the truth.
+A probe never changes anything. Once apply has changed the host it probes each later resource again
+before acting on it, because an earlier resource may have changed it (a package creates
+`/etc/nginx`), and nothing changes the host between that probe and the resource's turn (decision
+253); the plan's batch probe is the preview, the probe at apply is the truth.
 
 ### 4.2 The vocabulary (v1)
 
@@ -1291,9 +1292,9 @@ user.
     takes a lookup from kind to provider, so later kinds slot in, and a kind with no provider is a
     resource that cannot be planned, not a failed run. Review with the user.
 34. **One round trip plans a host**: the pending record is read as the first command of the batch
-    probe. Apply re-probes a resource just before changing it only once something on the host has
-    changed in this run, so an apply with nothing to do costs no more round trips. Review with the
-    user.
+    probe. Apply probes a resource again before its turn only once something on the host has changed
+    in this run, so an apply with nothing to do costs no more round trips; those probes share round
+    trips too (decision 253). Review with the user.
 35. **Files**: the probe reads type, mode, owner and group with GNU `stat -c` falling back to BSD
     `stat -f`, and the hash with whichever of `sha256sum`, `shasum -a 256` and `openssl dgst` the
     host has, chosen by the probe itself rather than from facts; a symlink's target travels in
@@ -1404,7 +1405,7 @@ user.
     -y --no-install-recommends -o Dpkg::Options::=--force-confold` installs and upgrades (with
     `--allow-downgrades` when an installed package is pinned to an exact version, `name=version`);
     `apt-get remove` removes (not `purge`: configuration stays, as `config-files` reads as not
-    installed). dnf: `rpm -q --qf` and `dnf repoquery --latest-limit 1` probe; `dnf install -y`
+    installed). dnf: `rpm -q --qf` and `dnf repoquery` (251) probe; `dnf install -y`
     (`name-version`) and `dnf upgrade -y` for `latest`, `dnf remove -y`; a declared version matches
     the installed one with or without its release. apk: apk's database `/lib/apk/db/installed` and
     `apk version -l '<'` probe (a newer version is keyed by the installed one, so no version
@@ -3243,7 +3244,7 @@ user.
     and `awk` taking no lock, lists the versions the repositories hold as `version:<name>=<v>`: apt
     from `apt-cache policy`'s version table, apk from `apk policy` (a version whose only source is
     `lib/apk/db/installed` is not held), dnf from a second `repoquery` run only when a package of
-    the host pins an exact version. (b) A package to install, by name or `latest`, with no candidate
+    the host pins an exact version that is not installed (251). (b) A package to install, by name or `latest`, with no candidate
     (apt, dnf) or no version held (apk) is `x` with ``there is no package `epel-release` in the
     host's repositories``; on apt a name with a `Candidate: (none)`, a virtual package, says ``package
     `mta` has no version to install in the host's repositories (a virtual package is installed by
@@ -3311,8 +3312,8 @@ user.
     provides its own name, so the one query answers plain and provided names alike. It prints
     `installed:<name>=installed <version>` under the name asked, and `provider:<name>=<package>`
     for the package found (the first, where several provide it). The candidate and the held
-    versions (232) are likewise `dnf repoquery --whatprovides <name>`, printed under the name asked,
-    so a provided name is never planned as missing. (b) `version = "latest"` compares the providing
+    versions (232) are likewise what `dnf repoquery --whatprovides` finds (251), printed under the
+    name asked, so a provided name is never planned as missing. (b) `version = "latest"` compares the providing
     package's installed version with its candidate, and `dnf upgrade <name>` is handed the name as
     declared. An exact `version` is compared with the providing package's installed version; an
     install of a provided name at an exact version is passed to dnf as `name-version`, which dnf
@@ -4011,3 +4012,80 @@ user.
     **Left out**: `ansible_devices`, as a role names its disk by a path the inventory gives, and
     listing disks needs `lsblk`, which minimal images lack; gateways, DNS servers, MTUs, routes and
     mount options, which roles rarely read.
+250. **Two modules may each declare a kind or a data type of one name, and they are two things
+    everywhere** (2026-12-15; extends 75 and 248 (k)). (a) **Lookup**: a kind or a type is looked up
+    in the module its use is written in, then in that file's imports, then, for a type, among the
+    language's own; a group's vars type is looked up in the group's file. (b) **One name for the
+    whole program**: a kind or type is known by its own name while no other module declares one of
+    it, and by its module's and its own where one does: `a.mark` and `b.mark`, the root module's
+    staying `mark`. That name is the kind in a resource's identity, so `a.mark x` and `b.mark x` on
+    one host are two resources, each with its own probe, fields and actions, and `E0401` is for one
+    kind's title declared twice. Plans, `fettle graph`, the pending record and messages show it, and
+    a program whose names are all different shows no module anywhere. A module that brings a second
+    kind of a name therefore renames the first one's resources: a pending action recorded before
+    stays in the record under the old name, as one of a resource not declared (decision 247).
+    (c) **`--only` and `--skip`** take the name a plan shows (`--only 'a.mark x'`); the kind's own
+    name (`mark x`) means both modules', as a role's does. (d) **A type named as one of the
+    language's own** (`Os`, `Probe`, `Host`) is the program's where its module or an import names it,
+    and leaves `host.os`, a kind's `probe` and the fields of the language's own records as they are.
+    Where the two meet and a message shows one name for both, its help says which is which.
+    (e) **Variants**: in a pattern, the matched value's type says which variant a name is, and a
+    lone name that is none of that type's binds. Elsewhere a variant's name is one of a type of the
+    file's module, then of one it imports (which uses the import), then of the language's own, then
+    of any type of the program, so a type need not be imported for its variants to be written. Where
+    the first of these that has the name has it in two types, the name is refused, naming them
+    (`E0500`). A value, function, role or type the file sees by that name comes before a variant of
+    any module but the file's own. (f) The checker keeps the types of `val`s and the calls of roles
+    and functions by qualified name too, so two modules' `val`s of one name have each its own type,
+    and calls through two modules' roles of one name are no cycle (`E0215`).
+251. **The dnf probe asks the repositories only what can change the plan, in one call**
+    (2026-12-15; `dnf repoquery` takes half a second or more however little it is asked, where
+    every other probe takes a few milliseconds). (a) **What is asked**: the candidate of a package
+    that is missing or declared `latest`, and the held versions of one whose pinned version is not
+    installed. A package that is installed with no `version`, installed at its pin, or declared
+    absent asks nothing, and where none asks dnf is not run, so a clean plan reads only the rpm
+    database. The probe's script decides, from what `rpm -q` has just said, so it stays one round
+    trip and one command for every package of the host. An installed pin lacks nothing, whether or
+    not the repositories still hold it. (b) **One call**: `--whatprovides a,b,c` takes every name
+    on dnf 4 and 5, and does not say which name a line answers, so `--qf` prints each package with
+    `%{provides}`, its whole list, and `awk` gives the package to each name asked that it is or
+    provides. The held versions are a second such call, without `--latest-limit`. (c) **A name left
+    without an answer** is asked again with the others left, until a call answers none:
+    `--latest-limit 1` counts over all the names, so a package whose newest version no longer
+    provides a name would hide the older one that does. A host with every name known takes one
+    call, one with an unknown name two. (d) **Where several packages provide a name**, the
+    candidate is that of the package installed under it, else of the package so named, else the one
+    whose version sorts first as text, the same at every probe. (e) apt (`apt-cache policy`) and
+    apk (`apk policy`, `apk version`) already take every name in one call, and `upgrade` asks its
+    manager once.
+253. **After a change, apply probes the resources ahead together and keeps their answers until the
+    next change** (2026-12-15; extends 34 and 50: with a round trip of 0.2 s, probing 60 resources
+    one at a time takes six times as long as the plan's one script). (a) **The guarantee**: no step
+    runs between a probe and its resource's turn. A step, a trigger's action, a `command` that ran,
+    a write of the pending record, a failed resource and each pause of a `waitFor` or a retry drop
+    every answer. A probe's commands are written again at the turn and an answer is used only for
+    the same commands; what it means is judged at the turn. (b) **What is probed ahead**: a resource
+    whose kind is `steady`, its probe reading files, accounts or settings that change only when
+    something changes them, and whose `retries` is 0. `package` and `upgrade` (the age of the
+    index), `service`, `gitCheckout` (a remote branch), `mount`, a `command` with `unless` or
+    `onlyIf` and every declared kind are probed at their turn, as a state, a network or the user's
+    own program answers; the probe of such a resource takes the steady ones after it along in its
+    script. Programs run as another user are all among these, so none runs ahead. (c) **How far**:
+    up to the next resource the plan changes or cannot plan, the next one a planned action runs
+    after, or the next `waitFor`, as what follows would be probed again anyway; a `waitFor` is
+    probed by itself. Where the plan is right, no probe is run in vain, so the whole stretch is
+    one script rather than 1, 2, 4. A change or failure the plan did not foresee (one resource
+    undoing another) shows it is no guide here: the next script then probes 1 resource, and each
+    one after it twice as many as the last. (d) **The worst case**: a script is only run when the
+    resource at hand has no answer, so an apply takes no more round trips than one probing each
+    alone, but for one more in (f). Where every resource changes as planned, the same round trips
+    and probes; where each change undoes the next resource, the same round trips and one stretch of
+    probes in vain. (e) **A probe that hangs**: those run ahead have five seconds in all, in a
+    subshell the script kills then, so the resource at hand and those before the one that hangs
+    have their answers. That one is not run ahead again in the run; at its turn it is probed as
+    any other, and what it does there is its own. `timeout(1)` is not used, as not every host has
+    it. (f) **A script that gives no answer** (the session broke, its output is cut short) is no
+    resource's failure: the one at hand is probed alone, and nothing is probed ahead for the rest
+    of the run. One that fails ahead of its turn fails its resource at its turn. (g) Resources are
+    reported in the same order and words. A `command` with no guard has nothing to probe and takes
+    no round trip before it runs.

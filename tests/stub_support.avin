@@ -27,7 +27,8 @@ import dev.avinlang.fettle.transport.{LocalTransport, Ran, Transport, TransportE
 // a user's uid, `linger/<name>` a lingering user),
 // `initd/<name>`, `runlevel/<name>`, `started/<name>`, `dist/<name>` and `obsolete/<name>` (what a
 // full upgrade installs and removes), `sim` (a manager's simulated upgrade, printed as it is),
-// `reboot` (`needs-restarting -r` asks for one), and `fail` (every changing apt-get command fails).
+// `provides/<name>` (the package that provides `name` on a dnf host), `asked` (the names of each
+// `dnf repoquery`, a line a call), `reboot` (`needs-restarting -r` asks for one), and `fail` (every changing apt-get command fails).
 val dpkgQueryStub: string = "#!/bin/sh\n"
   + "fmt=\n"
   + "while [ $# -gt 0 ]; do\n"
@@ -230,13 +231,13 @@ val dnfStub: string = "#!/bin/sh\n"
   + "  exit 100\n"
   + "fi\n"
   + "if [ \"$1\" = -q ] && [ \"$2\" = repoquery ] && [ \"$3\" = --whatprovides ]; then\n"
-  + "  w=$4; n=$w; [ -f \"$STUB/provides/$w\" ] && n=$(cat \"$STUB/provides/$w\")\n"
-  + "  if [ \"$5\" = --latest-limit ]; then\n"
-  + "    [ -f \"$STUB/repo/$n\" ] && printf 'candidate:%s=%s\\n\\n' \"$w\" \"$(cat \"$STUB/repo/$n\")\"\n"
-  + "    exit 0\n"
-  + "  fi\n"
-  + "  [ -f \"$STUB/repo/$n\" ] && printf 'version:%s=%s\\n' \"$w\" \"$(cat \"$STUB/repo/$n\")\"\n"
-  + "  if [ -f \"$STUB/older/$n\" ]; then while read -r o; do printf 'version:%s=%s\\n' \"$w\" \"$o\"; done <\"$STUB/older/$n\"; fi\n"
+  + "  echo \"$4\" >>\"$STUB/asked\"; latest=; [ \"$5\" = --latest-limit ] && latest=1\n"
+  + "  for n in $(echo \"$4\" | tr , ' '); do echo \"$n\"; cat \"$STUB/provides/$n\" 2>/dev/null; done | sort -u | while read -r q; do\n"
+  + "    for v in $(cat \"$STUB/repo/$q\" 2>/dev/null; [ -n \"$latest\" ] || cat \"$STUB/older/$q\" 2>/dev/null); do\n"
+  + "      printf 'package: %s %s\\n%s = %s\\n' \"$q\" \"$v\" \"$q\" \"$v\"\n"
+  + "      for f in \"$STUB\"/provides/*; do [ -e \"$f\" ] && grep -qx \"$q\" \"$f\" && echo \"${f##*/}\"; done; echo\n"
+  + "    done\n"
+  + "  done\n"
   + "  exit 0\n"
   + "fi\n"
   + "echo \"dnf $*\" >>\"$STUB/log\"\n"
