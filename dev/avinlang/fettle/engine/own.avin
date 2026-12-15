@@ -1,6 +1,6 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{CommandV, Node, OwnKinds, SecretV, StrV, Value, removal}
+import dev.avinlang.fettle.graph.{CommandV, Node, OwnKinds, SecretV, StrV, Value}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The provider of the resource kinds a program declares (`kind`, section 2.6). A resource's probe is
@@ -19,17 +19,6 @@ providersWith(kinds: OwnKinds) -> (string) -> Option[Provider] = k -> builtinPro
 
 // Exit statuses of a probe that say its command could not be run at all: not executable, not found.
 couldNotRun(code: int) -> bool = code == 126 || code == 127
-
-// Whether a resource applied before `node` may still install a program in this run: a `package`, a
-// `command` or an `archive`, none declared absent, that the plan being made found still to apply, as
-// the files a package, a command or an archive makes are ones fettle cannot see in advance
-// (decision 229).
-installsBefore(node: Node, ctx: Context) -> bool =
-  appliesBefore(
-    node,
-    ctx,
-    n -> !removal(n) && (n.id.kind == "package" || n.id.kind == "command" || n.id.kind == "archive")
-  )
 
 // The program a command that could not be run lacked: the one the shell names on standard error
 // (`sh: 1: ufw: not found`, `bash: line 1: ufw: command not found`), else the program of a `cmd(…)`
@@ -77,8 +66,8 @@ class OwnKindProvider(val kinds: OwnKinds): Provider
     val current = Probed([("exit", s"${o.code}"), ("stderr", o.stderr)], Some(o.stdout))
     if couldNotRun(o.code)
       // A program an earlier resource may still install defers the probe to the apply (decision 229).
-      if !installsBefore(node, ctx) then return Err(unrunnable(o.code, o.stderr))
       val program = missingProgram(o.stderr, kinds.probe(node).toOption)
+      leftToEarlier(node, ctx, programLack(program, o.code), unrunnable(o.code, o.stderr))?
       return Ok(Delta(Modify, notInstalledNote(program), [], None, current))
     val j = kinds.judge(node, o.stdout, o.stderr, o.code)?
     if j.ok then Ok(Delta(InSync, "", [], None, current)) else Ok(Delta(Modify, j.show, [], None, current))

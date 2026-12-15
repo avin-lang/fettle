@@ -203,9 +203,9 @@ private wantedCommit(node: Node, spec: GitSpec, p: Probed, ctx: Context) -> Resu
 private val noGitError: string =
   "the host has no `git`: declare `package \"git\"` (a checkout comes after it), or order the package that brings it before this checkout"
 
-// Whether a package applied before `node` is still to apply in this run, which may bring `git`.
-private gitBefore(node: Node, ctx: Context) -> bool =
-  appliesBefore(node, ctx, n -> n.id.kind == "package" && !removal(n))
+// The lack of `git`, which a package applied before a checkout may bring.
+private gitLack() -> Lack =
+  Lack("git is not installed", n -> n.id.kind == "package" && !removal(n), titled(["git"]))
 
 // The account git runs as for `node`, given the login the probe found: the declared owner when it is
 // another account than the login (which needs a root login), else none, for the login itself.
@@ -248,7 +248,7 @@ class GitCheckoutProvider(): Provider
     val hasGit = p.value("git") == "yes"
     val note = if hasGit then "" else " (git is not installed yet)"
     // Without `git`, the checkout goes on only when a package still to apply comes before it.
-    val gitMissing = () -> if hasGit || gitBefore(node, ctx) then Ok(()) else Err(noGitError)
+    val gitMissing = () -> if hasGit then Ok(()) else leftToEarlier(node, ctx, gitLack(), noGitError)
     if present(node) || kind == "repo" then _ = runAs(node, p.value("login"), ctx)?
     // The commit to check out where one is made or moved; a checkout kept as it is needs none.
     val wanted = () -> if present(node) then wantedCommit(node, spec, p, ctx) else Ok("")

@@ -135,12 +135,8 @@ class AuthorizedKeyProvider(): Provider
     val entry = p.value("passwd")
     if entry.isEmpty
       if !w.present then return Ok(Delta(InSync, "", [], None, p))
-      val made = appliesBefore(
-        node,
-        ctx,
-        n -> n.id.kind == "user" && n.id.title == name && !removal(n)
-      )
-      if !made then return Err(s"there is no user `$name` on the host, and an `authorizedKey` does not create one")
+      val none = s"there is no user `$name` on the host, and an `authorizedKey` does not create one"
+      leftToEarlier(node, ctx, userLack(name), none)?
       return Ok(
         Delta(Modify, s"key added (no user `$name` yet)", [FieldChange("text", "", w.line.text)], None, p)
       )
@@ -156,9 +152,13 @@ class AuthorizedKeyProvider(): Provider
     if keys == "other" then return Err(s"`$file` is not a file")
     if !w.present && keys == "absent" then return Ok(Delta(InSync, "", [], None, p))
     if w.present && dirAttrs == "absent" && !own
-      val made = appliesBefore(node, ctx, n -> n.id == ResourceId("directory", dir) && !removal(n))
-      if !made
-        return Err(s"there is no directory `$dir` on the host; an `authorizedKey` makes only `~/.ssh`")
+      val lack = Lack(s"there is no directory `$dir`", n -> n.id == ResourceId("directory", dir) && !removal(n))
+      leftToEarlier(
+        node,
+        ctx,
+        lack,
+        s"there is no directory `$dir` on the host; an `authorizedKey` makes only `~/.ssh`"
+      )?
     val text = keysText(p)?
     val (swaps, words) = keyChange(w, text)
     val attrsWrong = w.present && (

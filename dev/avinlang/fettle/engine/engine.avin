@@ -301,6 +301,7 @@ class Engine(
     val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
     ctx.toApply.clear()
+    ctx.blocked.clear()
     var i = 0
     for node in graph.nodes
       val delta = (slots(i), retriesOf(node)) match
@@ -450,6 +451,7 @@ class Engine(
     ctx.facts = Some(plan.facts)
     ctx.graph = Some(plan.graph)
     ctx.toApply.clear()
+    ctx.blocked.clear()
     val g = plan.graph
     val outcomes = Buffer[Outcome]()
     for _ in 0 ..< g.nodes.length
@@ -473,6 +475,7 @@ class Engine(
         (None, Some(k), _) -> Skipped(k)
         (None, None, Some(e)) -> Skipped(g.earlier(e))
         (None, None, None) -> resource(plan, i, outcomes, record, fired, decided)
+      recordBlocked(node, outcomes(i))
       listener(node, "", outcomes(i))
       if stopped.isEmpty && halts(outcomes(i)) then stopped = Some(i)
       if stopped.isEmpty
@@ -486,12 +489,39 @@ class Engine(
           runs += ActionRun(j, a, outcome)
           listener(target, a, outcome)
           outcome match
-            Failed(_) -> outcomes(j) = outcome
+            Failed(_) ->
+              outcomes(j) = outcome
+              recordBlocked(target, outcome)
             _ -> ()
           if halts(outcome)
             stopped = Some(j)
             break
     Applied(plan, outcomes.toVector, runs.toVector, noted.toVector)
+
+  // Keeps that `node` failed or was skipped, when its outcome `o` says so, for the resources after it
+  // that lack what it was to supply.
+  private recordBlocked(node: Node, o: Outcome) -> unit = o match
+    Failed(_) -> ctx.blocked(node.id) = true
+    Skipped(_) -> ctx.blocked(node.id) = false
+    _ -> ()
+
+  // The failure `f` of `node`, which `needed` before its steps: the resource that failed or was
+  // skipped is its reason when the plan left something `node` lacks to it (`Provider.lacks`) and a
+  // probe made after the failure still finds it missing; any other failure keeps its own.
+  private explained(provider: Provider, node: Node, needed: Delta, f: Failure) -> Failure
+    val cause = (d: Delta) -> provider.lacks(node, d.current, ctx).flatMap(
+      l -> lackCause(node, ctx, l).toVector
+    ).headOption
+    val before = cause(needed)
+    if f.timedOut || f.stops || before.isEmpty then return f
+    probed.clear()
+    val still = probeOne(provider, node) match
+      Ok(d) -> cause(d)
+      // A package's index, once refreshed, makes the same lack an error.
+      Err(e) -> before.filter(b -> b == e)
+    still match
+      Some(why) -> f with {reason = why}
+      None -> f
 
   // Whether the outcome `o` stops the host: a timeout always, any failure under `stopOnFailure`.
   private halts(o: Outcome) -> bool = o match
@@ -559,9 +589,9 @@ class Engine(
     None
 
   // What the resource at `i` needs now: the plan's finding, or a fresh probe once the host has
-  // changed in this run.
+  // changed in this run or a resource has failed, as the plan may have left something to that one.
   private current(plan: Plan, p: Provider, i: int) -> Result[Delta, string] =
-    if touched then probeOne(p, plan.graph.nodes(i)) else plan.entries(i).delta
+    if touched || !ctx.blocked.isEmpty then probeOne(p, plan.graph.nodes(i)) else plan.entries(i).delta
 
   // Applies the resource at `i`, together with the resources of its kind that follow it with nothing
   // ordering them after it or after a resource that failed, when its provider batches; their
@@ -582,7 +612,8 @@ class Engine(
       None -> return Failed(Failure(s"there is no provider for `${node.id.kind}` yet", "", "", []))
     val delta = current(plan, provider, i) match
       Ok(d) -> d
-      Err(e) -> return Failed(Failure(e, "", "", []))
+      // A `waitFor` that cannot be probed has failed as one that does not hold has: it stops the host.
+      Err(e) -> return Failed(Failure(e, "", "", [], false, node.id.kind == "waitFor"))
     if delta.inSync
       note(i, node, provider, delta)
       return Unchanged
@@ -625,7 +656,8 @@ class Engine(
       Ok(r) ->
         val lines = r.out.lines
         for (a, k) in awaits.zipWithIndex
-          if k >= lines.length || lines(k) != "dir" then return Some(Failure(a.missing, "", "", [], false, true))
+          if k >= lines.length || lines(k) != "dir"
+            return Some(Failure(a.missing(ctx), "", "", [], false, true))
         None
 
   // Waits for the condition `node` declares, which `first` found not to hold: probes it again every
@@ -706,8 +738,10 @@ class Engine(
       left = again.toVector
       attempt += 1
     group.map(
-      (k, _) -> ended(k) match
-        Failed(f) if tries(k) > 1 && retriable(f) -> Failed(triedFailure(f, tries(k)))
+      (k, needed) -> ended(k) match
+        Failed(f) ->
+          val why = explained(provider, g.nodes(k), needed, f)
+          Failed(if tries(k) > 1 && retriable(f) then triedFailure(why, tries(k)) else why)
         o -> o
     )
 
