@@ -645,8 +645,10 @@ service "app"
 ```
 
 The plan shows a move as `revision <old> -> <new>`, followed by `(branch main)` or `(tag v1.4)`
-for one followed; a move is a change, so the checkout's triggers fire. A new checkout is fetched beside its path and moved there once checked out (an
-empty directory at the path is used where it stands); the commit is checked out detached, recorded
+for one followed; a move is a change, so the checkout's triggers fire.
+
+A new checkout is fetched beside its path and moved there once checked out (an empty directory at
+the path is used where it stands); the commit is checked out detached, recorded
 as `refs/fettle/revision`, and fetched by its SHA-1, `depth` commits deep when declared (1 or more,
 `E0266`); a server that will not give a commit by its SHA-1 is fetched from whole. A changed `repo`
 sets `origin`'s URL. fettle never discards work in a checkout: changed tracked files, or commits on
