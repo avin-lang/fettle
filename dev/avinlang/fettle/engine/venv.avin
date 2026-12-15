@@ -1,0 +1,405 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node}
+import dev.avinlang.fettle.kinds.{pythonError, requirementError, requirementName, requirementTwice}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `venv`: a Python virtual environment at its path with the packages its program lists
+// and those of a requirements file (decision 256).
+//
+// What an environment holds is read by its own Python, with the `packaging` library pip carries, so
+// names, versions, extras and conditions compare as pip compares them, with no network. That Python
+// loads code the environment's owner wrote, so a root login runs it as the account the environment's
+// directory belongs to, and pip as the same account: never as root for another's environment.
+//
+// An environment keeps a record of fettle's, the file `.fettle`: `making` while it is made,
+// `installing` while pip is at work, then `done` and the SHA-256 of the requirements file with the files it
+// includes. An install that ended halfway is found by its record, and a changed requirements file by
+// the hash.
+
+// The most packages a plan names.
+private val namedPackages: int = 5
+
+// The Python program that reports on the environment whose Python runs it: its first argument is the
+// requirements file, or empty, the others the packages listed. It prints `python=` (major and minor
+// version), `pip=`, `hash=` (of the requirements file and those it includes) or `unread=` (the one
+// that cannot be read), and for each requirement not met a line `need=<found> <name> <wanted>
+// [<extra's package>]`, `-` for one not installed and `*` for any version.
+private val venvReport: string = [
+  "import hashlib, os, re, sys",
+  "def say(k, v): sys.stdout.write(\"%s=%s\\n\" % (k, v))",
+  "say(\"python\", \"%d.%d\" % sys.version_info[:2])",
+  "if sys.version_info < (3, 8): sys.exit()",
+  "try:",
+  "    from importlib import metadata",
+  "    from pip._vendor.packaging.requirements import Requirement",
+  "    from pip._vendor.packaging.utils import canonicalize_name as canon",
+  "except ImportError:",
+  "    say(\"pip\", \"no\")",
+  "    sys.exit()",
+  "say(\"pip\", \"yes\")",
+  "digest, wanted, seen = hashlib.sha256(), [], set()",
+  "def read(name, listed):",
+  "    name = os.path.abspath(name)",
+  "    if name in seen: return",
+  "    seen.add(name)",
+  "    with open(name, \"rb\") as f: data = f.read()",
+  "    digest.update(b\"%d\\n\" % len(data) + data)",
+  "    for line in re.sub(r\"\\\\\\r?\\n\", \"\", data.decode(\"utf-8\", \"replace\")).splitlines():",
+  "        line = re.sub(r\"(^|\\s)#.*\", \"\", line).strip()",
+  "        more = re.match(r\"(-r|--requirement|-c|--constraint)[\\s=]*(.+)\", line)",
+  "        if more:",
+  "            if \"://\" not in more.group(2):",
+  "                read(os.path.join(os.path.dirname(name), more.group(2)), listed and \"r\" in more.group(1)[:3])",
+  "        elif listed and not line.startswith(\"-\"):",
+  "            wanted.append(re.split(r\"\\s--\", line)[0])",
+  "if sys.argv[1]:",
+  "    try:",
+  "        read(sys.argv[1], True)",
+  "        say(\"hash\", digest.hexdigest())",
+  "    except OSError as e: say(\"unread\", e.filename)",
+  "have = {}",
+  "for d in metadata.distributions():",
+  "    try: have.setdefault(canon(d.metadata[\"Name\"]), d)",
+  "    except Exception: pass",
+  "def holds(q, names): return any(q.marker.evaluate({\"extra\": n}) for n in names)",
+  "def gap(r, met):",
+  "    d = have.get(canon(r.name))",
+  "    if d is None: return \"-\", \"\"",
+  "    if not r.specifier.contains(d.version, prereleases=True): return d.version, \"\"",
+  "    for extra in r.extras:",
+  "        key = canon(r.name), canon(extra)",
+  "        if key in met: continue",
+  "        met.add(key)",
+  "        for line in d.requires or []:",
+  "            q = Requirement(line)",
+  "            if q.marker and holds(q, (extra, canon(extra))) and not holds(q, (\"\",)) and gap(q, met):",
+  "                return d.version, q.name",
+  "told = set()",
+  "for text in wanted + sys.argv[2:]:",
+  "    try:",
+  "        r = Requirement(text)",
+  "        found = None if r.marker and not r.marker.evaluate() else gap(r, set())",
+  "    except Exception: continue",
+  "    name = r.name + (\"[%s]\" % \",\".join(sorted(r.extras)) if r.extras else \"\")",
+  "    if found and name not in told:",
+  "        told.add(name)",
+  "        say(\"need\", \" \".join((found[0], name, str(r.specifier).replace(\" \", \"\") or \"*\", found[1])))"
+].mkString("\n")
+
+// What a `venv` declares, checked: the packages listed, the requirements file or an empty path, and
+// the interpreter it is made with, `chosen` when the program names it.
+private data VenvSpec(packages: Vector[string], requirements: string, python: string, chosen: bool)
+
+private venvSpecOf(node: Node) -> Result[VenvSpec, string]
+  val listed = strings(node, "packages")?.getOrElse([])
+  val names = Buffer[string]()
+  for p in listed
+    requirementError(p) match
+      Some(e) -> return Err(e)
+      None -> ()
+    val name = requirementName(p)
+    if names.contains(name) then return Err(requirementTwice(name))
+    names += name
+  val python = text(node, "python").getOrElse("python3")
+  pythonError(python) match
+    Some(e) -> Err(e)
+    None -> Ok(
+      VenvSpec(
+        listed.map(p -> p.trim),
+        text(node, "requirements").getOrElse(""),
+        python,
+        node.field("python").isDefined
+      )
+    )
+
+// The last part of a path, or a name with no path.
+private lastPart(path: string) -> string = path.split("/").last
+
+// The command that runs the report of the environment `"$d"` with its own Python.
+private reportLine(spec: VenvSpec) -> Result[string, string]
+  val out = StringWriter()
+  out.write(s"\"$$d/bin/python\" -I -B -c ${quote(venvReport)?} ${quote(spec.requirements)?}")
+  for p in spec.packages
+    out.write(s" ${quote(p)?}")
+  Ok(out.text)
+
+// The probe of `node`: `login=`, `type=` (`absent`, `empty`, `venv`, `dir`, `file` or `link`), `owner=`
+// (the path's `user:group`), `above=` (the owner of the directory it is in), `file=` (whether the
+// requirements file is there), `tool=` (the version of the declared interpreter, none without it)
+// and `ensure=` (whether it can make an environment), and of an environment `made=` (the version it
+// was made with), `state=` (fettle's record) and what `venvReport` prints.
+private venvProbe(node: Node, spec: VenvSpec) -> Result[Command, string]
+  val d = quote(node.id.title)?
+  val report = s"cd / && d=$d && ${reportLine(spec)?}"
+  val out = StringWriter()
+  out.write(s"d=$d\nw=${quote(spec.python)?}\nr=${quote(spec.requirements)?}\n")
+  out.write("who() { stat -c '%U:%G' \"$1\" 2>/dev/null || stat -f '%Su:%Sg' \"$1\" 2>/dev/null; }\n")
+  out.write("me=$(id -un 2>/dev/null)\nprintf 'login=%s\\n' \"$me\"\n")
+  out.write("if [ -L \"$d\" ]; then echo type=link\n")
+  out.write("elif [ -d \"$d\" ]; then\n")
+  out.write("  if [ -f \"$d/pyvenv.cfg\" ] || [ -f \"$d/.fettle\" ]; then echo type=venv\n")
+  out.write("  elif [ -n \"$(ls -A \"$d\" 2>/dev/null | head -n 1)\" ]; then echo type=dir\n")
+  out.write("  else echo type=empty; fi\n")
+  out.write("  printf 'owner=%s\\n' \"$(who \"$d\")\"\n")
+  out.write("elif [ -e \"$d\" ]; then echo type=file\n")
+  out.write("else echo type=absent; fi\n")
+  out.write(s"a=$$(who ${quote(parentOf(node.id.title))?})\nprintf 'above=%s\\n' \"$${a%%:*}\"\n")
+  if present(node)
+    out.write("if [ -n \"$r\" ]; then if [ -f \"$r\" ]; then echo file=yes; else echo file=no; fi; fi\n")
+    out.write("if command -v \"$w\" >/dev/null 2>&1; then\n")
+    out.write(
+      "  printf 'tool=%s\\n' \"$(\"$w\" -I -B -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])' 2>/dev/null)\"\n"
+    )
+    out.write(
+      "  if \"$w\" -I -B -c 'import venv, ensurepip' >/dev/null 2>&1; then echo ensure=yes; else echo ensure=no; fi\n"
+    )
+    out.write("fi\n")
+    out.write("if [ -d \"$d\" ] && [ ! -L \"$d\" ]; then\n")
+    out.write(
+      "  printf 'made=%s\\n' \"$(sed -n -e 's/^version *= *//p' -e 's/^version_info *= *//p' \"$d/pyvenv.cfg\" 2>/dev/null | head -n 1)\"\n"
+    )
+    out.write("  printf 'state=%s\\n' \"$(head -n 1 \"$d/.fettle\" 2>/dev/null)\"\n")
+    out.write("  if [ -x \"$d/bin/python\" ]; then\n")
+    out.write(s"    o=$$(who \"$$d\")\n    o=$${o%%:*}\n    c=${quote(report)?}\n")
+    out.write("    if [ \"$(id -u)\" = 0 ] && [ \"$o\" != \"$me\" ]; then su -s /bin/sh \"$o\" -c \"$c\" 2>/dev/null\n")
+    out.write("    else sh -c \"$c\" 2>/dev/null; fi\n  fi\nfi\n")
+  out.write(":")
+  Ok(Shell(out.text))
+
+// The `major.minor` of a Python's version (`3.11` of `3.11.2`).
+private minorOf(version: string) -> string = version.split(".").take(2).mkString(".")
+
+// One requirement the environment does not meet: the version found, `-` for none, the name with its
+// extras, the versions wanted, `*` for any, and the package an extra lacks, if that is what it is.
+private data Need(found: string, name: string, wanted: string, lacks: string)
+
+private needsOf(p: Probed) -> Vector[Need] = p.entries.filter((k, _) -> k == "need").map((_, v) ->
+  val w = v.split(" ")
+  Need(w(0), if w.length > 1 then w(1) else "", if w.length > 2 then w(2) else "*", if w.length > 3 then w(3) else "")
+)
+
+// The packages not met as the plan names them: `install flask==3.0.0, gunicorn 22.0.0 -> 23.0.0`, at
+// most `namedPackages` of them, `pin` between a name and the version installed.
+private needsText(needs: Vector[Need], pin: string = "") -> string
+  val one = (n: Need) ->
+    val to = if n.wanted.startsWith("==") && !n.wanted.contains(",") then n.wanted.replace("=", "") else n.wanted
+    if n.lacks.nonEmpty then s"${n.name} needs ${n.lacks}"
+    else if n.found == "-" then s"install ${n.name}${if n.wanted == "*" then "" else pin + n.wanted}"
+    else s"${n.name} ${n.found} -> $to"
+  val more = if needs.length > namedPackages then s" and ${needs.length - namedPackages} more" else ""
+  needs.take(namedPackages).map(one).mkString(", ") + more
+
+// The package of the host's distribution that brings what the interpreter `python` lacks to make an
+// environment, where fettle can tell.
+private pythonPackage(python: string, ctx: Context) -> Option[string]
+  if python.startsWith("/") && !python.startsWith("/usr/bin/") then return None
+  managerOf(ctx) match
+    Ok(Apt) -> Some(s"${lastPart(python)}-venv")
+    Ok(Dnf) -> Some(lastPart(python))
+    Ok(Apk) -> Some("python3")
+    Err(_) -> None
+
+// What the host lacks to make an environment with the declared interpreter, and how the error says
+// it; `None` when it lacks nothing.
+private pythonLack(spec: VenvSpec, p: Probed, ctx: Context) -> Option[(Lack, string)]
+  if p.value("tool").nonEmpty && p.value("ensure") == "yes" then return None
+  val needed = pythonPackage(spec.python, ctx)
+  val what =
+    if p.value("tool").isEmpty then s"${spec.python} is not installed"
+    else s"${needed.getOrElse(s"${spec.python}'s `venv` module")} is not installed"
+  val why =
+    if p.value("tool").isEmpty then s"the host has no `${spec.python}`"
+    else s"the host's `${spec.python}` lacks the `venv` and `ensurepip` modules"
+  val cure = needed match
+    Some(n) -> s": declare `package \"$n\"` (a virtual environment comes after it)"
+    None -> ", which a virtual environment is made with"
+  Some((Lack(what, n -> mayInstall(n), titled(needed.toVector)), why + cure))
+
+// The account an environment or a project's `node_modules` is installed as: the declared owner, else
+// the one `found` on the host where the login is root. `None` is the login itself; another account
+// needs a root login.
+private installAs(node: Node, found: string, p: Probed, ctx: Context) -> Result[Option[string], string]
+  val login = p.value("login")
+  val who = text(node, "owner").getOrElse(found)
+  if who.isEmpty || who == login || !ctx.root && text(node, "owner").isEmpty then return Ok(None)
+  if who == "UNKNOWN" then return Err(
+    s"${node.id.title} belongs to an account the host does not have: declare its `owner`"
+  )
+  if !ctx.root then return Err(s"installing as `$who` needs a root login, and the login is `$login`")
+  Ok(Some(accountName(who)?))
+
+// The account an environment is found to belong to: its directory's owner, or, where it is still to
+// be made, the owner of the directory it is made in.
+private venvAccount(p: Probed) -> string =
+  if p.value("type") == "venv" then p.value("owner").split(":")(0) else p.value("above")
+
+// The lines that set `HOME` to the own home of the account running them, where pip and npm read their
+// settings, when it is another's: `sudo` may leave the login's there.
+private val realHome: string = "ours() { [ -d \"${HOME:-}\" ] && [ -O \"$HOME\" ] && [ -w \"$HOME\" ]; }\n"
+  + "ours || eval \"HOME=~$(id -un)\"\nexport HOME\n"
+
+// The same lines for an install, which keeps its cache there: an account with no home that it can
+// write to is given one for the run.
+private val ownHome: string = realHome + "ours || { HOME=$(mktemp -d); trap 'rm -rf \"$HOME\"' EXIT; }\n"
+
+// The lines `body` run as `user` (through `su`), or as the login in a subshell, in `/`, stopping at
+// the first that fails.
+private asInstaller(user: Option[string], body: string) -> Result[string, string]
+  val inner = "set -e\ncd /\n" + ownHome + body
+  user match
+    Some(u) -> Ok(s"su -s /bin/sh ${quote(u)?} -c ${quote(inner)?}\n")
+    None -> Ok(s"(\n$inner)\n")
+
+// Why a `venv` is made anew, if it is: it was never finished, its Python is gone or another version
+// than it was made with, or the program names another.
+private rebuildWhy(spec: VenvSpec, p: Probed) -> Option[string]
+  val made = minorOf(p.value("made"))
+  val runs = p.value("python")
+  if p.value("state") == "making" then Some("rebuild: it was not finished")
+  else if runs.isEmpty then Some(s"rebuild: its Python${if made.isEmpty then "" else s" $made"} is gone")
+  else if made.nonEmpty && made != runs then Some(s"rebuild: Python $made -> $runs")
+  else if spec.chosen && p.value("tool").nonEmpty && p.value("tool") != runs then Some(
+    s"rebuild: Python $runs -> ${p.value("tool")}"
+  )
+  else None
+
+// The lack of the requirements file, which a resource before the `venv` may put there, and how the
+// error says it.
+private requirementsMissing(node: Node, path: string, ctx: Context) -> Result[unit, string] =
+  leftToEarlier(node, ctx, fileLack(path), s"there is no file `$path` on the host to install from")
+
+// It is not `steady`: its probe runs the environment's own Python, as the environment's account.
+class VenvProvider(): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] =
+    Ok([venvProbe(node, venvSpecOf(node)?)?])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val spec = venvSpecOf(node)?
+    val p = probedOnce(outputs)?
+    val d = node.id.title
+    val kind = p.value("type")
+    kind match
+      "file" -> return Err(s"$d is a file, not a virtual environment")
+      "link" -> return Err(s"$d is a symlink, and a `venv` does not follow one")
+      "dir" -> return Err(s"$d holds files and is not a virtual environment; fettle never makes one over them")
+      "absent" | "empty" | "venv" -> ()
+      _ -> return Err("the probe printed no type")
+    if !present(node)
+      if kind == "absent" then return Ok(Delta(InSync, "", [], None, p))
+      if kind == "empty" then return Err(
+        s"$d is an empty directory, not a virtual environment, and fettle removes only an environment"
+      )
+      return Ok(Delta(Remove, "", [FieldChange("present", "true", "false")], None, p))
+    _ = installAs(node, venvAccount(p), p, ctx)?
+    val rebuild = if kind == "venv" then rebuildWhy(spec, p) else None
+    var note = ""
+    if kind != "venv" || rebuild.isDefined
+      pythonLack(spec, p, ctx) match
+        Some((lack, why)) ->
+          leftToEarlier(node, ctx, lack, why)?
+          note = s" (${lack.what} yet)"
+        None -> tooOld(d, p.value("tool"))?
+    else tooOld(d, p.value("python"))?
+    if spec.requirements.nonEmpty
+      if p.value("file") == "no" then requirementsMissing(node, spec.requirements, ctx)?
+      p.get("unread") match
+        Some(f) if p.value("file") != "no" ->
+          leftToEarlier(node, ctx, fileLack(f), s"`$f` cannot be read by the account that installs from it")?
+        _ -> ()
+    val listed = spec.packages ++ (if spec.requirements.isEmpty then [] else [spec.requirements])
+    if kind != "venv"
+      val words = Buffer[string]()
+      if p.value("tool").nonEmpty then words += s"Python ${p.value("tool")}"
+      if spec.requirements.nonEmpty then words += spec.requirements
+      words ++= spec.packages.take(namedPackages)
+      if spec.packages.length > namedPackages then words += s"${spec.packages.length - namedPackages} more packages"
+      words ++= declaredAttributes(node)
+      val changes = listed.map(l -> FieldChange("packages", "", l)) ++ ownerChanges(node, p.value("owner"))
+      return Ok(
+        Delta(if kind == "absent" then Create else Modify, (words.mkString(", ") + note).trim, changes, None, p)
+      )
+    val owned = ownerChanges(node, p.value("owner"))
+    rebuild match
+      Some(why) -> return Ok(
+        Delta(
+          Modify,
+          ([why] ++ owned.map(c -> changesText([c]))).mkString(", ") + note,
+          [FieldChange("python", minorOf(p.value("made")), p.value("tool"))] ++ owned,
+          None,
+          p
+        )
+      )
+      None -> ()
+    val words = Buffer[string]()
+    val changes = Buffer[FieldChange]()
+    val needs = needsOf(p)
+    if p.value("pip") != "yes"
+      words += "install pip"
+      changes += FieldChange("pip", "", "installed")
+    if needs.nonEmpty then words += needsText(needs)
+    for n in needs
+      changes += FieldChange(n.name, if n.found == "-" then "" else n.found, n.wanted)
+    val state = p.value("state").split(" ")
+    if state(0) == "installing"
+      words += "finish an interrupted install"
+      changes += FieldChange("install", "interrupted", "done")
+    else if spec.requirements.nonEmpty && p.value("hash") != (if state.length > 1 then state(1) else "")
+      val file = lastPart(spec.requirements)
+      words += (if state.length > 1 then s"$file changed" else s"install $file")
+      changes += FieldChange("requirements", if state.length > 1 then state(1) else "", p.value("hash"))
+    changes ++= owned
+    if owned.nonEmpty then words += changesText(owned)
+    if changes.isEmpty then Ok(Delta(InSync, "", [], None, p))
+    else Ok(Delta(Modify, words.mkString(", "), changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val spec = venvSpecOf(node)?
+    val p = delta.current
+    val d = node.id.title
+    val q = quote(d)?
+    if delta.op == Remove then return Ok([Step(script(s"rm -rf $q\n"), Array.empty[byte](), s"rm -rf $q")])
+    val kind = p.value("type")
+    val user = installAs(node, venvAccount(p), p, ctx)?
+    val owned = ownerChanges(node, p.value("owner"))
+    val ownerFixed = owned.exists(c -> c.field == "owner")
+    val body = StringWriter()
+    body.write(s"d=$q\n")
+    if kind == "absent" then body.write("mkdir \"$d\"\n")
+    if kind == "venv" then body.write(ownerTreeLines(node, "-hR ", "\"$d\"", ownerFixed)?)
+    else user match
+      Some(u) -> body.write(s"chown ${quote(u)?} \"$$d\"\n")
+      None -> ()
+    if delta.changes.length > owned.length || kind != "venv"
+      val lines = StringWriter()
+      lines.write(s"d=$q\n")
+      if kind != "venv" || rebuildWhy(spec, p).isDefined
+        lines.write("echo making >\"$d/.fettle\"\n")
+        lines.write("find \"$d\" -mindepth 1 -maxdepth 1 ! -name .fettle -exec rm -rf {} +\n")
+        lines.write(s"${quote(spec.python)?} -m venv \"$$d\"\n")
+      lines.write("echo installing >\"$d/.fettle\"\n")
+      lines.write("if ! \"$d/bin/python\" -I -c 'import pip' 2>/dev/null; then \"$d/bin/python\" -I -m ensurepip; fi\n")
+      lines.write("h=\n")
+      if spec.requirements.nonEmpty
+        val alone = VenvSpec([], spec.requirements, spec.python, spec.chosen)
+        lines.write(s"h=$$(${reportLine(alone)?} | sed -n 's/^hash=//p')\n")
+      if spec.requirements.nonEmpty || spec.packages.nonEmpty
+        // A path in a requirements file is relative to the directory pip runs in.
+        if spec.requirements.nonEmpty then lines.write(s"cd ${quote(parentOf(spec.requirements))?}\n")
+        lines.write("\"$d/bin/python\" -m pip install --disable-pip-version-check --no-input")
+        if spec.requirements.nonEmpty then lines.write(s" -r ${quote(spec.requirements)?}")
+        for r in spec.packages
+          lines.write(s" ${quote(r)?}")
+        lines.write("\ncd /\n")
+      lines.write("echo \"done $h\" >\"$d/.fettle\"\n")
+      body.write(asInstaller(user, lines.text)?)
+    body.write(groupTreeLines(node, "\"$d\"")?)
+    Ok([Step(script(body.text), Array.empty[byte](), s"install into the virtual environment $q")])
+
+// Refuses the Python `version` of the environment `d` when it is older than fettle reads packages with.
+private tooOld(d: string, version: string) -> Result[unit, string]
+  val minor = version.split(".")
+  if minor.length == 2 && minor(0) == "3" && minor(1).toIntOption().exists(n -> n < 8) then Err(
+    s"the Python of $d is $version, and a `venv` needs 3.8 or later: name a newer one with `python`"
+  )
+  else Ok(())

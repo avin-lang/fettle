@@ -45,11 +45,14 @@ data Why
   Unpacked
   // `from` is the directory the git checkout `to` is made in, or the nearest managed one above it.
   CheckedOut
-  // `from` is the package `git`, whose program the git checkout `to` runs.
+  // `from` is the package whose program `to` runs: `git` for a checkout, Python's or npm's for what
+  // pip and npm install.
   Tool
   // `from` is a file of SSH's or git's configuration that the git checkout `to` may need to read its
   // repository: a key, `known_hosts`, `.gitconfig`, stored credentials.
   Credential
+  // `from` puts the file there that lists what the `venv` or the `nodeModules` `to` installs.
+  Listed
   // `after from` in `to`'s declaration.
   After
   // `from` is the directory whose undeclared entries the `purge` `to` removes.
@@ -125,6 +128,7 @@ impl Why
     CheckedOut -> "it checks out into that directory"
     Tool -> "it runs the program that package installs"
     Credential -> "git may need it to read the repository"
+    Listed -> "it installs what a file of that one lists"
     After -> "`after` says so"
     Purges -> "it removes what that directory holds undeclared"
     Recurses -> "it hands that directory's owner, group and modes down"
@@ -480,7 +484,8 @@ class GraphBuilder
   // authorized key after its user (and the directory of an absolute `path`), a
   // symlink after its managed target, an archive after the directory it unpacks into, a git checkout
   // after the directory at or above its path and the package `git` (`credentialsFirst` adds its
-  // account's SSH and git files); a path, and a mount, after the
+  // account's SSH and git files); what pip and npm install after what it is made from
+  // (`installOrder`); a path, and a mount, after the
   // mount whose file system holds it (a directory at its mount point too, decision 236); and a
   // package or an upgrade after every apt and rpm repository.
   private addKnownRelationships()
@@ -497,7 +502,7 @@ class GraphBuilder
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)
           None -> ()
-      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive" || kind == "gitCheckout" || kind == "recurse"
+      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive" || kind == "gitCheckout" || kind == "recurse" || kind == "venv" || kind == "nodeModules"
         for f in ["owner", "group"]
           node.field(f) match
             Some(StrV(name)) ->
@@ -547,7 +552,8 @@ class GraphBuilder
                 [(nodes(i).span, s"`${nodes(i).id.shown}` declared here")]
               )
             None -> ()
-      if pathKinds.contains(kind) || kind == "gitCheckout" || kind == "mount" || editsLines(kind)
+      if kind == "venv" || kind == "nodeModules" || kind == "npmPackage" then installOrder(k)
+      if pathKinds.contains(kind) || kind == "gitCheckout" || kind == "mount" || kind == "venv" || editsLines(kind)
         mountAbove(node.id.title, kind == "directory") match
           Some(i) if i != k -> order(i, k, Mounted, node.span)
           _ -> ()
@@ -581,6 +587,49 @@ class GraphBuilder
             Some(i) -> order(i, k, Member, node.span)
             None -> ()
       k += 1
+
+  // The `venv`, `nodeModules` or `npmPackage` `k` after what it is made from (decision 256): the
+  // directory, the git checkout and the archive that make the directory it is in; every resource
+  // that puts there, or edits, the file that lists what it installs; and the packages that bring
+  // Python or npm.
+  private installOrder(k: int)
+    val node = nodes(k)
+    val top = node.id.title
+    val files: List[string] = node.id.kind match
+      "venv" -> pathField(node, "requirements").toList
+      "nodeModules" -> projectFiles.map(f -> s"$top/$f")
+      _ -> []
+    val python = node.field("python") match
+      Some(StrV(p)) -> p.split("/").last
+      _ -> "python3"
+    val tools: List[string] =
+      if node.id.kind == "venv" then ["python3", "python3-venv", python, s"$python-venv"]
+      else ["npm"]
+    if node.id.kind != "npmPackage"
+      for path in s"$top/." :: files
+        parentDirectory(path) match
+          Some(i) -> order(i, k, Parent, node.span)
+          None -> ()
+    var j = 0
+    for other in nodes
+      val title = other.id.title
+      val unpacked = if other.id.kind == "archive" then pathField(other, "into") else None
+      other.id.kind match
+        "package" -> if tools.contains(title) || node.id.kind != "venv" && title.startsWith("nodejs") then order(
+          j,
+          k,
+          Tool,
+          node.span
+        )
+        "npmPackage" -> ()
+        _ if files.contains(title) && (editsLines(other.id.kind) || pathKinds.contains(other.id.kind)) ->
+          order(j, k, Listed, node.span)
+        "gitCheckout" | "archive" if node.id.kind != "npmPackage" ->
+          val made = if other.id.kind == "archive" then unpacked.getOrElse(title) else title
+          if within(top, made) then order(j, k, Parent, node.span)
+          else if files.exists(f -> below(f, made)) then order(j, k, Listed, node.span)
+        _ -> ()
+      j += 1
 
   // The `authorizedKey` `k` after the `user` it names and, for an absolute `path`, the directory that
   // holds the file (decision 245). A `user` of the same name declaring `authorizedKeys` owns the whole
@@ -682,6 +731,9 @@ class GraphBuilder
         Some(i) -> return Some(i)
         None -> ()
     None
+
+// The files of a Node.js project that say what `npm ci` installs and from where.
+private val projectFiles: List[string] = ["package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc"]
 
 // The kinds whose title is a path on the host that the resource declares whole, so a tree's entry at
 // that path is the resource's and not the tree's (decision 163).

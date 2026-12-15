@@ -1,0 +1,144 @@
+module dev.avinlang.fettle.kinds
+
+// The kinds of an application's own packages (decision 256): `venv`, a Python virtual environment
+// with what pip installs into it; `nodeModules`, the dependencies of a Node.js project from its lock
+// file; and `npmPackage`, a command npm installs for the whole host.
+
+// A Python virtual environment at its path, holding the `packages` listed and those of the file
+// `requirements`, made with the interpreter `python` and belonging to `owner`, as whom pip runs.
+val venvKind: KindSpec = KindSpec(
+  "venv",
+  PathT,
+  "Venv",
+  [
+    FieldSpec("packages", ListT(StringT)),
+    FieldSpec("requirements", PathT),
+    FieldSpec("python", StringT, false, "python3"),
+    FieldSpec("owner", StringT),
+    FieldSpec("group", StringT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// The `node_modules` of the Node.js project in the directory of the title, as its lock file says,
+// installed by `npm ci` run as `owner`; with `dev = false`, without the development dependencies.
+val nodeModulesKind: KindSpec = KindSpec(
+  "nodeModules",
+  PathT,
+  "NodeModules",
+  [
+    FieldSpec("dev", BoolT, false, "true"),
+    FieldSpec("owner", StringT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// A package of the npm registry installed for the whole host (`npm install --global`), the title its
+// name; `version` is an exact one or `latest`.
+val npmPackageKind: KindSpec = KindSpec(
+  "npmPackage",
+  StringT,
+  "NpmPackage",
+  [FieldSpec("version", StringT), FieldSpec("present", BoolT, false, "true")]
+)
+
+private asciiLetter(c: char) -> bool = 'a' <= c <= 'z' || 'A' <= c <= 'Z'
+
+private asciiDigit(c: char) -> bool = '0' <= c <= '9'
+
+// Whether `name` is a Python package's name: letters, digits, `-`, `_` and `.`, a letter or a digit
+// at each end.
+private pythonName(name: string) -> bool
+  val edge = (w: string) -> w.forall(c -> asciiLetter(c) || asciiDigit(c))
+  name.nonEmpty && edge(name.slice(0, 1)) && edge(name.slice(name.byteLength - 1, name.byteLength)) && name.forall(
+    c -> asciiLetter(c) || asciiDigit(c) || c == '-' || c == '_' || c == '.'
+  )
+
+// `name` as pip compares names: in lower case, each run of `-`, `_` and `.` one `-`, so
+// `Flask_Login` is `flask-login`.
+pythonPackageName(name: string) -> string =
+  name.toLower.replace("_", "-").replace(".", "-").split("-").filter(w -> w.nonEmpty).mkString("-")
+
+// The operators that compare a version in a requirement, each before any it begins with.
+private val versionOperators: List[string] = ["===", "==", "~=", "!=", "<=", ">=", "<", ">"]
+
+// Whether `clause` is an operator and the version it compares with (`>= 5.0`).
+private versionClause(clause: string) -> bool
+  val c = clause.trim
+  versionOperators.find(o -> c.startsWith(o)) match
+    None -> false
+    Some(o) ->
+      val v = c.slice(o.byteLength, c.byteLength).trim
+      v.nonEmpty && v.forall(x -> asciiLetter(x) || asciiDigit(x) || ".*+!-_".contains(s"$x"))
+
+// The name of the package the requirement `text` asks for, as pip compares names, once
+// `requirementError` finds nothing wrong with it.
+requirementName(text: string) -> string = pythonPackageName(
+  text.trim.takeWhile(c -> asciiLetter(c) || asciiDigit(c) || c == '-' || c == '_' || c == '.')
+)
+
+// Why `text`, one of a `venv`'s `packages`, is not a package's name with the extras and versions it
+// may take (`gunicorn==23.0.0`, `uvicorn[standard]`, `django>=5,<6`), or `None` when it is one.
+requirementError(text: string) -> Option[string]
+  val t = text.trim
+  val name = t.takeWhile(c -> asciiLetter(c) || asciiDigit(c) || c == '-' || c == '_' || c == '.')
+  if t.contains(
+    "://"
+  ) || t.contains("@") || t.contains("/") || t.contains(";") || t.startsWith("-") || t.startsWith(".")
+    return Some(
+      s"`$text` is more than a package's name and version: a URL, a path, an option or a condition stands in a file of `requirements`"
+    )
+  val refused = Some(
+    s"`$text` is not a package for pip: write its name, with any extras and version (`gunicorn==23.0.0`, `uvicorn[standard]`, `django>=5,<6`)"
+  )
+  if !pythonName(name) then return refused
+  var rest = t.slice(name.byteLength, t.byteLength).trim
+  if rest.startsWith("[")
+    val close = rest.indexOf("]")
+    if close < 0 then return refused
+    if !rest.slice(1, close).split(",").forall(e -> pythonName(e.trim)) then return refused
+    rest = rest.slice(close + 1, rest.byteLength).trim
+  if rest.isEmpty || rest.split(",").forall(c -> versionClause(c)) then return None
+  if rest.startsWith("=") && versionClause("=" + rest) then Some(
+    s"`$text` pins no version: a version is pinned with `==`, as in `$name==${rest.slice(1, rest.byteLength).trim}`"
+  )
+  else refused
+
+// Why the second of two requirements of one `venv` for the package `name` is refused.
+requirementTwice(name: string) -> string =
+  s"`packages` lists `$name` twice, and a virtual environment holds one version of a package"
+
+// Why `python` does not name a Python interpreter: a command's name or an absolute path.
+pythonError(python: string) -> Option[string] =
+  if python.nonEmpty && !python.startsWith("-") && (python.startsWith("/") || !python.contains("/")) && !python.exists(
+    c -> int(c) <= 32 || int(c) == 127
+  ) then None
+  else Some(s"`python` is the command or the absolute path of a Python (`python3.12`), and `$python` is neither")
+
+// Why `name` is not a package of the npm registry, or `None` when it is one: lower-case letters,
+// digits, `-`, `.`, `_` and `~`, not beginning with `.` or `_`, after `@scope/` or not.
+npmNameError(name: string) -> Option[string]
+  val word = (w: string) ->
+    w.nonEmpty && !w.startsWith(".") && !w.startsWith("_") && !w.startsWith("-") && w.forall(
+      c -> 'a' <= c <= 'z' || asciiDigit(c) || c == '-' || c == '.' || c == '_' || c == '~'
+    )
+  val parts = name.split("/")
+  val good =
+    if name.startsWith("@") then parts.length == 2 && word(parts(0).slice(1, parts(0).byteLength)) && word(parts(1))
+    else word(name)
+  if good && name.byteLength <= 214 then return None
+  val at = name.lastIndexOf("@")
+  if at > 0 && npmNameError(name.slice(0, at)).isEmpty then Some(
+    s"`$name` names a version: write `npmPackage \"${name.slice(0, at)}\"` with `version = \"${name.slice(at + 1, name.byteLength)}\"`"
+  )
+  else Some(s"`$name` is not the name of a package of the npm registry (`pm2`, `@angular/cli`)")
+
+// Why `version` is neither `latest` nor one exact version npm knows (`5.4.2`, `5.0.0-beta.1`).
+npmVersionError(version: string) -> Option[string]
+  val core = version.takeWhile(c -> c != '-')
+  val rest = version.slice(core.byteLength, version.byteLength)
+  val parts = core.split(".")
+  val exact = parts.length == 3 && parts.forall(p -> p.nonEmpty && p.forall(c -> asciiDigit(c)))
+    && rest.forall(c -> asciiLetter(c) || asciiDigit(c) || c == '-' || c == '.') && rest.byteLength != 1
+  if version == "latest" || exact then None
+  else Some(s"`version` is one exact version (`5.4.2`) or `latest`, and `$version` is neither")
