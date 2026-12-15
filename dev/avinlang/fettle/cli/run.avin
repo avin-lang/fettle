@@ -4,8 +4,8 @@ import avin.fs
 import avin.io
 import avin.time
 import avin.time.{Duration}
-import avin.threads.{withTimeout}
-import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, pendingRecord, providersWith, reveal}
+import avin.threads.{Mutex, withTimeout}
+import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, pendingRecord, providersWith, reveal, thisBoot}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{gather}
 import dev.avinlang.fettle.localfile.{sourceBytes}
@@ -13,8 +13,8 @@ import dev.avinlang.fettle.project.{Project, checkProject}
 import dev.avinlang.fettle.graph.{durationText}
 
 import dev.avinlang.fettle.report.{
-  NotPlanned, NotRun, TimedOut, Unplanned, Unreached, progressLine, retryLine, runApplyStatus, runPlanStatus,
-  showRunApplied, showRunPlan
+  NotPlanned, NotRun, TimedOut, Unplanned, Unreached, progressLine, rebootLine, retryLine, runApplyStatus,
+  runPlanStatus, showRunApplied, showRunPlan
 }
 
 import dev.avinlang.fettle.syntax.{GroupD}
@@ -22,8 +22,8 @@ import dev.avinlang.fettle.hosts.{Reach, reachOf as inventoryReach, selectedHost
 import dev.avinlang.fettle.runner.{Go, Held, HostWork, Out, Rollout, Stop, Turn, fanOut}
 
 import dev.avinlang.fettle.transport.{
-  BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Transport, TransportError,
-  Unreachable, connectSsh, loginUser
+  BecomeRefused, BecomeTransport, Broken, HostKeyRefused, LocalTransport, LoginRefused, Passphrases, RenewableTransport,
+  Transport, TransportError, Unreachable, connectSsh, loginUser
 }
 
 import dev.avinlang.ssh
@@ -345,7 +345,13 @@ private transportOf(t: Target, config: Option[ssh.SshConfig], become: bool = tru
   t.remote,
   config
 ) match
-  (Some(reach), Some(c)) -> connected(reach, c, become).flatMap(x -> readied(x)).mapErr(e -> unusable(t.name, e))
+  (Some(reach), Some(c)) ->
+    val typed = Mutex(Passphrases(reach.target.passphrase))
+    val known = reach with {target = reach.target with {passphrase = key -> typed.with(p -> p.of(key))}}
+    val open = () -> connected(known, c, become).flatMap(x -> readied(x))
+    val first = open().mapErr(e -> unusable(t.name, e))?
+    typed.with(p -> p.done = true)
+    Ok(RenewableTransport(first, open))
   _ -> Ok(LocalTransport())
 
 // A host's engine and plan: its facts gathered, the program evaluated for it, and the plan made; or
@@ -390,7 +396,9 @@ private planned(
     providersWith(e.kinds),
     listener = (node, action, outcome) -> out.out(progressLine(name, node, action, outcome)),
     stopOnFailure = stopOnFailure,
-    onRetry = r -> out.out(retryLine(name, r))
+    onRetry = r -> out.out(retryLine(name, r)),
+    onReboot = (node, limit) -> out.out(rebootLine(name, node, limit)),
+    ownBoot = () -> thisBoot()
   )
   val plan = engine.plan(name, facts, e.graph, part)?
   Ok((engine, plan))
@@ -470,7 +478,9 @@ private hostWork(
           None -> Some(Ok(engine.apply(plan)))
           Some(d) -> withTimeout(d, _ -> engine.apply(plan)) match
             Some(x) -> Some(Ok(x))
-            None -> Some(Err(late(d, "applying")))
+            None ->
+              val waiting = if engine.restarting then ", and was waiting for it to come back from a reboot" else ""
+              Some(Err(late(d, s"applying$waiting")))
         Held -> Some(Err(Unplanned(t.name, NotRun, "it was not run: more hosts failed than the run allows")))
         Stop -> None
       _ = engine.transport.close()

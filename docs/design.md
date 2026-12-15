@@ -580,7 +580,7 @@ Each kind is a value in the engine with:
 
 | Part | What it is |
 |---|---|
-| **schema** | fields, types, defaults, documentation, which fields may hold a secret, the actions it offers (`service`: `start`, `stop`, `restart`, `reload`; `command`: `run`) |
+| **schema** | fields, types, defaults, documentation, which fields may hold a secret, the actions it offers (`service`: `start`, `stop`, `restart`, `reload`; `command`: `run`; `reboot`: `restart`) |
 | **providers** | per provider (apt, dnf, apk…): the probe, the diff, and the steps |
 | **probe** | a POSIX shell fragment that prints the current state as `key=value` lines; the probes of every resource on a host are joined into **one script, one round trip** |
 | **diff** | desired vs current → a list of typed changes; empty means `ok` |
@@ -598,6 +598,7 @@ before acting on it, because an earlier resource may have changed it (a package 
 |---|---|---|
 | `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age) |
 | `upgrade` | mode: `safe` or `full` | `refresh` (index age); every installed package upgraded (228) |
+| `reboot` | `if needed` or `on change` | action `restart`; `timeout` (`10m`) and `delay` (`5s`) bound and pace the wait for the host to come back (255) |
 | `service` | name (and `user`) | `running`, `enabled`, `masked`, `user` (243); actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
@@ -3212,15 +3213,14 @@ user.
     whose index is refreshed first) keeps the command and its error output below the reason, and is
     given it only if a probe after the failure still finds the lack; every other failure keeps its
     own words.
-230. **The apply reports a reboot the host needs, and fettle never reboots.** A provider may give
-    notes of a resource that ended as declared (`Provider.notes`), from the probe that found it so;
-    the apply's ending prints each as `note: <host> <resource>: <text>`, after the failures, and a
-    note changes no count and no exit status. `upgrade` notes a required reboot whether or not it
+230. **The apply reports a reboot the host needs, and reboots only where the program says so.** A
+    provider may give notes of a resource that ended as declared (`Provider.notes`), from the probe
+    that found it so; the apply's ending prints each as `note: <host> <resource>: <text>`, after the
+    failures, and a note changes no count and no exit status. `upgrade` notes a required reboot whether or not it
     had anything to do: `/var/run/reboot-required` on Debian and Ubuntu (naming the packages of
     `reboot-required.pkgs`), `needs-restarting -r` exiting 1 on the RHEL family where it is
-    installed, and on Alpine a running kernel whose `/lib/modules` directory is gone. A reboot is
-    left to the operator (a `command` with a trigger, or a maintenance window), as an unattended
-    reboot in the middle of a run would cut the run's own session.
+    installed, and on Alpine a running kernel whose `/lib/modules` directory is gone. The reboot
+    itself is the operator's, or a `reboot` resource's (255); an `upgrade` alone never makes one.
 231. **A package manager's lock held by another process is waited for, for half the resource's
     `timeout`** (2026-12-14; Ansible's `lock_timeout`). On a freshly booted Ubuntu,
     unattended-upgrades holds the dpkg lock for minutes, and an install that does not wait fails at
@@ -4156,3 +4156,43 @@ user.
     and one slow to install. /etc/shadow has mode 0400 there, not the family's 0000: the AppArmor
     profile of the virtual machine's kernel confines `unix_chkpwd` in a container too, and denies
     it the capability root reads a file of mode 0000 by.
+255. **`reboot "if needed"` and `reboot "on change"` restart a host, and the run goes on once it is
+    back** (2026-12-15; Ansible's `reboot`; revises 230). (a) **The form**: the title says when, as an
+    `upgrade`'s says how, so the everyday form is one line. `if needed` restarts the host when the
+    system asks, by the signs `upgrade` notes (228, 230), read by the same lines of its probe;
+    `on change` only when an `on x -> restart` in its block fires, and `if needed` takes such a
+    trigger too. The title is the identity, so two roles that each ask on a change of theirs share
+    one restart, after the last of their sources. Where dnf's host has no `needs-restarting`, its own
+    or dnf 5's subcommand, the resource cannot be planned, unless a package before it may bring it
+    (229): never restarting in silence would be worse. (b) **The plan** marks it `>` and says `the host
+    will reboot`, with the reason, or `the host may reboot, if upgrade safe makes it necessary` where
+    a package, an upgrade, a command or a declared kind before it is to apply; the summary counts the
+    hosts, `1 host will reboot.` What may be is asked again at its turn. (c) **Proof**: the host is back
+    when it runs another boot than before: Linux's boot id with the time process 1 started at (a
+    container's kernel outlives its restart), macOS's boot session, else the start time, ten seconds
+    of which the clock may move. An answer alone proves nothing, as sshd answers while the host goes
+    down. (d) **The wait**: the init is told (`systemctl reboot`, `openrc-shutdown -r now`, `reboot`);
+    a session cut off there is expected, and a refusal (an inhibitor) fails the resource in its own
+    words. Then every `delay` (`5s`) the connection is dropped and made again from the start: host key,
+    login, `become` and its password, a key's passphrase remembered and never asked for again. It
+    lasts at most `timeout` (`10m`, Ansible's 600 s). A login refused is tried again, since systemd
+    refuses logins as it starts; a refused host key ends the wait. While systemd still starts the boot's
+    services the wait goes on, within the same time, as a service probed then would look stopped.
+    Facts are gathered again and every kept probe answer (253) is dropped; the program is not
+    evaluated again. A host not back in time is `timed out` with its name, how long was waited and the
+    last error, and everything after it is skipped. (e) **Once**: the pending record (39) keeps the
+    boot a `restart` was asked for in, and one asked for in an earlier boot is done, whoever restarted
+    the host; so an apply cut off in the wait owes nothing once the host is back. One restart does
+    the work of everything that asked before it. A host that still asks afterwards is recorded with
+    what asks, and is noted rather than restarted by every apply until something else asks. (f)
+    **Never after a failure**: once a resource of the run has failed, the host is not restarted, since
+    what failed may be what it boots by; the reboot is skipped, and a triggered one stays pending.
+    (g) **Several hosts**: the wait is part of the host's apply, so it holds its place in `--parallel`
+    and its batch in a `rollout`, and the next batch starts when it is back; without a rollout,
+    hosts restart together, as they do everything else. `--host-timeout` bounds the wait with the
+    rest, and says that the host was rebooting. (h) **Refused at plan**: `--local`, and a host whose
+    boot is that of the machine fettle runs on; a login that is not root's; and a container whose
+    first process is no init, which only its manager can restart. One with an init restarts if its
+    manager starts it again. (i) `E0540` is a title that is neither, `E0541` `retries` (a longer
+    `timeout` is what is meant), `E0542` `on change` with no `on`. There is no message, pause or test
+    command: a `waitFor` after it waits for what the host must serve.

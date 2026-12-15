@@ -1,0 +1,169 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node}
+import dev.avinlang.fettle.kinds.{rebootIfNeeded, rebootOnChange, rebootRetriesError, rebootWhenError}
+import dev.avinlang.fettle.shell.{Command, Output, Shell}
+import dev.avinlang.fettle.transport.{LocalTransport}
+
+// The provider of `reboot` (decision 255): the host restarted, and connected to again before the run
+// goes on. `if needed` restarts it when the system asks for that, by the same signs an `upgrade` notes
+// (`rebootNeedLines`); `on change` is always as declared. Both offer the action `restart`, which a
+// trigger runs. The restart itself, the wait and the new connection are the engine's
+// (`Engine.restartHost`), as no step can outlive the session it runs on.
+//
+// The probe's first command, `bootProbe`, names the boot the host is running, which is how the engine
+// knows that a restart happened: a host that answers may be one still going down.
+
+// The probe of the boot a host is running, its `/proc` under `root`: `boot=`, different after every
+// restart; `first=`, the program running as process 1; and `state=starting` while systemd is still
+// starting the host's services.
+//
+// The boot is Linux's boot id, with the time process 1 started at, since a container's kernel goes on
+// running when the container restarts; on macOS its boot session's id; and where there is neither the
+// time the host started, `time:<seconds>`.
+bootProbe(root: string = "") -> string =
+  s"p=$root/proc\n"
+    + "b=$(cat \"$p/sys/kernel/random/boot_id\" 2>/dev/null)\n"
+    + "if [ -n \"$b\" ]; then echo \"boot=$b/$(sed 's/.*) //' \"$p/1/stat\" 2>/dev/null | cut -d ' ' -f 20)\"\n"
+    + "elif b=$(sysctl -n kern.bootsessionuuid 2>/dev/null) && [ -n \"$b\" ]; then echo \"boot=$b\"\n"
+    + "elif b=$(awk '$1 == \"btime\" { print $2 }' \"$p/stat\" 2>/dev/null) && [ -n \"$b\" ]; then echo \"boot=time:$b\"; fi\n"
+    + "echo \"first=$(cat \"$p/1/comm\" 2>/dev/null)\"\n"
+    + s"if [ -d $root/run/systemd/system ]; then\n"
+    + "  case $(systemctl is-system-running 2>/dev/null) in initializing|starting) echo state=starting ;; esac\n"
+    + "fi\n"
+    + "exit 0"
+
+// Whether `a` and `b`, two answers of `bootProbe`, are one boot. A start time is worked out from the
+// clock, which may be set while the host runs, so two of them a few seconds apart are the same.
+sameBoot(a: string, b: string) -> bool = (seconds(a), seconds(b)) match
+  (Some(x), Some(y)) -> (x - y).abs <= 10
+  _ -> a == b
+
+private seconds(boot: string) -> Option[long] =
+  if boot.startsWith("time:") then boot.drop(5).toLongOption() else None
+
+// The boot of the machine fettle runs on, empty when it cannot be told.
+thisBoot() -> string = LocalTransport().run(bootProbe(), Array.empty[byte]()) match
+  Ok(r) -> readProbed(r.out).value("boot")
+  Err(_) -> ""
+
+// The probe of whether the host of manager `m` asks for a restart: `rebootNeedLines`, and, when it
+// does, `mark=`, which changes when another package asks again.
+rebootNeedProbe(m: Manager, root: string) -> string
+  val mark = m match
+    Apt -> s"ls -l $root/var/run/reboot-required"
+    Dnf -> "rpm -qa --qf '%{INSTALLTIME}\\n' | sort -n | tail -n 1"
+    Apk -> s"ls $root/lib/modules"
+  "export LC_ALL=C\n"
+    + "need() {\n" + rebootNeedLines(m, root) + "}\n"
+    + "n=$(need)\n"
+    + "printf '%s\\n' \"$n\"\n"
+    + s"case $$n in reboot=*) echo \"mark=$$($mark 2>/dev/null | tr -s ' \\n' ' ')\" ;; esac\n"
+    + "exit 0"
+
+// The command that restarts the host: what its init takes, or BusyBox's and sysvinit's `reboot`.
+private restartScript(root: string) -> string =
+  s"if [ -d $root/run/systemd/system ]; then exec systemctl reboot; fi\n"
+    + s"if [ \"$$(cat $root/proc/1/comm 2>/dev/null)\" = openrc-init ]; then exec openrc-shutdown -r now; fi\n"
+    + "command -v reboot >/dev/null 2>&1 || { echo 'the host has no program `reboot`' >&2; exit 1; }\n"
+    + "exec reboot"
+
+// The programs that run a host's services as process 1, and that a restart ends and starts again.
+private val inits: Vector[string] = ["systemd", "init", "openrc-init", "runit", "s6-svscan", "dinit"]
+
+// Whether `kind` may change what makes the system ask for a restart: packages, and what runs a
+// program of the user's.
+private mayAsk(kind: string) -> bool =
+  kind == "package" || kind == "upgrade" || kind == "command" || builtinProvider(kind).isEmpty
+
+// What restarts the host only if it is `names`, the resources before a `reboot` that may make the
+// system ask for it, the first of them named.
+private ifOneAsks(names: Vector[string]) -> string
+  val more = names.length - 1
+  val who =
+    if more == 0 then s"`${names(0)}` makes"
+    else if more == 1 then s"`${names(0)}` or `${names(1)}` makes"
+    else s"`${names(0)}` or one of $more others makes"
+  s"the host may reboot, if $who it necessary"
+
+// The provider of `reboot`; `root` is where the host's `/proc`, `/run`, `/var` and `/lib` are (empty,
+// but a scratch directory in tests).
+class RebootProvider(val root: string = ""): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val boot = Shell(bootProbe(root))
+    if node.id.title != rebootIfNeeded then return Ok([boot])
+    Ok([boot, Shell(rebootNeedProbe(managerOf(ctx)?, root))])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    rebootWhenError(node.id.title) match
+      Some(e) -> return Err(e)
+      None -> ()
+    if node.field("retries").isDefined then return Err(rebootRetriesError)
+    if outputs.isEmpty then return Err("the probe gave no output")
+    for o in outputs
+      if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(outputs.map(o -> o.stdout).mkString("\n"))
+    refusal(node, p, ctx) match
+      Some(e) -> return Err(e)
+      None -> ()
+    val still = Ok(Delta(InSync, "", [], None, p))
+    if node.id.title == rebootOnChange then return still
+    if p.get("reboot-unknown").isDefined
+      val lack = Lack(
+        "the host has no `needs-restarting` to tell whether it needs a reboot",
+        n -> mayInstall(n),
+        titled(["dnf-utils", "yum-utils", "dnf-plugins-core", "dnf5-plugins"])
+      )
+      val help = s"${lack.what}: declare `package \"dnf-utils\"` (`dnf5-plugins` where dnf is version 5) before this"
+      leftToEarlier(node, ctx, lack, help)?
+      return Ok(
+        Delta(Reboot(true), "the host may reboot; `needs-restarting`, which tells, is not installed yet", [], None, p)
+      )
+    p.get("reboot") match
+      Some(detail) ->
+        if answered(p, ctx) then still
+        else Ok(Delta(Reboot(false), s"the host will reboot: ${rebootNote(managerOf(ctx)?, detail)}", [], None, p))
+      None ->
+        val before = ctx.toApply.filter(id -> mayAsk(id.kind)).map(id -> id.shown).toVector
+        if before.isEmpty then still else Ok(Delta(Reboot(true), ifOneAsks(before), [], None, p))
+
+  // Whether fettle restarted the host for what asks now already, and it asks still.
+  private answered(p: Probed, ctx: Context) -> bool =
+    ctx.rebootedFor.exists((boot, mark) -> sameBoot(boot, p.value("boot")) && mark == p.value("mark"))
+
+  // Why the host whose probe found `p` is not to be restarted by a run, if it is not.
+  private refusal(node: Node, p: Probed, ctx: Context) -> Option[string]
+    val boot = p.value("boot")
+    val first = p.value("first")
+    val left = s"restart it yourself, and leave this out with `--skip '${node.id.shown}'`"
+    if !ctx.reachable then Some(s"fettle runs on this host (`--local`), and a reboot would end the run: $left")
+    else if ctx.ownBoot.nonEmpty && sameBoot(ctx.ownBoot, boot) then Some(
+      s"this host is the machine fettle runs on, and a reboot would end the run: $left"
+    )
+    else if !ctx.root then Some(
+      "a reboot needs root, and the login is not root's: set `become` in the host's `connect`"
+    )
+    else if ctx.facts.exists(f -> f.container.isDefined) && !inits.contains(first)
+      val name = ctx.facts.flatMap(f -> f.container).getOrElse("")
+      Some(
+        s"the host is a container ($name) with no init (its first process is `$first`), which only its manager can restart"
+      )
+    else if boot.isEmpty then Some("the host does not tell one boot from another, so a reboot could not be confirmed")
+    else None
+
+  // The restart, as `Engine.restartHost` runs it.
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string] = Ok(
+    [Step(restartScript(root), Array.empty[byte](), "reboot")]
+  )
+
+  override action(node: Node, action: string, ctx: Context) -> Result[Vector[Step], string] =
+    if action == "restart" then Ok([Step(restartScript(root), Array.empty[byte](), "reboot")])
+    else Err(s"`reboot` has no action `$action`")
+
+  // A host restarted for what asks still asks for it.
+  override notes(node: Node, found: Probed, ctx: Context) -> Vector[string] = (
+    found.get("reboot"),
+    managerOf(ctx)
+  ) match
+    (Some(detail), Ok(m)) -> [s"it was rebooted, and still ${rebootNote(m, detail)}; it is not rebooted for that again"]
+    _ -> []
