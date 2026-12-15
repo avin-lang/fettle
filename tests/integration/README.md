@@ -51,6 +51,19 @@ The systemd targets run `--privileged` with the host cgroup namespace (cgroup v2
 throw-away machines; never publish their ports beyond `127.0.0.1`. Each maps its port 22 to a
 dynamic port on `127.0.0.1`, which `status` and `ssh-config` report.
 
+## Containers that restart
+
+A test that restarts its host takes a container of its own, as the targets are shared:
+
+    ./targets.zsh restartable debian12 <name>   start one from a target's image, print its ssh config
+    ./targets.zsh remove <name>                 remove it
+
+Docker starts it again whenever its init ends (`--restart always`), on one port chosen when it is
+made, so `reboot` inside it cuts the connection and brings it back with its files as they were, and
+`/run` empty on the systemd ones. The restart ends the container's processes only. Its kernel, the
+virtual machine's, goes on running: a machine's new boot id, and a kernel changed by an upgrade, are
+out of reach here.
+
 ## How tests use them
 
 The keypair, the known_hosts file and the generated config live in the state directory, which

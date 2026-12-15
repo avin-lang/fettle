@@ -3,8 +3,8 @@ module dev.avinlang.fettle.report
 import avin.diff.{diffLines, renderUnified}
 
 import dev.avinlang.fettle.engine.{
-  Applied, Aside, Changed, Create, Entry, Failed, Held, Kept, Modify, Needed, Op, Outcome, Plan, PlannedAction, Remove,
-  Retry, Run, Skipped, Unchanged, Wait, Waited
+  Applied, Aside, Changed, Create, Entry, Failed, Held, Kept, Modify, Needed, Op, Outcome, Plan, PlannedAction, Reboot,
+  Remove, Retry, Run, Skipped, Unchanged, Wait, Waited
 }
 
 import dev.avinlang.fettle.facts.{Facts}
@@ -46,7 +46,7 @@ private planLine(mark: string, id: ResourceId, description: string) -> string
   s"  $mark $padded$description\n"
 
 // The mark of an operation: `+` create, `~` change, `-` remove, `!` a command that runs every time,
-// `>` one its guards say will run.
+// `>` one its guards say will run, or a restart of the host.
 private mark(op: Op) -> string = op match
   Create -> "+"
   Modify -> "~"
@@ -54,6 +54,7 @@ private mark(op: Op) -> string = op match
   Run(true) -> "!"
   Run(false) -> ">"
   Wait -> "~"
+  Reboot(_) -> ">"
   _ -> " "
 
 // The hunks of a unified diff of `before` and `after` with no context lines, without the `---` and
@@ -74,6 +75,7 @@ private wouldDo(op: Op) -> string = op match
   Remove -> "would be removed"
   Run(_) -> "would run"
   Wait -> "would be waited for"
+  Reboot(_) -> "would be made"
   _ -> "would change"
 
 // The line of something a run of part of the program leaves undone.
@@ -111,7 +113,8 @@ showHostPlan(p: Plan) -> string
       _ -> ()
     for a in p.actions
       if a.after == i
-        out.write(planLine(">", p.graph.nodes(a.target).id, actionText(p, a)))
+        val id = p.graph.nodes(a.target).id
+        out.write(planLine(">", id, actionText(p, a) + (if id.kind == "reboot" then ": the host will reboot" else "")))
         lines += 1
     i += 1
   for d in p.dropped
@@ -172,6 +175,10 @@ planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   )
   val waits = plans.map(p -> p.count(Wait)).sum
   if waits > 0 then out.write(s" ${counted(waits, "condition")} to wait for.")
+  val will = plans.count(p -> p.willReboot)
+  if will > 0 then out.write(s" ${counted(will, "host")} will reboot.")
+  val may = plans.count(p -> p.mayReboot)
+  if may > 0 then out.write(s" ${counted(may, "host")} may reboot.")
   if errors > 0 then out.write(s" ${counted(errors, "resource")} cannot be planned.")
   val unselected = plans.map(p -> p.unselected).sum
   if unselected > 0 then out.write(s" ${counted(unselected, "resource")} not selected.")
@@ -219,6 +226,11 @@ retryLine(host: string, r: Retry) -> string
   val what = if r.action.nonEmpty then s"${resourceLabel(r.node.id)}: ${r.action}" else resourceLabel(r.node.id)
   val why = if r.failure.ending.nonEmpty then s"${r.failure.reason}, ${r.failure.ending}" else r.failure.reason
   s"$host  retry   $what: try ${r.attempt} of ${r.attempts} failed ($why); again in ${durationText(r.delay)}\n"
+
+// The progress line of a restart of `host` for `node`, a `reboot`, as it begins: `web1  reboot  reboot
+// if needed: waiting up to 10m for the host to come back` (decision 255).
+rebootLine(host: string, node: Node, limit: long) -> string =
+  s"$host  reboot  ${resourceLabel(node.id)}: waiting up to ${durationText(limit)} for the host to come back\n"
 
 // The outcome word of `o` in a column eight wide, a longer word followed by a space.
 private outcomeColumn(o: Outcome) -> string

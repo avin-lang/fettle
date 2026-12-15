@@ -7,11 +7,11 @@ import dev.avinlang.fettle.kinds.{
   cronVariableValueError, declaredKey, failTextEmpty, gitRefNameError, gitRevisionError, gitTargetFields, hostnameError,
   iniFieldCode, iniFieldError, keyOptionsError, keyPathError, kindNamed, linePatternError, localeBuiltin,
   localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError, mountPointError, mountWordError,
-  mountedAbsent, normalAbsolute, npmNameError, npmVersionError, okStatusError, PathWait, pythonError,
-  recurseFileModeError, recurseModeError, recurseNothing, refusedPurge, refusedRecurse, RegexT, ReplacementT,
-  requirementError, requirementName, requirementTwice, retriesError, serviceMaskedConflict, sha256Error, sysctlKeyError,
-  sysctlValueError, timezoneError, upgradeModeError, waitAddressError, waitContainsError, waitFieldError,
-  waitStatusError, waitTargetOf
+  mountedAbsent, normalAbsolute, npmNameError, npmVersionError, okStatusError, PathWait, pythonError, rebootOnChange,
+  rebootRetriesError, rebootWhenError, recurseFileModeError, recurseModeError, recurseNothing, refusedPurge,
+  refusedRecurse, RegexT, ReplacementT, requirementError, requirementName, requirementTwice, retriesError,
+  serviceMaskedConflict, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
+  waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1124,10 +1124,12 @@ class Checker(
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
+    if r.kind == "reboot" then reboot(r, triggered)
     if r.kind == "sysctl" || r.kind == "hostname" || r.kind == "timezone" || r.kind == "mount" then baseSetting(r)
     if r.kind == "locale" then localeSetting(r)
     if r.kind == "service" then serviceMasked(r)
-    if r.kind == "waitFor" then waitFor(r) else retriesField(r)
+    if r.kind == "waitFor" then waitFor(r)
+    else if r.kind != "reboot" then retriesField(r)
     RefTy(r.kind)
 
   // Checks a resource of `k`, a kind the program declares: its title has the type of `k`'s first
@@ -1428,6 +1430,28 @@ class Checker(
         written.flatMap(t -> upgradeModeError(t)).foreach(
           e -> error("E0295", e, sp, "not a mode", "write `upgrade \"safe\"` or `upgrade \"full\"`")
         )
+      _ -> ()
+
+  // What a `reboot` owes beyond its fields' types (decision 255): a title that says when it is made
+  // (`E0540`), where it is written out; no `retries` (`E0541`); and, made only on a change, an `on` in
+  // its block (`E0542`), `triggered` saying whether it has one. A computed title and `retries` are
+  // checked when the host is planned, in the same words.
+  private reboot(r: ResourceDecl, triggered: bool)
+    for s in r.body
+      s match
+        FieldS("retries", _, sp) -> error("E0541", rebootRetriesError, sp, "not for a reboot")
+        _ -> ()
+    r.title match
+      StrE(parts, _, sp) -> literalText(parts).foreach(t -> rebootWhenError(t) match
+        Some(e) -> error("E0540", e, sp, "not when", "write `reboot \"if needed\"` or `reboot \"on change\"`")
+        None -> if t == rebootOnChange && !triggered then error(
+          "E0542",
+          "a `reboot \"on change\"` with no `on` never restarts the host",
+          r.span,
+          "no `on`",
+          "give it `on … -> restart`, or write `reboot \"if needed\"`"
+        )
+      )
       _ -> ()
 
   // A `gitCheckout` that sets none of `revision`, `branch` and `tag` (`E0245`) or more than one

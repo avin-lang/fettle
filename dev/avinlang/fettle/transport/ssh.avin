@@ -1,6 +1,7 @@
 module dev.avinlang.fettle.transport
 
 // The SSH transport: one session per host, over avin-lang/ssh (libssh2), every script an exec on it.
+import avin.collections.mutable.{Map as Table}
 import avin.fs
 import avin.io
 import avin.process
@@ -70,6 +71,22 @@ impl SshPlan
 askPassphrase(key: string) -> Option[string] = process.env("FETTLE_SSH_PASSPHRASE") match
   Some(p) -> Some(p)
   None -> asking.with(_ -> io.readSecret(s"Passphrase for $key: ").ok)
+
+// The passphrases `ask` gave for a host's first connection, for the connections made again after the
+// host restarts: a key is asked about once, and no key is once the first connection is made (`done`),
+// so that nobody is asked while the host is waited for.
+class Passphrases(private val ask: (string) -> Option[string])
+  private val answers = Table[string, Option[string]]()
+  var done = false
+
+  // The passphrase of the key at `key`, if it is known or asked for.
+  of(key: string) -> Option[string] = answers.get(key) match
+    Some(a) -> a
+    None if done -> None
+    None ->
+      val a = ask(key)
+      answers(key) = a
+      a
 
 // Held while a passphrase is asked for at the terminal.
 private val asking: Mutex[unit] = Mutex(())

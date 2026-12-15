@@ -6,6 +6,10 @@
 #   targets.zsh status            one line per target: state, mapped port
 #   targets.zsh ssh-config        print a ~/.ssh/config block for the running targets
 #   targets.zsh reset <name>      recreate a target fresh
+#   targets.zsh restartable <target> <name>
+#                                 start a container of its own from a target's image, which comes
+#                                 back when it restarts itself, and print its ssh_config block
+#   targets.zsh remove <name>     remove that container
 #
 #   targets.zsh state-dir         print the directory holding the keypair, known_hosts and ssh_config
 #
@@ -217,6 +221,45 @@ cmd_reset() {
   write_config
 }
 
+# A container of its own for a test that restarts it, from the image of the running target $1, named
+# $2: docker starts it again whenever its init ends, on one port of its own, as a machine's reboot
+# brings it back. Prints its ssh_config block, with a known_hosts file beside the shared one.
+cmd_restartable() {
+  [[ $# -eq 2 && $2 == [a-z0-9]* ]] || die "usage: targets.zsh restartable <target> <name>"
+  valid_name $1
+  local name=$2 p i known=$stdir/known_hosts-$2
+  dk image inspect fettle-target-img-$1 >/dev/null 2>&1 || die "$1 is not up"
+  # Docker picks a new port at every start of a container published on port 0, so one is chosen here.
+  for i in {1..20}; do
+    p=$(( 20000 + RANDOM % 12000 ))
+    dk run -d --name $prefix$name --hostname $name --label fettle.restartable=$name --restart always \
+      ${=$(run_args $1)} -p 127.0.0.1:$p:22 fettle-target-img-$1 >/dev/null 2>&1 && break
+    dk rm -f $prefix$name >/dev/null 2>&1 || true
+    p=
+  done
+  [[ -n $p ]] || die "$name: no container could be started"
+  rm -f $known
+  print -- "Host fettle-$name\n  HostName 127.0.0.1\n  Port $p\n  User fettle\n  IdentityFile $stdir/id_ed25519" \
+    "\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile $known\n  ConnectTimeout 5" \
+    > $known.config
+  for i in {1..60}; do
+    if ssh -o LogLevel=ERROR -F $known.config fettle-$name true >/dev/null 2>&1; then
+      cat $known.config
+      return 0
+    fi
+    sleep 1
+  done
+  die "$name: ssh not ready after 60 s"
+}
+
+# Removes the container `restartable` made under the name $1.
+cmd_remove() {
+  [[ $# -eq 1 ]] || die "usage: targets.zsh remove <name>"
+  [[ -n "$(dk ps -aq --filter label=fettle.restartable=$1)" ]] || die "no restartable container '$1'"
+  dk rm -f $prefix$1 >/dev/null
+  rm -f $stdir/known_hosts-$1 $stdir/known_hosts-$1.config
+}
+
 cmd=${1:-}
 (( $# )) && shift
 case $cmd in
@@ -225,6 +268,8 @@ case $cmd in
   status) cmd_status ;;
   ssh-config) cmd_ssh_config ;;
   reset) cmd_reset "$@" ;;
+  restartable) cmd_restartable "$@" ;;
+  remove) cmd_remove "$@" ;;
   state-dir) print -r -- $stdir ;;
-  *) print -u2 "usage: targets.zsh up [names...] | down | status | ssh-config | reset <name> | state-dir"; exit 2 ;;
+  *) print -u2 "usage: targets.zsh up [names...] | down | status | ssh-config | reset <name> | restartable <target> <name> | remove <name> | state-dir"; exit 2 ;;
 esac

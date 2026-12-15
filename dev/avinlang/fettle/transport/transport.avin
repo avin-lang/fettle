@@ -69,6 +69,35 @@ trait Transport
   // Ends the connection; later calls of `run` fail.
   close() -> Result[unit, TransportError]
 
+  // Whether the connection can be made again once the host has dropped it, by `renew`.
+  renewable -> bool = false
+
+  // Drops the connection and makes it again, as it was first made: the host key checked, logged in,
+  // and able to run a script. Where it fails, later calls of `run` fail until a `renew` succeeds.
+  renew() -> Result[unit, TransportError] = Err(TransportError("this connection cannot be made again"))
+
+// A connection `open` makes, `first` being the one it made first, which can be made again after the
+// host restarts.
+class RenewableTransport(first: Transport, private val open: () -> Result[Transport, TransportError]): Transport
+  private var inner: Option[Transport] = Some(first)
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] = inner match
+    Some(t) -> t.run(script, input)
+    None -> Err(TransportError("the host is not connected"))
+
+  override close() -> Result[unit, TransportError] = inner match
+    Some(t) -> t.close()
+    None -> Ok(())
+
+  override renewable -> bool = true
+
+  override renew() -> Result[unit, TransportError]
+    val old = inner
+    inner = None
+    // The host may have dropped it already.
+    old.foreach(t -> _ = t.close())
+    open().map(t -> inner = Some(t))
+
 // This machine, as a transport: each script is run by a `/bin/sh` child process, its input, output
 // and error output going through files in a scratch directory that is removed after. A script run
 // under a deadline is stopped at it.

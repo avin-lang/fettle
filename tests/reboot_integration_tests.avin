@@ -1,0 +1,150 @@
+module tests
+
+// The `reboot` kind (decision 255) on containers that truly restart: each test starts one of its own
+// from a target's image (`tests/integration/targets.zsh restartable`), as the targets are shared by
+// every run on the machine, and removes it at its end. Its init ends at a reboot and docker starts it
+// again, so the connection is lost, refused and made again as a machine's is. The kernel goes on
+// running: that a machine's boot id changes is all these tests cannot show.
+import avin.fs
+import avin.process
+import avin.time.{seconds}
+
+import dev.avinlang.fettle.cli.{apply as applyCommand, plan as planCommand}
+import dev.avinlang.fettle.transport.{BecomeTransport, SshTarget, Sudo, Transport, connectSsh}
+import dev.avinlang.ssh
+
+private val targetsScript = "tests/integration/targets.zsh"
+
+// A container of this run's own from the image of `target`, and its name; `None` where the target is
+// not up, which says the test is skipped.
+private restartableOf(target: string, knownHosts: string) -> Option[(SshTarget, string)]
+  onTarget(s"fettle-$target") match
+    Some(t) -> _ = t.close()
+    None -> return None
+  val name = account("boot") + target
+  val text = process.Command(targetsScript, "restartable", target, name).output() match
+    Ok(x) -> x
+    Err(e) -> fail(s"no container: ${e.message}")
+  val h = ssh.SshConfig.parse(text).ok.get.host(s"fettle-$name").ok.get
+  Some(
+    (
+      SshTarget(
+        h.hostName,
+        port = Some(h.port),
+        user = Some(h.user),
+        keys = h.identityFiles,
+        knownHosts = Some(knownHosts),
+        acceptNew = true,
+        connectTimeout = Some(5.seconds)
+      ),
+      name
+    )
+  )
+
+private removeContainer(name: string)
+  _ = process.Command(targetsScript, "remove", name).run()
+
+// What `script` prints on the host `target`, run as root by sudo, over a connection of its own.
+private asRoot(target: SshTarget, script: string) -> string = connectSsh(target, emptyConfig()) match
+  Ok(t) ->
+    val out = outOf(BecomeTransport(t, Sudo), script)
+    _ = t.close()
+    out
+  Err(e) -> s"error: ${e.reason}"
+
+// When process 1 of the host started, which is later after each restart of the container.
+private val started: string = "sed 's/.*) //' /proc/1/stat | cut -d ' ' -f 20"
+
+// A change that triggers a reboot restarts the host once and what follows runs in the new boot; a
+// second apply restarts nothing.
+private changeReboots(target: SshTarget, user: string, become: string)
+  val (dir, kh) = scratchKnownHosts()
+  val args = boxArgs(dir, kh)
+  writeProject(
+    dir,
+    target with {user = Some(user)},
+    become,
+    [
+      "val conf = file \"/etc/fettle-boot.conf\"",
+      "  content = \"a = 1\\n\"",
+      "reboot \"on change\"",
+      "  on conf -> restart",
+      "  delay = 1s",
+      "  timeout = 2m",
+      "command \"after\"",
+      s"  run = sh\"${started.replace("$", "$$")} >/etc/fettle-after\"",
+      "  creates = \"/etc/fettle-after\"",
+      "  after conf"
+    ]
+  )
+  val before = asRoot(target, started)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  val now = asRoot(target, started)
+  assertEq(now == before || now.startsWith("error"), false)
+  assertEq(asRoot(target, "cat /etc/fettle-after"), now)
+  assertEq(asRoot(target, "ls /var/lib/fettle"), "")
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(asRoot(target, started), now)
+  _ = fs.removeDirAll(dir)
+
+// A host made to ask for a reboot by `ask` is restarted by one apply and not by the next.
+private needReboots(target: SshTarget, ask: string)
+  val (dir, kh) = scratchKnownHosts()
+  val args = boxArgs(dir, kh)
+  writeProject(dir, target, "Sudo", ["reboot \"if needed\"", "  delay = 1s", "  timeout = 2m"])
+  assertEq(planCommand(args), 0)
+  assertEq(asRoot(target, ask), "")
+  val before = asRoot(target, started)
+  assertEq(planCommand(args), 2)
+  assertEq(asRoot(target, started), before)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  val now = asRoot(target, started)
+  assertEq(now == before || now.startsWith("error"), false)
+  assertEq(planCommand(args), 0)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(asRoot(target, started), now)
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: debian12 restarted by a change (sudo with a password) and by reboot-required", timeout: 300)
+rebootDebian()
+  val (scratch, kh) = scratchKnownHosts()
+  defer _ = fs.removeDirAll(scratch)
+  val (target, name) = restartableOf("debian12", kh) match
+    Some(x) -> x
+    None -> return
+  defer removeContainer(name)
+  changeReboots(target, "fettlepw", "SudoPassword(secret.literal(\"fettlepw\"))")
+  needReboots(target, "echo libc6 >/var/run/reboot-required.pkgs; touch /var/run/reboot-required")
+  // A host whose sshd does not start again: the apply ends with the reboot's timeout.
+  val (dir, known) = scratchKnownHosts()
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      "val off = command \"off\"",
+      "  run = cmd\"systemctl disable ssh\"",
+      "  always = true",
+      "reboot \"on change\"",
+      "  on off -> restart",
+      "  delay = 1s",
+      "  timeout = 15s"
+    ]
+  )
+  assertEq(applyCommand(boxArgs(dir, known) ++ ["--yes"]), 1)
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: alpine3 restarted by a change and, once, for a kernel whose modules are gone", timeout: 300)
+rebootAlpine()
+  val (scratch, kh) = scratchKnownHosts()
+  defer _ = fs.removeDirAll(scratch)
+  val (target, name) = restartableOf("alpine3", kh) match
+    Some(x) -> x
+    None -> return
+  defer removeContainer(name)
+  changeReboots(target, "fettle", "Sudo")
+  // The container's kernel is the virtual machine's, so it still asks after the restart, which a
+  // second apply does not answer with another.
+  needReboots(target, "mkdir -p /lib/modules/0.0.0-no-such-kernel")

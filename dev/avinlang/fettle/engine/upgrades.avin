@@ -58,6 +58,25 @@ private val apkSimulated: string = "$1 ~ /^\\([0-9]+\\/[0-9]+\\)$/ { a = $4; gsu
 // The apt command that upgrades in `mode`.
 private aptVerb(mode: UpgradeMode) -> string = if mode == Full then "dist-upgrade" else "upgrade"
 
+// The lines of a probe that print `reboot=<detail>` when the host of manager `m`, whose files are
+// under `root`, says it needs a reboot: apt's hosts by `/var/run/reboot-required`, with the packages
+// that ask; dnf's by `needs-restarting -r`, the program of its own or the subcommand dnf5 has, and
+// `reboot-unknown=` where there is neither; apk's by a running kernel whose modules are gone from
+// `/lib/modules`, as that kernel has been upgraded.
+rebootNeedLines(m: Manager, root: string) -> string = m match
+  Apt ->
+    s"if [ -e $root/var/run/reboot-required ]; then "
+      + s"echo \"reboot=$$(sort -u $root/var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' ')\"; fi\n"
+  Dnf ->
+    "if command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1; "
+      + "[ $? -ne 1 ] || echo 'reboot='\n"
+      + "elif dnf needs-restarting --help >/dev/null 2>&1; then "
+      + "if dnf -q needs-restarting -r 2>/dev/null | grep -q '^Reboot is required'; then echo 'reboot='; fi\n"
+      + "else echo 'reboot-unknown='; fi\n"
+  Apk ->
+    "k=$(uname -r)\n"
+      + s"if [ -d $root/lib/modules ] && [ ! -d \"$root/lib/modules/$$k\" ]; then echo \"reboot=$$k\"; fi\n"
+
 // The probe of an upgrade in `mode` on an apt host whose files are under `root`.
 aptUpgradeProbe(mode: UpgradeMode, root: string) -> string =
   "export LC_ALL=C\n"
@@ -65,8 +84,7 @@ aptUpgradeProbe(mode: UpgradeMode, root: string) -> string =
     + aptIndexAge(root)
     + s"s=$$(apt-get -s -o Debug::NoLocking=1 ${aptVerb(mode)}) || exit 1\n"
     + "printf '%s\\n' \"$s\" | awk '" + aptSimulated + "'\n"
-    + s"if [ -e $root/var/run/reboot-required ]; then "
-    + s"echo \"reboot=$$(sort -u $root/var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' ')\"; fi\n"
+    + rebootNeedLines(Apt, root)
     + "exit 0"
 
 // The `--setopt` that turns dnf's obsoletes on or off for `mode`.
@@ -83,8 +101,7 @@ dnfUpgradeProbe(mode: UpgradeMode) -> string =
     + "[ $c -eq 0 ] || [ $c -eq 100 ] || exit 1\n"
     + "{ rpm -qa --qf 'have %{NAME}.%{ARCH} %|EPOCH?{%{EPOCH}:}:{}|%{VERSION}-%{RELEASE}\\n'; printf '%s\\n' \"$s\"; }"
     + " | awk '" + dnfChecked + "'\n"
-    + "if command -v needs-restarting >/dev/null 2>&1; then needs-restarting -r >/dev/null 2>&1; "
-    + "[ $? -ne 1 ] || echo 'reboot='; fi\n"
+    + rebootNeedLines(Dnf, "")
     + "exit 0"
 
 // The apk subcommand, with its options, that upgrades in `mode`.
@@ -92,16 +109,14 @@ private apkUpgradeVerb(
     mode: UpgradeMode
 ) -> string = if mode == Full then "upgrade --available" else "upgrade"
 
-// The probe of an upgrade in `mode` on an apk host whose files are under `root`. A host whose
-// running kernel's modules are gone from `/lib/modules` has had that kernel upgraded.
+// The probe of an upgrade in `mode` on an apk host whose files are under `root`.
 apkUpgradeProbe(mode: UpgradeMode, root: string) -> string =
   "export LC_ALL=C\n"
     + "command -v apk >/dev/null 2>&1 || { echo 'apk is not on this host' >&2; exit 1; }\n"
     + apkIndexAge(root)
     + s"s=$$(apk ${apkUpgradeVerb(mode)} --simulate) || exit 1\n"
     + "printf '%s\\n' \"$s\" | awk '" + apkSimulated + "'\n"
-    + "k=$(uname -r)\n"
-    + s"if [ -d $root/lib/modules ] && [ ! -d \"$root/lib/modules/$$k\" ]; then echo \"reboot=$$k\"; fi\n"
+    + rebootNeedLines(Apk, root)
     + "exit 0"
 
 // The names of the packages the probe `p` found a newer version of, each once.
