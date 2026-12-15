@@ -1,0 +1,379 @@
+module tests
+
+import dev.avinlang.fettle.check.{nearest}
+import dev.avinlang.fettle.eval.{Evaluated, evaluate}
+import dev.avinlang.fettle.graph.{CommandV, Graph, Node}
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.select.{AppliedRoles, Selected, Selection, termsOf}
+
+// The kinds and data types of a program are looked up as its roles are: in the module a name is
+// written in, then among its file's imports, so two modules may each declare one of the same name.
+
+// The project of `texts` as `web1` evaluates it, or its errors.
+private evaluatedIn(texts: List[(string, string)]) -> Result[Evaluated, string]
+  val p = projectOf(texts)
+  val found = checkProject(p).filter(d -> !d.warning)
+  if !found.isEmpty then return Err(found.map(d -> shown(d)).mkString("\n"))
+  val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  if !e.diagnostics.isEmpty then return Err(e.diagnostics.map(d -> shown(d)).mkString("\n"))
+  Ok(e)
+
+private builtGraph(texts: List[(string, string)]) -> Graph = evaluatedIn(texts) match
+  Ok(e) -> e.graph
+  Err(m) -> fail(m)
+
+// Each resource of `web1` with the program its kind probes with, one a line, or the errors.
+private probes(texts: List[(string, string)]) -> string = evaluatedIn(texts) match
+  Ok(e) -> e.graph.nodes.map(n -> s"${n.id.shown}: ${probeOf(e, n)}").mkString("\n")
+  Err(m) -> m
+
+private probeOf(e: Evaluated, n: Node) -> string = e.kinds.probe(n) match
+  Ok(CommandV(p, args, _, _)) -> (p :: args.map(a -> a.shown)).mkString(" ")
+  Ok(other) -> other.shown
+  Err(m) -> m
+
+// A kind `mark` of the parameters `params` that probes with the program `program` and the argument
+// `arg`, and offers the action `action`.
+private mark(params: string, program: string, arg: string, action: string = "again", before: string = "") -> string =
+  s"${before}kind mark($params)\n  probe = cmd(\"$program\", $arg)\n  ok = probe.exit == 0\n"
+    + s"  apply = cmd(\"$program-set\", $arg)\n  show = \"$program\"\n  action $action = cmd(\"$program-$action\")\n\n"
+
+// Two modules with a kind `mark` of different fields, each used by a role of its own module.
+private val markA: string = "module a\n\n"
+  + mark("name: string, level: int", "a-probe", "level")
+  + "role useA()\n  mark \"x\"\n    level = 1\n"
+
+private val markB: string = "module b\n\n"
+  + mark("name: string, text: string", "b-probe", "text", "reload")
+  + "role useB()\n  mark \"y\"\n    text = \"t\"\n"
+
+private val useBoth: string = s"import a.{useA}\nimport b.{useB}\n\n${scopeGroup}apply web -> useA()\napply web -> useB()\n"
+
+@test("two modules' kinds of one name are each their own module's, with its fields and its probe")
+kindsByModule()
+  val texts: List[(string, string)] = [("a/a.fettle", markA), ("b/b.fettle", markB), ("main.fettle", useBoth)]
+  assertEq(
+    graphOfFiles(texts),
+    "1. a.mark \"x\"\n     name = \"x\"\n     level = 1\n2. b.mark \"y\"\n     name = \"y\"\n     text = \"t\"\n"
+  )
+  assertEq(probes(texts), "a.mark x: a-probe 1\nb.mark y: b-probe \"t\"")
+
+@test("which of two files is read first does not decide which kind is meant")
+kindsInEitherOrder()
+  val texts: List[(string, string)] = [("main.fettle", useBoth), ("b/b.fettle", markB), ("a/a.fettle", markA)]
+  assertEq(probes(texts), "a.mark x: a-probe 1\nb.mark y: b-probe \"t\"")
+
+@test("two kinds of one name with one title are two resources")
+kindsOfOneTitle()
+  val b = markB.replace("\"y\"", "\"x\"")
+  assertEq(
+    probes([("a/a.fettle", markA), ("b/b.fettle", b), ("main.fettle", useBoth)]),
+    "a.mark x: a-probe 1\nb.mark x: b-probe \"t\""
+  )
+
+@test("one kind declared twice with one title and different fields is still a conflict, named by its module")
+kindConflict()
+  val a = markA + "\nrole again()\n  mark \"x\"\n    level = 2\n"
+  val main = useBoth.replace("{useA}", "{useA, again}") + "apply web -> again()\n"
+  val found = probes([("a/a.fettle", a), ("b/b.fettle", markB), ("main.fettle", main)])
+  assert(found.contains("`a.mark x`"), found)
+  assert(!found.contains("b.mark"), found)
+
+@test("a private kind stands beside another module's public one, which a third file imports")
+privateBesidePublic()
+  val a = markA.replace("kind mark", "private kind mark")
+  val main = useBoth.replace("{useB}", "{useB, mark}")
+    + "role top()\n  mark \"z\"\n    text = \"m\"\n\napply web -> top()\n"
+  assertEq(
+    probes([("a/a.fettle", a), ("b/b.fettle", markB), ("main.fettle", main)]),
+    "a.mark x: a-probe 1\nb.mark y: b-probe \"t\"\nb.mark z: b-probe \"m\""
+  )
+
+@test("the root module's kind keeps its own name beside another module's")
+rootKind()
+  val main = s"import a.{useA}\n\n${mark("name: string", "root-probe", "name")}role top()\n  mark \"x\"\n\n${scopeGroup}apply web -> useA()\napply web -> top()\n"
+  assertEq(
+    probes([("a/a.fettle", markA), ("main.fettle", main)]),
+    "a.mark x: a-probe 1\nmark x: root-probe \"x\""
+  )
+
+@test("a kind no other module names is shown by its own name alone, whatever module declares it")
+kindAlone()
+  val main = s"import a.{useA}\n\n${scopeGroup}apply web -> useA()\n"
+  assertEq(probes([("a/a.fettle", markA), ("main.fettle", main)]), "mark x: a-probe 1")
+
+@test("a kind named as another module's role, function or value is neither")
+kindNamedAsRole()
+  val b = "module b\n\nrole mark(n: int)\n  package \"p$n\"\n\nrole useB()\n  mark(1)\n"
+  val c = "module c\n\nmark(n: int) -> string = \"c$n\"\n\nrole useC()\n  package mark(2)\n"
+  val d = "module d\n\nval mark = \"d\"\n\nrole useD()\n  package mark\n"
+  val main = s"import a.{useA}\nimport b.{useB}\nimport c.{useC}\nimport d.{useD}\n\n${scopeGroup}"
+    + "apply web -> useA()\napply web -> useB()\napply web -> useC()\napply web -> useD()\n"
+  assertEq(
+    graphOfFiles(
+      [
+        ("a/a.fettle", markA),
+        ("b/b.fettle", b),
+        ("c/c.fettle", c),
+        ("d/d.fettle", d),
+        ("main.fettle", main)
+      ]
+    ),
+    "1. mark \"x\"\n     name = \"x\"\n     level = 1\n2. package \"p1\"\n3. package \"c2\"\n4. package \"d\"\n"
+  )
+
+@test("a kind that is only loaded is not visible without its import")
+kindNotImported()
+  val main = s"import a.{useA}\n\nrole top()\n  mark \"z\"\n    level = 3\n\n${scopeGroup}apply web -> useA()\napply web -> top()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", markA), ("main.fettle", main)]),
+    "main.fettle:4:3 E0201 there is no resource kind `mark`"
+  )
+
+@test("a reference's fields are its own module's kind's")
+references()
+  val a = markA + "\nrole refA()\n  val k = mark \"r\"\n    level = 7\n  package \"n${k.level + 1}\"\n"
+  val b = markB + "\nrole refB()\n  val k = mark \"r\"\n    text = \"seven\"\n  package k.text\n"
+  val main = s"import a.{refA}\nimport b.{refB}\n\n${scopeGroup}apply web -> refA()\napply web -> refB()\n"
+  assertEq(
+    builtGraph([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", main)]).nodes.map(n -> n.id.shown).mkString(", "),
+    "a.mark r, package n8, b.mark r, package seven"
+  )
+
+@test("a reference's missing field is reported against its own module's kind")
+referenceNoField()
+  val a = markA + "\nrole refA()\n  val k = mark \"r\"\n    level = 7\n  package k.text\n"
+  val main = s"import a.{refA}\nimport b.{useB}\n\n${scopeGroup}apply web -> refA()\napply web -> useB()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", a), ("b/b.fettle", markB), ("main.fettle", main)]),
+    "a/a.fettle:17:11 E0202 `a.mark` has no field `text`"
+  )
+
+@test("a trigger runs an action of its own module's kind")
+actionsByModule()
+  val a = "module a\n\n"
+    + mark("name: string", "a-probe", "name", "again")
+    + "role useA()\n  val p = package \"p\"\n  mark \"x\"\n    on p -> again\n"
+  val b = "module b\n\n"
+    + mark("name: string", "b-probe", "name", "reload")
+    + "role useB()\n  val p = package \"p\"\n  mark \"x\"\n    on p -> reload\n"
+  evaluatedIn([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", useBoth)]) match
+    Err(m) -> fail(m)
+    Ok(e) ->
+      val ran = e.graph.nodes.filter(n -> n.id.kind != "package").map(n ->
+        ["again", "reload"].map(
+          x -> s"${n.id.shown} $x ${e.kinds.offers(n.id.kind, x)} ${e.kinds.action(n, x).isOk}"
+        ).mkString("; ")
+      )
+      assertEq(
+        ran.mkString("\n"),
+        "a.mark x again true true; a.mark x reload false false\nb.mark x again false false; b.mark x reload true true"
+      )
+
+@test("--only names one kind's resource by its module, and both by the kind's own name")
+selectKinds()
+  val b = markB.replace("\"y\"", "\"x\"")
+  val texts: List[(string, string)] = [("a/a.fettle", markA), ("b/b.fettle", b), ("main.fettle", useBoth)]
+  val g = builtGraph(texts)
+  val unknown = (t: string) -> AppliedRoles(projectOf(texts).files).unknown(
+    Selection(termsOf(t).getOrElse([]), []),
+    (n, known) -> nearest(n, known)
+  ).getOrElse("known")
+  val chosen = (t: string) ->
+    val s = Selection(termsOf(t).getOrElse([]), [])
+    g.nodes.filter(n -> s.standing(n) == Selected).map(n -> n.id.shown).mkString(", ")
+  assertEq(chosen("a.mark x"), "a.mark x")
+  assertEq(chosen("b.mark x"), "b.mark x")
+  assertEq(chosen("mark x"), "a.mark x, b.mark x")
+  assertEq(["a.mark x", "b.mark x", "mark x"].map(t -> unknown(t)).mkString(", "), "known, known, known")
+  assertEq(unknown("c.mark x"), "there is no resource kind `c.mark`, in `c.mark x`; did you mean `a.mark`?")
+  assertEq(
+    unknown("mark"),
+    "`mark` is a resource kind, not a role; name one resource with its title, as 'mark <title>'"
+  )
+
+// --- Data types -------------------------------------------------------------------------------
+
+private val siteA: string = "module a\n\ndata Site(name: string, port: int = 80)\n\n"
+  + "role useA(s: Site = Site(\"a\"))\n  package \"${s.name}-${s.port}\"\n"
+
+private val siteB: string = "module b\n\ndata Site(root: path, tags: Set[string] = [\"t\"])\n\n"
+  + "role useB(s: Site = Site(\"/srv\"))\n  val t = s with { tags = [\"u\", \"u\"] }\n"
+  + "  package \"${s.root}-${s.tags.length()}-${t.tags.length()}\"\n"
+
+@test("two modules' records of one name each have their own module's fields and defaults")
+recordsByModule()
+  val want = "1. package \"a-80\"\n2. package \"/srv-1-1\"\n"
+  assertEq(graphOfFiles([("a/a.fettle", siteA), ("b/b.fettle", siteB), ("main.fettle", useBoth)]), want)
+  assertEq(graphOfFiles([("main.fettle", useBoth), ("b/b.fettle", siteB), ("a/a.fettle", siteA)]), want)
+
+@test("an imported record is used beside one of its name in a module that is only loaded")
+recordImported()
+  val main = useBoth.replace(
+    "{useA}",
+    "{useA, Site}"
+  ) + "\nval s = Site(\"m\", 1)\n\nrole top()\n  package \"${s.name}\"\n\napply web -> top()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", siteA), ("b/b.fettle", siteB), ("main.fettle", main)]),
+    "1. package \"a-80\"\n2. package \"/srv-1-1\"\n3. package \"m\"\n"
+  )
+
+@test("a record of one module is not the other's of its name, and the error tells them apart")
+recordMismatch()
+  val main = useBoth.replace("{useA}", "{useA, Site}").replace("useB()", "useB(Site(\"m\"))")
+  assertEq(
+    graphOfFiles([("a/a.fettle", siteA), ("b/b.fettle", siteB), ("main.fettle", main)]),
+    "main.fettle:8:19 E0203 `useB`'s `s` is a `b.Site`, but this is an `a.Site`"
+  )
+
+@test("a record's error names its type by its own name where no other module has one of it")
+recordErrorAlone()
+  val main = s"import a.{useA}\n\n${scopeGroup}apply web -> useA(1)\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", siteA), ("main.fettle", main)]),
+    "main.fettle:6:19 E0203 `useA`'s `s` is a `Site`, but this is an `int`"
+  )
+
+@test("a group's vars are of the type its own file names")
+groupVars()
+  val main = "import a.{useA}\nimport b.{useB}\n\ndata Site(admin: string, seen: Set[string] = [\"z\"])\n\n"
+    + "role top(who: string, n: int)\n  package \"$who-$n\"\n\n"
+    + "group web: Site\n  admin = \"root\"\n  host web1 at \"203.0.113.10\"\n\n"
+    + "apply web as h -> top(h.vars.admin, h.vars.seen.length())\napply web -> useA()\napply web -> useB()\n"
+  val want = "1. package \"root-1\"\n2. package \"a-80\"\n3. package \"/srv-1-1\"\n"
+  assertEq(graphOfFiles([("a/a.fettle", siteA), ("b/b.fettle", siteB), ("main.fettle", main)]), want)
+  assertEq(graphOfFiles([("main.fettle", main), ("b/b.fettle", siteB), ("a/a.fettle", siteA)]), want)
+
+// Two modules with an enum `Mode`, whose variant `Fast` has a field in one and none in the other.
+private val modeA: string = "module a\n\ndata Mode\n  Fast(n: int)\n  Slow\n\n"
+  + "word(m: Mode) -> string = match m\n  Fast(n) -> \"a-fast-$n\"\n  Slow -> \"a-slow\"\n\n"
+  + "role useA()\n  package word(Fast(3))\n  package word(Slow)\n"
+
+private val modeB: string = "module b\n\ndata Mode\n  Fast\n  Off\n\n"
+  + "word(m: Mode) -> string = match m\n  Fast -> \"b-fast\"\n  Off -> \"b-off\"\n\n"
+  + "role useB()\n  package word(Fast)\n  package word(Off)\n"
+
+@test("two modules' enums of one name, with a variant of one name, are each their own module's")
+enumsByModule()
+  val want = "1. package \"a-fast-3\"\n2. package \"a-slow\"\n3. package \"b-fast\"\n4. package \"b-off\"\n"
+  assertEq(graphOfFiles([("a/a.fettle", modeA), ("b/b.fettle", modeB), ("main.fettle", useBoth)]), want)
+  assertEq(graphOfFiles([("main.fettle", useBoth), ("b/b.fettle", modeB), ("a/a.fettle", modeA)]), want)
+
+@test("enums of different names with a variant of one name are told apart by module")
+variantsByModule()
+  val b = modeB.replace("Mode", "Speed")
+  assertEq(
+    graphOfFiles([("a/a.fettle", modeA), ("b/b.fettle", b), ("main.fettle", useBoth)]),
+    "1. package \"a-fast-3\"\n2. package \"a-slow\"\n3. package \"b-fast\"\n4. package \"b-off\"\n"
+  )
+
+@test("a pattern's variant is the matched value's type's, whatever the file sees of its name")
+patternsByType()
+  val b = modeB + "\ndefault() -> Mode = Fast\n"
+  val main = s"import a.{useA}\nimport b.{useB, default, Mode}\n\ndata Own\n  Fast(x: string)\n  None1\n\n"
+    + "named(m: Mode) -> string = match m\n  Fast -> \"m-fast\"\n  Off -> \"m-off\"\n\n"
+    + "role top()\n  package named(default())\n"
+    + s"  if default() is Fast\n    package \"is-fast\"\n\n${scopeGroup}apply web -> top()\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", modeA), ("b/b.fettle", b), ("main.fettle", main)]),
+    "1. package \"m-fast\"\n2. package \"is-fast\"\n"
+  )
+
+@test("a variant of a type that is neither the file's nor imported is found while one type has it")
+variantElsewhere()
+  val main = s"import a.{word}\n\nrole top()\n  package word(Slow)\n\n${scopeGroup}apply web -> top()\n"
+  assertEq(graphOfFiles([("a/a.fettle", modeA), ("main.fettle", main)]), "1. package \"a-slow\"\n")
+
+@test("a variant two types elsewhere have is refused, naming both, until one type is imported")
+variantAmbiguous()
+  val main = s"import a.{useA}\nimport b.{useB, word}\n\nrole top()\n  package word(Fast)\n\n${scopeGroup}apply web -> top()\n"
+  val over = (m: string) ->
+    graphOfFiles([("a/a.fettle", modeA), ("b/b.fettle", modeB), ("main.fettle", m)])
+  assertEq(
+    over(main),
+    "main.fettle:5:16 E0500 `Fast` is a variant of `a.Mode` and `b.Mode`, and nothing here says which is meant"
+  )
+  assertEq(over(main.replace("{useB, word}", "{useB, word, Mode}")), "1. package \"b-fast\"\n")
+
+@test("two types of one module with a variant of one name are told apart by a pattern, and refused by the name alone")
+variantTwiceInModule()
+  val types = "data P\n  Both(n: int)\n  OnlyP\n\ndata Q\n  Both(n: int)\n  OnlyQ\n\n"
+    + "p(x: P) -> string = match x\n  Both(n) -> \"p$n\"\n  OnlyP -> \"p\"\n\n"
+    + "q(x: Q) -> string = match x\n  Both(n) -> \"q$n\"\n  OnlyQ -> \"q\"\n\n"
+  val over = (call: string) ->
+    graphOfFiles([("main.fettle", types + s"role top()\n  package $call\n\n${scopeGroup}apply web -> top()\n")])
+  assertEq(over("p(OnlyP)"), "1. package \"p\"\n")
+  assertEq(over("q(OnlyQ)"), "1. package \"q\"\n")
+  assertEq(
+    over("p(Both(1))"),
+    "main.fettle:18:13 E0500 `Both` is a variant of `P` and `Q`, and nothing here says which is meant"
+  )
+
+@test("a value or record of the file's own comes before another module's variant of its name")
+ownNameBeforeVariant()
+  val main = useBoth + "\nval Slow = \"mine\"\n\ndata Fast(s: string)\n\nrole top()\n  package Slow\n"
+    + "  val f = Fast(\"rec\")\n  package f.s\n\napply web -> top()\n"
+  val found = builtGraph([("a/a.fettle", modeA), ("b/b.fettle", modeB), ("main.fettle", main)])
+  assertEq(
+    found.nodes.map(n -> n.id.title).mkString(", "),
+    "a-fast-3, a-slow, b-fast, b-off, mine, rec"
+  )
+
+@test("a name a pattern binds in a variant's field is no variant of another module's type")
+bindingInField()
+  val b = modeB + "\ndata Box\n  Full(x: string)\n\nopen(v: Box) -> string = match v\n  Full(Slow) -> Slow\n"
+    + "\nrole useOpen()\n  package open(Full(\"in\"))\n"
+  val main = s"import a.{useA}\nimport b.{useOpen}\n\n${scopeGroup}apply web -> useOpen()\n"
+  assertEq(graphOfFiles([("a/a.fettle", modeA), ("b/b.fettle", b), ("main.fettle", main)]), "1. package \"in\"\n")
+
+@test("importing a type for its variant is a use of the import")
+importForVariant()
+  val main = s"import a.{word, Mode}\n\nrole top()\n  package word(Slow)\n\n${scopeGroup}apply web -> top()\n"
+  assertEq(projectDiags([("a/a.fettle", modeA), ("main.fettle", main)]), "")
+
+@test("an import of a module's kind is a use of it, and one of a kind never declared a resource of is not")
+importKindUnused()
+  val main = s"import a.{useA, mark}\n\n${scopeGroup}apply web -> useA()\n"
+  assertEq(
+    projectDiags([("a/a.fettle", markA), ("main.fettle", main)]),
+    "main.fettle:1:17 W0217 `mark` is imported and never used"
+  )
+
+@test("a program's type named as a built-in one leaves the built-in one as it is")
+typeNamedAsBuiltin()
+  val a = "module a\n\ndata Probe(x: int)\n\ndata Os\n  Linux(v: int)\n  Plan9\n\n"
+    + mark("name: string", "a-probe", "name")
+    + "role useA()\n  val p = Probe(4)\n  mark \"x\"\n  package \"n${p.x}\"\n"
+    + "  val os = match host.os\n    Linux -> \"linux\"\n    Darwin -> \"darwin\"\n    FreeBsd -> \"bsd\"\n  package os\n"
+  val want = "1. mark \"x\"\n     name = \"x\"\n2. package \"n4\"\n3. package \"linux\"\n"
+  val main = s"import a.{useA}\n\n${scopeGroup}apply web -> useA()\n"
+  assertEq(graphOfFiles([("a/a.fettle", a), ("main.fettle", main)]), want)
+  assertEq(
+    graphOfFiles([("main.fettle", a.replace("module a\n\n", "") + "\n" + scopeGroup + "apply web -> useA()\n")]),
+    want
+  )
+
+// --- The checker's own tables -----------------------------------------------------------------
+
+@test("two modules' values of one name and different types are each checked as their own")
+valueTypes()
+  val a = "module a\n\nval v = 3\n\nrole useA()\n  package \"a${v + 1}\"\n"
+  val b = "module b\n\nval v = \"w\"\n\nrole useB()\n  package v\n"
+  assertEq(
+    graphOfFiles([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", useBoth)]),
+    "1. package \"a4\"\n2. package \"w\"\n"
+  )
+
+@test("a role calling another module's role, which calls one of the first's name, is no cycle")
+noFalseCycle()
+  val a = "module a\n\nimport b.{install}\n\nrole setup()\n  install()\n\nrole useA()\n  setup()\n"
+  val b = "module b\n\nrole setup()\n  package \"b\"\n\nrole install()\n  setup()\n\nrole useB()\n  setup()\n"
+  assertEq(graphOfFiles([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", useBoth)]), "1. package \"b\"\n")
+
+@test("a cycle through two modules is still reported, by the roles' names")
+cycleAcrossModules()
+  val a = "module a\n\nimport b.{install}\n\nrole setup()\n  install()\n\nrole useA()\n  setup()\n"
+  val b = "module b\n\nimport a.{setup}\n\nrole install()\n  setup()\n\nrole useB()\n  install()\n"
+  val found = graphOfFiles([("a/a.fettle", a), ("b/b.fettle", b), ("main.fettle", useBoth)])
+  assert(found.contains("E0215"), found)
+  assert(found.contains("setup -> install -> setup"), found)

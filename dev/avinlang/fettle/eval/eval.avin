@@ -24,10 +24,11 @@ import dev.avinlang.fettle.graph.{
 import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
-  FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
-  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
+  FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindDecl, LambdaE, ListE, LitP, MapE, MatchE,
+  MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
   ResourceS, RoleD, RoleDecl, Scopes, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE,
-  TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, qualified
+  TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, qualified,
+  ProgramKinds, ProgramTypes
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -84,10 +85,10 @@ class Evaluator(
   // two modules may each declare one of the same name.
   private val scopes = Scopes(files, templates)
   private val roles = Table[string, RoleDecl]()
-  private val ownKinds = Table[string, KindDecl]()
   private val fns = Table[string, FnDecl]()
-  private val datas = Table[string, DataDecl]()
-  private val variants = Table[string, (string, Variant)]()
+  // The kinds and data types, each by its program-wide name (decision 250).
+  private val ownKinds = ProgramKinds(files, scopes)
+  private val types = ProgramTypes(files, scopes, builtinData)
   private val vals = Table[string, ValDecl]()
   private val valCache = Table[string, Value]()
   // Each pattern a regex function has compiled, by its text.
@@ -140,9 +141,7 @@ class Evaluator(
 
   // --- The kinds the program declares, as applying asks them ----------------------------------
 
-  override declares(kind: string) -> bool
-    declare()
-    ownKinds.contains(kind)
+  override declares(kind: string) -> bool = ownKinds.get(kind).isDefined
 
   override probe(node: Node) -> Result[Value, string]
     val k = kindOf(node)?
@@ -158,8 +157,7 @@ class Evaluator(
         Ok(Judged(false, change, text(part(k, "show", node, Some(probed))?)))
       other -> Err(s"its `ok` is `${other.shown}`, not a `bool`")
 
-  override offers(kind: string, name: string) -> bool
-    declare()
+  override offers(kind: string, name: string) -> bool =
     ownKinds.get(kind).exists(k -> k.body.exists(s -> s match
       ActionS(n, _, _) -> n == name
       _ -> false))
@@ -289,19 +287,15 @@ class Evaluator(
     if diagnostics.nonEmpty then return Err(diagnostics(0).message)
     Ok((address, order.toList.map(n -> (n, given(n)))))
 
-  // Reads the declarations of every file once: data types, functions, roles, values and groups.
+  // Reads the functions, roles, values and groups of every file, once.
   private declare()
     if declared then return
     declared = true
-    for d in builtinData
-      register(d)
     for f in files
       for d in f.decls
         d match
-          DataD(x) -> register(x)
           FnD(x) -> fns(qualified(f.moduleName, x.name)) = x
           RoleD(x) -> roles(qualified(f.moduleName, x.name)) = x
-          KindD(x) -> ownKinds(x.name) = x
           ValD(x) -> x.pattern match
             BindP(n, _) -> vals(qualified(f.moduleName, n)) = x
             _ -> ()
@@ -313,11 +307,6 @@ class Evaluator(
   private val builtinPos = Pos(0, 1, 1)
 
   private spanOfFile(f: SourceFile) -> Span = Span(f.path, builtinPos, builtinPos)
-
-  private register(d: DataDecl)
-    datas(d.name) = d
-    for v in d.variants
-      variants(v.name) = (d.name, v)
 
   private error(code: string, message: string, span: Span, label: string = "")
     if stopped then return
@@ -335,9 +324,9 @@ class Evaluator(
       s match
         FieldS(n, v, _) -> given(n) = expr(v, [])
         _ -> ()
-    val vars: Value = if all || g.varsType.isEmpty then RecordV("", []) else datas.get(g.varsType) match
-      Some(d) -> RecordV(
-        d.name,
+    val vars: Value = if all || g.varsType.isEmpty then RecordV("", []) else typeAt(g.varsType, g.span) match
+      Some((id, d)) -> RecordV(
+        id,
         d.params.map(
           p -> (p.name, conform(given.get(p.name).orElse(p.default.map(x -> expr(x, []))).getOrElse(NoneV), p.declared))
         )
@@ -376,6 +365,17 @@ class Evaluator(
 
   // The qualified name of the value `n` names where it is written, at `at`.
   private valAt(n: string, at: Span) -> Option[string] = scopes.resolve(n, at.file, q -> vals.contains(q))
+
+  // The type `n` names where it is written, at `at`, with its program-wide name.
+  private typeAt(n: string, at: Span) -> Option[(string, DataDecl)] =
+    types.resolve(n, at.file).flatMap(id -> types.get(id).map(d -> (id, d)))
+
+  // The variant `n` is where it is written, at `at`, with its type's program-wide name; none where
+  // `other`, whether the file sees something else of that name, as only a variant of the file's own
+  // module comes before it.
+  private variantAt(n: string, at: Span, other: bool) -> Option[(string, Variant)]
+    val found = types.variants(n, at.file)
+    if other && !found.own then None else found.owners.headOption
 
   // A role call in statement position; answers the resources it declared.
   private callStatement(call: Expr, env: List[(string, Value)], user: string) -> List[ResourceId] = call match
@@ -420,7 +420,7 @@ class Evaluator(
 
   // `v` as the value of the field `k` of the record type `n`, as `conform` makes it.
   private conformField(n: string, k: string, v: Value) -> Value
-    datas.get(n) match
+    types.get(n) match
       Some(d) -> d.params.find(p -> p.name == k) match
         Some(p) -> conform(v, p.declared)
         None -> v
@@ -469,10 +469,10 @@ class Evaluator(
 
   // Whether the name `n`, written at `at`, has a value in `env`, as `name` finds it.
   private visible(n: string, at: Span, env: List[(string, Value)]) -> bool =
-    env.exists((k, _) -> k == n) || ["host", "none", "true", "false"].contains(n) || variants.contains(n) || valAt(
-      n,
-      at
-    ).isDefined
+    env.exists((k, _) -> k == n)
+      || ["host", "none", "true", "false"].contains(n)
+      || variantAt(n, at, false).isDefined
+      || valAt(n, at).isDefined
 
   // Runs a statement, answering the scope after it.
   private stmt(s: Stmt, env: List[(string, Value)], user: string) -> List[(string, Value)] = s match
@@ -536,7 +536,7 @@ class Evaluator(
   private resource(r: ResourceDecl, env: List[(string, Value)], user: string) -> ResourceId
     val spec = kindNamed(r.kind) match
       Some(k) -> k
-      None -> return ownResource(r, ownKinds(r.kind), env, user)
+      None -> return ownResource(r, ownKinds.resolve(r.kind, r.span.file).get, env, user)
     touched.clear()
     val titleValue = expr(r.title, env)
     val titleRefs = touched.toList
@@ -606,12 +606,13 @@ class Evaluator(
         replacementParts(r, ps, env, out)
       _ -> out += StrV(text(expr(e, env)))
 
-  // Declares a resource of `k`, a kind the program declares: its title is its first parameter's value
+  // Declares a resource of the kind the program knows as `kind`: its title is its first parameter's value
   // and its fields every parameter's, the title's among them, a parameter not set taking its
   // default, then `timeout` where it is set. A field that reads a resource orders it after that
-  // resource, and `after` orders it too; `on` makes a trigger of one of `k`'s actions. Answers its
-  // identity.
-  private ownResource(r: ResourceDecl, k: KindDecl, env: List[(string, Value)], user: string) -> ResourceId
+  // resource, and `after` orders it too; `on` makes a trigger of one of the kind's actions. Answers
+  // its identity.
+  private ownResource(r: ResourceDecl, kind: string, env: List[(string, Value)], user: string) -> ResourceId
+    val k = ownKinds.get(kind).get
     val titleParam = k.params.head
     touched.clear()
     val titleValue = conform(expr(r.title, env), titleParam.declared)
@@ -643,7 +644,7 @@ class Evaluator(
         (other, _) -> other
       bound = bound ++ [(p.name, value)]
     val fields = bound ++ given.get("timeout").map(v -> ("timeout", v)).toList
-    val id = ResourceId(r.kind, title)
+    val id = ResourceId(kind, title)
     val index = builder.add(Node(id, fields, r.span, user, calls = [calling]))
     made += id
     for (field, t) in refs
@@ -773,10 +774,11 @@ class Evaluator(
     if n == "none" then return NoneV
     if n == "true" then return BoolV(true)
     if n == "false" then return BoolV(false)
-    variants.get(n) match
+    val value = valAt(n, s)
+    variantAt(n, s, value.isDefined) match
       Some((owner, v)) -> return VariantV(owner, n, [])
       None -> ()
-    valAt(n, s) match
+    value match
       Some(q) -> valCache.get(q) match
         Some(v) -> v
         None ->
@@ -995,11 +997,12 @@ class Evaluator(
         None -> ()
       if roleAt(n, ns).isDefined
         return GroupV(callStatement(CallE(callee, args, s), env, ""))
-      variants.get(n) match
+      val record = typeAt(n, ns)
+      variantAt(n, ns, record.isDefined) match
         Some((owner, v)) -> return VariantV(owner, n, bindArgs(v.params, args, env).reverse)
         None -> ()
-      datas.get(n) match
-        Some(d) -> RecordV(n, bindArgs(d.params, args, env).reverse)
+      record match
+        Some((id, d)) -> RecordV(id, bindArgs(d.params, args, env).reverse)
         None ->
           error("E0311", s"there is no function `$n`", ns)
           NoneV
@@ -1220,11 +1223,10 @@ class Evaluator(
   // The names `p` binds when it matches `v`, or `None` where it does not match.
   private matchPattern(p: Pattern, v: Value) -> Option[List[(string, Value)]] = p match
     WildP(_) -> Some([])
-    BindP(n, _) -> variants.get(n) match
-      Some(_) -> v match
-        VariantV(_, name, _) -> if name == n then Some([]) else None
-        _ -> Some([(n, v)])
-      None -> Some([(n, v)])
+    // A lone name is a variant where the value's type has one of it, and binds the value elsewhere.
+    BindP(n, _) -> v match
+      VariantV(id, name, _) if types.variantOf(id, n).isDefined -> if name == n then Some([]) else None
+      _ -> Some([(n, v)])
     // A present optional value is the value itself, so `Some(p)` is `p` on anything but `none`.
     VariantP("Some", [inner], _) -> if v == NoneV then None else matchPattern(inner, v)
     VariantP(n, fields, _) -> v match
