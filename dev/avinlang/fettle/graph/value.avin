@@ -1,5 +1,7 @@
 module dev.avinlang.fettle.graph
 
+import dev.avinlang.fettle.kinds.{declaredKey}
+
 // A value of the language, as evaluation computes it and a resource's fields hold it.
 data Value
   StrV(text: string)
@@ -33,13 +35,22 @@ data Value
   GroupV(ids: List[ResourceId])
 
 // A resource's identity on a host: its kind and title (`package nginx`), and, for a kind of which
-// one title holds several resources, what tells them apart (a `lineInFile`'s line, maybe empty).
-data ResourceId(kind: string, title: string, key: Option[string] = None)
+// one title holds several resources, what tells them apart (a `lineInFile`'s line, maybe empty), and
+// how messages name that key when not as `shownKey` writes it (an `authorizedKey`'s fingerprint and
+// comment). The label is no part of the identity: two ids that differ only in it are one resource.
+data ResourceId(kind: string, title: string, key: Option[string] = None, label: Option[string] = None)
+
+impl Eq for ResourceId
+  equals(other: ResourceId) -> bool = kind == other.kind && title == other.title && key == other.key
+
+impl Hash for ResourceId
+  hash() -> long = (kind, title, key).hash()
 
 impl ResourceId
-  // As messages name it: `package nginx`, `lineInFile /etc/conf "a = 1"`, a long key cut short.
+  // As messages name it: `package nginx`, `lineInFile /etc/conf "a = 1"`, a long key cut short,
+  // `authorizedKey deploy SHA256:… (ci@build)`.
   shown -> string = key match
-    Some(k) -> s"$kind $title ${shownKey(k)}"
+    Some(k) -> s"$kind $title ${label.getOrElse(shownKey(k))}"
     None -> s"$kind $title"
 
 // The longest key, in characters, that a resource's name shows whole.
@@ -48,22 +59,25 @@ private val keyShown: int = 40
 // `key` in double quotes, as `quote` writes it with every other control character escaped too, so
 // that it stays on one line: its first `keyShown - 1` characters and `…` when it is longer.
 shownKey(key: string) -> string
+  val (text, cut) = escapedCut(key, true)
+  "\"" + text + "\"" + (if cut then "…" else "")
+
+// `key` with every control character escaped, and `"` and `\` too when `quotes`, so that it stays
+// on one line, cut to its first `keyShown - 1` characters when it is longer; and whether it was cut.
+private escapedCut(key: string, quotes: bool) -> (string, bool)
   val chars = key.charIterator().toVector
   val cut = chars.length > keyShown
   val out = StringWriter()
-  out.writeChar('"')
   for c in if cut then chars.slice(0, keyShown - 1) else chars
     c match
-      '"' -> out.write("\\\"")
-      '\\' -> out.write("\\\\")
+      '"' if quotes -> out.write("\\\"")
+      '\\' if quotes -> out.write("\\\\")
       '\n' -> out.write("\\n")
       '\t' -> out.write("\\t")
       '\r' -> out.write("\\r")
       _ ->
         if int(c) < 32 || int(c) == 127 then out.write(s"\\x${hexByte(int(c))}") else out.writeChar(c)
-  out.writeChar('"')
-  if cut then out.write("…")
-  out.text
+  (out.text, cut)
 
 // `b`, under 256, as two hexadecimal digits.
 private hexByte(b: int) -> string
@@ -89,7 +103,7 @@ identityOf(kind: string, title: string, fields: List[(string, Value)]) -> Resour
         val path = fields.find((n, _) -> n == "path") match
           Some((_, StrV(p))) -> Some(p)
           _ -> None
-        ResourceId(kind, title, Some(authorizedKeyId(k, path)))
+        authorizedKeyResource(title, k, path)
       Some((_, StrV(l))) -> ResourceId(kind, title, Some(l))
       _ -> ResourceId(kind, title)
 
@@ -99,15 +113,33 @@ iniKey(section: Option[string], option: string) -> string = section match
   Some(s) -> s"[$s] $option"
   None -> option
 
-// The key of an `authorizedKey` declaring `key` in the file `path` (decision 245): the key's type and
-// its base64, the first two words of `key`, so a comment or options changed are the same resource;
-// after the file's path when one is given that is not `~/.ssh/authorized_keys`.
-authorizedKeyId(key: string, path: Option[string]) -> string
-  val words = key.replace("\t", " ").trim.split(' ').filter(w -> w.nonEmpty).toVector
-  val id = if words.length > 2 then words.slice(0, 2).mkString(" ") else words.mkString(" ")
-  path match
-    Some(p) if p != ".ssh/authorized_keys" && p != "~/.ssh/authorized_keys" -> s"$p $id"
-    _ -> id
+// The `authorizedKey` of the user `title` declaring `key` in the file `path` (decision 245). Its key
+// is the key's SHA-256 fingerprint, so a comment or options changed are the same resource, after the
+// file's path when one is given that is not `~/.ssh/authorized_keys`; a key that is not one public
+// key line is its first two words instead. Messages name it as `ssh-keygen -l` and sshd's log name
+// a key: by its fingerprint, whole, and its comment in parentheses when it has one, after the path,
+// quoted only when it holds a space, a quote, a backslash or a control character:
+// `authorizedKey deploy SHA256:… (ci@build)`.
+authorizedKeyResource(title: string, key: string, path: Option[string]) -> ResourceId
+  val file = path.filter(p -> p != ".ssh/authorized_keys" && p != "~/.ssh/authorized_keys")
+  val before = file.map(p -> p + " ").getOrElse("")
+  val read = declaredKey(key) match
+    Ok(k) -> k.fingerprint.map(f -> (f, k.comment))
+    Err(_) -> None
+  read match
+    Some((f, comment)) ->
+      val place = file.map(p -> (if plainPath(p) then p else shownKey(p)) + " ").getOrElse("")
+      val (text, cut) = escapedCut(comment, false)
+      val note = if comment.isEmpty then "" else s" ($text${if cut then "…" else ""})"
+      ResourceId("authorizedKey", title, Some(before + f), Some(place + f + note))
+    None ->
+      val words = key.replace("\t", " ").trim.split(' ').filter(w -> w.nonEmpty).toVector
+      val id = if words.length > 2 then words.slice(0, 2).mkString(" ") else words.mkString(" ")
+      ResourceId("authorizedKey", title, Some(before + id))
+
+// Whether `p` reads unambiguously in a name without quotes: no space, quote, backslash or control
+// character.
+private plainPath(p: string) -> bool = !p.exists(c -> int(c) <= 32 || int(c) == 127 || c == '"' || c == '\\')
 
 // The field that, beside its title, tells apart the resources of `kind` one title holds.
 identityField(kind: string) -> Option[string] = kind match

@@ -13,7 +13,7 @@ import dev.avinlang.fettle.kinds.{
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
-import dev.avinlang.fettle.graph.{ResourceId, authorizedKeyId, identityField, iniKey, versionError, versionHelp}
+import dev.avinlang.fettle.graph.{ResourceId, authorizedKeyResource, identityField, iniKey, versionError, versionHelp}
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
 
 import dev.avinlang.fettle.syntax.{
@@ -1738,21 +1738,25 @@ class Checker(
             // its name (decision 157): one written differently is another resource here, and the
             // graph finds two that evaluate to one.
             // An `iniSetting` is its path, its section and its option (decision 242), an
-            // `authorizedKey` its user, its key's type and base64, and its `path` (decision 245).
+            // `authorizedKey` its user, its key's fingerprint, and its `path` (decision 245).
             val line = identityField(r.kind).flatMap(f -> fieldWritten(r, f))
             val section = if r.kind == "iniSetting" then fieldWritten(r, "section") else None
             val keyPath = if r.kind == "authorizedKey" then fieldWritten(r, "path") else None
+            val keyId = if r.kind != "authorizedKey" then None
+            else line.flatMap(e -> literalOf(e)).flatMap(
+              k -> keyPath match
+                None -> Some(authorizedKeyResource(t, k, None))
+                Some(p) -> literalOf(p).map(x -> authorizedKeyResource(t, k, Some(x)))
+            )
             val written = line.flatMap(e -> literalOf(e)) match
-              Some(k) if r.kind == "authorizedKey" -> keyPath match
-                None -> Some(authorizedKeyId(k, None))
-                Some(p) -> literalOf(p).map(t -> authorizedKeyId(k, Some(t)))
+              Some(_) if r.kind == "authorizedKey" -> keyId.flatMap(id -> id.key)
               Some(l) if section.isEmpty -> Some(if r.kind == "iniSetting" then iniKey(None, l) else l)
               Some(l) -> section.flatMap(e -> literalOf(e)).map(s -> iniKey(Some(s), l))
               None -> None
             val sectionShown = section.map(s -> s"${showExpr(s)} ").getOrElse("")
             // The text that tells two apart, and the name a message gives them.
             val (key, named) = (line, written) match
-              (_, Some(l)) -> (s"${r.kind} $t\n$l", ResourceId(r.kind, t, Some(l)).shown)
+              (_, Some(l)) -> (s"${r.kind} $t\n$l", keyId.getOrElse(ResourceId(r.kind, t, Some(l))).shown)
               (Some(v), None) ->
                 (s"${r.kind} $t\n$sectionShown${showExpr(v)}", s"${r.kind} $t $sectionShown${showExpr(v)}")
               _ -> (s"${r.kind} $t", s"${r.kind} $t")

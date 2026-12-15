@@ -2,7 +2,7 @@ module tests
 
 import avin.fs
 import dev.avinlang.fettle.engine.{AuthorizedKeyProvider}
-import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, ListV, Node, StrV, Value}
+import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, ListV, Node, StrV, Value, authorizedKeyResource}
 import dev.avinlang.fettle.kinds.{KeyLine, declaredKey, keyLineOf, keyOptionsError, keyPathError, keyTypeKnown}
 import dev.avinlang.fettle.shell.{Output}
 
@@ -18,8 +18,21 @@ val phone: string = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHkI9H4YZ532bKfBtYKLIuS
 val build: string =
   "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBKt7y+2roBID+4VpzcXqAusC3iIh0kXKrLizGyYll872hLZmQPGAaYEcFL+kF2dIXcbtuav1nr02JPfKq9DfU1Y= ci@build"
 
-// The name a plan gives the laptop key of `ana`.
-val laptopShown: string = "authorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"…"
+// The fingerprints of the keys above, as `ssh-keygen -lf` printed them for each key saved in a
+// `.pub` file; fettle computes its own and must agree.
+val laptopPrint: string = "SHA256:tgl0bdllCIGJs5ChXZuWuYwdX81EyuhA88g7gk7fIfo"
+val phonePrint: string = "SHA256:9nMi3+g6IcHg7HaIjVmuezzkcM3woyKFvtvIwuiZlIU"
+val buildPrint: string = "SHA256:Cb8JLjGLBnK0fP0Xkpke2tZbgLMEMTvNSnO6b9PKhuA"
+
+// An RSA key made with `ssh-keygen -t rsa -b 2048 -C ops@vault`, and its fingerprint as `-lf` printed it.
+val vault: string =
+  "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDngfFpY0uYQjy6Gux8Nkz5GLXXmtHYKi+DQ4W1ihpWDcVLmzmNMxb66qju7y4XtKRo748VdmjeECS+oQt9VQcZSDL9EeevlYy/fAH7MHWXwUPOOui3M+i35G/fzFTbsfQo9RXX2j9rA/OQjsfkJIOS9wt5+YixIlVoRIxy3LyBjXZSG9YGa0zZ5BOVW9evkhMfmr8NN/uxMcpcvQzUtz+auZcS06Az1D2zfHumXuVZFlMLrXsswOT6GJ51VOSUXaC+AX4MmJLDJ6noxyw07QHafMnGMFpuU1J47eUzmrJ0fbFLJdtPOs85KnduK47Q3E39qlLJn4w111BK2EsWvYkJ ops@vault"
+
+val vaultPrint: string = "SHA256:M/Oqs+SP7yQDnVtpaO5FaXTL5w+RHV1Y0dvcWCnG8E4"
+
+// The names a plan gives the laptop and the phone key of `ana`.
+val laptopShown: string = s"authorizedKey ana $laptopPrint (ana@laptop)"
+val phoneShown: string = s"authorizedKey ana $phonePrint (ana@phone)"
 
 // An `authorizedKey` of `user` declaring `key`.
 ak(user: string, key: string, at: int = 1, more: List[(string, Value)] = []) -> Node =
@@ -249,7 +262,7 @@ keyChanged()
   val n = ak("ana", s"$laptopBare ana@new-laptop", 1, [("options", StrV("from=\"10.0.0.0/8\""))])
   assertEq(
     lineShown(dir, graphOf([n])),
-    s" ~ authorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"… key changed\n @@ -2 +2 @@\n -$laptop\n +from=\"10.0.0.0/8\" $laptopBare ana@new-laptop"
+    s" ~ authorizedKey ana $laptopPrint (ana@new-laptop) key changed\n @@ -2 +2 @@\n -$laptop\n +from=\"10.0.0.0/8\" $laptopBare ana@new-laptop"
   )
   assertEq(
     edited(dir, f, [n]),
@@ -324,7 +337,7 @@ keyAttributes()
   _ = fs.writeText(s"$dir/owner", "root")
   assertEq(
     lineShown(dir, graphOf([ak("ana", phone)])).lines(0),
-    " ~ authorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHk\"… key added, ownership and modes"
+    s" ~ $phoneShown key added, ownership and modes"
   )
   // A key declared absent does not mind them.
   assertEq(lineShown(dir, graphOf([noKey("ana", phone)])), " no changes")
@@ -346,7 +359,8 @@ keyPath()
     missing.slice(missing.indexOf("cannot"), missing.byteLength),
     "cannot be planned: there is no directory `/T/etc/ssh/keys` on the host; an `authorizedKey` makes only `~/.ssh`"
   )
-  assertEq(abs.id.key, Some(s"$keysDir/ana $laptopBare"))
+  assertEq(abs.id.key, Some(s"$keysDir/ana $laptopPrint"))
+  assertEq(abs.id.shown, s"authorizedKey ana $keysDir/ana $laptopPrint (ana@laptop)")
   _ = fs.createDirAll(keysDir)
   _ = shOut(s"chmod 755 ${sq(keysDir)}")
   assertEq(outcomesOf(lineApply(dir, graphOf([abs]))), "changed")
@@ -389,7 +403,7 @@ keyMissingUser()
   val dir = sshHost("key-no-user")
   assertEq(
     lineShown(dir, graphOf([ak("zoe", laptop)])),
-    " x authorizedKey zoe \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"… cannot be planned: there is no user `zoe` on the host, and an `authorizedKey` does not create one"
+    s" x authorizedKey zoe $laptopPrint (ana@laptop) cannot be planned: there is no user `zoe` on the host, and an `authorizedKey` does not create one"
   )
   // `bo` exists with no home: planned, and the step stops before writing.
   assertEq(outcomesOf(lineApply(dir, graphOf([ak("bo", laptop)]))), "failed")
@@ -465,8 +479,67 @@ keyProvider()
 
 // --- in the graph and the language -----------------------------------------------------------------
 
+@test("a key's fingerprint is the one `ssh-keygen -lf` prints, for ed25519, RSA and ECDSA keys")
+keyFingerprints()
+  val print = (l: string) -> keyLineOf(l).flatMap(k -> k.fingerprint).getOrElse("none")
+  assertEq(print(laptop), laptopPrint)
+  assertEq(print(phone), phonePrint)
+  assertEq(print(build), buildPrint)
+  assertEq(print(vault), vaultPrint)
+  // Neither the comment nor options change it; a body that is not base64 has none.
+  assertEq(print(laptopBare), laptopPrint)
+  assertEq(print(s"no-pty,from=\"10.0.0.0/8\" $laptopBare other"), laptopPrint)
+  assertEq(print("ssh-ed25519 AAAA!!!!"), "none")
+
+@test("a key is named by its fingerprint whole and its comment, whatever its type, options and path")
+keyNames()
+  val named = (key: string, path: Option[string]) -> authorizedKeyResource("deploy", key, path).shown
+  assertEq(named(laptop, None), s"authorizedKey deploy $laptopPrint (ana@laptop)")
+  assertEq(named(vault, None), s"authorizedKey deploy $vaultPrint (ops@vault)")
+  assertEq(named(build, None), s"authorizedKey deploy $buildPrint (ci@build)")
+  // No comment: the fingerprint alone.
+  assertEq(named(laptopBare, None), s"authorizedKey deploy $laptopPrint")
+  // A comment of several words, one with a tab, and one longer than a name shows whole.
+  assertEq(named(s"$laptopBare Ana Lee laptop", None), s"authorizedKey deploy $laptopPrint (Ana Lee laptop)")
+  assertEq(named(s"$laptopBare a\tb", None), s"authorizedKey deploy $laptopPrint (a\\tb)")
+  assertEq(
+    named(s"$laptopBare ${"x".repeat(50)}", None),
+    s"authorizedKey deploy $laptopPrint (${"x".repeat(39)}…)"
+  )
+  // The default file is not named; another one is, quoted when it holds a space.
+  assertEq(named(laptop, Some("~/.ssh/authorized_keys")), s"authorizedKey deploy $laptopPrint (ana@laptop)")
+  assertEq(
+    named(laptop, Some("/etc/ssh/keys/deploy")),
+    s"authorizedKey deploy /etc/ssh/keys/deploy $laptopPrint (ana@laptop)"
+  )
+  assertEq(
+    named(laptop, Some("/etc/ssh/my keys")),
+    s"authorizedKey deploy \"/etc/ssh/my keys\" $laptopPrint (ana@laptop)"
+  )
+  // A key that does not read is named by its first two words, as before it is refused.
+  assertEq(named("ssh-ed25519 AAAA x", None), "authorizedKey deploy \"ssh-ed25519 AAAA\"")
+  // The comment is no part of the identity; the path is.
+  assertEq(authorizedKeyResource("deploy", laptop, None), authorizedKeyResource("deploy", laptopBare, None))
+  assertEq(
+    authorizedKeyResource("deploy", laptop, None).hash(),
+    authorizedKeyResource("deploy", s"$laptopBare other", None).hash()
+  )
+  assertEq(
+    authorizedKeyResource("deploy", laptop, None) == authorizedKeyResource("deploy", laptop, Some("/etc/k")),
+    false
+  )
+
+@test("two keys of one user in one plan are told apart by their names")
+keyTwoInPlan()
+  val dir = sshHost("key-two")
+  assertEq(
+    lineShown(dir, graphOf([ak("ana", laptop, 1), ak("ana", phone, 2)])),
+    s" ~ $laptopShown key added\n @@ -0,0 +1 @@\n +$laptop\n ~ $phoneShown key added\n @@ -0,0 +1 @@\n +$phone"
+  )
+  _ = fs.removeDirAll(dir)
+
 @test(
-  "a key is its user and its type and base64: another comment is the same resource; a user's own authorizedKeys is E0464"
+  "a key is its user and its fingerprint: another comment is the same resource; a user's own authorizedKeys is E0464"
 )
 keyGraph()
   val b = GraphBuilder()
@@ -478,9 +551,10 @@ keyGraph()
   val g = b.finish()
   assertEq(
     g.nodes.map(n -> n.id.shown).mkString("\n"),
-    s"$laptopShown\nauthorizedKey ana \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHk\"…\nauthorizedKey bo \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"…"
+    s"$laptopShown\n$phoneShown\nauthorizedKey bo $laptopPrint (ana@laptop)"
   )
-  assertEq(errorsOf(b), s"3 E0401 `$laptopShown` is declared twice with different fields")
+  // The message names the declaration it points at, with its own comment.
+  assertEq(errorsOf(b), s"3 E0401 `authorizedKey ana $laptopPrint (other)` is declared twice with different fields")
   val keys = (u: List[(string, Value)], more: List[(string, Value)]) ->
     val c = GraphBuilder()
     c.add(node("user", "ana", 1, u))
@@ -535,10 +609,7 @@ keyRejected()
       "main.fettle:4:15 E0462 `options` holds a space or a tab outside double quotes; options are separated by commas, as in `no-pty,from=\"10.0.0.0/8\"`",
       "main.fettle:4:12 E0463 `path` holds `%`, a token of sshd's `AuthorizedKeysFile` that fettle does not expand; write the user's path out",
       "main.fettle:3:11 E0207 the field `key` of `authorizedKey` is a `string`, but this is an `int`",
-      s"main.fettle:4:3 E0218 `$laptopShown` is declared twice in this role with different fields".replace(
-        "authorizedKey ana",
-        "authorizedKey deploy"
-      )
+      s"main.fettle:4:3 E0218 `authorizedKey deploy $laptopPrint (other)` is declared twice in this role with different fields"
     ]
   )
   // Every field, computed ones, and one key in two files.
@@ -564,7 +635,7 @@ keyRejected()
 keyInLanguage()
   assertEq(
     graphText(["role r()", "  user \"deploy\"", "  authorizedKey \"deploy\"", s"    key = \"$laptop\""]),
-    s"1. user \"deploy\"\n2. authorizedKey \"deploy\"\n     key = \"$laptop\"\nedges:\n  user deploy -> authorizedKey deploy \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDj\"…: its `user` names it\n"
+    s"1. user \"deploy\"\n2. authorizedKey \"deploy\"\n     key = \"$laptop\"\nedges:\n  user deploy -> authorizedKey deploy $laptopPrint (ana@laptop): its `user` names it\n"
   )
   // Options holding quotes, written as the reference writes them.
   assertEq(
