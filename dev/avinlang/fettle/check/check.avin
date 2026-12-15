@@ -7,9 +7,10 @@ import dev.avinlang.fettle.kinds.{
   cronVariableValueError, declaredKey, failTextEmpty, gitRefNameError, gitRevisionError, gitTargetFields, hostnameError,
   iniFieldCode, iniFieldError, keyOptionsError, keyPathError, kindNamed, linePatternError, localeBuiltin,
   localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError, mountPointError, mountWordError,
-  mountedAbsent, normalAbsolute, okStatusError, PathWait, refusedPurge, RegexT, ReplacementT, retriesError,
-  serviceMaskedConflict, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
-  waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
+  mountedAbsent, normalAbsolute, okStatusError, PathWait, recurseFileModeError, recurseModeError, recurseNothing,
+  refusedPurge, refusedRecurse, RegexT, ReplacementT, retriesError, serviceMaskedConflict, sha256Error, sysctlKeyError,
+  sysctlValueError, timezoneError, upgradeModeError, waitAddressError, waitContainsError, waitFieldError,
+  waitStatusError, waitTargetOf
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1200,33 +1201,71 @@ class Checker(
               bad.foreach(e -> error("E0298", e, value.extent, "refused"))
         _ -> ()
 
-  // What a `directory` owes beyond its fields' types (decisions 163 to 167): `fileMode` only with a
-  // `source`; neither `source` nor `purge = true` where it is written `present = false`; and no
-  // `purge` of a directory that `refusedPurge` names, where the title is written out. A computed
-  // title or `present` is checked when the host is planned.
+  // What a `directory` owes beyond its fields' types (decisions 163 to 167 and 252): `fileMode` only
+  // with a `source` or `recurse`; neither `source` nor `purge = true` nor `recurse = true` where it is
+  // written `present = false`; no `purge` or `recurse` of a directory that `refusedPurge` or
+  // `refusedRecurse` names, where the title is written out; and, with `recurse = true`, something to
+  // hand down and modes that suit every subdirectory and every file. A computed title, `present` or
+  // `recurse` is checked when the host is planned.
   private directoryTree(r: ResourceDecl, set: Vector[string])
     var absent = false
     var purged = false
+    var recurses: Option[Span] = None
     for s in r.body
       s match
         FieldS("present", BoolE(false, _), _) -> absent = true
         FieldS("purge", BoolE(true, _), _) -> purged = true
+        FieldS("recurse", BoolE(true, _), sp) -> recurses = Some(sp)
         _ -> ()
     for s in r.body
       s match
-        FieldS("fileMode", _, sp) if !set.contains("source") ->
+        FieldS("fileMode", _, sp) if !set.contains("source") && !set.contains("recurse") ->
           error(
             "E0263",
-            "`fileMode` is the mode of the files a `source` tree copies",
+            "`fileMode` is the mode of the files a `source` tree copies, or that `recurse` reaches",
             sp,
-            "no `source`",
-            "give the directory a `source`, or declare each file's `mode` on the file"
+            "no `source` and no `recurse`",
+            "give the directory a `source` or `recurse = true`, or declare each file's `mode` on the file"
           )
         FieldS("source", _, sp) if absent ->
           error("E0263", "a directory declared absent copies no `source`", sp, "with `present = false`")
         FieldS("purge", BoolE(true, _), sp) if absent ->
           error("E0263", "a directory declared absent has nothing to `purge`", sp, "with `present = false`")
+        FieldS("recurse", BoolE(true, _), sp) if absent ->
+          error("E0510", "a directory declared absent holds nothing to `recurse` into", sp, "with `present = false`")
+        FieldS("mode", ModeE(m, at), _) if recurses.isDefined && !absent ->
+          recurseModeError(m).foreach(
+            why -> error(
+              "E0512",
+              why,
+              at,
+              "read without execute",
+              "give `mode` an execute bit wherever it has a read bit (`0o750`), and the files their `fileMode`"
+            )
+          )
+        FieldS("fileMode", ModeE(m, at), _) if recurses.isDefined && !absent ->
+          recurseFileModeError(m).foreach(
+            why -> error("E0512", why, at, "a special bit", "declare the one file that needs it, with its `mode`")
+          )
         _ -> ()
+    recurses.foreach(
+      sp ->
+        if !absent
+          if !["owner", "group", "mode", "fileMode"].exists(f -> set.contains(f))
+            error(
+              "E0510",
+              recurseNothing,
+              sp,
+              "nothing to give",
+              "declare the `owner` and `group` everything in it is to have"
+            )
+          r.title match
+            StrE([TextP(t)], _, at) if t.startsWith("/") ->
+              refusedRecurse(normalAbsolute(t)).foreach(
+                why -> error("E0511", why, at, "refused", "recurse into a directory below it that the program owns")
+              )
+            _ -> ()
+    )
     if purged && !absent
       r.title match
         StrE([TextP(t)], _, sp) if t.startsWith("/") ->

@@ -7,8 +7,8 @@ import dev.avinlang.fettle.syntax.{Diagnostic, Span}
 
 // One resource of a host's desired state: its identity, its fields in the order its kind declares
 // them, where it was declared, the user it runs as (`as "postgres"`), empty for the default, and the
-// path of the `directory` whose `source` or `purge` made it, empty for a resource declared itself
-// (decisions 163 and 166). `calls` holds, for each place the program declares it, the qualified names
+// path of the `directory` whose `source`, `purge` or `recurse` made it, empty for a resource declared
+// itself (decisions 163, 166 and 252). `calls` holds, for each place the program declares it, the qualified names
 // of the roles being called there, the outermost first (decision 248).
 data Node(
     id: ResourceId,
@@ -51,6 +51,10 @@ data Why
   After
   // `from` is the directory whose undeclared entries the `purge` `to` removes.
   Purges
+  // `from` is the directory whose `owner`, `group` and modes the `recurse` `to` hands down.
+  Recurses
+  // `from` puts something in the directory the `recurse` `to` hands over.
+  Held
   // `from` is the `mount` whose file system holds `to`'s path.
   Mounted
 
@@ -119,6 +123,8 @@ impl Why
     Tool -> "it runs the program that package installs"
     After -> "`after` says so"
     Purges -> "it removes what that directory holds undeclared"
+    Recurses -> "it hands that directory's owner, group and modes down"
+    Held -> "it hands over what that one puts in the directory"
     Mounted -> "it is on the file system mounted there"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
@@ -154,7 +160,7 @@ class GraphBuilder
   private val index = Table[ResourceId, int]()
   private val edges = Buffer[Edge]()
   private val triggers = Buffer[TriggerEdge]()
-  // The resources a directory's `source` and `purge` made, by the index of that directory.
+  // The resources a directory's `source`, `recurse` and `purge` made, by the index of that directory.
   private val made = Table[int, Vector[int]]()
   val diagnostics = Buffer[Diagnostic]()
 
@@ -214,8 +220,11 @@ class GraphBuilder
   // Every declared `directory` with a `source`, copied: each entry of the local tree `list` finds a
   // `directory` or a `file` of its own, made by that directory (decisions 163 to 165), unless a
   // resource declared itself stands at its path, or above it inside the tree as anything but a
-  // directory without a `source`; and every declared `directory` with `purge` given the `purge`
-  // resource that removes what it holds undeclared (decision 166). What the directory's declaration
+  // directory without a `source`; every declared `directory` with `recurse` given the `recurse`
+  // resource that hands its owner, group and modes down to what it holds (decision 252); and every one
+  // with `purge` given the `purge` resource that removes what it holds undeclared (decision 166). What
+  // is ordered after a directory it puts something in comes before that directory's `recurse`
+  // (`recursesLast`), not after it. What the directory's declaration
   // made comes right after it in declaration order, and what is ordered after the directory, or is
   // triggered by it, is ordered after or triggered by each of them too. A tree that cannot be listed
   // makes nothing: the plan finds the directory's `source` cannot be copied.
@@ -237,6 +246,15 @@ class GraphBuilder
               fresh += add(copied(root, s"$source/${entry.rel}", path, entry))
           Err(_) -> ()
         _ -> ()
+      if root.field("recurse") == Some(BoolV(true))
+        val given = ["owner", "group", "mode", "fileMode", "timeout"].flatMap(
+          f -> root.field(f).map(v -> [(f, v)]).getOrElse([])
+        )
+        val handed = add(
+          Node(ResourceId("recurse", root.id.title), given.toList, root.span, root.user, root.id.title, root.calls)
+        )
+        order(k, handed, Recurses, root.span)
+        fresh += handed
       if root.field("purge") == Some(BoolV(true))
         val timeout = root.field("timeout").map(v -> [("timeout", v)]).getOrElse([])
         val purge = add(
@@ -249,7 +267,11 @@ class GraphBuilder
       for e in edges.toVector
         if e.from == k && followsTree(e.why) && !fresh.contains(e.to)
           for m in fresh
-            if nodes(m).id.kind != "purge" then order(m, e.to, e.why, e.span)
+            val follows = nodes(m).id.kind match
+              "purge" -> false
+              "recurse" -> !putsIn(nodes(e.to), root.id.title)
+              _ -> true
+            if follows then order(m, e.to, e.why, e.span)
       for t in 0 ..< triggers.length
         val tr = triggers(t)
         if tr.sources.contains(k)
@@ -276,6 +298,7 @@ class GraphBuilder
   // reported with each of its edges.
   finish() -> Graph
     addKnownRelationships()
+    recursesLast()
     val n = nodes.length
     val reported = diagnostics.length
     // Where each resource stands in declaration order.
@@ -309,6 +332,32 @@ class GraphBuilder
       edges.map(e -> Edge(position(e.from), position(e.to), e.why, e.span)).toVector,
       triggers.map(t -> TriggerEdge(t.sources.map(s -> position(s)), position(t.target), t.action, t.span)).toVector
     )
+
+  // Orders each directory's `recurse` after every resource that puts something in that directory, so
+  // that one apply hands over what it made there too (decision 252). One the program orders after the
+  // `recurse`, at any remove, stays after it.
+  private recursesLast()
+    for t in 0 ..< nodes.length
+      val top = nodes(t)
+      if top.id.kind != "recurse" then continue
+      val after = reachedFrom(t)
+      for k in 0 ..< nodes.length
+        val n = nodes(k)
+        if !after(k) && !removal(n) && putsIn(n, top.id.title) then order(k, t, Held, top.span)
+
+  // For each resource, whether it is the one at `start` or ordered after it, at any remove.
+  private reachedFrom(start: int) -> Buffer[bool]
+    val out = nodes.map(_ -> false).toBuffer()
+    out(start) = true
+    val left = Buffer[int]()
+    left += start
+    while !left.isEmpty
+      val k = left.remove(left.length - 1)
+      for e in edges
+        if e.from == k && !out(e.to)
+          out(e.to) = true
+          left += e.to
+    out
 
   // The order that applies everything (decision 135): what is created or changed first, each after
   // what it needs, else in the order `forward` creates it; then what is removed, in the reverse of
@@ -420,7 +469,7 @@ class GraphBuilder
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)
           None -> ()
-      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive" || kind == "gitCheckout"
+      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive" || kind == "gitCheckout" || kind == "recurse"
         for f in ["owner", "group"]
           node.field(f) match
             Some(StrV(name)) ->
@@ -625,6 +674,31 @@ private standsElsewhere(path: string, top: string, claimed: Table[string, Node])
       Some(n) if n.id.kind != "directory" || n.field("source").isDefined -> return true
       _ -> ()
   false
+
+// Whether `path` is `dir` or below it.
+within(path: string, dir: string) -> bool = path == dir || below(path, dir)
+
+// Whether `path` is below `dir`.
+below(path: string, dir: string) -> bool = path != dir && path.startsWith(if dir == "/" then "/" else dir + "/")
+
+// The absolute path the field `name` of `n` holds, if it holds one.
+pathField(n: Node, name: string) -> Option[string] = n.field(name) match
+  Some(PathV(p)) -> Some(p)
+  Some(StrV(p)) if p.startsWith("/") -> Some(p)
+  _ -> None
+
+// Whether the resource `n` puts something below the directory `top`, as far as its declaration says: a
+// path it makes or edits there, what it unpacks into it or above it, what it `creates` there, a home.
+private putsIn(n: Node, top: string) -> bool
+  val held = (f: string) -> pathField(n, f).exists(p -> below(p, top))
+  n.id.kind match
+    "archive" -> below(n.id.title, top) || held("creates") || pathField(n, "into").exists(
+      p -> within(p, top) || within(top, p)
+    )
+    "command" -> held("creates")
+    "user" -> held("home")
+    "authorizedKey" -> held("path")
+    k -> (pathKinds.contains(k) || k == "gitCheckout" || k == "mount" || editsLines(k)) && below(n.id.title, top)
 
 // Whether an edge out of a tree's directory, of the kind `why`, holds for every resource the tree
 // made too: one the program wrote (a reference, an `after`), not a known relationship.

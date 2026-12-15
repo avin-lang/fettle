@@ -317,7 +317,8 @@ val fileKind: KindSpec = KindSpec(
 // A directory; with `source`, a copy of that local directory tree, one `directory` or `file` a
 // subdirectory or file, given `owner` and `group`, `mode` (subdirectories) and `fileMode` (files)
 // (decisions 163 and 164); with `purge`, what it and the tree's subdirectories hold that no resource
-// declares is removed (decisions 166 to 168).
+// declares is removed (decisions 166 to 168); with `recurse`, all it holds on the host is given its
+// `owner` and `group`, its subdirectories `mode` and its files `fileMode` (decision 252).
 val directoryKind: KindSpec = KindSpec(
   "directory",
   PathT,
@@ -329,7 +330,8 @@ val directoryKind: KindSpec = KindSpec(
     FieldSpec("mode", ModeT),
     FieldSpec("fileMode", ModeT),
     FieldSpec("present", BoolT, false, "true"),
-    FieldSpec("purge", BoolT, false, "false")
+    FieldSpec("purge", BoolT, false, "false"),
+    FieldSpec("recurse", BoolT, false, "false")
   ]
 )
 
@@ -366,6 +368,65 @@ refusedPurge(path: string) -> Option[string]
       _ -> false
     _ -> false
   if refused then Some(s"`purge` refuses `$path`, which holds what the system or its users need") else None
+
+// The directories directly under `/` that `recurse` refuses, on Linux and macOS: each is shared by
+// the system or by several programs. Another one (`/data`, `/app`) is the host's own.
+private val sharedTop: List[string] = [
+  "Applications", "Library", "System", "Users", "Volumes", "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64",
+  "media", "mnt", "opt", "private", "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var"
+]
+
+// Those of them in which `recurse` refuses every directory, at any depth: programs, libraries, the
+// kernel's files and a boot loader's.
+private val systemTop: List[string] = [
+  "System", "bin", "boot", "dev", "lib", "lib32", "lib64", "proc", "sbin", "sys"
+]
+
+// The directories of `/etc` whose files their readers refuse, locking everyone out, when the owner
+// or the mode is another.
+private val refusedUnderEtc: List[string] = ["pam.d", "ssh", "sudoers.d"]
+
+// Why `recurse` refuses the directory `path` (absolute and normal), or `None` where it may hand it
+// over (decision 252): `/`, the directories the system shares, the hierarchies `purge` refuses under
+// `/usr` and `/var`, and those of `/etc` a wrong owner locks everyone out by.
+refusedRecurse(path: string) -> Option[string]
+  val all = path.split("/").filter(p -> p.nonEmpty)
+  // macOS keeps `/etc`, `/tmp` and `/var` in `/private`.
+  val parts = if all.length > 1 && all(0) == "private" then all.drop(1) else all
+  val refused =
+    if parts.length == 0 then true
+    else if systemTop.contains(parts(0)) then true
+    else if parts.length > 1 && parts(0) == "etc" then refusedUnderEtc.contains(parts(1))
+    else parts.length match
+      1 -> sharedTop.contains(parts(0))
+      2 -> parts(0) match
+        "usr" -> refusedUnderUsr.contains(parts(1))
+        "var" -> refusedUnderVar.contains(parts(1))
+        _ -> false
+      _ -> false
+  if refused then Some(s"`recurse` refuses `$path`, which the system or other programs share") else None
+
+// The paths `refusedRecurse` refuses, as the patterns of a shell `case`, so that a probe which finds
+// its directory to be one of them by another path reads nothing of it.
+val refusedRecursePatterns: string =
+  val exact = sharedTop.map(d -> s"/$d") ++ refusedUnderUsr.map(d -> s"/usr/$d") ++ refusedUnderVar.map(
+    d -> s"/var/$d"
+  ) ++ refusedUnderEtc.map(d -> s"/etc/$d")
+  val deep = systemTop.map(d -> s"/$d/*") ++ refusedUnderEtc.map(d -> s"/etc/$d/*")
+  (["/"] ++ (exact ++ deep).flatMap(p -> [p, s"/private$p"])).mkString("|")
+
+// Why `recurse` cannot give every subdirectory the mode `m`, if it cannot: a class of users that may
+// read one and not enter it, which is a file's mode written for a directory (decision 252).
+recurseModeError(m: long) -> Option[string] =
+  if ((m >> 2) & ~m & 0o111) == 0 then None
+  else Some("`mode` is the mode of every subdirectory, and this one lets some users list one but not enter it")
+
+// Why `recurse` cannot give every file the mode `m`, if it cannot: the setuid, setgid or sticky bit.
+recurseFileModeError(m: long) -> Option[string] =
+  if m < 0o1000 then None else Some("`fileMode` with `recurse` sets no setuid, setgid or sticky bit on every file")
+
+// What a `directory` with `recurse` that gives nothing is told.
+val recurseNothing: string = "`recurse` has nothing to hand down: no `owner`, `group`, `mode` or `fileMode`"
 
 val symlinkKind: KindSpec = KindSpec(
   "symlink",
