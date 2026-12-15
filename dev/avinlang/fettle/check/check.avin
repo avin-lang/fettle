@@ -616,6 +616,7 @@ class Checker(
         checkParams(v.params)
     FnD(x) ->
       caller = qualified(current.name, x.name)
+      checkParams(x.params)
       val env = bindParams(x.params)
       val r = resolveType(x.result)
       val t = expr(x.body, env, Some(r))
@@ -623,6 +624,7 @@ class Checker(
       caller = ""
     RoleD(x) ->
       caller = qualified(current.name, x.name)
+      checkParams(x.params)
       val env = bindParams(x.params)
       block(x.body, env, Where(x.name, ""))
       duplicateTitles(x.body)
@@ -660,7 +662,7 @@ class Checker(
   private bindParams(params: List[Param]) -> List[Local]
     var env: List[Local] = []
     for p in params
-      env = scoped([Local(p.name, resolveType(p.declared), p.span, false)], env)
+      env = scoped([Local(p.name, reportedType(p.declared), p.span, false)], env)
     env
 
   // A `kind` declaration (section 2.6). Its first parameter is its title, a `string` or a `path`; no
@@ -685,7 +687,7 @@ class Checker(
         s"write `kind ${k.name}(name: string, …)`"
       )
       Some(t) ->
-        val ty = resolveType(t.declared)
+        val ty = reportedType(t.declared)
         if ty != StrTy && ty != PathTy && ty != ErrTy
           error(
             "E0279",
@@ -850,7 +852,7 @@ class Checker(
           None
         None -> vars.flatMap(d -> d.params.find(p -> p.name == name)) match
           Some(p) ->
-            val t = resolveType(p.declared)
+            val t = reportedType(p.declared)
             mismatch(expr(value, [], Some(t)), t, value, s"`$name`")
             Some(name)
           None ->
@@ -1130,7 +1132,7 @@ class Checker(
   // once and each parameter without a default set; `after` orders it. An `on` in its block names
   // one of the actions `k` declares; a resource of it may also be the source of another's `on`.
   private ownKindResource(r: ResourceDecl, k: KindDecl, env: List[Local], where: Where) -> Ty
-    val titleTy = k.params.headOption.map(p -> resolveType(p.declared)).getOrElse(ErrTy)
+    val titleTy = k.params.headOption.map(p -> reportedType(p.declared)).getOrElse(ErrTy)
     mismatch(expr(r.title, env, Some(titleTy)), titleTy, r.title, s"${article(r.kind)} `${r.kind}`'s title")
     val fields = k.params.drop(1)
     val names = fields.map(p -> p.name) ++ commonFields.map(f -> f.name)
@@ -1140,7 +1142,7 @@ class Checker(
         FieldS(name, value, sp) ->
           if set.contains(name) then error("E0235", s"`$name` is set twice", sp, "set again here")
           set += name
-          val wanted = fields.find(p -> p.name == name).map(p -> resolveType(p.declared)).orElse(
+          val wanted = fields.find(p -> p.name == name).map(p -> reportedType(p.declared)).orElse(
             commonFields.find(f -> f.name == name).map(f -> fieldTy(f.kind))
           )
           wanted match
@@ -1928,7 +1930,7 @@ class Checker(
             s,
             "field count"
           )
-        fields.zip(v.params).toList.flatMap((f, prm) -> bindPattern(f, resolveType(prm.declared), warnUnused))
+        fields.zip(v.params).toList.flatMap((f, prm) -> bindPattern(f, reportedType(prm.declared), warnUnused))
     LitP(e, _) ->
       mismatch(expr(e, [], Some(t)), t, e, "a pattern")
       []
@@ -2257,7 +2259,7 @@ class Checker(
             for f in fields
               d.params.find(p -> p.name == f.name) match
                 Some(p) ->
-                  val pt = resolveType(p.declared)
+                  val pt = reportedType(p.declared)
                   mismatch(expr(f.value, env, Some(pt)), pt, f.value, s"the field `${f.name}` of `${shownType(n)}`")
                 None -> error(
                   "E0202",
@@ -2503,7 +2505,7 @@ class Checker(
       ErrTy -> ErrTy
       DataTy(n) -> types.get(n) match
         Some(d) if d.variants.isEmpty -> d.params.find(p -> p.name == field) match
-          Some(p) -> resolveType(p.declared)
+          Some(p) -> reportedType(p.declared)
           None ->
             error(
               "E0202",
@@ -2547,7 +2549,7 @@ class Checker(
         // A resource of a kind the program declares has its parameters as its fields.
         None -> programKinds.get(k) match
           Some(kd) -> kd.params.find(p -> p.name == field) match
-            Some(p) -> resolveType(p.declared)
+            Some(p) -> reportedType(p.declared)
             None ->
               error(
                 "E0202",
@@ -2727,7 +2729,7 @@ class Checker(
         Some(f) ->
           noteCall(n, ns)
           checkArgs(n, f.params, args, env, s)
-          return resolveType(f.result)
+          return reportedType(f.result)
         None -> ()
       if findRole(n).isDefined
         noteCall(n, ns)
@@ -3181,7 +3183,7 @@ class Checker(
 
   // The types of the fields of the data type `n`, of its variants' fields too.
   private fieldTypes(n: string) -> List[Ty] = types.get(n) match
-    Some(d) -> (d.params ++ d.variants.flatMap(v -> v.params)).map(p -> resolveType(p.declared))
+    Some(d) -> (d.params ++ d.variants.flatMap(v -> v.params)).map(p -> reportedType(p.declared))
     None -> []
 
   private firstIn(ts: List[Ty], f: (Ty) -> Option[Ty]) -> Option[Ty]
@@ -3197,7 +3199,7 @@ class Checker(
     MapTy(_, v) -> Some([("", v)])
     DataTy("") | ErrTy -> Some([])
     DataTy(n) -> types.get(n) match
-      Some(d) if d.variants.isEmpty -> Some(d.params.map(p -> (p.name, resolveType(p.declared))))
+      Some(d) if d.variants.isEmpty -> Some(d.params.map(p -> (p.name, reportedType(p.declared))))
       _ -> None
     _ -> None
 
@@ -3299,7 +3301,7 @@ class Checker(
           expr(a.value, env, None)
         else
           val p = params(position)
-          val pt = resolveType(p.declared)
+          val pt = reportedType(p.declared)
           mismatch(expr(a.value, env, Some(pt)), pt, a.value, s"`$n`'s `${p.name}`")
           given += p.name
         position += 1
@@ -3309,7 +3311,7 @@ class Checker(
           Some(p) ->
             if given.contains(p.name)
               error("E0235", s"`${p.name}` is given twice", a.span, "given again")
-            val pt = resolveType(p.declared)
+            val pt = reportedType(p.declared)
             mismatch(expr(a.value, env, Some(pt)), pt, a.value, s"`$n`'s `${p.name}`")
             given += p.name
           None ->

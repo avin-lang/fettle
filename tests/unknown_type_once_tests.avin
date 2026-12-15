@@ -1,0 +1,116 @@
+module tests
+
+// An unknown type is reported once, where it is written, however many times the checker reads the
+// declaration it is in.
+
+val inv: Vector[string] = ["", "group web", "  host web1 at \"10.0.0.1\"", ""]
+
+@test("an unknown role parameter type is one diagnostic, called from an apply block")
+roleParamCalled()
+  assertEq(
+    errorsIn(inv ++ ["role site(h: Nosuch)", "  package \"nginx\"", "", "apply web -> site(1)"]),
+    "main.fettle:5:14 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown role parameter type is one diagnostic when the role is called twice")
+roleParamCalledTwice()
+  assertEq(
+    errorsIn(inv ++ ["role site(h: Nosuch)", "  package \"nginx\"", "", "apply web -> site(1)", "apply web -> site(2)"]),
+    "main.fettle:5:14 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown role parameter type is one diagnostic when the role is never called")
+roleParamNeverCalled()
+  assertEq(
+    errorsIn(inv ++ ["role site(h: Nosuch)", "  package \"nginx\""]),
+    "main.fettle:5:14 E0201 there is no type `Nosuch`"
+  )
+
+@test("two parameters with the same unknown type are one diagnostic each")
+twoParamsSameType()
+  assertEq(
+    errorsIn(inv ++ ["role site(a: Nosuch, b: Nosuch)", "  package \"nginx\"", "", "apply web -> site(1, 2)"]),
+    "main.fettle:5:14 E0201 there is no type `Nosuch`\nmain.fettle:5:25 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type nested in a list type is one diagnostic")
+nestedInList()
+  assertEq(
+    errorsIn(inv ++ ["role site(h: [Nosuch])", "  package \"nginx\"", "", "apply web -> site([])"]),
+    "main.fettle:5:15 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type nested in an optional type is one diagnostic")
+nestedInOptional()
+  assertEq(
+    errorsIn(inv ++ ["role site(h: Nosuch?)", "  package \"nginx\"", "", "apply web -> site(none)"]),
+    "main.fettle:5:14 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type in a custom kind's parameter is one diagnostic")
+kindParam()
+  assertEq(
+    errorsIn(
+      inv ++ [
+        "kind k(name: string, h: Nosuch)",
+        "  probe = cmd(\"true\")",
+        "  ok = true",
+        "  apply = cmd(\"true\")",
+        "  show = name",
+        "",
+        "role r()",
+        "  k \"a\"",
+        "    h = 1",
+        "",
+        "apply web -> r()"
+      ]
+    ),
+    "main.fettle:5:25 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type in a custom kind's title is one diagnostic")
+kindTitleUnknownType()
+  assertEq(
+    errorsIn(
+      inv ++ [
+        "kind k(name: Nosuch)",
+        "  probe = cmd(\"true\")",
+        "  ok = true",
+        "  apply = cmd(\"true\")",
+        "  show = name"
+      ]
+    ),
+    "main.fettle:5:14 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type in a function's parameter is one diagnostic")
+fnParam()
+  assertEq(
+    errorsIn(
+      inv ++ ["twice(x: Nosuch) -> int = 1", "", "role r()", "  package \"${twice(1)}\"", "", "apply web -> r()"]
+    ),
+    "main.fettle:5:10 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type in a function's result is one diagnostic")
+fnResult()
+  assertEq(
+    errorsIn(
+      inv ++ ["twice(x: int) -> Nosuch = 1", "", "role r()", "  package \"${twice(1)}\"", "", "apply web -> r()"]
+    ),
+    "main.fettle:5:18 E0201 there is no type `Nosuch`"
+  )
+
+@test("an unknown type in a data type's field is one diagnostic")
+dataField()
+  assertEq(
+    errorsIn(inv ++ ["data D(a: Nosuch)", "", "role r(d: D)", "  package \"x\"", "", "apply web -> r(D(1))"]),
+    "main.fettle:5:11 E0201 there is no type `Nosuch`"
+  )
+
+@test("a role parameter's default of the wrong type is one diagnostic")
+roleDefaultMismatch()
+  assertEq(
+    errorsIn(inv ++ ["role site(n: int = \"x\")", "  package \"nginx\"", "", "apply web -> site()"]),
+    "main.fettle:5:20 E0203 the default of `n` is an `int`, but this is a `string`"
+  )
