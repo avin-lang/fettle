@@ -143,6 +143,11 @@ factKeys(text: string) -> Vector[string] = text.split('\n').filter(l -> l.contai
   l -> l.slice(0, l.indexOf('='))
 )
 
+// Those of `factKeys` every host has in one order: not the network's, the mounts' and the hypervisor's.
+private machineKeys(text: string) -> Vector[string] = factKeys(text).filter(
+  k -> !["net.", "disk.", "virt."].exists(p -> k.startsWith(p))
+)
+
 // The facts of `alias` gathered over SSH, checked against what the image is, and the keys of the
 // script's raw output against the hand-written fixture `fixture`.
 factsOf(alias: string, distro: string, version: string, init: string, fixture: string)
@@ -161,7 +166,19 @@ factsOf(alias: string, distro: string, version: string, init: string, fixture: s
   assertEq(f.cpus >= 1, true)
   assertEq(f.memory > 0, true)
   val recorded = fs.readText(s"tests/fixtures/facts/$fixture.txt").getOrElse("")
-  assertEq(factKeys(raw.out), factKeys(recorded))
+  assertEq(machineKeys(raw.out), machineKeys(recorded))
+  assertEq(f.missing.isEmpty, true)
+  assertEq(f.kernel.nonEmpty, true)
+  assertEq(f.container, Some("docker"))
+  assertEq(f.defaultInterface, Some("eth0"))
+  assertEq(f.ipv4, Some(outOf(t, "hostname -i").trim))
+  assertEq(f.ipv6, None)
+  assertEq(f.interfaces.map(i -> i.name).mkString(" "), "eth0 lo")
+  val eth = f.interfaces.find(i -> i.name == "eth0").get
+  assertEq(eth.mac, Some(outOf(t, "cat /sys/class/net/eth0/address").trim))
+  assertEq(eth.ipv4.map(a -> a.ip).mkString(" "), f.ipv4.getOrElse(""))
+  assertEq(f.mounts.map(m -> m.path).mkString(" "), "/")
+  assertEq(f.mounts.head.size > f.mounts.head.free && f.mounts.head.free > 0, true)
   assertEq(parseFacts(recorded).map(x -> (x.distro, x.version, x.init)), Ok((distro, version, init)))
   _ = t.close()
 

@@ -1,0 +1,360 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.eval.{evaluate}
+import dev.avinlang.fettle.facts.{Facts, parseFacts, readFacts, showFacts}
+import dev.avinlang.fettle.graph.{StrV}
+import dev.avinlang.fettle.project.{checkProject}
+
+// The network, disk and machine facts (design section 5.1, decision 249): how the script's lines
+// are read, what a program sees of them, and facts that lack them.
+
+private val zeros: string = "00000000000000000000000000000000"
+
+// The facts of a Debian host whose script also printed `lines`.
+private withLines(lines: Vector[string]) -> Facts =
+  parseFacts((debianWith([]) ++ lines).map(l -> s"$l\n").mkString("")).getOrElse(facts("none"))
+
+// `interface address/prefix …` for each interface of `f`, IPv4 before IPv6.
+private addresses(f: Facts) -> string = f.interfaces.map(
+  i -> s"${i.name} ${(i.ipv4 ++ i.ipv6).map(a -> s"${a.ip}/${a.prefix}").mkString(" ")}".trim
+).mkString("; ")
+
+private defaults(f: Facts) -> string =
+  s"${f.defaultInterface.getOrElse("-")} ${f.ipv4.getOrElse("-")} ${f.ipv6.getOrElse("-")}"
+
+private ip4(dev: string, addr: string) -> string = s"net.ip4=2: $dev    inet $addr scope global $dev"
+
+private default4(dev: string, metric: int, flags: string = "0003") -> string =
+  s"net.route4=$dev 00000000 010200C0 $flags 0 0 $metric 00000000 0 0 0"
+
+private ip6(dev: string, hex: string, flags: string = "80") -> string = s"net.ip6=$hex 02 40 00 $flags $dev"
+
+private default6(dev: string, metric: string, flags: string = "00000003") -> string =
+  s"net.route6=$zeros 00 $zeros 00 fe800000000000000000000000000001 $metric 00000001 00000000 $flags $dev"
+
+// What the string expression `e` gives on a host with the facts `f`, or the errors of checking and
+// evaluating it.
+private on(f: Facts, e: string) -> string
+  val main = s"role r()\n  file \"/a\"\n    content = $e\n\ngroup web\n  host web1 at \"203.0.113.10\"\n\napply web -> r()\n"
+  val p = projectOf([("main.fettle", main)])
+  val checked = checkProject(p).filter(d -> !d.warning)
+  if !checked.isEmpty then return checked.map(d -> s"${d.code} ${d.message}").mkString("\n")
+  val r = evaluate(p.files, "web1", f)
+  if !r.diagnostics.isEmpty then return r.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n")
+  r.graph.nodes.head.field("content") match
+    Some(StrV(t)) -> t
+    _ -> "(no content)"
+
+private recordedOn(name: string) -> Facts =
+  parseFacts(fs.readText(s"tests/fixtures/facts/$name.txt").getOrElse("")).getOrElse(facts("none"))
+
+@test("the default route of the lowest metric gives the main interface and address, the first of equals")
+lowestMetric()
+  val both = [ip4("eth0", "192.0.2.10/24"), ip4("eth1", "203.0.113.10/24")]
+  assertEq(defaults(withLines(both ++ [default4("eth0", 200), default4("eth1", 100)])), "eth1 203.0.113.10 -")
+  assertEq(defaults(withLines(both ++ [default4("eth0", 100), default4("eth1", 100)])), "eth0 192.0.2.10 -")
+
+@test("a default route that is down or refuses, and a route to one network, are no default route")
+notDefault()
+  val a = ip4("eth0", "192.0.2.10/24")
+  assertEq(defaults(withLines([a, default4("eth0", 0, "0002")])), "- - -")
+  assertEq(defaults(withLines([a, default4("eth0", 0, "0201")])), "- - -")
+  assertEq(defaults(withLines([a, "net.route4=eth0 00000000 010200C0 0003 0 0 0 00000080 0 0 0"])), "- - -")
+  assertEq(
+    defaults(withLines([ip6("eth0", "20010db8000000000000000000000010"), default6("lo", "ffffffff", "00200200")])),
+    "- - -"
+  )
+
+@test("a host with no network has interfaces and addresses of none")
+noNetwork()
+  val f = withLines([])
+  assertEq(defaults(f), "- - -")
+  assertEq(f.interfaces.isEmpty, true)
+  assertEq(f.mounts.isEmpty, true)
+  assertEq(f.missing.isEmpty, true)
+
+@test("a host with IPv6 alone has its IPv6 address and interface, and no IPv4 address")
+ipv6Only()
+  val f = withLines([ip6("eth0", "20010db8000000000000000000000010"), default6("eth0", "00000400")])
+  assertEq(defaults(f), "eth0 - 2001:db8::10")
+
+@test("IPv4 and IPv6 may leave by different interfaces, and the main interface is IPv4's")
+twoDefaults()
+  val f = withLines(
+    [
+      ip4("eth0", "192.0.2.10/24"),
+      default4("eth0", 0),
+      ip6("sit1", "20010db8000000000000000000000010"),
+      default6("sit1", "00000400")
+    ]
+  )
+  assertEq(defaults(f), "eth0 192.0.2.10 2001:db8::10")
+
+@test("a default route by an interface with no address gives the interface alone")
+unnumbered()
+  assertEq(defaults(withLines(["net.link=ppp0 ", default4("ppp0", 0)])), "ppp0 - -")
+
+@test("an interface is named without its peer, and one with a peer address has a prefix of its own")
+interfaceNames()
+  assertEq(addresses(withLines([ip4("eth0@if5", "192.0.2.10/24")])), "eth0 192.0.2.10/24")
+  val tun = "net.ip4=3: tun0    inet 198.51.100.2 peer 198.51.100.1/32 scope global tun0"
+  assertEq(addresses(withLines([tun])), "tun0 198.51.100.2/32")
+
+@test("link-local addresses are left out, and their interface is kept")
+linkLocal()
+  assertEq(
+    addresses(withLines([ip4("eth0", "169.254.10.1/16"), ip6("eth0", "fe8000000000000000005efffe00530a")])),
+    "eth0"
+  )
+  assertEq(addresses(withLines([ip6("eth0", "febf0000000000000000000000000001")])), "eth0")
+  assertEq(addresses(withLines([ip6("eth0", "fec00000000000000000000000000001")])), "eth0 fec0::1/64")
+
+@test("temporary, deprecated, tentative and failed IPv6 addresses are left out")
+passingAddresses()
+  val hex = "20010db8000000000000000000000010"
+  for flags in ["01", "21", "a0", "c0", "88"]
+    assertEq(addresses(withLines(["net.link=eth0 02:00:5e:00:53:0a", ip6("eth0", hex, flags)])), "eth0")
+  assertEq(addresses(withLines([ip6("eth0", hex, "00")])), "eth0 2001:db8::10/64")
+
+@test("IPv6 addresses are in one order however the kernel lists them: routed, set by hand, by text")
+addressOrder()
+  val lines = [
+    ip6("eth0", "fd000000000000000000000000000001"),
+    ip6("eth0", "20010db8000000000000000000000022", "00"),
+    ip6("eth0", "20010db8000000000000000000000030"),
+    ip6("eth0", "20010db8000000000000000000000020")
+  ]
+  val wanted = "eth0 2001:db8::20/64 2001:db8::30/64 2001:db8::22/64 fd00::1/64"
+  assertEq(addresses(withLines(lines)), wanted)
+  assertEq(addresses(withLines(lines.reverse)), wanted)
+
+@test("an IPv6 address is written as RFC 5952 writes it")
+ipv6Text()
+  val shown = (hex: string) -> withLines([ip6("e", hex)]).interfaces.head.ipv6.head.ip
+  assertEq(shown("20010db8000000000001000000000001"), "2001:db8::1:0:0:1")
+  assertEq(shown("20010db8000000010001000100010001"), "2001:db8:0:1:1:1:1:1")
+  assertEq(shown("20010DB800000000000000000000ABCD"), "2001:db8::abcd")
+  assertEq(shown("20010db8000100000000000000000000"), "2001:db8:1::")
+  assertEq(shown("00000000000000000000000000000001"), "::1")
+  assertEq(shown("20010db8000100020003000400050006"), "2001:db8:1:2:3:4:5:6")
+
+@test("without `ip`, the routes of the networks a host is on place its addresses")
+withoutIp()
+  val lines = [
+    "net.local4=127.0.0.1",
+    "net.local4=192.0.2.10",
+    "net.local4=192.0.2.200",
+    "net.local4=203.0.113.9",
+    "net.local4=192.0.2.10",
+    default4("eth0", 0),
+    "net.route4=eth0 000200C0 00000000 0001 0 0 0 00FFFFFF 0 0 0",
+    "net.route4=eth1 C00200C0 00000000 0001 0 0 0 C0FFFFFF 0 0 0"
+  ]
+  assertEq(addresses(withLines(lines)), "eth0 192.0.2.10/24; eth1 192.0.2.200/26; lo 127.0.0.1/8")
+
+@test("the host's end of a container's network is left out unless it has an address")
+hostEnds()
+  assertEq(addresses(withLines(["net.link=veth1a2b 02:00:5e:00:53:0a"])), "")
+  assertEq(addresses(withLines([ip4("veth1", "192.0.2.10/24")])), "veth1 192.0.2.10/24")
+
+@test("a hardware address of zeros, of a tunnel, or the one macOS gives for all is none")
+hardware()
+  val mac = (t: string) -> withLines([s"net.link=e $t"]).interfaces.head.mac
+  assertEq(mac("02:00:5E:00:53:0A"), Some("02:00:5e:00:53:0a"))
+  assertEq(mac("00:00:00:00:00:00"), None)
+  assertEq(mac("02:00:00:00:00:00"), None)
+  assertEq(mac("00:00:00:00"), None)
+  assertEq(mac(""), None)
+
+@test("garbled lines of the network and the mounts are passed over")
+garbledLines()
+  val f = withLines(
+    [
+      "net.link=",
+      "net.ip4=",
+      "net.ip4=2: eth0",
+      "net.route4=eth0 zz",
+      "net.route4=eth0 0000000g 0 0003 0 0 0 0",
+      "net.local4=x",
+      "net.local4=1.2.3",
+      "net.local4=1.2.3.999",
+      "net.ip6=20",
+      s"net.ip6=$zeros zz zz zz zz eth0",
+      "net.route6=x",
+      "net.ifconfig=",
+      "net.ifconfig=\tinet",
+      "disk.df=/dev/a 1 1 1 1% /",
+      "disk.mount=ext4",
+      "disk.df=/dev/a 1 1 1 1% /",
+      "disk.mount=ext4 /dev/a /",
+      "disk.df=nothing here"
+    ]
+  )
+  assertEq(defaults(f), "- - -")
+  assertEq(f.interfaces.isEmpty, true)
+  assertEq(f.mounts.isEmpty, true)
+
+@test("mounts: escaped paths, a device with blanks, no size, and one mounted over another")
+mountLines()
+  val f = withLines(
+    [
+      "disk.mount=ext4 /dev/sdb1 /srv/a\\040b\\134040c\\011d\\012e\\043f",
+      "disk.df=/dev/sdb1 10 4 6 40% /srv/a b",
+      "disk.mount=ext4 /dev/sdc1 /gone",
+      "disk.mount=ext4 /dev/sda1 /",
+      "disk.df=/dev/sda1 100 40 -2 102% /",
+      "disk.mount=xfs /dev/sdd1 /data",
+      "disk.df=/dev/sdd1 1 0 1 0% /data",
+      "disk.mount=ext4 /dev/sde1 /data",
+      "disk.df=/dev/my disk 2 0 2 - /data"
+    ]
+  )
+  assertEq(
+    f.mounts.map(m -> s"${m.path} ${m.device} ${m.fstype} ${m.size} ${m.free}").mkString("; "),
+    "/ /dev/sda1 ext4 102400 0; /data /dev/sde1 ext4 2048 2048; /srv/a b\\040c\td\ne#f /dev/sdb1 ext4 10240 6144"
+  )
+
+@test("the hypervisor, as `systemd-detect-virt` says it or from the firmware's names")
+hypervisors()
+  val firmware = (vendor: string, product: string) -> withLines([s"virt.vendor=$vendor", s"virt.product=$product"]).vm
+  assertEq(withLines(["virt.vm=kvm"]).vm, Some("kvm"))
+  assertEq(withLines(["virt.vm=none", "virt.vendor=QEMU"]).vm, None)
+  assertEq(withLines([]).vm, None)
+  assertEq(firmware("QEMU", "Standard PC (Q35 + ICH9, 2009)"), Some("kvm"))
+  assertEq(firmware("Red Hat", "KVM"), Some("kvm"))
+  assertEq(firmware("VMware, Inc.", "VMware Virtual Platform"), Some("vmware"))
+  assertEq(firmware("innotek GmbH", "VirtualBox"), Some("oracle"))
+  assertEq(firmware("Microsoft Corporation", "Virtual Machine"), Some("microsoft"))
+  assertEq(firmware("Microsoft Corporation", "Surface Laptop"), None)
+  assertEq(firmware("Amazon EC2", "t3.micro"), Some("amazon"))
+  assertEq(firmware("Amazon EC2", "m5.metal"), None)
+  assertEq(firmware("Google", "Google Compute Engine"), Some("google"))
+  assertEq(firmware("Dell Inc.", "PowerEdge R650"), None)
+  assertEq(withLines(["virt.vendor=Unknown", "virt.product=Cloud", "virt.guest=1"]).vm, Some("vm-other"))
+
+@test("the container, as `systemd-detect-virt` says it, or by its manager's mark, or WSL's kernel")
+containers()
+  assertEq(withLines(["virt.container=lxc"]).container, Some("lxc"))
+  assertEq(withLines(["virt.container=none"]).container, None)
+  assertEq(withLines(["virt.container=none", "virt.mark=podman"]).container, Some("podman"))
+  assertEq(withLines(["virt.mark=docker"]).container, Some("docker"))
+  assertEq(withLines(["virt.mark="]).container, None)
+  val wsl = debianWith(["release=5.15.167.4-microsoft-standard-WSL2"]).map(l -> s"$l\n").mkString("")
+  assertEq(parseFacts(wsl).map(f -> f.container), Ok(Some("wsl")))
+
+@test("a program reads the main addresses, and gives a default or takes them apart where there are none")
+programAddresses()
+  val f = recordedOn("ubuntu2404")
+  assertEq(on(f, "host.ipv4.orElse(\"127.0.0.1\")"), "203.0.113.20")
+  assertEq(on(f, "host.defaultInterface.orElse(\"eth0\")"), "ens3")
+  assertEq(on(f, "host.ipv6.orElse(\"::\")"), "::")
+  assertEq(on(f, "if host.ipv6 is none then \"no\" else \"yes\""), "no")
+  assertEq(on(f, "host.allIpv4.mkString(\" \")"), "172.17.0.1 203.0.113.20 192.0.2.20")
+  assertEq(on(f, "host.allIpv6.mkString(\" \")"), "fd00::20")
+  assertEq(on(f, "\"listen ${host.ipv4}\""), "E0203 a `string?` cannot be interpolated into a string")
+
+@test("a program reads one interface by name, and asks whether there is one")
+programInterfaces()
+  val f = recordedOn("debian12")
+  assertEq(on(f, "host.interface(\"eth0\").ipv4.orElse(\"-\")"), "192.0.2.10")
+  assertEq(on(f, "host.interface(\"eth0\").ipv6.orElse(\"-\")"), "2001:db8::10")
+  assertEq(on(f, "host.interface(\"eth0\").mac.orElse(\"-\")"), "02:00:5e:00:53:0a")
+  assertEq(on(f, "host.interface(\"lo\").mac.orElse(\"-\")"), "-")
+  assertEq(
+    on(f, "host.interface(\"eth0\").ipv4Addresses.map(a -> \"${a.ip}/${a.prefix}\").mkString(\" \")"),
+    "192.0.2.10/24"
+  )
+  assertEq(
+    on(f, "host.interface(\"eth0\").ipv6Addresses.map(a -> \"${a.ip}/${a.prefix}\").mkString(\" \")"),
+    "2001:db8::10/64"
+  )
+  assertEq(on(f, "if host.interfaces.contains(\"wg0\") then \"yes\" else \"no\""), "no")
+  assertEq(on(f, "host.interfaces.keys().mkString(\" \")"), "eth0 lo")
+
+@test("a program reads one mount by its path, and the sizes compare with sizes")
+programMounts()
+  val f = recordedOn("ubuntu2404")
+  assertEq(on(f, "host.mount(\"/\").device"), "/dev/sda1")
+  assertEq(on(f, "host.mount(\"/srv/app data\").fstype"), "ext4")
+  assertEq(on(f, "host.mount(\"/boot/\").path.toString()"), "/boot")
+  assertEq(on(f, "if host.mount(\"/\").free >= 5GiB then \"room\" else \"full\""), "room")
+  assertEq(on(f, "if host.mount(\"/\").size > 1TiB then \"large\" else \"small\""), "small")
+  assertEq(on(f, "host.mounts.values().map(m -> m.fstype).unique().mkString(\" \")"), "ext4 vfat")
+  assertEq(on(f, "if host.mounts.contains(\"/data\") then \"yes\" else \"no\""), "no")
+
+@test("a program reads the kernel, the swap, the hypervisor and the container")
+programMachine()
+  val f = recordedOn("debian12")
+  assertEq(on(f, "host.kernel"), "6.1.0-28-amd64")
+  assertEq(on(f, "if host.swap < 2GiB then \"little\" else \"much\""), "little")
+  assertEq(on(f, "host.vm.orElse(\"hardware\")"), "kvm")
+  assertEq(on(f, "if host.container is none then \"a machine\" else \"a container\""), "a machine")
+  assertEq(on(recordedOn("container-debian12"), "host.container.orElse(\"none\")"), "docker")
+
+@test("an interface or a mount the host does not have stops its plan, naming those it has")
+absentEntries()
+  val f = recordedOn("debian12")
+  assertEq(
+    on(f, "host.interface(\"eth1\").ipv4.orElse(\"\")"),
+    "eval E0491 `web1` has no interface `eth1`: it has `eth0`, `lo`"
+  )
+  assertEq(on(f, "host.mount(\"/data\").device"), "eval E0492 `web1` has no mount `/data`: it has `/`, `/boot/efi`")
+  assertEq(on(withLines([]), "host.mount(\"/\").device"), "eval E0492 `web1` has no mount `/`: it has none")
+
+@test("`host.interface` and `host.mount` take one name or path, and a misspelt fact is suggested")
+checkedCalls()
+  val f = facts("debian12")
+  assertEq(
+    on(f, "host.interface().name"),
+    "E0267 `interface` takes one argument, its name (a `string`), and this call gives none"
+  )
+  assertEq(on(f, "host.interface(1).name"), "E0267 `interface`'s name is a `string`, but this is an `int`")
+  assertEq(on(f, "host.mount(1).device"), "E0267 `mount`'s path is a `path`, but this is an `int`")
+  assertEq(on(f, "host.ipv5"), "E0202 a host has no field `ipv5`")
+  assertEq(on(f, "host.mount(\"/\").used"), "E0202 `HostMount` has no field `used`")
+
+@test("facts an earlier fettle wrote load, and reading one they lack says to write them again")
+olderFacts()
+  val f = facts("old/debian12-0.0.5")
+  assertEq(on(f, "\"${host.hostname} ${host.cpus}\""), "web1 2")
+  val again = "an earlier fettle wrote them, so write them again with `fettle facts <host> --json`"
+  for (e, name) in [
+    ("host.kernel", "kernel"),
+    ("host.swap.toString()", "swap"),
+    ("host.vm.orElse(\"\")", "vm"),
+    ("host.container.orElse(\"\")", "container"),
+    ("host.defaultInterface.orElse(\"\")", "defaultInterface"),
+    ("host.ipv4.orElse(\"\")", "ipv4"),
+    ("host.ipv6.orElse(\"\")", "ipv6"),
+    ("host.allIpv4.mkString(\"\")", "allIpv4"),
+    ("host.allIpv6.mkString(\"\")", "allIpv6"),
+    ("host.interfaces.keys().mkString(\"\")", "interfaces"),
+    ("host.interface(\"eth0\").name", "interfaces"),
+    ("host.mounts.keys().mkString(\"\")", "mounts"),
+    ("host.mount(\"/\").device", "mounts")
+  ]
+    assertEq(on(f, e), s"eval E0490 the facts given do not hold `$name`: $again")
+
+@test("facts an earlier fettle wrote are shown without what they lack")
+olderShown()
+  val shown = showFacts(facts("old/debian12-0.0.5"))
+  assertEq(shown.endsWith("root             false\n"), true)
+
+@test("facts as JSON with a value of the wrong type are refused, naming it")
+wrongTypes()
+  val start = "{\"os\": \"Linux\", \"distro\": \"Arch\", \"arch\": \"Amd64\", \"init\": \"Systemd\", "
+  val read = (rest: string) -> readFacts(s"$start$rest}") match
+    Ok(_) -> "read"
+    Err(e) -> e
+  assertEq(read("\"ipv4\": null, \"vm\": \"kvm\""), "read")
+  assertEq(read("\"ipv4\": 4"), "the fact `ipv4` is not a string")
+  assertEq(read("\"swap\": \"1GiB\""), "the fact `swap` is not a number of at least 0")
+  assertEq(read("\"swap\": -1"), "the fact `swap` is not a number of at least 0")
+  assertEq(read("\"interfaces\": {}"), "the fact `interfaces` is not a list")
+  assertEq(read("\"interfaces\": [{}]"), "an interface of the facts has no `name`")
+  assertEq(read("\"interfaces\": [{\"name\": \"eth0\"}]"), "read")
+  assertEq(read("\"interfaces\": [{\"name\": \"eth0\", \"ipv4\": [{}]}]"), "an address of the facts has no `ip`")
+  assertEq(read("\"mounts\": [{\"device\": \"/dev/sda1\"}]"), "a mount of the facts has no `path`")
+  assertEq(read("\"mounts\": [{\"path\": \"data\"}]"), "the mount `data` of the facts is not an absolute path")
+  assertEq(read("\"mounts\": [{\"path\": \"/data\"}]"), "the mount `/data` of the facts has no `device`")
