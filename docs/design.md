@@ -1417,8 +1417,10 @@ user.
     Every `package` is ordered after every `aptRepository` (a known relationship, shown as "packages
     and upgrades come after package repositories", 241). Review with the user.
 54. **Services.** systemd's probe reads `LoadState`, `is-enabled`, `is-active` and
-    `NeedDaemonReload`. `enabled`, `enabled-runtime`, `alias`, `linked` and `linked-runtime` are
-    enabled; `static`, `indirect`, `generated` and `transient` units are as declared whichever way
+    `NeedDaemonReload`. `enabled`, `enabled-runtime`, `linked` and `linked-runtime` are enabled.
+    `is-enabled` answers `alias` for another name of a unit whether or not the unit is enabled
+    (Fedora's `dnf-automatic.timer` is `dnf5-automatic.timer`), so the probe then asks about the
+    unit itself, by its `Id`; `enable` and `disable` follow an alias themselves. `static`, `indirect`, `generated` and `transient` units are as declared whichever way
     (systemd decides them); a masked unit declared running or enabled cannot be planned unless it
     is declared `masked = false` (243). A unit not
     installed yet (its package comes in the same run) plans as `start, enable (not installed yet)`.

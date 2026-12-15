@@ -50,7 +50,9 @@ serviceProbes()
   assertEq(
     systemdProbe("caddy"),
     "export LC_ALL=C\nu=caddy\n" + "printf 'load=%s\\n' \"$(systemctl show -p LoadState --value \"$u\" 2>/dev/null)\"\n"
-      + "printf 'enabled=%s\\n' \"$(systemctl is-enabled \"$u\" 2>/dev/null)\"\n"
+      + "e=$(systemctl is-enabled \"$u\" 2>/dev/null)\n"
+      + "if [ \"$e\" = alias ]; then e=$(systemctl is-enabled \"$(systemctl show -p Id --value \"$u\")\" 2>/dev/null); fi\n"
+      + "printf 'enabled=%s\\n' \"$e\"\n"
       + "printf 'active=%s\\n' \"$(systemctl is-active \"$u\" 2>/dev/null)\"\n"
       + "printf 'reload=%s\\n' \"$(systemctl show -p NeedDaemonReload --value \"$u\" 2>/dev/null)\""
   )
@@ -587,6 +589,28 @@ serviceAfterPackage()
   _ = shOut(s"chmod +x ${sq(dir)}/bin/apt-get")
   assertEq(outcomesOf(e.apply(p)), "changed changed")
   assertEq(logOf(dir).lines.slice(2, 3), ["systemctl enable --now caddy"])
+  _ = fs.removeDirAll(dir)
+
+@test("a service declared by an alias of its unit is as enabled as the unit, which the alias enables and disables")
+aliasOnStub()
+  val dir = stubHost("svc-alias")
+  put(dir, "units/dnf-automatic.timer.alias", "dnf5-automatic.timer")
+  put(dir, "units/dnf5-automatic.timer.load", "loaded")
+  put(dir, "units/dnf5-automatic.timer.enabled", "disabled")
+  put(dir, "units/dnf5-automatic.timer.active", "active")
+  val on = graphOf([svc("dnf-automatic.timer", 1, upAndOn)])
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, on, "debian12")
+  assertEq(planText(p, dir).lines(1), " ~ service dnf-automatic.timer enable")
+  assertEq(outcomesOf(e.apply(p)), "changed")
+  assertEq(logOf(dir), "systemctl enable dnf-automatic.timer\n")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), on, "debian12").hasWork, false)
+  val off = graphOf([svc("dnf-automatic.timer", 1, [("enabled", BoolV(false))])])
+  val e2 = stubEngine(dir, StubTransport(dir))
+  val q = stubPlan(e2, off, "debian12")
+  assertEq(planText(q, dir).lines(1), " ~ service dnf-automatic.timer disable")
+  assertEq(outcomesOf(e2.apply(q)), "changed")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), off, "debian12").hasWork, false)
   _ = fs.removeDirAll(dir)
 
 @test("OpenRC on an Alpine stub host: added to the default runlevel and started")
