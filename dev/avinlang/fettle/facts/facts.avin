@@ -10,8 +10,9 @@ import dev.avinlang.fettle.transport.{Transport}
 // The facts of one host. `os`, `distro`, `arch` and `init` hold the variant names of `Os`, `Distro`,
 // `Cpu` and `Init`; `version` is the distribution's version (a whole number for Debian, Fedora and
 // RHEL, `24.04` for Ubuntu, `3.20` for Alpine, empty for Arch) or, for `Other`, its id; `memory` is in
-// bytes; `user` is the login user and `root` whether it is root. `kernel` is the kernel's release,
-// `swap` in bytes; `vm` and `container` name the hypervisor and the container the host runs in, if
+// bytes; `user` is the login user and `root` whether it is root. `codename` is the release's
+// `VERSION_CODENAME` (`bookworm`, `noble`), where it has a non-empty one. `kernel` is the kernel's
+// release, `swap` in bytes; `vm` and `container` name the hypervisor and the container the host runs in, if
 // any. `ipv4` and `ipv6` are the main addresses of the interface the default route of each leaves
 // by, `defaultInterface` that interface, IPv4's before IPv6's. `missing` names the facts a fixture
 // does not hold, which the program may not read.
@@ -26,6 +27,7 @@ data Facts(
     hostname: string,
     user: string,
     root: bool,
+    codename: Option[string] = None,
     kernel: string = "",
     swap: long = 0,
     vm: Option[string] = None,
@@ -40,7 +42,7 @@ data Facts(
 
 // The facts a fixture may leave out, as one written by an earlier fettle does.
 val omissible: List[string] = [
-  "kernel", "swap", "vm", "container", "defaultInterface", "ipv4", "ipv6", "interfaces", "mounts"
+  "codename", "kernel", "swap", "vm", "container", "defaultInterface", "ipv4", "ipv6", "interfaces", "mounts"
 ]
 
 private val oses: Vector[string] = ["Linux", "Darwin", "FreeBsd"]
@@ -86,6 +88,7 @@ readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
         str("hostname"),
         str("user"),
         j.get("root").flatMap(v -> v.asBool).getOrElse(false),
+        textAt(at("codename"), "codename")?,
         textAt(at("kernel"), "kernel")?.getOrElse(""),
         bytesAt(j, "swap")?,
         textAt(at("vm"), "vm")?,
@@ -173,6 +176,7 @@ factsJson(f: Facts) -> string
     s"\"root\": ${f.root}"
   ]
   val later = [
+    ("codename", jsonText(f.codename)),
     ("kernel", jsonQuote(f.kernel)),
     ("swap", s"${f.swap}"),
     ("vm", jsonText(f.vm)),
@@ -217,6 +221,7 @@ showFacts(f: Facts) -> string
     ("root", s"${f.root}")
   ]
   val later = [
+    ("codename", f.codename.getOrElse("none")),
     ("kernel", f.kernel),
     ("swap", s"${f.swap} bytes"),
     ("vm", f.vm.getOrElse("none")),
@@ -293,7 +298,7 @@ val factsScript: string = raw"""
   for fettle_f in /etc/os-release /usr/lib/os-release; do
     if [ -r "$$fettle_f" ]; then
       while IFS= read -r fettle_l || [ -n "$$fettle_l" ]; do
-        case $$fettle_l in ID=*|ID_LIKE=*|VERSION_ID=*) printf 'os-release.%s\n' "$$fettle_l" ;; esac
+        case $$fettle_l in ID=*|ID_LIKE=*|VERSION_ID=*|VERSION_CODENAME=*) printf 'os-release.%s\n' "$$fettle_l" ;; esac
       done <"$$fettle_f"
       break
     fi
@@ -420,6 +425,7 @@ parseFacts(text: string) -> Result[Facts, string]
       need(kv, "hostname")?,
       need(kv, "user")?,
       uid == 0,
+      kv.get("os-release.VERSION_CODENAME").map(v -> unquoted(v)).filter(v -> v.nonEmpty),
       need(kv, "release")?,
       number(kv.get("swap").getOrElse("0"), "swap")?,
       hypervisor(of),

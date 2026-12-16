@@ -2287,18 +2287,22 @@ class Checker(
       mismatch(expr(c, env, Some(BoolTy)), BoolTy, c, "an `if` condition")
       val a = expr(t, env, expected)
       val b = expr(f, env, expected.orElse(Some(a)))
-      if fits(b, a) then (if a == NothingTy then b else a) else if fits(a, b) then b else
-        error(
-          "E0203",
-          s"the branches of an `if` are one type: `${a.shown}` and `${b.shown}`",
-          f.extent,
-          s"a ${b.shown}"
-        )
-        ErrTy
+      val one = if t is FailE(_, _) then Some(b) else if f is FailE(_, _) then Some(a) else joined(a, b)
+      one match
+        Some(j) -> j
+        None ->
+          error(
+            "E0203",
+            s"the branches of an `if` are one type: `${a.shown}` and `${b.shown}`",
+            f.extent,
+            s"a ${b.shown}"
+          )
+          ErrTy
     MatchE(scrutinee, arms, s) ->
       val t = expr(scrutinee, env, None)
       exhaustive(t, arms.map(a -> a.pattern), s)
       var result: Ty = NothingTy
+      var seen = false
       var before: List[Pattern] = []
       for a in arms
         val bound = bindPattern(a.pattern, armType(t, before, a.pattern), false)
@@ -2308,14 +2312,20 @@ class Checker(
           scoped(bound, env),
           expected.orElse(if result == NothingTy then None else Some(result))
         )
-        if result == NothingTy || result == ErrTy then result = bt
-        else if !fits(bt, result)
-          error(
-            "E0203",
-            s"the arms of a `match` are one type: this is ${quotedWithArticle(bt.shown)} among `${result.shown}`",
-            a.body.extent,
-            s"a ${bt.shown}"
-          )
+        if a.body is FailE(_, _) then continue
+        val first = !seen
+        seen = true
+        if result == ErrTy || first then result = bt
+        else
+          joined(result, bt) match
+            Some(j) -> result = j
+            None ->
+              error(
+                "E0203",
+                s"the arms of a `match` are one type: this is ${quotedWithArticle(bt.shown)} among `${result.shown}`",
+                a.body.extent,
+                s"a ${bt.shown}"
+              )
       result
     ForE(p, over, filter, body, _) ->
       val element = forElement(over, env)
