@@ -156,6 +156,77 @@ venvAlpine() = venvOn("fettle-alpine3", "python3", "")
 @test("ssh target: a venv on rocky9 (Python 3.9), as its directory's owner: made, moved, mended, removed", timeout: 400)
 venvRocky() = venvOn("fettle-rocky9", "python3", "")
 
+// A checkout of `dir/app` from the bare repository `dir/origin.git` on the target at `revision`, an
+// environment of its requirements file, and the command `note`, which notes each change of it.
+private movedBody(h: AppHost, dir: string, revision: string, note: string) -> Vector[string] = [
+  "package \"python3-venv\"",
+  "package \"git\"",
+  s"gitCheckout \"$dir/app\"",
+  s"  repo = \"$dir/origin.git\"",
+  s"  revision = \"$revision\"",
+  s"  owner = \"${h.who}\"",
+  s"  group = \"${h.who}\"",
+  s"val env = venv \"$dir/venv\"",
+  s"  requirements = \"$dir/app/requirements.txt\"",
+  s"  owner = \"${h.who}\"",
+  s"command \"$note\"",
+  s"  run = sh\"echo ran >>$dir/log\"",
+  "  on env -> run"
+]
+
+private val movedDir: string = named("/srv/fettle-moved")
+
+// A checkout that moves to a commit with another requirements file (decision 260): the plan shows the
+// environment as one that may change and the command it would start, and the apply does both.
+@test("ssh target: a moved checkout on debian12 shows its venv and the action it starts as `*`", timeout: 400)
+movedCheckoutVenv()
+  val h = appHost("fettle-debian12", account("fettlemoved")) match
+    Some(x) -> x
+    None -> return
+  val files = scratchDir("moved-it")
+  wheelsIn(files)
+  h.ready(files, movedDir)
+  val note = named("note-moved")
+  val asOwner = (script: string) -> s"su -s /bin/sh ${h.who} -c ${sq(script)}"
+  val cfg = "git -c user.name=t -c user.email=t@example.com"
+  _ = h.sh(
+    "command -v git >/dev/null 2>&1 || { apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends git >/dev/null; }"
+  )
+  _ = h.sh(
+    asOwner(
+      s"mkdir -p ~/.config/pip && printf \"[global]\\nno-index = true\\nfind-links = $movedDir/wheels\\n\" >~/.config/pip/pip.conf"
+    )
+  )
+  _ = h.sh(s"chown ${h.who} $movedDir")
+  _ = h.sh(
+    asOwner(
+      s"set -e; cd $movedDir; git init -q --bare origin.git; mkdir src; cd src; git init -q; " + "for r in fettle-a==1.0 fettle-a==2.0; do echo $r >requirements.txt; git add requirements.txt; "
+        + s"$cfg commit -q -m \"$$r\"; git rev-parse HEAD >>commits; done; git push -q ../origin.git HEAD:refs/heads/main"
+    )
+  )
+  val commits = h.sh(s"cat $movedDir/src/commits").trim.split('\n')
+  val version = () -> h.sh(s"$movedDir/venv/bin/python -B -c 'import fettle_a; print(fettle_a.version)'").trim
+  h.body(movedBody(h, movedDir, commits(0), note))
+  h.converges()
+  assertEq(version(), "1.0")
+  assertEq(h.sh(s"cat $movedDir/log"), "ran\n")
+
+  h.body(movedBody(h, movedDir, commits(1), note))
+  val shown = h.planned()
+  assert(
+    shown.contains(
+      s"* venv $movedDir/venv may change: it reads $movedDir/app/requirements.txt, in `gitCheckout $movedDir/app`, which changes first"
+    ),
+    shown
+  )
+  assert(shown.contains(s"* command $note run if venv $movedDir/venv changes"), shown)
+  assert(shown.contains("0 actions. 1 resource may change, 1 action may run."), shown)
+  h.converges()
+  assertEq(version(), "2.0")
+  assertEq(h.sh(s"cat $movedDir/log"), "ran\nran\n")
+  _ = fs.removeDirAll(files)
+  h.close(movedDir)
+
 private val npmDir: string = named("/srv/fettle-npm")
 
 // The package of the test's registry, in a scope of this run's own.
