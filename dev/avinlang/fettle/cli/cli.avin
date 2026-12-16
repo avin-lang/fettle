@@ -5,7 +5,7 @@ import avin.io
 import avin.process
 import dev.avinlang.fettle.localfile
 import dev.avinlang.fettle.pkg
-import dev.avinlang.fettle.pkg.{defaultCache}
+import dev.avinlang.fettle.pkg.{defaultCache, manifestFile, requireFettle}
 import dev.avinlang.fettle.vault
 import dev.avinlang.fettle.vault.{Editing, Sources, Vaults, editorOf}
 import dev.avinlang.fettle.syntax.{Diagnostic, parseSource}
@@ -17,15 +17,13 @@ import dev.avinlang.fettle.facts.{factsJson, gather, readFacts, showFacts}
 import dev.avinlang.fettle.graph.{showGraph}
 import dev.avinlang.fettle.select.{AppliedRoles}
 import dev.avinlang.fettle.hosts.{Reach, adHoc, inInventory, loginOf, reachOf as hostReach}
+import dev.avinlang.fettle.version.{version}
 
 import dev.avinlang.fettle.transport.{
   ChangedKey, KnownKey, LocalTransport, NoBecome, PinnedKey, UnknownKey, connectSsh, hostKeyOf, trustHostKey
 }
 
 import dev.avinlang.ssh
-
-// The version, the package manifest's.
-val version: string = "0.0.6"
 
 // A command: its name, the forms it is written in, what it does, and whether it takes the vault
 // options.
@@ -344,7 +342,8 @@ checkedLine(dir: string, p: Project) -> string
 
 // `fettle fmt [--check] [files or directories…]`: each file written in its canonical form, or with
 // `--check` only named when it is not in it. A directory stands for every `.fettle` file under it, and
-// one that holds none is an error; with no argument it is the current directory.
+// one that holds none is an error; with no argument it is the current directory. No file is read where
+// the project of one needs a later fettle.
 fmt(args: Vector[string]) -> int = say(fmtAnswer(args))
 
 // What `fettle fmt` answers for `args`.
@@ -369,6 +368,9 @@ fmtAnswer(args: Vector[string]) -> Answer
       names ++= found.map(rel -> under(g, rel))
     else
       names += g
+  requireFettle(names) match
+    Ok(_) -> ()
+    Err(e) -> return Answer(1, "", s"fettle: $e\n")
   for name in names
     val text = localfile.readText(name) match
       Ok(t) -> t
@@ -596,12 +598,13 @@ configOf(file: Option[string]) -> Result[ssh.SshConfig, string] = (file match
 
 // How to reach the host `r` names, and the SSH configuration: a host of the inventory in `r.dir`
 // where it holds one by that name, otherwise `[user@]host[:port]`, an alias of the configuration among
-// them. The command line's known-hosts file and `--accept-new` go over what the inventory says.
+// them. A `r.dir` that was not given and cannot be loaded is no project, unless it has a
+// `fettle.hocon`. The command line's known-hosts file and `--accept-new` go over what the inventory says.
 reachOf(r: Remote) -> Result[(Reach, ssh.SshConfig), string]
   val config = configOf(r.sshConfig)?
   val inventory: Option[Project] = if r.name.contains("@") then None else load(r.dir) match
     Ok(p) -> if inInventory(p.files, r.name) then Some(p) else None
-    Err(e) -> if r.dirGiven then return Err(s"fettle: $e") else None
+    Err(e) -> if r.dirGiven || fs.exists(under(r.dir, manifestFile)) then return Err(s"fettle: $e") else None
   val reach = inventory match
     Some(p) ->
       if report(p, checkProject(p)) > 0 then return Err(s"fettle: the project in ${r.dir} has errors")

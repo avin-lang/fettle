@@ -2781,7 +2781,8 @@ user.
     (decided by the user; fettle's answer to Ansible Galaxy, with no registry server). (a) A project
     declares them in `fettle.hocon` at its root: `dependencies { ufw { git =
     "github.com/fettleops/ufw", version = "1.2.0" } }`, with an optional `name`; a version is three
-    numbers and its git tag is `v1.2.0`. The manifest is read as a HOCON subset (objects, quoted or
+    numbers and its git tag is `v1.2.0`. A block `package` says what the project or package itself is
+    and the oldest fettle it needs (258). The manifest is read as a HOCON subset (objects, quoted or
     bare strings, `//` and `#` comments); any other setting is an error naming its line. (b) Versions
     are chosen as Go chooses them: every version the project's manifest names, and every version the
     packages' own `fettle.hocon` files name, is reached, and of each package the latest reached is
@@ -2798,18 +2799,20 @@ user.
     names. `fettle update [<package>]` sets each dependency, or the one named, to its newest tag; a
     package only another package needs is added to the manifest, which raises its minimum. `fettle
     vendor` copies the recorded packages into `vendor/<name>`; while `vendor/` exists, loads read
-    there, never fetch, and still check the sum, and `get` and `update` copy it again. The root's
-    `vendor/` is therefore never a module of the project. (e) Packages are fetched with the system's
+    there, never fetch, and still check the sum (which finds the copy, 258), and `get` and `update`
+    copy it again. The root's `vendor/` is therefore never a module of the project.
+    (e) Packages are fetched with the system's
     `git` (`clone --depth 1 --branch v…`, hooks off) into the platform's cache,
     `~/Library/Caches/fettle/pkg/<url>@<commit>` on macOS, `$XDG_CACHE_HOME/fettle/pkg/…` elsewhere,
     and made read-only; a load whose cache lacks a recorded package fetches it by its tag and refuses
     a tag that now names another commit. A fetch failure names the URL and git's standard error. (f)
-    A package's name (its URL's last segment, or `name`) is a top-level module: its root module is
-    `ufw`, its `kinds/` `ufw.kinds`, so `import ufw.{allow}` and `import ufw.kinds.{Rule}`. Inside a
-    package, imports name its own modules as from its root (`import kinds.{Rule}`), and an import whose
-    first name is a package it depends on names that package. Its files stand among the project's as
-    `ufw@v1.2.0/…`, which diagnostics show. `private` keeps a declaration in its module, so out of the
-    package (`E0232`). A project module whose first name is a package's is `E0157`, once a module.
+    A package's name (the `name` of its dependency, else its own, else its URL's last segment, 258) is
+    a top-level module: its root module is `ufw`, its `kinds/` `ufw.kinds`, so `import ufw.{allow}`
+    and `import ufw.kinds.{Rule}`. Inside a package, imports name its own modules as from its root
+    (`import kinds.{Rule}`), and an import whose first name is a package it depends on names that
+    package. Its files stand among the project's as `ufw@v1.2.0/…`, which diagnostics show. `private`
+    keeps a declaration in its module, so out of the package (`E0232`). A project module whose
+    first name is a package's is `E0157`, once a module.
     (g) A package's templates, `local(…)` files and `source` paths (relative to the package there,
     not absolute) are read inside it: a literal path that is absolute or holds `..` is `E0282`, a
     computed one `E0324` at evaluation, and a link that leads out of the package is no file; a
@@ -4270,6 +4273,41 @@ user.
     at a time (`printed`, the fan-out's writer), so `fettle apply web1 --yes > log`, `| tee` and a CI
     log show a run as it goes, as a terminal does, and lines on the two streams keep their order
     where both lead to one place. A flush per line costs nothing beside the command the line reports.
+258. **`package` in `fettle.hocon` says what a project or package is, and the oldest fettle that can
+    load it** (2026-12-15; completes 212). `package { name = "postgresql", description = "…",
+    license = "ISC", fettle = "0.0.7" }`, the block and each field optional. (a) **`fettle`** is a
+    minimum, met by that version and every later one, compared number by number; there is no range
+    and no upper limit, as fettle's versions only add, and one that breaks a package could not have
+    been foreseen in it. The project and every package reached are held to it by every command that
+    loads a project and by `get`, `update` and `vendor`. `fmt` holds each file to the nearest
+    `fettle.hocon` above it, judging nothing else there. No `.fettle` file is read first. A project is
+    told "fettle.hocon:5: this project needs fettle 0.0.7 or later, and this is fettle 0.0.6; upgrade
+    fettle (`brew upgrade fettle`)"; of a package, "the package `<url>` v2.0.1, needed by the
+    project, needs …", or needed by the package that asked for it. The first refusal ends the
+    command, as one upgrade cures them all. `get` and `update` then write nothing, and never pick an
+    older tag in silence: `get <url>@<version>` asks for one. A host named in a
+    directory whose `fettle.hocon` is refused is not taken for an ad hoc one. (b) **`fettle` is read
+    first**: the refusal comes before any other error in the manifest, so one with fields of a later
+    fettle says to upgrade and not that a field is unknown. A list is read though no field takes one, and the need holds although what follows
+    it cannot be read; so it is best written early. (c) **A development build** is the version its
+    tree states, the last release's, as avin's is: a package that names a release not yet made is
+    refused by it. A version means something once it is released, and a suffix such as `-dev` would be
+    a second form of version for the sake of fettle's own authors. (d) **`name`** is the module the
+    package is imported by where the dependency gives none: the dependency's `name`, the package's,
+    the URL's last segment, in that order, so `fettle-ufw` can be imported as `ufw`. It is the name
+    `get`, `update` and `vendor` print before the URL, the label `get` gives a new dependency, the
+    directory in `vendor/`, and what diagnostics show (`ufw@v1.2.0/main.fettle`); an error in a
+    package's own manifest names the file by the URL, as the name is in it. Names are settled once
+    the versions are chosen, from the chosen version's manifest. A name is letters, digits and `_`,
+    not starting with a digit, and no reserved word, wherever it comes from. A dependency `update`
+    adds for a package that another one names gets the `name` that one gives it. (e) **A copy in
+    `vendor/` is found by the hash `fettle.sum` records**, not by a name that may stand in the copy,
+    so nothing is read from a tree before the tree is checked; the directory of the dependency's
+    `name` or of the URL's last segment is tried first. (f) **`description` and `license`** are kept
+    for a package index and held only to being strings. **`version` is refused**: the git tag is the
+    version, and a second one could disagree with it. Any other field or block is an error. (g) These
+    errors have no code, like every other error of loading a project: they end the command before
+    there is a program to check.
 259. **A checkout waits for what the same run makes for it: its owner, its credentials, an empty
     home.** (a) **The owner**: where the host has no account of the `owner`'s name, the probe says so
     and reads nothing from `repo`. The checkout plans when a `user` of that name, a `package` other

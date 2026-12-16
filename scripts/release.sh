@@ -2,7 +2,7 @@
 # Builds the release tarball of fettle: scripts/release.sh <version> --out <dir>
 #
 # It refuses unless the working tree is clean, <version> is three numbers, and both avin.hocon's
-# package version and `val version` in dev/avinlang/fettle/cli/cli.avin are <version>. Then it builds
+# package version and `val version` in dev/avinlang/fettle/version/version.avin are <version>. Then it builds
 # fettle with $AVIN (default: `avin` on PATH), and checks the staged executable: `--version` prints
 # exactly `fettle <version>`, `otool -L` (or $OTOOL) lists only libraries under /usr/lib/, and
 # `check examples/ubuntu-vps` passes. It writes <dir>/fettle-<version>-darwin-arm64.tar.gz, whose
@@ -98,7 +98,7 @@ manifest_version() {
 
 # The version the executable reports: `val version: string = "…"` of the cli package.
 source_version() {
-    sed -n 's/^val version: string = "\([^"]*\)".*/\1/p' "$repo/dev/avinlang/fettle/cli/cli.avin" | sed -n 1p
+    sed -n 's/^val version: string = "\([^"]*\)".*/\1/p' "$repo/dev/avinlang/fettle/version/version.avin" | sed -n 1p
 }
 
 check_version() {
@@ -116,17 +116,17 @@ check_version() {
     have=$(manifest_version)
     if [ "$have" != "$version" ]; then
         echo "avin.hocon gives the package version \`$have\`, not $version: change it there (and \`val version\` in"
-        echo "dev/avinlang/fettle/cli/cli.avin), commit, and run this again"
+        echo "dev/avinlang/fettle/version/version.avin), commit, and run this again"
         return 1
     fi
     echo "avin.hocon gives the package version $version"
     have=$(source_version)
     if [ "$have" != "$version" ]; then
-        echo "dev/avinlang/fettle/cli/cli.avin gives \`val version\` \`$have\`, not $version: change it there"
+        echo "dev/avinlang/fettle/version/version.avin gives \`val version\` \`$have\`, not $version: change it there"
         echo "(avin.hocon is right), commit, and run this again"
         return 1
     fi
-    echo "dev/avinlang/fettle/cli/cli.avin gives val version $version"
+    echo "dev/avinlang/fettle/version/version.avin gives val version $version"
 }
 
 build() {
@@ -138,7 +138,7 @@ check_executable() {
     first=$("$bin" --version)
     if [ "$first" != "fettle $version" ]; then
         echo "the staged executable says \`$first\`, not \`fettle $version\`: \`val version\` in"
-        echo "dev/avinlang/fettle/cli/cli.avin is not avin.hocon's"
+        echo "dev/avinlang/fettle/version/version.avin is not avin.hocon's"
         return 1
     fi
     echo "the staged executable says: $first"

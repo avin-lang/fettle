@@ -1,9 +1,9 @@
 #!/bin/sh
 # Tests scripts/release.sh: a copy of it runs in a private git repository holding this tree's
-# avin.hocon, .gitignore, cli.avin and an examples/ubuntu-vps directory, with a stub in place of the
+# avin.hocon, .gitignore, version.avin and an examples/ubuntu-vps directory, with a stub in place of the
 # compiler and of otool (release_stub.sh), so nothing is built and no tag, release or formula is
 # involved. The script refuses a dirty tree, a version that is not three numbers, an avin.hocon whose
-# package version is another, a cli.avin whose `val version` is another (each says which is wrong),
+# package version is another, a version.avin whose `val version` is another (each says which is wrong),
 # an executable that says another version, a build that fails, a library outside /usr/lib/, a failing
 # `check` of the example, a staging directory with a file too many, and an --out inside the tree;
 # what it writes is the tarball and its logs, and it makes no tag.
@@ -23,15 +23,15 @@ g() { git -c user.name=test -c user.email=test@example.invalid -c core.hooksPath
 
 version=$(grep -o 'version = "[^"]*"' "$root/avin.hocon" | sed -n 1p | sed 's/.*"\(.*\)"/\1/')
 [ -n "$version" ] || fail "cannot read the version of $root/avin.hocon"
-cli=dev/avinlang/fettle/cli/cli.avin
+source=dev/avinlang/fettle/version/version.avin
 
 # tree NAME: a committed copy of what a release reads, as $work/NAME/tree.
 tree() {
     tree="$work/$1/tree"
     out="$work/$1/out"
-    mkdir -p "$tree/scripts" "$tree/$(dirname "$cli")" "$tree/examples/ubuntu-vps"
+    mkdir -p "$tree/scripts" "$tree/$(dirname "$source")" "$tree/examples/ubuntu-vps"
     cp "$root/avin.hocon" "$root/.gitignore" "$tree/"
-    cp "$root/$cli" "$tree/$cli"
+    cp "$root/$source" "$tree/$source"
     printf 'an example\n' > "$tree/examples/ubuntu-vps/inventory.fettle"
     cp "$here/release.sh" "$tree/scripts/release.sh"
     cp "$here/release_stub.sh" "$work/$1/stub.sh"
@@ -115,17 +115,17 @@ refused version 02-version
 release version 1.2
 refused version 02-version
 
-# avin.hocon right, cli.avin left behind: the refusal names cli.avin.
+# avin.hocon right, version.avin left behind: the refusal names version.avin.
 tree cliold
-awk '/^val version: string = /{print "val version: string = \"0.0.0\""; next} {print}' "$tree/$cli" > "$work/cliold/cli.avin"
-cp "$work/cliold/cli.avin" "$tree/$cli"
+awk '/^val version: string = /{print "val version: string = \"0.0.0\""; next} {print}' "$tree/$source" > "$work/cliold/version.avin"
+cp "$work/cliold/version.avin" "$tree/$source"
 g -C "$tree" commit -q -a -m cli
 release cliold "$version"
 refused cliold 02-version
-said cliold "cli.avin gives \`val version\` \`0.0.0\`"
+said cliold "version.avin gives \`val version\` \`0.0.0\`"
 grep -q "^step 03-build" "$work/cliold/said" && fail "cliold: it built with the versions disagreeing"
 
-# cli.avin right, avin.hocon left behind: the refusal names avin.hocon.
+# version.avin right, avin.hocon left behind: the refusal names avin.hocon.
 tree hoconold
 release hoconold 99.0.1
 refused hoconold 02-version
@@ -134,8 +134,8 @@ said hoconold "avin.hocon gives the package version \`$version\`, not 99.0.1"
 # The package's version is its block's, on one line or several, wherever a dependency's is.
 tree manifest
 printf 'dependencies {\n  ssh { git = "g", version = "99.0.1" }\n}\n\npackage {\n  name = "fettle"\n  version = "7.8.9"\n}\n' > "$tree/avin.hocon"
-awk '/^val version: string = /{print "val version: string = \"7.8.9\""; next} {print}' "$tree/$cli" > "$work/manifest/cli.avin"
-cp "$work/manifest/cli.avin" "$tree/$cli"
+awk '/^val version: string = /{print "val version: string = \"7.8.9\""; next} {print}' "$tree/$source" > "$work/manifest/version.avin"
+cp "$work/manifest/version.avin" "$tree/$source"
 g -C "$tree" commit -q -a -m manifest
 release manifest 99.0.1
 refused manifest 02-version
