@@ -10,6 +10,10 @@ module dev.avinlang.fettle.shell
 data Command
   Program(program: string, args: Vector[string])
   Shell(text: string)
+  // Shell text given `input` on its standard input, which a probe script reads from its own input
+  // and never holds as text (decision 269): a secret reaches a probe so. Rendered, it is its text
+  // alone.
+  Fed(text: string, input: string)
 
 // How one command of a probe script ended: its exit code (128 plus the signal for one killed by a
 // signal, as the shell reports it), and its standard output and standard error, bytes that are not
@@ -109,12 +113,45 @@ impl Command
       Ok(words.mkString(" "))
     Shell(t) if holdsNul(t) -> Err(nulError("the shell text"))
     Shell(t) -> Ok(t)
+    Fed(t, _) if holdsNul(t) -> Err(nulError("the shell text"))
+    Fed(t, _) -> Ok(t)
 
 // `c` as the probe script runs it: shell text through `/bin/sh -c`, so a syntax error in it fails
-// this command alone; a program as its words.
-private isolated(c: Command) -> Result[string, string] = c match
+// this command alone; a program as its words. A `Fed` command is the `n`th of the script so: its
+// input, which the script read into the variable `fettle_in<n>` before anything else, is written
+// back to its bytes by the shell's own `printf` and piped to it, so it is in no command's arguments.
+private isolated(c: Command, n: int) -> Result[string, string] = c match
   Shell(t) -> quote(t).map(q -> s"/bin/sh -c $q")
+  Fed(t, _) -> quote(t).map(q -> s"printf '%b' \"$$fettle_in$n\" | /bin/sh -c $q")
   _ -> c.render
+
+// The inputs of the `Fed` commands among `commands`, in their order, each as one line that a probe
+// script reads with `IFS= read -r` and `printf '%b'` writes back: printable ASCII but `\` as it is,
+// every other byte as `\0` and three octal digits.
+feedLines(commands: Vector[Command]) -> string
+  val out = StringWriter()
+  for c in commands
+    c match
+      Fed(_, input) ->
+        var i = 0
+        while i < input.byteLength
+          val b = int(input.byteAt(i)) & 255
+          if b >= 32 && b < 127 && b != 92 then out.writeChar(char(b))
+          else out.write(s"\\0${b / 64}${b / 8 % 8}${b % 8}")
+          i += 1
+        out.write("\n")
+      _ -> ()
+  out.text
+
+// The lines of a probe script that read the inputs of the `Fed` commands among `commands` into
+// `fettle_in<n>`, `n` each one's place, before any command runs.
+private feedReads(commands: Vector[Command]) -> string
+  val out = StringWriter()
+  for (c, n) in commands.zipWithIndex
+    c match
+      Fed(_, _) -> out.write(s"IFS= read -r fettle_in$n || exit 125\n")
+      _ -> ()
+  out.text
 
 // The shell variable holding the probe script's scratch directory.
 private val scratch: string = "fettle_d"
@@ -125,7 +162,9 @@ private val scratch: string = "fettle_d"
 // output goes to a file first and is counted with `wc -c`, so no output, however it looks, is taken for
 // a header. The script begins with `<marker> begin` and ends with `<marker> end`; `marker` is a word
 // the output cannot guess, a fresh random one per script. Its scratch directory (from `mktemp -d`) is
-// removed on exit; failing to make one exits with 125 before `begin`.
+// removed on exit; failing to make one exits with 125 before `begin`. The inputs of its `Fed`
+// commands are the script's own standard input, `feedLines(commands ++ ahead)`, read before `begin`
+// (a missing one exits with 125 too), so the script's text holds none of them.
 //
 // The commands of `ahead` run after them, for at most `seconds` seconds in all, in a subshell that is
 // killed at that time, so that one that hangs keeps nothing from the others' outputs. Each has its
@@ -145,9 +184,10 @@ probeScript(
   )
   out.write(s"trap 'rm -rf \"$$$scratch\"' EXIT\n")
   out.write("trap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n")
+  out.write(feedReads(commands ++ ahead))
   out.write(s"printf '%s begin\\n' $marker\n")
   for (c, i) in commands.zipWithIndex
-    val line = isolated(c)?
+    val line = isolated(c, i)?
     out.write(s"(\n$line\n) >\"$$$scratch/o\" 2>\"$$$scratch/e\" </dev/null\n")
     out.write(
       s"printf '%s %s %s %s %s\\n' $marker $i \"$$?\" $$(wc -c <\"$$$scratch/o\") $$(wc -c <\"$$$scratch/e\")\n"
@@ -166,8 +206,8 @@ private aheadLines(ahead: Vector[Command], from: int, marker: string, seconds: i
   val out = StringWriter()
   out.write("(\n")
   for (c, k) in ahead.zipWithIndex
-    val line = isolated(c)?
     val i = from + k
+    val line = isolated(c, i)?
     out.write(s"(\n$line\n) >\"$d/$i.o\" 2>\"$d/$i.e\" </dev/null\necho \"$$?\" >\"$d/$i.c\"\n")
   out.write(") >/dev/null 2>&1 &\nfettle_p=$!\n")
   out.write(

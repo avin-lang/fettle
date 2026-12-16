@@ -405,7 +405,8 @@ data      = "data" Name ["(" params ")"] [NEWLINE INDENT {variant} DEDENT]
 val       = ["private"] "val" pattern "=" expr
 fn        = ["private"] Name "(" params ")" "->" type "=" expr
 role      = ["private"] "role" name "(" params ")" block
-kind      = ["private"] "kind" name "(" params ")" NEWLINE INDENT {part} DEDENT
+kind      = ["private"] "kind" name "(" kparam {"," kparam} ")" NEWLINE INDENT {part} DEDENT
+kparam    = ["key"] param                                // decision 268
 part      = ("probe" | "ok" | "apply" | "show") "=" expr   // each once
 block     = INDENT {stmt} DEDENT
 stmt      = resource | "val" pattern "=" expr | if | for | match | call [after]
@@ -2698,7 +2699,8 @@ user.
     parameter the kind's own parts read. Its other parameters are its fields, required unless they
     have a default (`E0245`, `E0202`, `E0207`), the graph's node holding every parameter, the title's
     and the defaults included, so a reference reads any of them (`s.value`) and orders after it.
-    Its identity is kind and title, as for most built-in kinds. Review with the user.
+    Its identity is kind and title, as for most built-in kinds. (Revised by decision 268: the
+    parameters a kind marks `key` identify a resource beside its title.) Review with the user.
 204. **Planning and applying a kind's resource.** Its `probe` is one command of the host's batch
     probe. A status of 126 or 127 means the command could not be run at all and leaves the resource
     unplanned ("its probe could not be run"), unless something applied before it may still install
@@ -2714,7 +2716,9 @@ user.
     input, and that step's error output is withheld from reports, as a `command`'s is. `probe` takes a
     string on its standard input (piped by `printf` inside the probe script) but never a secret
     (`E0281` where the checker sees it, and an error of the resource where a function hides it),
-    because the probe script travels as the SSH command line, where a secret has no place. Inside
+    because the probe script travels as the SSH command line, where a secret has no place.
+    (Revised by decision 269: a probe takes a secret on its standard input, which the probe script
+    reads from its own input, never its text; `E0281` is retired.) Inside
     `as "user"` both commands run through `su` as a `command`'s do, which needs a root login. Review
     with the user.
 206. **Editors.** The grammar reserves `kind` and colours a declared kind's name, after `kind`, as
@@ -4570,3 +4574,43 @@ user.
     Its message is a `string` (E0203), the arm's pattern binds names the message may use, and the
     `match` must still cover every value (E0204). `fettle fmt` keeps it on its line; an arm with a
     block still ends its line at the `->`.
+268. **A kind names the parameters that identify it beside its title: `key`** (user, 2026-12-16;
+    revises 203's "its identity is kind and title"). (a) **Syntax**: a kind's parameter written
+    `key name: T` identifies its resources together with the title, so
+    `kind pgExtension(name: string, key database: string)` lets one host hold `pgExtension
+    "pgcrypto"` in several databases. `key` is a word only before a parameter's name, so a
+    parameter may still be named `key` (`key key: string`); `fettle fmt` keeps it; only a kind's
+    parameters take it. A kind with none is identified by its title alone, as before. (b) **Types**:
+    a `key` parameter is a `string`, a `path` (made normal) or an `int` (`E0332`), the text a plan
+    names it by, so never a secret, an optional value or a collection; it may have a default,
+    which a resource leaving it unset is identified by. The title is marked by nothing: it
+    identifies already (`E0333`). (c) **Names**: a keyed resource is named by its kind, its title
+    and each `key` parameter as `name=value` in the kind's order, the value quoted when it is empty
+    or holds a space, a quote, a backslash or a control character, and cut short past 40
+    characters in messages as a long key is: `~ pgExtension pgcrypto database=app`, `E0218`,
+    `E0401`, `fettle graph`'s edges and triggers. The comparison uses every value whole, quoted the
+    same way, so no two lists of values make one identity. (d) **Clashes**: two declarations clash
+    only when the kind, the title and every `key` value match; then they merge when identical and
+    are `E0401` when they differ, `E0218` in a role where each value is written as a literal (or
+    left to a literal default), the graph comparing the rest once evaluated. (e) **References**: a
+    resource is named from `on … -> action` and `after …` by the `val` bound to it, which holds
+    its whole identity, so `val app = pgExtension "pgcrypto"` with `database = "app"` and then
+    `on app -> restart` is that resource and no other of its title; a pending action records the
+    key beside the title (decision 214) and is read back as the same resource.
+269. **A probe takes a secret on its standard input** (user, 2026-12-16; revises 205's "never a
+    secret" and retires `E0281`). (a) **Syntax**: as `apply` does, `probe = cmd("pgcheck",
+    name).stdin(password)`; a secret stays refused in a probe's arguments (`E0209`) and in `show`
+    (`E0210`). (b) **The batch probe** (decision 28): the probe script holds no secret. Each
+    command given one reads it from the script's own standard input, the transport's `input`
+    (decision 29), which after decision 211's script, or `sudo`'s password, carries one line per
+    such command in the script's order: printable ASCII but `\` as it is, every other byte as `\0`
+    and three octal digits. The script reads every line with `IFS= read -r fettle_in<n>` before
+    `begin` (exiting with 125 where one is missing, so no command runs on a short input), and pipes
+    each back to its command with the shell's own `printf '%b'`, a builtin, so the secret is in no
+    process's arguments and in no environment, `ps` showing only `/bin/sh -c <script>`. One command
+    given two secrets is two probes, never answered from the other's run. (c) **Reports**: the plan
+    still shows the parameter as `(secret)`; a probe's output may repeat what it read, so the text
+    of the secret is written `(secret)` wherever the resource's `show` and a part that stops
+    (`its `ok` stopped: …`, `it did not converge: …`) would hold it, and a probe given a secret that
+    cannot be run (126, 127) has its error output withheld, as `apply`'s is. Inside `as "user"` the
+    probe runs through `su` with the secret on its input, as `apply` does.

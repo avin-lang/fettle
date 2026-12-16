@@ -17,7 +17,7 @@ import dev.avinlang.fettle.kinds.{
 import dev.avinlang.fettle.fmt.{showExpr}
 
 import dev.avinlang.fettle.graph.{
-  ResourceId, authorizedKeyResource, identityField, iniKey, keyedResource, versionError, versionHelp
+  ResourceId, authorizedKeyResource, identityField, iniKey, keyedResource, ownKeyResource, versionError, versionHelp
 }
 
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InSingle}
@@ -177,8 +177,6 @@ class Checker(
   private val laterOns = Buffer[Buffer[(string, Expr, List[Local])]]()
   // The calls each fn and role makes, for the cycle check, by their qualified names.
   private val calls = Table[string, Buffer[(string, Span)]]()
-  // Where the last `.stdin(…)` given a secret stands, so a kind's `probe` can refuse one.
-  private var secretStdin: Option[Span] = None
   // The names the `val`s of the kind being checked bind after the line being checked.
   private var laterVals: List[string] = []
   private var caller = ""
@@ -673,8 +671,9 @@ class Checker(
 
   // A `kind` declaration (section 2.6). Its first parameter is its title, a `string` or a `path`; no
   // parameter takes the name `probe`, which its parts read, or the name of a field every resource
-  // has. Its block sets each part once: `probe` a `Command` over the parameters, with no secret on
-  // its standard input; `ok` a `bool`, `apply` a `Command` and `show` a `string`, each over the
+  // has; a parameter marked `key` is a `string`, a `path` or an `int`, and the title is not marked.
+  // Its block sets each part once: `probe` a `Command` over the parameters, which may take a secret
+  // on its standard input; `ok` a `bool`, `apply` a `Command` and `show` a `string`, each over the
   // parameters and the probe's result, `probe`; `makes`, which it may leave out, a `[path]` over the
   // parameters alone, as a plan reads it before any probe. Each action it declares is a `Command` over the
   // parameters alone, as it runs when a trigger fires whatever the probe found, and has a name of
@@ -705,6 +704,26 @@ class Checker(
       if p.name == "probe" || commonFields.exists(f -> f.name == p.name)
         val why = if p.name == "probe" then "the probe's result" else "a field every resource has"
         error("E0280", s"a kind's parameter cannot be named `${p.name}`, which names $why", p.span, "reserved name")
+    // The parameters marked `key` identify a resource beside its title (decision 268): text a plan
+    // names it by, so a `string`, a `path` or an `int`, never a secret.
+    k.params.headOption.filter(t -> t.identifies).foreach(t ->
+      error(
+        "E0333",
+        s"`${t.name}` is the title of `${k.name}`, which identifies its resources already",
+        t.span,
+        "the title",
+        "`key` marks the parameters that identify a resource beside its title"
+      ))
+    for p in k.keyParams
+      val ty = reportedType(p.declared)
+      if ty != StrTy && ty != PathTy && ty != IntTy && ty != ErrTy
+        error(
+          "E0332",
+          s"a kind's `key` parameter is a `string`, a `path` or an `int`, and `${p.name}` is ${quotedWithArticle(ty.shown)}",
+          p.declared.extent,
+          "cannot identify a resource",
+          "a plan names a resource by its key parameters, so a secret, a list or an optional value cannot be one"
+        )
     val params = bindParams(k.params)
     // A parameter named `probe` is reported above, and binding the result over it again is not.
     val probed =
@@ -729,17 +748,8 @@ class Checker(
           seen += name
           name match
             "probe" ->
-              secretStdin = None
               mismatch(expr(value, plain, Some(CommandTy)), CommandTy, value, "a kind's `probe`")
               withoutProbe(value, "a kind's `probe`", "it is the command whose result it would read", readers)
-              secretStdin.foreach(at ->
-                error(
-                  "E0281",
-                  "a kind's `probe` cannot take a secret on its standard input",
-                  at,
-                  "a secret",
-                  "a probe runs inside the host's probe script, whose text is no place for a secret; give the secret to `apply`"
-                ))
             "ok" -> mismatch(expr(value, withProbe, Some(BoolTy)), BoolTy, value, "a kind's `ok`")
             "apply" -> mismatch(expr(value, withProbe, Some(CommandTy)), CommandTy, value, "a kind's `apply`")
             "show" -> mismatch(expr(value, withProbe, Some(StrTy)), StrTy, value, "a kind's `show`")
@@ -1897,12 +1907,20 @@ class Checker(
               Some(l) -> section.flatMap(e -> literalOf(e)).map(s -> iniKey(Some(s), l))
               None -> None
             val sectionShown = section.map(s -> s"${showExpr(s)} ").getOrElse("")
-            // The text that tells two apart, and the name a message gives them.
-            val (key, named) = (line, written) match
-              (_, Some(l)) -> (s"${r.kind} $t\n$l", keyId.getOrElse(keyedResource(r.kind, t, l)).shown)
-              (Some(v), None) ->
-                (s"${r.kind} $t\n$sectionShown${showExpr(v)}", s"${r.kind} $t $sectionShown${showExpr(v)}")
-              _ -> (s"${r.kind} $t", s"${r.kind} $t")
+            // The text that tells two apart, and the name a message gives them. A program's own kind
+            // with `key` parameters is its title and their values (decision 268), compared here only
+            // where each is written as a literal (or left to a literal default); an empty key is one
+            // the graph compares once evaluated.
+            val (key, named) = findKind(r.kind).filter(k -> !k.keyParams.isEmpty) match
+              Some(k) -> ownWritten(r, t, k) match
+                Some(id) -> (s"${r.kind} $t\n${id.key.getOrElse("")}", id.shown)
+                None -> ("", "")
+              None -> (line, written) match
+                (_, Some(l)) -> (s"${r.kind} $t\n$l", keyId.getOrElse(keyedResource(r.kind, t, l)).shown)
+                (Some(v), None) ->
+                  (s"${r.kind} $t\n$sectionShown${showExpr(v)}", s"${r.kind} $t $sectionShown${showExpr(v)}")
+                _ -> (s"${r.kind} $t", s"${r.kind} $t")
+            if key.isEmpty then continue
             seen.get(key) match
               Some(first) ->
                 if declText(first) != declText(r)
@@ -1930,6 +1948,19 @@ class Checker(
     _ -> None
 
   // What the field `name` of `r` is written as, if `r` sets it.
+  // The identity of `r`, a resource of the program's own kind `k` titled `t`, when each of its `key`
+  // parameters is written as a literal or left to a literal default; else none.
+  private ownWritten(r: ResourceDecl, t: string, k: KindDecl) -> Option[ResourceId]
+    val keys = Buffer[(string, string)]()
+    for p in k.keyParams
+      val v = fieldWritten(r, p.name).orElse(p.default).flatMap(e -> e match
+        IntE(n, _) -> Some(s"$n")
+        other -> literalOf(other))
+      v match
+        Some(x) -> keys += (p.name, x)
+        None -> return None
+    Some(ownKeyResource(r.kind, t, keys.toList))
+
   private fieldWritten(r: ResourceDecl, name: string) -> Option[Expr]
     for s in r.body
       s match
@@ -2875,7 +2906,6 @@ class Checker(
       (CommandTy, "stdin") ->
         for a in args
           val at = expr(a.value, env, None)
-          if at == SecretTy then secretStdin = Some(a.value.extent)
           if !(at == StrTy || at == SecretTy || at == ErrTy)
             error(
               "E0203",

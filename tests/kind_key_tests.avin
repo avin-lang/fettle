@@ -1,0 +1,227 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{Pending, readPending}
+import dev.avinlang.fettle.eval.{Evaluated, evaluate}
+import dev.avinlang.fettle.graph.{ResourceId, ownKeyResource, showGraph}
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.select.{ResourceT, Term}
+import dev.avinlang.fettle.syntax.{KindD, parseSource}
+
+// A kind's `key` parameters (decision 268): beside its title they identify a resource of the kind,
+// so one title holds several, named in plans and messages by their values.
+
+// A PostgreSQL extension, one per database: the title and the database identify one. A stub host
+// keeps each made extension as the file `$STUB/ext/<db>-<name>`.
+val extKind: Vector[string] = [
+  "kind ext(name: string, key db: string, schema: string = \"public\")",
+  "  probe = cmd(\"sh\", \"-c\", \"test -f \\\"$$STUB/ext/$$1-$$2\\\"\", \"sh\", db, name)",
+  "  ok = probe.exit == 0",
+  "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/ext\\\" && touch \\\"$$STUB/ext/$$1-$$2\\\"\", \"sh\", db, name)",
+  "  show = \"create extension $name in $db\""
+]
+
+// The graph's diagnostics for `lines` and the inventory `kindProgram` adds, the program checking clean.
+evalErrors(lines: Vector[string]) -> string
+  val inventory = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+  val p = projectOf([("main.fettle", src(lines ++ inventory))])
+  assertEq(checkProject(p).filter(d -> !d.warning).map(d -> shown(d)).mkString("\n"), "")
+  val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
+  e.diagnostics.map(d -> shown(d)).mkString("\n")
+
+@test("`key` before a kind's parameter marks it identifying; a parameter may still be named `key`")
+parsesKeyParams()
+  val f = parseSource(
+    "t.fettle",
+    src(["kind k(n: string, key db: string, key: string, key key: int = 1)"] ++ extKind.slice(1, 5))
+  )
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [KindD(k)] ->
+      assertEq(k.params.map(p -> s"${p.name}:${p.identifies}").mkString(" "), "n:false db:true key:false key:true")
+      assertEq(k.keyParams.map(p -> p.name).mkString(" "), "db key")
+      // The parameter's span starts at `key`.
+      assertEq(k.params(1).span.start.column, 19)
+    other -> fail(s"parsed to ${other.length} declarations")
+  // Only a kind's parameters take `key`.
+  assertEq(syntaxOf("role r(key db: string)\n  package \"x\"\n").contains("E01"), true)
+
+@test("the formatter writes `key` before an identifying parameter")
+formatsKeyParams()
+  val parts = ["  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")", "  show = n"]
+  val text = src(["kind k(n: string, key db: string, key: string, key key: int = 1)"] ++ parts)
+  assertEq(reformat(text), text)
+  assertEq(
+    reformat(src(["kind k(n:string,key  db:string = \"a\")"] ++ parts)),
+    src(["kind k(n: string, key db: string = \"a\")"] ++ parts)
+  )
+
+@test("a `key` parameter is a `string`, a `path` or an `int` (E0332)")
+keyParamTypes()
+  val parts = ["  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")", "  show = name"]
+  assertEq(kindErrors(["kind k(name: string, key db: path, key port: int, key s: string)"] ++ parts), "")
+  assertEq(
+    kindErrors(["kind k(name: string, key db: secret)"] ++ parts),
+    "main.fettle:1:30 E0332 a kind's `key` parameter is a `string`, a `path` or an `int`, and `db` is a `secret`"
+  )
+  assertEq(
+    kindErrors(["kind k(name: string, key db: [string])"] ++ parts),
+    "main.fettle:1:30 E0332 a kind's `key` parameter is a `string`, a `path` or an `int`, and `db` is a `[string]`"
+  )
+  assertEq(
+    kindErrors(["kind k(name: string, key db: string?)"] ++ parts),
+    "main.fettle:1:30 E0332 a kind's `key` parameter is a `string`, a `path` or an `int`, and `db` is a `string?`"
+  )
+  assertEq(kindErrors(["kind k(name: string, key db: bool)"] ++ parts).contains("E0332"), true)
+
+@test("the title identifies a resource already, so `key` on it is E0333")
+keyOnTitle()
+  assertEq(
+    kindErrors(["kind k(key name: string, key db: string)"] ++ extKind.slice(1, 5)),
+    "main.fettle:1:8 E0333 `name` is the title of `k`, which identifies its resources already"
+  )
+
+@test("one title with two values of a `key` parameter is two resources; one value twice that differs is E0218")
+keyedDuplicatesInRole()
+  val two = ["role r()", "  ext \"pgcrypto\"", "    db = \"app\"", "  ext \"pgcrypto\"", "    db = \"main\""]
+  assertEq(kindErrors(extKind, two), "")
+  val clash = [
+    "role r()", "  ext \"pgcrypto\"", "    db = \"app\"", "  ext \"pgcrypto\"", "    db = \"app\"",
+    "    schema = \"ext\""
+  ]
+  assertEq(
+    kindErrors(extKind, clash),
+    "main.fettle:9:3 E0218 `ext pgcrypto db=app` is declared twice in this role with different fields"
+  )
+  // Identical declarations are one resource.
+  assertEq(
+    kindErrors(
+      extKind,
+      ["role r()", "  ext \"pgcrypto\"", "    db = \"app\"", "  ext \"pgcrypto\"", "    db = \"app\""]
+    ),
+    ""
+  )
+
+@test("a `key` parameter left to its default is identified by the default")
+keyDefault()
+  val k = ["kind ext(name: string, key db: string = \"main\", schema: string = \"public\")"] ++ extKind.slice(1, 5)
+  assertEq(
+    kindErrors(k, ["role r()", "  ext \"pgcrypto\"", "  ext \"pgcrypto\"", "    db = \"main\"", "    schema = \"x\""]),
+    "main.fettle:8:3 E0218 `ext pgcrypto db=main` is declared twice in this role with different fields"
+  )
+  assertEq(kindErrors(k, ["role r()", "  ext \"pgcrypto\"", "  ext \"pgcrypto\"", "    db = \"app\""]), "")
+
+@test("a `key` value the checker cannot read is compared once evaluated: the graph's E0401 names it")
+keyedDuplicatesInGraph()
+  val role = [
+    "role r()", "  val d = \"app\"", "  ext \"pgcrypto\"", "    db = d", "  ext \"pgcrypto\"", "    db = d",
+    "    schema = \"ext\""
+  ]
+  assertEq(
+    evalErrors(extKind ++ role),
+    "main.fettle:10:3 E0401 `ext pgcrypto db=app` is declared twice with different fields"
+  )
+  val apart = [
+    "role r()", "  val d = \"app\"", "  ext \"pgcrypto\"", "    db = d", "  ext \"pgcrypto\"", "    db = \"main\""
+  ]
+  assertEq(evalErrors(extKind ++ apart), "")
+
+@test("a resource with `key` parameters is named by them: quoted where needed, cut when long, kept whole in its key")
+keyedNames()
+  assertEq(ownKeyResource("k", "t", []), ResourceId("k", "t"))
+  assertEq(ownKeyResource("k", "t", []).shown, "k t")
+  assertEq(ownKeyResource("ext", "pgcrypto", [("db", "app")]).shown, "ext pgcrypto db=app")
+  assertEq(ownKeyResource("k", "t", [("a", "1"), ("b", "/srv/x")]).shown, "k t a=1 b=/srv/x")
+  assertEq(ownKeyResource("k", "t", [("db", "my db")]).shown, "k t db=\"my db\"")
+  assertEq(ownKeyResource("k", "t", [("db", "")]).shown, "k t db=\"\"")
+  assertEq(ownKeyResource("k", "t", [("db", "a\"b")]).shown, "k t db=\"a\\\"b\"")
+  val wide = "x".repeat(60)
+  assertEq(ownKeyResource("k", "t", [("db", wide)]).shown, s"k t db=${"x".repeat(39)}…")
+  assertEq(ownKeyResource("k", "t", [("db", wide)]).key, Some(s"db=$wide"))
+  // Two lists of values never make one key.
+  assertEq(
+    ownKeyResource("k", "t", [("a", "x b=y")]) == ownKeyResource("k", "t", [("a", "x"), ("b", "y")]),
+    false
+  )
+  assertEq(ownKeyResource("k", "t", [("a", "x")]) == ownKeyResource("k", "t", [("a", "x")]), true)
+
+@test("an `int` and a `path` key are named by their values, the path made normal")
+keyedIntAndPath()
+  val e = kindProgram(
+    [
+      "kind site(name: string, key port: int, key root: path)",
+      "  probe = cmd(\"true\")",
+      "  ok = true",
+      "  apply = cmd(\"true\")",
+      "  show = name",
+      "",
+      "role r()",
+      "  site \"web\"",
+      "    port = 8080",
+      "    root = \"/srv//web/\"",
+      "  site \"web\"",
+      "    port = 8081",
+      "    root = \"/srv/web\""
+    ]
+  )
+  assertEq(
+    e.graph.nodes.map(n -> n.id.shown).mkString("; "),
+    "site web port=8080 root=/srv/web; site web port=8081 root=/srv/web"
+  )
+
+@test("a plan names each keyed resource; applying makes each, and a replan is clean")
+keyedPlanAndApply()
+  val dir = kindHost("kind-key")
+  val e = kindProgram(
+    extKind ++ ["", "role r()", "  ext \"pgcrypto\"", "    db = \"app\"", "  ext \"pgcrypto\"", "    db = \"main\""]
+  )
+  val text = planText(kindPlan(dir, e), dir)
+  assertEq(text.contains(" ~ ext pgcrypto db=app create extension pgcrypto in app\n"), true)
+  assertEq(text.contains(" ~ ext pgcrypto db=main create extension pgcrypto in main\n"), true)
+  assertEq(kindOutcomes(kindApply(dir, e)), "changed changed")
+  assertEq(fs.exists(s"$dir/ext/app-pgcrypto") && fs.exists(s"$dir/ext/main-pgcrypto"), true)
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("`on` and `after` name a keyed resource by the `val` bound to it, which is that resource alone")
+keyedReferences()
+  val e = kindProgram(
+    extKind ++ [
+      "",
+      "role r()",
+      "  val app = ext \"pgcrypto\"",
+      "    db = \"app\"",
+      "  ext \"pgcrypto\"",
+      "    db = \"main\"",
+      "  service \"postgresql\"",
+      "    on app -> restart",
+      "  file \"/etc/marker\"",
+      "    content = \"x\"",
+      "    after app"
+    ]
+  )
+  val g = showGraph(e.graph)
+  assertEq(g.contains("  ext pgcrypto db=app -> service postgresql restart\n"), true)
+  assertEq(g.contains("  ext pgcrypto db=app -> file /etc/marker: `after` says so\n"), true)
+  assertEq(g.contains("ext pgcrypto db=main ->"), false)
+
+@test("`--only` names a keyed resource by its kind and title, all of that title, or by its whole name")
+keyedSelection()
+  val e = kindProgram(
+    extKind ++ ["", "role r()", "  ext \"pgcrypto\"", "    db = \"app\"", "  ext \"pgcrypto\"", "    db = \"main\""]
+  )
+  assertEq(chosenBy(e, ResourceT("ext", "pgcrypto")), "ext pgcrypto db=app; ext pgcrypto db=main")
+  assertEq(chosenBy(e, ResourceT("ext", "pgcrypto db=main")), "ext pgcrypto db=main")
+
+// The names of the resources of `e` that `term` selects.
+chosenBy(e: Evaluated, term: Term) -> string =
+  e.graph.nodes.filter(n -> term.namesResource(n)).map(n -> n.id.shown).mkString("; ")
+
+@test("a pending action of a keyed resource is recorded with its key and read back as that resource")
+keyedPending()
+  val p = Pending(ownKeyResource("appUser", "app", [("db", "main")]), "rotate")
+  assertEq(p.line, "[\"appUser\",\"app\",\"rotate\",\"db=main\"]")
+  assertEq(readPending(p.line + "\n"), [p])
+  val other = Pending(ownKeyResource("appUser", "app", [("db", "app")]), "rotate")
+  assertEq(readPending(p.line + "\n").contains(other), false)

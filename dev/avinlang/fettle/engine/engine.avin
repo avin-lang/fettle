@@ -10,7 +10,11 @@ import dev.avinlang.fettle.facts.{Facts, gather}
 import dev.avinlang.fettle.graph.{DurationV, Graph, IntV, Node, ResourceId, TriggerEdge, durationText}
 import dev.avinlang.fettle.kinds.{rebootIfNeeded, retriesError}
 import dev.avinlang.fettle.select.{Selected, Selection, SetAside, Standing, Unnamed}
-import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbe, parseProbeAhead, probeScript, quote}
+
+import dev.avinlang.fettle.shell.{
+  Command, Fed, Output, Shell, feedLines, parseProbe, parseProbeAhead, probeScript, quote
+}
+
 import dev.avinlang.fettle.transport.{BecomeRefused, ExitCode, HostKeyRefused, KilledBy, Transport, TransportError}
 
 // The engine: a host's graph probed in one round trip and compared with what it declares (the
@@ -650,7 +654,7 @@ class Engine(
   private runProbes(commands: Vector[Command]) -> Result[Vector[Output], string]
     val marker = s"fettle${Random.nextLong(9223372036854775807)}"
     val script = probeScript(commands, marker)?
-    val ran = transport.run(script, Array.empty[byte]()).mapErr(e -> e.message)?
+    val ran = transport.run(script, feedLines(commands).utf8).mapErr(e -> e.message)?
     parseProbe(ran.stdout, marker, commands.length).mapErr(e -> s"$e (the probe ${ran.endingText}: ${ran.err.trim})")
 
   // What `node` needs now, from a probe of it alone. A probe whose commands already ran since the
@@ -666,8 +670,11 @@ class Engine(
         o
     p.delta(node, outputs, ctx)
 
-  // What tells the probe `commands` apart from others.
-  private keyOf(commands: Vector[Command]) -> string = commands.map(c -> c.render.getOrElse("")).mkString("\n")
+  // What tells the probe `commands` apart from others: their text, and a `Fed` command's input too, so
+  // one command given two inputs is two probes. It is kept in memory only.
+  private keyOf(commands: Vector[Command]) -> string = commands.map(c -> c match
+    Fed(t, _) -> s"$t\n${feedLines([c])}"
+    other -> other.render.getOrElse("")).mkString("\n")
 
   // Whether the probe of `node` may be run ahead of its turn: what it prints stays the same while
   // fettle changes nothing, and the program does not expect to have to try it again.
@@ -724,7 +731,7 @@ class Engine(
     val marker = s"fettle${Random.nextLong(9223372036854775807)}"
     val later = ahead.flatMap((_, cs) -> cs)
     val script = probeScript(commands, marker, later, aheadSeconds)?
-    val ran = transport.run(script, Array.empty[byte]()).mapErr(e -> e.message)?
+    val ran = transport.run(script, feedLines(commands ++ later).utf8).mapErr(e -> e.message)?
     val (outputs, answers) = parseProbeAhead(ran.stdout, marker, commands.length, later.length)?
     var at = 0
     for (key, cs) in ahead

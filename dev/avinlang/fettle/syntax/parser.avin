@@ -591,6 +591,16 @@ object Grammar: TokenParsers[Token]
 
   lazy val params: P[List[Param]] = sym("(") ~> commas(param) <~ opt(sym(",")) <~ sym(")")
 
+  // A kind's parameters: each may be written `key name: T`, a parameter that identifies the kind's
+  // resources beside the title. `key` does so only where a name follows it, so a parameter may still
+  // be named `key`.
+  lazy val kindParams: P[List[Param]] = sym("(") ~> commas(kindParam) <~ opt(sym(",")) <~ sym(")")
+
+  lazy val kindParam: P[Param] = opt(guard(kw("key") ~ nameTok) ~> kw("key")) ~ param ^^ (match (k, p) ->
+    k match
+      Some(t) -> p with {span = t.extent.through(p.span), identifies = true}
+      None -> p)
+
   // Values of `p` separated by commas, none included. A comma after the last is left for the rule
   // around, which allows one before its closing bracket.
   commas[T](@sendable p: -> P[T]) -> P[List[T]] = opt(commas1(p)) ^^ (o -> o.getOrElse(List[T]()))
@@ -882,7 +892,7 @@ object Grammar: TokenParsers[Token]
   // `action name = value` lines.
   // `apply` names a part here although it is a keyword; which parts a kind has is the checker's to
   // say. `action` starts a line only where a name follows it, so it stays a name everywhere else.
-  lazy val kindDecl: P[Decl] = opt(kw("private")) ~ (kw("kind") ~! (name ~ params ~ (newline ~> kindBody))) ^^ (match (p, (k, (((n, s), ps), body))) ->
+  lazy val kindDecl: P[Decl] = opt(kw("private")) ~ (kw("kind") ~! (name ~ kindParams ~ (newline ~> kindBody))) ^^ (match (p, (k, (((n, s), ps), body))) ->
     val start = p.map(t -> t.extent).getOrElse(k.extent)
     KindD(KindDecl(n, ps, body, p.isDefined, blockSpan(start.through(s), body))))
 
