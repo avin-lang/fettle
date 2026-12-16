@@ -1,0 +1,72 @@
+module tests
+
+import dev.avinlang.fettle.graph.{showGraph}
+
+// A binding may share a resource kind's name: a kind is named only before a resource's title, where
+// no value stands, so a kind's field `image` beside the kind `image` is unambiguous, as the built-in
+// `user`'s field `group` is beside the kind `group`. Every other top-level name stays unshadowed
+// (E0246).
+
+// The kinds `image` and `container`, whose field `image` names the image it runs.
+val imageKinds: Vector[string] = [
+  "kind image(name: string)",
+  "  probe = cmd(\"docker\", \"image\", \"inspect\", name)",
+  "  ok = probe.stdout.trim() != \"\"",
+  "  apply = cmd(\"docker\", \"pull\", name)",
+  "  show = name",
+  "",
+  "kind container(name: string, image: string)",
+  "  probe = cmd(\"docker\", \"inspect\", name)",
+  "  ok = probe.stdout.trim() == image",
+  "  apply = cmd(\"docker\", \"run\", \"--name\", name, image)",
+  "  show = image",
+  ""
+]
+
+@test("a kind's field may take another kind's name, and both are used in one role")
+kindFieldNamedLikeKind()
+  val role = ["role r()", "  image \"nginx\"", "  container \"web\"", "    image = \"nginx\""]
+  assertEq(kindErrors(imageKinds, role), "")
+  assertEq(
+    showGraph(kindProgram(imageKinds ++ role).graph),
+    "1. image \"nginx\"\n     name = \"nginx\"\n2. container \"web\"\n     name = \"web\"\n     image = \"nginx\"\n"
+  )
+
+@test("a kind's field may take its own kind's name")
+kindFieldNamedLikeItsKind()
+  val k = [
+    "kind image(name: string, image: string)",
+    "  probe = cmd(\"docker\", \"image\", \"inspect\", image)",
+    "  ok = probe.stdout.trim() != \"\"",
+    "  apply = cmd(\"docker\", \"tag\", image, name)",
+    "  show = image"
+  ]
+  assertEq(kindErrors(k, ["role r()", "  image \"web\"", "    image = \"nginx\""]), "")
+
+@test("a role's parameter, a `val`, a lambda's parameter and a pattern's binding may take a kind's name")
+bindingsNamedLikeKind()
+  val calls = ["role r()", "  app(\"nginx\", none)", ""]
+  assertEq(kindErrors(imageKinds, calls ++ ["role app(image: string, x: string?)", "  image image"]), "")
+  assertEq(kindErrors(imageKinds, ["role r()", "  val image = \"nginx\"", "  image image"]), "")
+  assertEq(
+    kindErrors(imageKinds, ["role r()", "  for image in [\"a\", \"b\"].map(container -> container)", "    image image"]),
+    ""
+  )
+  val arm = ["role app(name: string, x: string?)", "  match x", "    none -> fail \"no image\"", "    image ->"]
+  assertEq(kindErrors(imageKinds, calls ++ arm ++ ["      image image"]), "")
+  // A built-in kind's name, as before.
+  assertEq(kindErrors(imageKinds, ["role r()", "  val file = \"x\"", "  package file"]), "")
+
+@test("a binding still may not take a role's or a top-level `val`'s name")
+bindingsNamedLikeOtherTopLevel()
+  assertEq(
+    kindErrors(
+      imageKinds ++ ["role app()", "  package \"x\"", ""],
+      ["role r()", "  other(\"y\")", "", "role other(app: string)", "  package app"]
+    ),
+    "main.fettle:19:12 E0246 `app` is already a role (line 13)"
+  )
+  assertEq(
+    kindErrors(imageKinds ++ ["val tag = \"x\"", ""], ["role r()", "  val tag = \"y\"", "  package tag"]),
+    "main.fettle:16:7 E0246 `tag` is already a value (line 13)"
+  )

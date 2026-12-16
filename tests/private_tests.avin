@@ -1,7 +1,8 @@
 module tests
 
 import dev.avinlang.fettle.fmt.{format}
-import dev.avinlang.fettle.syntax.{FnD, ValD, parseSource}
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.syntax.{DataD, FnD, ValD, parseSource}
 
 // `private` on a function and on a top-level `val` (decision 262): kept inside its module, as a
 // private role or kind is, and usable from anywhere inside it.
@@ -80,10 +81,10 @@ privateEvaluates()
   ]
   assertEq(graphText(lines).contains("\"abab\""), true)
 
-@test("`private` before anything but a role, a kind, a function or a top-level `val` is an error")
+@test("`private` before anything but a role, a kind, a function, a type or a top-level `val` is an error")
 privateElsewhere()
-  assertEq(syntaxOf(src(["private data D(x: int)"])).contains("E0150"), true)
   assertEq(syntaxOf(src(["private group web"])).contains("E0150"), true)
+  assertEq(syntaxOf(src(["private apply web -> r()"])).contains("E0150"), true)
   assertEq(syntaxOf(src(["role r()", "  private val x = 1"])).contains("E0150"), true)
 
 @test("fmt writes `private` before a function and a `val`, a broken header too")
@@ -94,3 +95,152 @@ privateFormatted()
   val broken = src(["private joined(", s"  $a: string,", s"  b$a: string,", s") -> string = $a + b$a"])
   val whole = src([s"private joined($a: string, b$a: string) -> string = $a + b$a"])
   assertEq(format(parseSource("t.fettle", whole).file), broken)
+
+// A module `lib` whose private type `Mode` and private record `Opts` serve a public role.
+private val typesModule: string = src(
+  [
+    "module lib",
+    "",
+    "private data Mode",
+    "  Fast",
+    "  Safe",
+    "",
+    "private data Opts(mode: Mode, name: string)",
+    "",
+    "private flags(o: Opts) -> string = match o.mode",
+    "  Fast -> \"-f ${o.name}\"",
+    "  Safe -> \"-s ${o.name}\"",
+    "",
+    "role tool(name: string, fast: bool)",
+    "  file \"/etc/tool\"",
+    "    content = flags(Opts(if fast then Fast else Safe, name))"
+  ]
+)
+
+@test("`private` parses before `data`, a record's and a type with variants, and fmt keeps it")
+privateDataParses()
+  val text = src(
+    ["private data Mode", "  Fast", "  Safe", "", "private data Opts(mode: Mode)", "", "data Open(x: int)"]
+  )
+  val f = parseSource("t.fettle", text)
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [DataD(m), DataD(o), DataD(p)] ->
+      assertEq(m.isPrivate, true)
+      assertEq(m.span.start.column, 1)
+      assertEq(o.isPrivate, true)
+      assertEq(p.isPrivate, false)
+    other -> fail(s"parsed to ${other.length} declarations")
+  assertEq(format(f.file), text)
+
+@test("a private type, its variants and its fields are used anywhere inside its module")
+privateDataUsedInside()
+  val main = src(["import lib.{tool}", "", "role r()", "  tool(\"x\", true)"] ++ privateInventory)
+  assertEq(projectDiags([("lib/lib.fettle", typesModule), ("main.fettle", main)]), "")
+  val other = src(
+    ["module lib", "", "private quick() -> Mode = Fast", "", "private opts() -> Opts = Opts(quick(), \"y\")"]
+  )
+  assertEq(projectDiags([("lib/lib.fettle", typesModule), ("lib/other.fettle", other), ("main.fettle", main)]), "")
+  val single = [
+    "private data Mode",
+    "  Fast",
+    "  Safe",
+    "",
+    "private flag(m: Mode) -> string = match m",
+    "  Fast -> \"-f\"",
+    "  Safe -> \"-s\"",
+    "",
+    "role r()",
+    "  file \"/etc/tool\"",
+    "    content = flag(Fast)"
+  ]
+  assertEq(graphText(single).contains("\"-f\""), true)
+
+@test("a private type imported from another module is E0232, and its variants are not seen there")
+privateDataImported()
+  val imported = src(["import lib.{Mode, tool}", "", "role r()", "  tool(\"x\", true)"] ++ privateInventory)
+  assertEq(
+    projectDiags([("lib/lib.fettle", typesModule), ("main.fettle", imported)]).startsWith(
+      "main.fettle:1:13 E0232 `Mode` is private to module `lib`"
+    ),
+    true
+  )
+  val variant = src(
+    ["import lib.{tool}", "", "role r()", "  val m = Fast", "  tool(\"x\", m == Fast)"] ++ privateInventory
+  )
+  assertEq(projectDiags([("lib/lib.fettle", typesModule), ("main.fettle", variant)]).contains("E0201"), true)
+
+// The errors of a module `lib` holding the private type `Mode` and `lines`.
+private exposedIn(lines: Vector[string]) -> string = projectDiags(
+  [("lib/lib.fettle", src(["module lib", "", "private data Mode", "  Fast", "  Safe", ""] ++ lines))]
+).split("\n").filter(l -> l.contains("E0334")).mkString("\n")
+
+@test("a declaration that is not private may not show a private type: a parameter, a result, a field, a value")
+privateDataExposed()
+  assertEq(
+    exposedIn(["pick(m: Mode) -> string = \"x\""]),
+    "lib/lib.fettle:7:9 E0334 the function `pick` is not private, but its parameter `m` is of the private type `Mode`"
+  )
+  assertEq(
+    exposedIn(["pick() -> Mode = Fast"]),
+    "lib/lib.fettle:7:11 E0334 the function `pick` is not private, but its result is of the private type `Mode`"
+  )
+  assertEq(
+    exposedIn(["role tool(m: Mode)", "  package \"x\""]),
+    "lib/lib.fettle:7:14 E0334 the role `tool` is not private, but its parameter `m` is of the private type `Mode`"
+  )
+  assertEq(
+    exposedIn(["data Opts(mode: Mode)"]),
+    "lib/lib.fettle:7:17 E0334 the type `Opts` is not private, but its field `mode` is of the private type `Mode`"
+  )
+  assertEq(
+    exposedIn(["data Shape", "  Dot(mode: Mode)"]),
+    "lib/lib.fettle:8:13 E0334 the type `Shape` is not private, but its variant `Dot`'s field `mode` is of the private type `Mode`"
+  )
+  assertEq(
+    exposedIn(["val m = Fast"]),
+    "lib/lib.fettle:7:5 E0334 the value `m` is not private, but its value is of the private type `Mode`"
+  )
+
+@test("a private type inside a list, an optional value or a map is shown as well")
+privateDataExposedNested()
+  assertEq(exposedIn(["pick(ms: [Mode]) -> int = 1"]).contains("E0334 the function `pick`"), true)
+  assertEq(exposedIn(["pick(m: Mode?) -> int = 1"]).contains("E0334 the function `pick`"), true)
+  assertEq(exposedIn(["pick(m: {string: Mode}) -> int = 1"]).contains("E0334 the function `pick`"), true)
+  assertEq(exposedIn(["val ms = [Fast]"]).contains("E0334 the value `ms`"), true)
+
+@test("a private declaration may show a private type, and the help says both ways out")
+privateDataInPrivate()
+  assertEq(exposedIn(["private pick(m: Mode) -> Mode = m", "", "private val m = Fast"]), "")
+  assertEq(exposedIn(["private role tool(m: Mode)", "  package \"x\"", "", "private data Opts(mode: Mode)"]), "")
+  val d = checkProject(
+    projectOf(
+      [("lib/lib.fettle", src(["module lib", "", "private data Mode", "  Fast", "", "pick(m: Mode) -> int = 1"]))]
+    )
+  ).filter(d -> d.code == "E0334")
+  assertEq(d.length, 1)
+  assertEq(d(0).help, "make the function `pick` private too, or `Mode` not private")
+
+@test("the language page's private type example checks clean and is written as the formatter writes it")
+privateDataSiteExample()
+  val text = src(
+    [
+      "module proxy",
+      "",
+      "private data Engine",
+      "  Nginx",
+      "  Caddy",
+      "",
+      "private engineOf(name: string) -> Engine =",
+      "  if name == \"caddy\" then Caddy else Nginx",
+      "",
+      "role proxy(name: string)",
+      "  match engineOf(name)",
+      "    Nginx ->",
+      "      package \"nginx\"",
+      "    Caddy ->",
+      "      package \"caddy\""
+    ]
+  )
+  assertEq(format(parseSource("t.fettle", text).file), text)
+  assertEq(projectDiags([("proxy/proxy.fettle", text)]), "")

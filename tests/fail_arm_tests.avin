@@ -1,7 +1,8 @@
 module tests
 
-// A `match` among a role's statements whose arm is `fail …` on the arm's own line: the host's plan
-// stops with the message where that arm is taken, as a failing arm of a `match` expression does.
+// A `match` among a role's statements whose arm is `fail …`, on the arm's own line or alone on the
+// line under its `->`: the host's plan stops with the message where that arm is taken, as a failing
+// arm of a `match` expression does.
 
 // The graph of a role `r()` whose body binds `n` and then holds `body`, or its diagnostics.
 private failGraph(body: Vector[string], n: int) -> string = graphText(
@@ -67,6 +68,38 @@ failSiteExample()
   )
   assertEq(role("caddy"), "1. package \"caddy\"\n")
   assertEq(role("apache"), "main.fettle:10:10 E0315 no proxy named apache")
+
+@test("`fail` may stand alone on the line under its arm's `->`")
+failNextLine()
+  val m = ["match n", "  1 ->", "    file \"/one\"", "  _ ->", "    fail \"n must be 1\""]
+  assertEq(failGraph(m, 1).contains("/one"), true)
+  assertEq(failGraph(m, 2), "main.fettle:7:7 E0315 n must be 1")
+  val first = ["match n", "  0 ->", "    fail(\"n is $n\")", "  _ ->", "    file \"/any\""]
+  assertEq(failGraph(first, 0), "main.fettle:5:7 E0315 n is 0")
+  assertEq(failGraph(first, 3).contains("/any"), true)
+  val bound = ["match n", "  1 ->", "    file \"/one\"", "  other ->", "    fail \"n is $other\""]
+  assertEq(failGraph(bound, 4), "main.fettle:7:7 E0315 n is 4")
+
+@test("a `fail` under an arm's `->` is the arm's whole block: a statement after it is refused")
+failNextLineAlone()
+  val m = ["match n", "  _ ->", "    fail \"no\"", "    file \"/one\""]
+  assertEq(failGraph(m, 1).startsWith("main.fettle:"), true)
+  assertEq(failGraph(m, 1).contains("E0315"), false)
+
+@test("`fmt` writes a `fail` under its `->` back after it where the line fits, and under it where not")
+failNextLineFormats()
+  assertEq(
+    reformat("role r(n: int)\n  match n\n    _ ->\n      fail \"no\"\n"),
+    "role r(n: int)\n  match n\n    _ -> fail \"no\"\n"
+  )
+  // 82 columns after the `->`, 79 under it.
+  val m = "m".repeat(66)
+  val under = s"role r(n: int)\n  match n\n    1 ->\n      file \"/one\"\n    _ ->\n      fail \"$m\"\n"
+  assertEq(reformat(under), under)
+  assertEq(
+    reformat(s"role r(n: int)\n  match n\n    _ -> fail \"$m\"\n"),
+    s"role r(n: int)\n  match n\n    _ ->\n      fail \"$m\"\n"
+  )
 
 @test("`fmt` keeps a failing arm on its own line, and a block arm under its pattern")
 failArmFormats()

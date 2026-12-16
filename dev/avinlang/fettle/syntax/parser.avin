@@ -829,9 +829,10 @@ object Grammar: TokenParsers[Token]
     match (f, ((p, over), body)) -> ForS(p, over, body, blockSpan(f.extent.through(over.extent), body))
   )
 
-  // An arm of a `match` statement: its block on the lines under it, or `fail message` on its own
-  // line, the statement `val _ = fail message`, which stops the host's plan where the arm is taken.
-  lazy val stmtArm: P[StmtArm] = pattern ~ (sym("->") ~> (failArm | newline ~> block)) ^^ (
+  // An arm of a `match` statement: its block on the lines under it, or `fail message` on the arm's
+  // line or alone on the line under it, the statement `val _ = fail message`, which stops the host's
+  // plan where the arm is taken.
+  lazy val stmtArm: P[StmtArm] = pattern ~ (sym("->") ~> (failArm | newline ~> (indent ~> failArm <~ dedent | block))) ^^ (
     match (p, body) -> StmtArm(p, body, blockSpan(p.extent, body))
   )
 
@@ -873,12 +874,13 @@ object Grammar: TokenParsers[Token]
 
   lazy val decl: P[Decl] = dataDecl | roleDecl | kindDecl | valDecl | applyDecl | groupDecl | connectDecl | fnDecl
 
-  lazy val dataDecl: P[Decl] = kw("data") ~! (name ~ opt(params) ~ (newline ~> opt(indent ~> rep1(variant) <~ dedent))) ^^ (match (d, (((n, s), ps), vs)) ->
+  lazy val dataDecl: P[Decl] = opt(kw("private")) ~ (kw("data") ~! (name ~ opt(params) ~ (newline ~> opt(indent ~> rep1(variant) <~ dedent)))) ^^ (match (p, (d, (((n, s), ps), vs))) ->
     val variants = vs.getOrElse(List[Variant]())
     val end = variants.lastOption.map(v -> v.span).getOrElse(
-      ps.flatMap(p -> p.lastOption).map(p -> p.span).getOrElse(s)
+      ps.flatMap(x -> x.lastOption).map(x -> x.span).getOrElse(s)
     )
-    DataD(DataDecl(n, ps.getOrElse(List[Param]()), variants, d.extent.through(end))))
+    val start = p.map(t -> t.extent).getOrElse(d.extent)
+    DataD(DataDecl(n, ps.getOrElse(List[Param]()), variants, p.isDefined, start.through(end))))
 
   lazy val variant: P[Variant] = name ~ opt(params) <~ newline ^^ (
     match ((n, s), ps) -> Variant(n, ps.getOrElse(List[Param]()), s)

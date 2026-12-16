@@ -130,6 +130,8 @@ class Module(val name: string)
   // The resource kinds the module declares itself (`kind`).
   val ownKinds = Table[string, KindDecl]()
   val vals = Table[string, ValDecl]()
+  // The data types the module declares.
+  val dataTypes = Table[string, DataDecl]()
   val groups = Table[string, GroupDecl]()
   // Each declared name with where it is declared, to report a second declaration.
   val declared = Table[string, Span]()
@@ -367,6 +369,7 @@ class Checker(
           )
         else if !m.ownKinds.contains(name) then m.ownKinds(name) = x
       ValD(x) -> if !m.vals.contains(name) then m.vals(name) = x
+      DataD(x) -> if !m.dataTypes.contains(name) then m.dataTypes(name) = x
       GroupD(x) ->
         if !m.groups.contains(name) then m.groups(name) = x
         for h in x.hosts
@@ -441,6 +444,7 @@ class Checker(
   private isPrivate(m: Module, n: string) -> bool =
     m.roles.get(n).exists(r -> r.isPrivate) || m.ownKinds.get(n).exists(k -> k.isPrivate)
       || m.fns.get(n).exists(f -> f.isPrivate) || m.vals.get(n).exists(v -> v.isPrivate)
+      || m.dataTypes.get(n).exists(d -> d.isPrivate)
 
   // What `pick` finds of `name` as the current file sees it: in its own module, or else in the one
   // it imports the name from, which uses the import.
@@ -503,7 +507,9 @@ class Checker(
         None -> None
 
   // The bindings `bound` added to those around them, `env`. Nothing shadows: a binding whose name is
-  // already bound around it, or is a top-level name the file sees, is refused where it is made.
+  // already bound around it, or is a top-level name the file sees, is refused where it is made. A
+  // resource kind is the one top-level name a binding may share: a kind is named only before a
+  // resource's title, where no value stands, so the two never meet.
   private scoped(bound: List[Local], env: List[Local]) -> List[Local]
     for l in bound
       if l.name == "_" then continue
@@ -519,6 +525,7 @@ class Checker(
             [(outer.span, "first bound here")]
           )
         None -> topLevel(l.name) match
+          Some((what, _)) if what.endsWith("resource kind") -> ()
           Some((what, first)) ->
             error(
               "E0246",
@@ -607,7 +614,8 @@ class Checker(
 
   private checkDecl(d: Decl) = d match
     DataD(x) ->
-      checkParams(x.params)
+      val owner = if x.isPrivate then "" else s"the type `${x.name}`"
+      checkParams(x.params, owner, "its field")
       for v in x.variants
         if v.name == "Some"
           error(
@@ -617,18 +625,20 @@ class Checker(
             "reserved name",
             "name it otherwise"
           )
-        checkParams(v.params)
+        checkParams(v.params, owner, s"its variant `${v.name}`'s field")
     FnD(x) ->
       caller = qualified(current.name, x.name)
-      checkParams(x.params)
+      val owner = if x.isPrivate then "" else s"the function `${x.name}`"
+      checkParams(x.params, owner)
       val env = bindParams(x.params)
       val r = resolveType(x.result)
+      exposed(r, owner, "its result", x.result.extent)
       val t = expr(x.body, env, Some(r))
       mismatch(t, r, x.body, s"`${x.name}` returns")
       caller = ""
     RoleD(x) ->
       caller = qualified(current.name, x.name)
-      checkParams(x.params)
+      checkParams(x.params, if x.isPrivate then "" else s"the role `${x.name}`")
       val env = bindParams(x.params)
       block(x.body, env, Where(x.name, ""))
       duplicateTitles(x.body)
@@ -638,9 +648,9 @@ class Checker(
       checkKind(x)
       caller = ""
     ValD(x) -> x.pattern match
-      BindP(n, _) ->
-        valType(n)
-        ()
+      BindP(n, s) ->
+        val t = valType(n)
+        if !x.isPrivate then exposed(t, s"the value `$n`", "its value", s)
       p ->
         scoped(bindPattern(p, expr(x.value, [], None), false), [])
         ()
@@ -656,12 +666,47 @@ class Checker(
       for f in x.fields
         connectionField(f, None)
 
-  private checkParams(params: List[Param])
+  // Checks each parameter's type and default; where `owner`, a declaration other modules may use, is
+  // given, a type private to the module is refused among them (`exposed`), each named as `part` and
+  // its name.
+  private checkParams(params: List[Param], owner: string = "", part: string = "its parameter")
     for p in params
       val t = resolveType(p.declared)
+      exposed(t, owner, s"$part `${p.name}`", p.declared.extent)
       p.default match
         Some(d) -> mismatch(expr(d, [], Some(t)), t, d, s"the default of `${p.name}`")
         None -> ()
+
+  // Refuses `t`, the type of `part` of `owner`, a declaration other modules may import, where it
+  // holds a type private to its module: a user of `owner` could be handed a value whose type it
+  // cannot name. Nothing where `owner` is empty, a private declaration.
+  private exposed(t: Ty, owner: string, part: string, at: Span)
+    if owner.isEmpty then return
+    privateIn(t) match
+      Some(id) ->
+        val name = shownType(id)
+        error(
+          "E0334",
+          s"$owner is not private, but $part is of the private type `$name`",
+          at,
+          "a private type",
+          s"make $owner private too, or `$name` not private"
+        )
+      None -> ()
+
+  // The program-wide name of the first private data type `t` holds.
+  private privateIn(t: Ty) -> Option[string] = t match
+    DataTy(id) -> if types.get(id).exists(d -> d.isPrivate) then Some(id) else None
+    ListTy(e) -> privateIn(e)
+    SetTy(e) -> privateIn(e)
+    OptTy(e) -> privateIn(e)
+    MapTy(k, v) -> privateIn(k).orElse(privateIn(v))
+    TupleTy(items) ->
+      for i in items
+        val found = privateIn(i)
+        if found.isDefined then return found
+      None
+    _ -> None
 
   private bindParams(params: List[Param]) -> List[Local]
     var env: List[Local] = []
@@ -682,7 +727,7 @@ class Checker(
   // to `probe`, `makes` and the actions as the result itself is (decision 237). It takes no part's
   // name and, as any binding, shadows nothing.
   private checkKind(k: KindDecl)
-    checkParams(k.params)
+    checkParams(k.params, if k.isPrivate then "" else s"the kind `${k.name}`")
     k.params.headOption match
       None -> error(
         "E0279",

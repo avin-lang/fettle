@@ -104,6 +104,50 @@ tripleSh()
   )
   sameCommand("sh\"\"\"echo \"hi\"\"\"\"", "sh\"echo \\\"hi\\\"\"")
 
+@test("a backslash ending a line of `sh\"\"\"…\"\"\"` passes to the shell as its line continuation")
+tripleShContinuation()
+  assertEq(
+    cmdStringLine("sh\"\"\"\n      docker run \\\n        -d nginx\n      \"\"\""),
+    "/bin/sh -c 'docker run \\\n  -d nginx'"
+  )
+  // An escaped backslash before a line end is the same text.
+  sameCommand("sh\"\"\"\n      a \\\n      b\n      \"\"\"", "sh\"\"\"\n      a \\\\\n      b\n      \"\"\"")
+  // Inside quotes the shell decides: the text is passed as written.
+  assertEq(cmdStringLine("sh\"\"\"\n      echo 'a\\\n      b'\n      \"\"\""), "/bin/sh -c 'echo '\\''a\\\nb'\\'''")
+
+@test("a backslash ending a line of `cmd\"\"\"…\"\"\"` continues the line, as the shell's does")
+tripleCmdContinuation()
+  val e = "cmd\"\"\"\n      docker run \\\n        -d ${\"a b\"} \\\n        nginx\n      \"\"\""
+  assertEq(cmdStringLine(e), "docker run -d 'a b' nginx")
+  sameCommand(e, "cmd(\"docker\", \"run\", \"-d\", \"a b\", \"nginx\")")
+  // The line meets the next with nothing between, as in the shell.
+  assertEq(cmdStringLine("cmd\"\"\"\n      echo ab\\\n      cd\n      \"\"\""), "echo abcd")
+  // Elsewhere a backslash is text: inside single quotes, and before anything but a line end.
+  assertEq(cmdStringLine("cmd\"\"\"\n      echo 'a\\\n      b' c\\\\d\n      \"\"\""), "echo 'a\\\nb' 'c\\d'")
+
+@test("a backslash before the closing line, or ending a line of other text, is refused")
+tripleContinuationRefused()
+  assertEq(syntaxOf("val t = sh\"\"\"\n  a \\\n  \"\"\"\n"), "t.fettle:2:5 E0112 a backslash ends the text")
+  assertEq(syntaxOf("val t = cmd\"\"\"\n  a \\\n  \"\"\"\n"), "t.fettle:2:5 E0112 a backslash ends the text")
+  assertEq(syntaxOf("val t = \"\"\"\n  a \\\n  b\n  \"\"\"\n"), "t.fettle:2:5 E0112 a backslash ends the line")
+  assertEq(syntaxOf("val t = sh\"a \\\n\"\n").contains("E0112 a backslash ends the line"), true)
+
+@test("the formatter writes a line continuation as a bare backslash, and a backslash in other text escaped")
+tripleContinuationFormats()
+  val sh = tripleRole("sh\"\"\"\n      docker run \\\n        -d nginx\n      \"\"\"")
+  assertEq(reformat(sh), sh)
+  val cmd = tripleRole("cmd\"\"\"\n      docker run \\\n        -d nginx\n      \"\"\"")
+  assertEq(reformat(cmd), cmd)
+  assertEq(
+    reformat(tripleRole("sh\"\"\"\n      a \\\\\n      b\n      \"\"\"")),
+    tripleRole("sh\"\"\"\n      a \\\n      b\n      \"\"\"")
+  )
+  val text = "val t = \"\"\"\n  a \\\\\n  b\n  \"\"\"\n"
+  assertEq(reformat(text), text)
+  // A backslash before other text stays escaped.
+  val other = tripleRole("sh\"\"\"\n      printf 'a\\\\n'\n      b\n      \"\"\"")
+  assertEq(reformat(other), other)
+
 @test("the formatter keeps `cmd\"\"\"…\"\"\"` and `sh\"\"\"…\"\"\"` as written, over lines or on one")
 tripleFormats()
   val lines = tripleRole("cmd\"\"\"\n      certbot -d ${\"x\"}\n        --agree-tos\n      \"\"\"")
