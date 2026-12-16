@@ -1,0 +1,53 @@
+module dev.avinlang.fettle.engine
+
+import avin.crypto
+import avin.encoding
+import avin.net.http.{Client, Request}
+import avin.time
+import avin.time.{Duration}
+
+// A package repository's signing key (decision 275). A key at an `https://` or `http://` URL is
+// fetched by the machine fettle runs on, checked there against its pinned SHA-256, and uploaded to
+// the host on a step's standard input, so the host needs neither `curl` nor `wget` and the pin is
+// checked by fettle itself. A `file:///` key names a file on the host, which the host copies and
+// checks, as apt and dnf read a `file:///` repository there.
+
+// How long a key's fetch may take: connecting (with an `https` URL's TLS handshake), and the whole of
+// it, redirects and the body included.
+private val keyConnectTimeout = time.seconds(30)
+private val keyTotalTimeout = time.seconds(60)
+
+// The most a key may be: a public key is a few kilobytes, a keyring with every subkey a few hundred.
+private val keyMaxBytes: long = 1048576
+
+// The path on the host a `file:///` key URL names, `None` for a key fetched over HTTP.
+hostKeyPath(url: string) -> Option[string] =
+  if url.startsWith("file:///") then Some(url.slice(7, url.byteLength)) else None
+
+// Whether `bytes` is an ASCII-armored key: it starts with `-----BEGIN PGP PUBLIC KEY BLOCK-----`
+// within its first 64 bytes, as `head -c 64 | grep` read it on the host.
+isArmoredKey(bytes: Array[byte]) -> bool
+  val n = if bytes.length < 64 then bytes.length else 64
+  string.fromUtf8Lossy(bytes.slice(0, n)).contains("BEGIN PGP PUBLIC KEY BLOCK")
+
+// The SHA-256 of `bytes`, in lowercase hexadecimal.
+private keyHash(bytes: Array[byte]) -> string = encoding.toHex(crypto.sha256(bytes.toVector))
+
+// The key at `url`, fetched by this machine within `total` and checked against `pin`; an error names
+// the URL and, for a key that is not the pinned one, both hashes. A status other than `2xx` (after
+// redirects) is an error, as `curl -f` makes it.
+fetchKey(url: string, pin: string, total: Duration = keyTotalTimeout) -> Result[Array[byte], string]
+  val client = Client(keepAlive = false, maxResponseBytes = keyMaxBytes)
+  val request = Request("GET", url)
+    .withConnectTimeout(keyConnectTimeout)
+    .withTotalTimeout(total)
+    .withoutDecoding()
+  val response = client.send(request).mapErr(e -> s"the key at $url cannot be fetched: ${e.message}")?
+  if response.status < 200 || response.status > 299
+    return Err(s"the key at $url cannot be fetched: the server answered ${response.status} ${response.reason}")
+  checkedKey(url, response.body, pin)
+
+// `bytes`, the key at `url`, where its SHA-256 is `pin`.
+checkedKey(url: string, bytes: Array[byte], pin: string) -> Result[Array[byte], string]
+  val h = keyHash(bytes)
+  if h != pin then Err(s"the key at $url has SHA-256 $h, not the pinned $pin") else Ok(bytes)

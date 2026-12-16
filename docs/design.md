@@ -4614,3 +4614,23 @@ user.
     (`its `ok` stopped: …`, `it did not converge: …`) would hold it, and a probe given a secret that
     cannot be run (126, 127) has its error output withheld, as `apply`'s is. Inside `as "user"` the
     probe runs through `su` with the secret on its input, as `apply` does.
+275. **A repository's signing key is fetched by fettle, not by the host** (user, 2026-12-16; revises
+    53's and 241(b)'s "the host fetches `key` with `curl`, else `wget`"). A minimal host has neither,
+    and declaring `package "curl"` first cannot help, as every package comes after every repository
+    (E0402). (a) **An `https://` or `http://` key** of an `aptRepository` or `rpmRepository` is
+    fetched at apply by the machine running fettle, with avin's own HTTP client (no `curl`, no new
+    dependency): redirects followed, a status other than `2xx` an error as `curl -f` makes it, 30
+    seconds to connect and 60 for the whole fetch, at most 1 MiB. Its SHA-256 is checked there
+    against `keySha256`, and an rpm key's armor too, before any step runs, so a key that is not the
+    pin writes nothing. The step that writes the repository reads the key from its standard input
+    (`cat >"$t"`) and never names the URL; apt's `.asc` or `.gpg` is chosen by the same first 64
+    bytes the host once read. (b) **Errors name the URL**: `the key at <url> cannot be fetched:
+    <why>` (the server's status, a timeout, a refused connection), `the key at <url> has SHA-256
+    <actual>, not the pinned <expected>`, `the key at <url> is not ASCII-armored, as rpm imports a
+    key`. (c) **A `file:///` key is a file on the host**, as a `file:///` repository is to apt and
+    dnf: the host copies it with `cat` and checks it with its own SHA-256 tool, the one the probe
+    already uses, so it serves a host that reaches no vendor, the key put there by a `file`. (d)
+    **Probing stays on the host**: the key file's hash is read there, the plan line is unchanged,
+    and a key already matching its pin is not fetched. (e) `download`, `archive` with a `url` and a
+    `waitFor` URL still fetch on the host, by their own decisions (48, 101, 235): they are about
+    what the host reaches, and their plan says so when the host has no fetcher.

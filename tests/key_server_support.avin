@@ -1,0 +1,52 @@
+module tests
+
+import avin.fs
+import avin.net.TcpServer
+import avin.net.http
+import avin.net.http.{Response}
+import avin.threads.{sleep}
+import avin.time.{seconds}
+import dev.avinlang.fettle.engine.{Applied, Failed}
+
+// A web server on 127.0.0.1 serving a repository's signing key, for the tests of the keys fettle
+// fetches itself (decision 275): `/key` answers `key`, `/moved` redirects to `/key`, `/slow` answers
+// after five seconds, and any other path is `404`. `base` is its URL, `http://127.0.0.1:<port>`.
+data KeyServer(server: TcpServer, base: string)
+
+keyServer(key: string) -> KeyServer
+  val s = http.serve(
+    "127.0.0.1",
+    0,
+    r -> r.target match
+      "/key" -> Response.bytes(200, key.utf8, "application/pgp-keys")
+      "/moved" -> Response(302, "Found", [("Location", "/key")], Array.empty[byte]())
+      "/slow" ->
+        sleep(5.seconds)
+        Response.text(200, key)
+      _ -> Response.text(404, "no such key\n")
+  ) match
+    Ok(x) -> x
+    Err(e) -> fail(s"no key server: ${e.message}")
+  KeyServer(s, s"http://127.0.0.1:${s.port()}")
+
+// A URL on 127.0.0.1 where nothing listens: a server's port, taken and let go.
+closedUrl() -> string
+  val k = keyServer("")
+  k.server.shutdown()
+  s"${k.base}/key"
+
+// A stub host with `text` as the key at `<dir>/key`, whose `curl` and `wget` only write their name
+// and arguments to the log and fail, so a test sees that the host fetched nothing.
+noFetcherHost(name: string, text: string) -> string
+  val dir = keyHost(name, text)
+  val stub = "#!/bin/sh\necho \"${0##*/} $*\" >>\"$STUB/log\"\nexit 1\n"
+  _ = fs.writeText(s"$dir/bin/curl", stub)
+  _ = fs.writeText(s"$dir/bin/wget", stub)
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/curl ${sq(dir)}/bin/wget")
+  dir
+
+// Why the first resource of `a` failed, its standard error after the reason; empty where it did
+// not.
+whyFailed(a: Applied) -> string = a.outcomes(0) match
+  Failed(f) -> (f.reason :: f.stderr.toList).filter(l -> l.nonEmpty).mkString("\n")
+  _ -> ""

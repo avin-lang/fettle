@@ -1,0 +1,50 @@
+module tests
+
+// A repository's signing key fetched by fettle (decision 275), on a container of this run's own from
+// the debian12 image (`tests/integration/targets.zsh restartable`), as the shared targets keep their
+// `curl`: here `curl` and `wget` are taken away first, so the host has nothing to fetch with. The
+// container reaches the internet, so Docker's own repository is added, its key from
+// download.docker.com, and apt reads the repository with it.
+import avin.fs
+
+import dev.avinlang.fettle.cli.{apply as applyCommand, plan as planCommand}
+
+// The pin of Docker's key for Debian and Ubuntu.
+private val dockerKeyPin = "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570"
+
+@test(
+    "ssh target: Docker's apt repository is added in one run on a debian12 host with neither curl nor wget",
+    timeout: 300
+)
+dockerRepoWithoutFetcher()
+  val (scratch, kh) = scratchKnownHosts()
+  defer _ = fs.removeDirAll(scratch)
+  val (target, name) = restartableOf("debian12", kh, "repokey") match
+    Some(x) -> x
+    None -> return
+  defer removeContainer(name)
+  _ = asRoot(target, "rm -f /usr/bin/curl /usr/bin/wget /bin/curl /bin/wget")
+  assertEq(asRoot(target, "command -v curl wget || true").trim, "")
+  val (dir, known) = scratchKnownHosts()
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      "aptRepository \"docker\"",
+      "  uris = [\"https://download.docker.com/linux/debian\"]",
+      "  suites = [host.codename.orElse(\"bookworm\")]",
+      "  components = [\"stable\"]",
+      "  key = \"https://download.docker.com/linux/debian/gpg\"",
+      s"  keySha256 = \"$dockerKeyPin\""
+    ]
+  )
+  val args = boxArgs(dir, known)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(asRoot(target, "ls /etc/apt/keyrings").trim, "docker.asc")
+  assertEq(asRoot(target, "sha256sum </etc/apt/keyrings/docker.asc | cut -d' ' -f1").trim, dockerKeyPin)
+  // apt read the repository with the key: it offers Docker's packages.
+  assertEq(asRoot(target, "apt-cache policy docker-ce | grep -c 'download.docker.com'").trim == "0", false)
+  assertEq(planCommand(args), 0)
+  _ = fs.removeDirAll(dir)

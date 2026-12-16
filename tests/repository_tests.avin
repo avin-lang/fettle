@@ -3,15 +3,17 @@ module tests
 import avin.crypto
 import avin.encoding
 import avin.fs
-import dev.avinlang.fettle.engine.{Failed, aptRepoOf, aptSourcesLines}
+import avin.time.{seconds}
+import dev.avinlang.fettle.engine.{Failed, aptRepoOf, aptSourcesLines, checkedKey, fetchKey, hostKeyPath, isArmoredKey}
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, ListV, Node, Repository, StrV, Value}
 import dev.avinlang.fettle.project.{Project, checkProject, filesUnder, load, under}
 import dev.avinlang.fettle.syntax.{parseSource}
 import dev.avinlang.fettle.fmt.{format}
 
-// `aptRepository`: its checks, the deb822 file and the key it writes on a stub host (the key fetched
-// with curl from a `file://` URL and checked against its pin), packages ordered after it, the index
+// `aptRepository`: its checks, the deb822 file and the key it writes on a stub host (the key copied
+// on the host from a `file://` URL, or fetched by fettle from a local web server, and checked against
+// its pin), packages ordered after it, the index
 // refreshed once after it, and the Caddy program planned against the Debian fixture.
 
 // An ASCII-armored key, as Caddy's `gpg.key` begins.
@@ -84,6 +86,128 @@ keyMissing()
   assertEq(outcomesOf(a), "failed")
   assertEq(entriesOf(s"$dir/apt/keyrings"), "")
   _ = fs.removeDirAll(dir)
+
+@test("a key at an http URL is fetched by fettle and uploaded: the host runs no curl or wget, then nothing to do")
+keyFetchedHere()
+  val ks = keyServer(armoredKey)
+  defer ks.server.shutdown()
+  val dir = noFetcherHost("repo-http", "")
+  val url = s"${ks.base}/key"
+  val g = graphOf([caddyRepo(url, sha(armoredKey))])
+  val t = StubTransport(dir)
+  val e = stubEngine(dir, t)
+  val p = stubPlan(e, g, "debian12")
+  assertEq(
+    planText(p, dir).lines(1),
+    " + aptRepository caddy-stable https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main"
+  )
+  assertEq(outcomesOf(e.apply(p)), "changed")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
+  assertEq(t.scripts.exists(s -> s.contains(ks.base)), false)
+  assertEq(textAt(s"$dir/apt/keyrings/caddy-stable.asc"), armoredKey)
+  assertEq(modeOf(s"$dir/apt/keyrings/caddy-stable.asc"), "644")
+  assertEq(textAt(s"$dir/apt/sources.list.d/caddy-stable.sources"), sourcesIn(dir, "asc"))
+  assertEq(entriesOf(s"$dir/apt/keyrings"), "caddy-stable.asc\n")
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a binary key fetched through a redirect is kept as `.gpg`")
+keyFetchedRedirected()
+  val binary = "\u{99}\u{02}\u{0D}\u{04}binary key packet"
+  val ks = keyServer(binary)
+  defer ks.server.shutdown()
+  val dir = noFetcherHost("repo-redirect", "")
+  val e = stubEngine(dir, StubTransport(dir))
+  val g = graphOf([caddyRepo(s"${ks.base}/moved", sha(binary))])
+  assertEq(outcomesOf(e.apply(stubPlan(e, g, "debian12"))), "changed")
+  assertEq(entriesOf(s"$dir/apt/keyrings"), "caddy-stable.gpg\n")
+  assertEq(textAt(s"$dir/apt/keyrings/caddy-stable.gpg"), binary)
+  assertEq(textAt(s"$dir/apt/sources.list.d/caddy-stable.sources"), sourcesIn(dir, "gpg"))
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a fetched key whose SHA-256 is not the pin is refused by fettle, naming both hashes, and nothing is written")
+fetchedKeyMismatch()
+  val ks = keyServer(armoredKey)
+  defer ks.server.shutdown()
+  val dir = noFetcherHost("repo-http-mismatch", "")
+  val pin = sha("another key")
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([caddyRepo(s"${ks.base}/key", pin)]), "debian12"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(whyFailed(a), s"the key at ${ks.base}/key has SHA-256 ${sha(armoredKey)}, not the pinned $pin")
+  assertEq(entriesOf(s"$dir/apt/keyrings"), "")
+  assertEq(fs.exists(s"$dir/apt/sources.list.d/caddy-stable.sources"), false)
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("a key the server does not have fails the repository, naming the URL and the status")
+fetchedKeyNotFound()
+  val ks = keyServer(armoredKey)
+  defer ks.server.shutdown()
+  val dir = noFetcherHost("repo-http-404", "")
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([caddyRepo(s"${ks.base}/nokey", sha(armoredKey))]), "debian12"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(whyFailed(a), s"the key at ${ks.base}/nokey cannot be fetched: the server answered 404 Not Found")
+  assertEq(entriesOf(s"$dir/apt/keyrings"), "")
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("a key at a URL nothing answers fails the repository, naming the URL")
+fetchedKeyUnreachable()
+  val url = closedUrl()
+  val dir = noFetcherHost("repo-http-closed", "")
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([caddyRepo(url, sha(armoredKey))]), "debian12"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(whyFailed(a).startsWith(s"the key at $url cannot be fetched: "), true)
+  assertEq(entriesOf(s"$dir/apt/keyrings"), "")
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("a key's fetch that takes too long fails, naming the URL")
+fetchedKeyTooSlow()
+  val ks = keyServer(armoredKey)
+  defer ks.server.shutdown()
+  val slow = fetchKey(s"${ks.base}/slow", sha(armoredKey), 1.seconds) match
+    Ok(_) -> "fetched"
+    Err(e) -> e
+  assertEq(slow.startsWith(s"the key at ${ks.base}/slow cannot be fetched: "), true)
+  val quick = fetchKey(s"${ks.base}/key", sha(armoredKey), 1.seconds) match
+    Ok(b) -> b.length
+    Err(_) -> -1
+  assertEq(quick, armoredKey.byteLength)
+
+@test("a file:/// key is copied on the host, which needs no curl or wget for it")
+hostKeyCopied()
+  val dir = noFetcherHost("repo-file", armoredKey)
+  val e = stubEngine(dir, StubTransport(dir))
+  val g = graphOf([caddyRepo(s"file://$dir/key", sha(armoredKey))])
+  assertEq(outcomesOf(e.apply(stubPlan(e, g, "debian12"))), "changed")
+  assertEq(logOf(dir), "apt-get update -o DPkg::Lock::Timeout=300\n")
+  assertEq(textAt(s"$dir/apt/keyrings/caddy-stable.asc"), armoredKey)
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a key URL names a file on the host only as file:///, and a key is armored by its first 64 bytes")
+keyUrlsAndArmor()
+  assertEq(hostKeyPath("file:///etc/apt/vendor.asc"), Some("/etc/apt/vendor.asc"))
+  assertEq(hostKeyPath("https://download.docker.com/linux/debian/gpg"), None)
+  assertEq(hostKeyPath("http://203.0.113.10/key"), None)
+  assertEq(isArmoredKey(armoredKey.utf8), true)
+  assertEq(isArmoredKey("-----BEGIN PGP".utf8), false)
+  assertEq(isArmoredKey(("x".repeat(40) + "-----BEGIN PGP PUBLIC KEY BLOCK-----").utf8), false)
+  assertEq(isArmoredKey(("x".repeat(20) + "-----BEGIN PGP PUBLIC KEY BLOCK-----").utf8), true)
+  assertEq(isArmoredKey(Array.empty[byte]()), false)
+  val checked = (pin: string) -> checkedKey("https://app.example.com/key", "x".utf8, pin) match
+    Ok(_) -> "ok"
+    Err(e) -> e
+  assertEq(checked(sha("x")), "ok")
+  assertEq(
+    checked(sha("y")),
+    s"the key at https://app.example.com/key has SHA-256 ${sha("x")}, not the pinned ${sha("y")}"
+  )
 
 @test("a binary key is kept as `.gpg`, and replaces an armored one of the same name")
 binaryKey()

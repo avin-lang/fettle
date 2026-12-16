@@ -7,7 +7,8 @@ import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, Node, Repository, StrV, V
 import dev.avinlang.fettle.project.{checkProject}
 
 // `rpmRepository` (decision 241): its checks, the `.repo` file and the key it writes and imports on
-// a stub Rocky host (the key fetched with curl from a `file://` URL and checked against its pin),
+// a stub Rocky host (the key copied on the host from a `file://` URL, or fetched by fettle from a
+// local web server, and checked against its pin),
 // packages ordered after it and found in it in the same run, and its refusal on apt and apk hosts.
 
 // Docker's repository for RHEL, its key at `key` pinned to `pin`, with `more` fields in place of
@@ -90,6 +91,58 @@ rpmKeyMissing()
   assertEq(outcomesOf(a), "failed")
   assertEq(entriesOf(s"$dir/rpm-gpg"), "")
   assertEq(fs.exists(s"$dir/yum.repos.d/docker-ce.repo"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository's key at an http URL is fetched by fettle and uploaded: the host runs no curl or wget")
+rpmKeyFetchedHere()
+  val ks = keyServer(armoredKey)
+  defer ks.server.shutdown()
+  val dir = noFetcherHost("rpm-http", "")
+  val g = graphOf([dockerRepo(s"${ks.base}/key", sha(armoredKey))])
+  val t = StubTransport(dir)
+  val e = stubEngine(dir, t)
+  assertEq(outcomesOf(e.apply(stubPlan(e, g, "rocky93"))), "changed")
+  assertEq(logOf(dir), importLine(dir))
+  assertEq(t.scripts.exists(s -> s.contains(ks.base)), false)
+  assertEq(textAt(s"$dir/rpm-gpg/RPM-GPG-KEY-docker-ce"), armoredKey)
+  assertEq(modeOf(s"$dir/rpm-gpg/RPM-GPG-KEY-docker-ce"), "644")
+  assertEq(textAt(s"$dir/yum.repos.d/docker-ce.repo"), repoFileIn(dir))
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "rocky93").hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "a fetched rpm key that is not the pinned one, or not ASCII-armored, is refused by fettle before anything is written"
+)
+rpmFetchedKeyRefused()
+  val binary = "\u{99}\u{02}\u{0D}\u{04}binary key packet"
+  val armored = keyServer(armoredKey)
+  defer armored.server.shutdown()
+  val raw = keyServer(binary)
+  defer raw.server.shutdown()
+  val dir = noFetcherHost("rpm-http-refused", "")
+  val pin = sha("another key")
+  val e = stubEngine(dir, StubTransport(dir))
+  val a = e.apply(stubPlan(e, graphOf([dockerRepo(s"${armored.base}/key", pin)]), "rocky93"))
+  assertEq(outcomesOf(a), "failed")
+  assertEq(whyFailed(a), s"the key at ${armored.base}/key has SHA-256 ${sha(armoredKey)}, not the pinned $pin")
+  val b = e.apply(stubPlan(e, graphOf([dockerRepo(s"${raw.base}/key", sha(binary))]), "rocky93"))
+  assertEq(outcomesOf(b), "failed")
+  assertEq(whyFailed(b), s"the key at ${raw.base}/key is not ASCII-armored, as rpm imports a key")
+  assertEq(entriesOf(s"$dir/rpm-gpg"), "")
+  assertEq(fs.exists(s"$dir/yum.repos.d/docker-ce.repo"), false)
+  assertEq(logOf(dir), "")
+  _ = fs.removeDirAll(dir)
+
+@test("an rpm repository's file:/// key is copied on the host, which needs no curl or wget for it")
+rpmHostKeyCopied()
+  val dir = noFetcherHost("rpm-file", armoredKey)
+  val e = stubEngine(dir, StubTransport(dir))
+  assertEq(
+    outcomesOf(e.apply(stubPlan(e, graphOf([dockerRepo(s"file://$dir/key", sha(armoredKey))]), "rocky93"))),
+    "changed"
+  )
+  assertEq(logOf(dir), importLine(dir))
+  assertEq(textAt(s"$dir/rpm-gpg/RPM-GPG-KEY-docker-ce"), armoredKey)
   _ = fs.removeDirAll(dir)
 
 @test("a changed field rewrites the .repo file without fetching the key again, its diff in the plan")
@@ -397,13 +450,19 @@ rpmRepoFileLines()
 
 @test("the rpm repository's probe and steps as the host runs them")
 rpmRepositoryScripts()
+  // The key is fetched here: the script reads it from its standard input and never names the URL.
+  val ks = keyServer(armoredKey)
+  defer ks.server.shutdown()
   val p = RpmRepositoryProvider()
-  val g = graphOf([dockerRepo("https://download.docker.com/linux/rhel/gpg", sha("k"))])
+  val g = graphOf([dockerRepo(s"${ks.base}/key", sha(armoredKey))])
   val n = g.nodes(0)
   val ctx = contextOn("rocky93", g)
   assertGolden("rpm-repo-probe.txt", probeText(p, n, ctx))
   assertGolden("rpm-repo-write.txt", stepsText(p, n, deltaOf(p, n, [printed("")], ctx), ctx))
-  val known = printed(s"key=${sha("k")}\nrepo=yes\n--\n[docker-ce]\n")
+  val onHost = graphOf([dockerRepo("file:///srv/keys/docker.asc", sha(armoredKey))])
+  val h = onHost.nodes(0)
+  assertGolden("rpm-repo-write-host-key.txt", stepsText(p, h, deltaOf(p, h, [printed("")], ctx), ctx))
+  val known = printed(s"key=${sha(armoredKey)}\nrepo=yes\n--\n[docker-ce]\n")
   assertGolden("rpm-repo-rewrite.txt", stepsText(p, n, deltaOf(p, n, [known], ctx), ctx))
   val gone = node("rpmRepository", "docker-ce", 1, [("present", BoolV(false))])
   assertGolden("rpm-repo-remove.txt", stepsText(p, gone, deltaOf(p, gone, [known], ctx), ctx))

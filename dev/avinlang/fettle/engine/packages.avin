@@ -625,8 +625,9 @@ private val hashFunction: string = "hash() {\n"
   + "}\n"
 
 // The provider of `aptRepository`: a deb822 `<name>.sources` file in `<dir>/sources.list.d` naming
-// its key, which is fetched on the host, checked against its pinned SHA-256 before anything is
-// written, and kept as fetched in `<dir>/keyrings` (`.asc` when ASCII-armored, `.gpg` otherwise).
+// its key, which is fetched here (or copied on the host from a `file:///` URL), checked against its
+// pinned SHA-256 before anything is written, and kept as fetched in `<dir>/keyrings` (`.asc` when
+// ASCII-armored, `.gpg` otherwise).
 // Repositories next to each other in the order are written together, then the index is refreshed
 // once. `dir` is `/etc/apt` (a scratch directory in tests).
 class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
@@ -731,25 +732,32 @@ class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
       else if p.get("gpg") == Some(r.keySha256) then Some("gpg")
       else None
     val body = StringWriter()
+    var input = Array.empty[byte]()
     body.write(s"set -e\numask 022\nd=$d\nn=$n\n")
     body.write("mkdir -p \"$d/keyrings\" \"$d/sources.list.d\"\n")
     known match
       Some(e) -> body.write(s"e=$e\n")
       None ->
-        val url = quote(r.key)?
-        body.write(hashFunction)
         body.write("t=$(mktemp \"$d/keyrings/.fettle.XXXXXX\")\n")
         body.write("trap 'rm -f \"$t\"' EXIT\n")
-        body.write(s"if command -v curl >/dev/null 2>&1; then curl -fsSL -o \"$$t\" $url\n")
-        body.write(s"elif command -v wget >/dev/null 2>&1; then wget -q -O \"$$t\" $url\n")
-        body.write("else echo 'the key cannot be fetched: neither curl nor wget is on this host' >&2; exit 1; fi\n")
-        body.write("hash \"$t\"\n")
-        body.write(s"if [ \"$$h\" != ${r.keySha256} ]; then\n")
-        body.write(s"  echo \"the key at \"$url\" has SHA-256 $$h, not the pinned ${r.keySha256}\" >&2\n")
-        body.write("  exit 1\nfi\n")
-        body.write(
-          "if head -c 64 \"$t\" | grep -q 'BEGIN PGP PUBLIC KEY BLOCK'; then e=asc; o=gpg; else e=gpg; o=asc; fi\n"
-        )
+        hostKeyPath(r.key) match
+          Some(path) ->
+            // A key on the host: copied and checked there.
+            val url = quote(r.key)?
+            body.write(hashFunction)
+            body.write(s"cat ${quote(path)?} >\"$$t\"\n")
+            body.write("hash \"$t\"\n")
+            body.write(s"if [ \"$$h\" != ${r.keySha256} ]; then\n")
+            body.write(s"  echo \"the key at \"$url\" has SHA-256 $$h, not the pinned ${r.keySha256}\" >&2\n")
+            body.write("  exit 1\nfi\n")
+            body.write(
+              "if head -c 64 \"$t\" | grep -q 'BEGIN PGP PUBLIC KEY BLOCK'; then e=asc; o=gpg; else e=gpg; o=asc; fi\n"
+            )
+          None ->
+            // A key fetched here and checked, its bytes on the step's standard input.
+            input = fetchKey(r.key, r.keySha256)?
+            body.write("cat >\"$t\"\n")
+            body.write(if isArmoredKey(input) then "e=asc; o=gpg\n" else "e=gpg; o=asc\n")
         body.write("chmod 0644 \"$t\"\n")
         body.write("mv -f \"$t\" \"$d/keyrings/$n.$e\"\n")
         body.write("trap - EXIT\n")
@@ -763,7 +771,7 @@ class AptRepositoryProvider(val dir: string = "/etc/apt"): Provider
     body.write("chmod 0644 \"$s\"\n")
     body.write("mv -f \"$s\" \"$d/sources.list.d/$n.sources\"\n")
     body.write("trap - EXIT\n")
-    Ok(Step(body.text, Array.empty[byte](), s"write $dir/sources.list.d/${node.id.title}.sources"))
+    Ok(Step(body.text, input, s"write $dir/sources.list.d/${node.id.title}.sources"))
 
 // --- rpmRepository ---------------------------------------------------------------------------------
 
@@ -846,7 +854,8 @@ rpmRepoLines(r: RpmRepo, keyFile: string) -> Vector[string]
   out.toVector
 
 // The provider of `rpmRepository` (decision 241): a `<id>.repo` file in `reposDir` naming its key,
-// which is fetched on the host, checked against its pinned SHA-256 and found ASCII-armored before
+// which is fetched here (or copied on the host from a `file:///` URL, decision 275), checked against
+// its pinned SHA-256 and found ASCII-armored before
 // anything is written, kept as `RPM-GPG-KEY-<id>` in `keyDir` and imported with `rpm --import`, so
 // that dnf trusts it before its first use of the repository. dnf reads a new repository's metadata,
 // and a changed one's, on its next use, so nothing is refreshed. `reposDir` is `/etc/yum.repos.d` and
@@ -928,26 +937,34 @@ class RpmRepositoryProvider(
       return Ok([Step(s"set -e\n$line\n", Array.empty[byte](), line)])
     val r = rpmRepoOf(node)?
     val body = StringWriter()
+    var input = Array.empty[byte]()
     body.write(s"set -e\numask 022\nr=$rd\nk=$kd\nn=$n\n")
     body.write("mkdir -p \"$r\"\n")
     r.keySha256 match
       Some(pin) ->
         body.write("mkdir -p \"$k\"\n")
         if delta.current.get("key") != Some(pin)
-          val url = quote(r.key.getOrElse(""))?
-          body.write(hashFunction)
+          val key = r.key.getOrElse("")
           body.write("t=$(mktemp \"$k/.fettle.XXXXXX\")\n")
           body.write("trap 'rm -f \"$t\"' EXIT\n")
-          body.write(s"if command -v curl >/dev/null 2>&1; then curl -fsSL -o \"$$t\" $url\n")
-          body.write(s"elif command -v wget >/dev/null 2>&1; then wget -q -O \"$$t\" $url\n")
-          body.write("else echo 'the key cannot be fetched: neither curl nor wget is on this host' >&2; exit 1; fi\n")
-          body.write("hash \"$t\"\n")
-          body.write(s"if [ \"$$h\" != $pin ]; then\n")
-          body.write(s"  echo \"the key at \"$url\" has SHA-256 $$h, not the pinned $pin\" >&2\n")
-          body.write("  exit 1\nfi\n")
-          body.write("if ! head -c 64 \"$t\" | grep -q 'BEGIN PGP PUBLIC KEY BLOCK'; then\n")
-          body.write(s"  echo \"the key at \"$url\" is not ASCII-armored, as rpm imports a key\" >&2\n")
-          body.write("  exit 1\nfi\n")
+          hostKeyPath(key) match
+            Some(path) ->
+              // A key on the host: copied and checked there.
+              val url = quote(key)?
+              body.write(hashFunction)
+              body.write(s"cat ${quote(path)?} >\"$$t\"\n")
+              body.write("hash \"$t\"\n")
+              body.write(s"if [ \"$$h\" != $pin ]; then\n")
+              body.write(s"  echo \"the key at \"$url\" has SHA-256 $$h, not the pinned $pin\" >&2\n")
+              body.write("  exit 1\nfi\n")
+              body.write("if ! head -c 64 \"$t\" | grep -q 'BEGIN PGP PUBLIC KEY BLOCK'; then\n")
+              body.write(s"  echo \"the key at \"$url\" is not ASCII-armored, as rpm imports a key\" >&2\n")
+              body.write("  exit 1\nfi\n")
+            None ->
+              // A key fetched here and checked, its bytes on the step's standard input.
+              input = fetchKey(key, pin)?
+              if !isArmoredKey(input) then return Err(s"the key at $key is not ASCII-armored, as rpm imports a key")
+              body.write("cat >\"$t\"\n")
           body.write("chmod 0644 \"$t\"\n")
           body.write("mv -f \"$t\" \"$k/RPM-GPG-KEY-$n\"\n")
           body.write("trap - EXIT\n")
@@ -962,4 +979,4 @@ class RpmRepositoryProvider(
     body.write("chmod 0644 \"$s\"\n")
     body.write("mv -f \"$s\" \"$r/$n.repo\"\n")
     body.write("trap - EXIT\n")
-    Ok([Step(body.text, Array.empty[byte](), s"write $reposDir/${node.id.title}.repo")])
+    Ok([Step(body.text, input, s"write $reposDir/${node.id.title}.repo")])
