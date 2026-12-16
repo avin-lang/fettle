@@ -233,8 +233,9 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
     val at = d.extent.start.line
     d match
       DataD(x) ->
-        if x.params.isEmpty && !x.variants.isEmpty then line(0, s"data ${x.name}", at)
-        else paramLines(0, s"data ${x.name}", x.params, "", at)
+        val head = s"${if x.isPrivate then "private " else ""}data ${x.name}"
+        if x.params.isEmpty && !x.variants.isEmpty then line(0, head, at)
+        else paramLines(0, head, x.params, "", at)
         for v in x.variants
           gap(v.span.start.line, 1, false)
           if v.params.isEmpty then line(1, v.name, v.span.start.line)
@@ -314,7 +315,9 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
   // the chain breaks only at its operators; or where a line after the head does not fit and the
   // widest under it is narrower.
   private under(head: string, v: Expr, level: int, at: int) -> bool
-    if (v is MatchE(_, _, _)) || (v is IfE(_, _, _, _)) || fits(level, s"$head${showExpr(v)}") then return false
+    // A function value stays after its `=`: outside brackets no line end may follow the `=`.
+    val placed = (v is MatchE(_, _, _)) || (v is IfE(_, _, _, _)) || (v is LambdaE(_, _, _))
+    if placed || fits(level, s"$head${showExpr(v)}") then return false
     if firstOperandWholeUnder(head, v, level) then return true
     val after = measured(head, v, level, at)
     after > width && measured("", v, level + 1, v.extent.start.line) < after
@@ -372,9 +375,17 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         for a in arms
           gap(a.span.start.line, level + 1, false)
           a.body match
-            // `pattern -> fail message`, on the arm's own line: a block begins on the line after.
-            [ValS(WildP(_), f, vs)] if (f is FailE(_, _)) && vs.start.line == a.span.start.line ->
-              value(s"${showPattern(a.pattern)} -> ", f, level + 1, a.span.start.line, "")
+            // `pattern -> fail message`, on the arm's line where it fits, else alone on the line
+            // under the `->` where it fits there, as an expression arm's value goes.
+            [ValS(WildP(_), f, _)] if f is FailE(_, _) ->
+              val head = s"${showPattern(a.pattern)} ->"
+              val shown = showExpr(f)
+              val free = !commentWithin(a.span.start.line, f.extent.end.line)
+              if !(fits(level + 1, s"$head $shown") && free) && oneLine(level + 2, shown) && free
+                line(level + 1, head, a.span.start.line)
+                line(level + 2, shown, f.extent.start.line)
+              else
+                value(s"$head ", f, level + 1, a.span.start.line, "")
             _ ->
               line(level + 1, s"${showPattern(a.pattern)} ->", a.span.start.line)
               block(a.body, level + 2)
@@ -462,6 +473,9 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
               gap(f.span.start.line, level + 1, false)
               value(s"${f.name} = ", f.value, level + 1, f.span.start.line, ",")
             line(level, s"}$tail", close.end.line)
+          // A function value keeps its parameters and `->` on the line, its body broken after them as
+          // a value after `=` is.
+          LambdaE(_, body, _) -> value(s"$head${lambdaHead(v)}", body, level, at, tail)
           BinaryE(op, _, _, _) if continuing(op) ->
             val p = precedence(op)
             val operands = chain(v, p)
@@ -597,6 +611,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
     MapE(entries, s) -> !entries.isEmpty && commaBefore(s.end.offset) || entries.exists((_, x) -> forced(x))
     TupleE(items, s) -> items.length > 1 && (commaBefore(s.end.offset) || items.exists(x -> forced(x)))
     WithE(_, fields, s) -> !fields.isEmpty && commaBefore(s.end.offset) || fields.exists(f -> forced(f.value))
+    LambdaE(_, body, _) -> forced(body)
     BinaryE(op, _, _, _) if continuing(op) ->
       val p = precedence(op)
       val operands = chain(e, p)
@@ -750,10 +765,15 @@ showExpr(e: Expr) -> string = e match
     fields,
     _
   ) -> s"${operand(t, 7)} with { ${fields.map(f -> s"${f.name} = ${showExpr(f.value)}").mkString(", ")} }"
-  LambdaE([p], body, _) -> s"$p -> ${showExpr(body)}"
-  LambdaE(ps, body, _) -> s"(${ps.mkString(", ")}) -> ${showExpr(body)}"
+  LambdaE(_, body, _) -> s"${lambdaHead(e)}${showExpr(body)}"
   FailE(m, _) -> s"fail ${showExpr(m)}"
   IsE(x, p, _) -> s"${operand(x, 4)} is ${showPattern(p)}"
+
+// A function value's parameters and its `->`, with the space after it: `p -> `, `(a, b) -> `.
+private lambdaHead(e: Expr) -> string = e match
+  LambdaE([p], _, _) -> s"$p -> "
+  LambdaE(ps, _, _) -> s"(${ps.mkString(", ")}) -> "
+  _ -> ""
 
 private showArg(a: Arg) -> string = if a.name.isEmpty then showExpr(a.value) else s"${a.name} = ${showExpr(a.value)}"
 
@@ -761,7 +781,7 @@ private showArg(a: Arg) -> string = if a.name.isEmpty then showExpr(a.value) els
 // keeps its lines under a margin (`indented`); on one line its closing quotes follow the text.
 private showString(prefix: string, parts: List[StrPart], multiline: bool, s: Span) -> string =
   if !multiline then s"$prefix\"${showParts(parts, false, false)}\""
-  else if s.start.line != s.end.line then s"$prefix\"\"\"\n${showParts(parts, true, false)}\n\"\"\""
+  else if s.start.line != s.end.line then s"$prefix\"\"\"\n${showParts(parts, true, false, !prefix.isEmpty)}\n\"\"\""
   else s"$prefix\"\"\"${showParts(parts, true, true)}\"\"\""
 
 // A string's pieces as written: an interpolation of a name as `$name` where no name character follows
@@ -769,27 +789,35 @@ private showString(prefix: string, parts: List[StrPart], multiline: bool, s: Spa
 // a quote and a line end escaped. Inside `"""…"""` a quote is escaped only where it could close the
 // text: in a run of three or more, unless the run ends text whose closing quotes follow it on the line
 // (`closesAfter`), where the last three quotes close it and the ones before are text. There a line end
-// is escaped too, since no margin is taken off.
-showParts(parts: List[StrPart], multiline: bool, closesAfter: bool) -> string
+// is escaped too, since no margin is taken off. Where the text `continues` (`sh"""…"""` and
+// `cmd"""…"""` over lines), a backslash before a line end is the line continuation, written bare.
+showParts(parts: List[StrPart], multiline: bool, closesAfter: bool, continues: bool = false) -> string
   val out = StringWriter()
   for (p, i) in parts.zipWithIndex
     p match
       TextP(t) ->
         // The quotes of `"""…"""` text not yet written, waiting on what follows them.
         var run = 0
+        // A backslash not yet written, waiting on whether a line end follows it.
+        var held = false
         for c in t.charIterator()
           if run > 0 && c != '"'
             out.write(quoteRun(run, false))
             run = 0
+          if held
+            held = false
+            out.write(if c == '\n' then "\\" else "\\\\")
           c match
             '$' -> out.write("$$")
             '"' if multiline -> run += 1
             '"' -> out.write("\\\"")
+            '\\' if continues -> held = true
             '\\' -> out.write("\\\\")
             '\t' -> out.write("\\t")
             '\r' -> out.write("\\r")
             '\n' -> if multiline && !closesAfter then out.writeChar(c) else out.write("\\n")
             _ -> out.writeChar(c)
+        if held then out.write("\\\\")
         if run > 0 then out.write(quoteRun(run, closesAfter && i == parts.length - 1))
       ExprP(NameE(n, _)) if !n.isEmpty && !nameCharFollows(parts.toVector, i + 1) -> out.write(s"$$$n")
       ExprP(x) -> out.write(s"$${${showExpr(x)}}")

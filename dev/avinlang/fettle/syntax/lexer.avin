@@ -476,13 +476,13 @@ class Lexer(val file: string, val text: string)
     if c == 's' && peekAt(1) == 'h' && peekAt(2) == '"'
       advance()
       advance()
-      val (parts, multi) = lexString(start)
+      val (parts, multi) = lexString(start, true)
       out += ShellLit(parts, multi, spanFrom(start))
     else if c == 'c' && peekAt(1) == 'm' && peekAt(2) == 'd' && peekAt(3) == '"'
       advance()
       advance()
       advance()
-      val (parts, multi) = lexString(start)
+      val (parts, multi) = lexString(start, true)
       out += CmdLit(parts, multi, spanFrom(start))
     else if c == 'r' && peekAt(1) == 'e' && peekAt(2) == '"'
       advance()
@@ -496,7 +496,7 @@ class Lexer(val file: string, val text: string)
     else if c.isDigit
       lexNumber(out, start)
     else if c == '"'
-      val (parts, multi) = lexString(start)
+      val (parts, multi) = lexString(start, false)
       out += StringLit(parts, multi, spanFrom(start))
     else
       lexSymbol(out, brackets, start)
@@ -616,11 +616,11 @@ class Lexer(val file: string, val text: string)
 
   // --- Strings ------------------------------------------------------------------------------
 
-  // Lexes a string whose opening quote is at `at` (after any `sh`), answering its pieces and whether
-  // it was `"""…"""`.
-  private lexString(start: Pos) -> (List[Piece], bool)
+  // Lexes a string whose opening quote is at `at` (after any `sh` or `cmd`), answering its pieces and
+  // whether it was `"""…"""`; `continues` where a backslash may end a line of it (`lexMultiline`).
+  private lexString(start: Pos, continues: bool) -> (List[Piece], bool)
     if peek() == '"' && peekAt(1) == '"' && peekAt(2) == '"'
-      return (lexMultiline(start), true)
+      return (lexMultiline(start, continues), true)
     advance()
     val parts = Buffer[Piece]()
     val buf = StringWriter()
@@ -878,8 +878,10 @@ class Lexer(val file: string, val text: string)
 
   // Lexes `"""…"""`. Text that begins with a line end drops it, and the closing `"""` alone on its
   // line sets a margin: that many leading spaces are taken off every line, and the line end before the
-  // closing line is dropped.
-  private lexMultiline(start: Pos) -> List[Piece]
+  // closing line is dropped. Where it `continues` (`sh"""…"""` and `cmd"""…"""`), a backslash ending a
+  // line other than the last is the shell's line continuation, kept in the text with its line end as
+  // `\` and a line end; in any other text, or before the closing line, it is an error.
+  private lexMultiline(start: Pos, continues: bool) -> List[Piece]
     advance()
     advance()
     advance()
@@ -918,7 +920,25 @@ class Lexer(val file: string, val text: string)
         lineStart = false
         continue
       val c = peek()
-      if c == '\\'
+      if c == '\\' && continues && (peekAt(1) == '\n' || peekAt(1) == '\r' && peekAt(2) == '\n')
+        val from = pos()
+        advance()
+        if peek() == '\r' then advance()
+        // The line end before the closing line is the layout's: nothing follows to continue onto.
+        if stripLast && onlySpacesUntil(at + 1, close)
+          error(
+            "E0112",
+            "a backslash ends the text",
+            spanFrom(from),
+            "no line follows",
+            "a backslash at a line's end continues the command on the next line; remove this one"
+          )
+        else
+          buf.writeChar('\\')
+          buf.writeChar('\n')
+        advance()
+        lineStart = true
+      else if c == '\\'
         readEscape(buf)
       else if c == '$'
         val hole = lexDollar(parts, buf, chunkStart, true)

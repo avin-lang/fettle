@@ -73,6 +73,48 @@ shListDocker()
     "1. command \"recreate\"\n     run = sh(\"docker rm -f web\\ndocker run -d --name web '--publish=80' nginx\")\n     always = true\n"
   )
 
+@test("a list before `;` is a whole word: the `for` loop over a list")
+shListBeforeSemicolon()
+  assertEq(
+    shLine("sh\"for x in $ports; do echo $$x; done\""),
+    "for x in 80:80 443:443; do echo $x; done"
+  )
+  assertEq(shLine("sh\"for x in $empty; do echo $$x; done\""), "for x in ; do echo $x; done")
+
+@test("a list before a separator, a pipe, a closing parenthesis or a redirection is a whole word")
+shListBeforeOperator()
+  assertEq(shLine("sh\"echo $ports&\""), "echo 80:80 443:443&")
+  assertEq(shLine("sh\"echo $ports&& true\""), "echo 80:80 443:443&& true")
+  assertEq(shLine("sh\"echo $ports| wc -w\""), "echo 80:80 443:443| wc -w")
+  assertEq(shLine("sh\"echo $ports|| true\""), "echo 80:80 443:443|| true")
+  assertEq(shLine("sh\"(echo $ports)\""), "(echo 80:80 443:443)")
+  assertEq(shLine("sh\"echo $ports>/tmp/out\""), "echo 80:80 443:443>/tmp/out")
+  assertEq(shLine("sh\"cat $ports</dev/null\""), "cat 80:80 443:443</dev/null")
+
+@test("a list after a command's start, `(`, `;`, `&` or `|`, is a whole word")
+shListAfterCommandStart()
+  assertEq(shLine("sh\"a=($ports)\""), "a=(80:80 443:443)")
+  assertEq(shLine("sh\"true;$ports\""), "true;80:80 443:443")
+  assertEq(shLine("sh\"true&&$ports\""), "true&&80:80 443:443")
+  assertEq(shLine("sh\"true|$ports\""), "true|80:80 443:443")
+
+@test("a list after a redirection or a closing parenthesis, or before an escaped `;`, is refused")
+shListOperatorRefused()
+  assertEq(shLine("sh\"echo >$ports\""), notWhole)
+  assertEq(shLine("sh\"cat <$ports\""), notWhole)
+  assertEq(shLine("sh\"(true)$ports\""), notWhole)
+  assertEq(shLine("sh\"echo $ports\\\\;\""), notWhole)
+  assertEq(shLine("sh\"echo \\\\;$ports\""), notWhole)
+  assertEq(shLine("sh\"echo \\\"x;$ports\\\"\""), notWhole)
+
+@test("a line continuation in `sh\"\"\"…\"\"\"` is read as the shell reads it: taken out, the text either side meeting")
+shListLineContinuation()
+  val end = "\n      \"\"\""
+  assertEq(shLine(s"sh\"\"\"\n      docker run $$ports \\\n        nginx$end"), "docker run 80:80 443:443 \\\n  nginx")
+  assertEq(shLine(s"sh\"\"\"\n      docker run \\\n      $$ports nginx$end"), "docker run \\\n80:80 443:443 nginx")
+  assertEq(shLine(s"sh\"\"\"\n      echo x\\\n      $$ports$end"), notWhole)
+  assertEq(shLine(s"sh\"\"\"\n      echo $$ports\\\n      x$end"), notWhole)
+
 // The message of a list that is not a whole word in shell text.
 private val notWhole: string = "E0287 a list in shell text splices its elements in as separate words, so it must be a whole word outside quotes"
 

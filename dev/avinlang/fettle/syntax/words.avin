@@ -4,38 +4,81 @@ import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, Sh
 
 // One interpolation of an `sh"…"` form: the shell quoting it stands in, and whether it is a whole
 // word, the one place a list may stand, its elements spliced in as words: outside any quotes, with
-// the text's start or unescaped white space before it and the text's end or white space after it.
+// the text's start, unescaped white space or a character that starts a command (`;`, `&`, `|`, `(`)
+// before it, and the text's end, white space or a character that ends a word (`;`, `&`, `|`, `)`,
+// `<`, `>`) after it.
 data ShellHole(expr: Expr, context: ShellContext, whole: bool)
+
+// The characters outside quotes after which a command starts, so a word starts there too.
+private val commandStart: string = ";&|("
+
+// The characters outside quotes that end the word before them: separators, pipes and redirections.
+private val wordEnd: string = ";&|)<>"
 
 // The interpolations of the shell text `parts`, in order.
 shellHoles(parts: List[StrPart]) -> List[ShellHole]
-  val holes = Buffer[ShellHole]()
-  var context = Bare
-  // Whether the text read so far ends at a word's start: the text's start, or unescaped white space
-  // outside quotes.
-  var boundary = true
-  var pending: Option[(Expr, ShellContext, bool)] = None
+  val scan = HoleScan()
   for p in parts
     p match
-      ExprP(x) ->
-        pending.foreach((e, c, _) -> holes += ShellHole(e, c, false))
-        pending = Some((x, context, context == Bare && boundary))
-        boundary = false
-        // An interpolation after a backslash takes the escape's place.
-        context = if context == EscapedDouble then InDouble else if context == EscapedBare then Bare else context
+      ExprP(x) -> scan.hole(x)
       TextP(t) ->
         for c in t.charIterator()
-          val space = c == ' ' || c == '\t' || c == '\n' || c == '\r'
-          pending.foreach((e, ctx, whole) -> holes += ShellHole(e, ctx, whole && space))
-          pending = None
-          boundary = context == Bare && space
-          // A character after a backslash is escaped, so it opens and closes no quotes.
-          context =
-            if context == EscapedBare then Bare
-            else if context == EscapedDouble then InDouble
-            else contextAfter(context, c.toString())
-  pending.foreach((e, c, whole) -> holes += ShellHole(e, c, whole))
-  holes.toList
+          scan.char(c)
+  scan.finish()
+
+// Reads shell text a character or an interpolation at a time, finding each interpolation's place.
+private class HoleScan()
+  private val holes = Buffer[ShellHole]()
+  private var context = Bare
+  // Whether the text read so far ends at a word's start: the text's start, or unescaped white space
+  // or a command's start outside quotes.
+  private var boundary = true
+  private var pending: Option[(Expr, ShellContext, bool)] = None
+  // An unescaped backslash outside single quotes, read but held until the character after it says
+  // whether the two are a line continuation.
+  private var held = false
+
+  hole(x: Expr)
+    release()
+    pending.foreach((e, c, _) -> holes += ShellHole(e, c, false))
+    pending = Some((x, context, context == Bare && boundary))
+    boundary = false
+    // An interpolation after a backslash takes the escape's place.
+    context = if context == EscapedDouble then InDouble else if context == EscapedBare then Bare else context
+
+  char(c: char)
+    if held
+      held = false
+      // A backslash and a line end are a line continuation, which the shell removes, so the text on
+      // either side meets as if neither were there.
+      if c == '\n' then return
+      step('\\')
+    if c == '\\' && (context == Bare || context == InDouble)
+      held = true
+    else
+      step(c)
+
+  finish() -> List[ShellHole]
+    release()
+    pending.foreach((e, c, whole) -> holes += ShellHole(e, c, whole))
+    holes.toList
+
+  private release()
+    if held
+      held = false
+      step('\\')
+
+  private step(c: char)
+    val space = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+    val ends = space || wordEnd.contains(s"$c")
+    pending.foreach((e, ctx, whole) -> holes += ShellHole(e, ctx, whole && ends))
+    pending = None
+    boundary = context == Bare && (space || commandStart.contains(s"$c"))
+    // A character after a backslash is escaped, so it opens and closes no quotes.
+    context =
+      if context == EscapedBare then Bare
+      else if context == EscapedDouble then InDouble
+      else contextAfter(context, c.toString())
 
 // The words of a `cmd"…"` form, which runs no shell. Its literal text splits at white space; a
 // stretch in single quotes is literal text, white space and all, with no escape inside it; each
@@ -102,11 +145,21 @@ private class WordSplitter()
   // Whether a word has begun: an empty `''` is a word.
   private var started = false
   private var quoted = false
+  // A backslash outside quotes, read but not yet known to be text or a line continuation.
+  private var held = false
 
-  // Reads one character of literal text.
+  // Reads one character of literal text. A backslash outside single quotes is held until the
+  // character after it: with a line end it is a line continuation, as in the shell, and the two are
+  // left out, so the line meets the next; before anything else it is text.
   char(c: char) -> Option[CmdWordError]
+    if held
+      held = false
+      if c == '\n' then return None
+      text('\\')
     if inQuote
       if c == '\'' then inQuote = false else buf.writeChar(c)
+    else if c == '\\'
+      held = true
     else if c == ' ' || c == '\t' || c == '\n' || c == '\r'
       endWord()
     else if c == '\''
@@ -132,24 +185,36 @@ private class WordSplitter()
         )
       )
     else
-      buf.writeChar(c)
-      started = true
+      text(c)
     None
 
   // Reads an interpolation, part of the word it stands in.
   hole(x: Expr)
+    release()
     flushText()
     pieces += ExprP(x)
     started = true
 
   // Ends the word being read, if one has begun.
   endWord()
+    release()
     flushText()
     if started
       words += CmdWord(if pieces.isEmpty then [TextP("")] else pieces.toList, quoted)
     pieces.clear()
     started = false
     quoted = false
+
+  // A character of a word, outside quotes.
+  private text(c: char)
+    buf.writeChar(c)
+    started = true
+
+  // Writes a held backslash as the text it is.
+  private release()
+    if held
+      held = false
+      text('\\')
 
   private flushText()
     val t = buf.text

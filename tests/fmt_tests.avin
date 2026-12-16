@@ -569,8 +569,11 @@ formattedNestedTrailingComma()
     stable(src(["val x = f(a, [", "  1,", "])"])),
     src(["val x = f(", "  a,", "  [", "    1,", "  ],", ")"])
   )
-  // Where no line may break, in a lambda's body, the list is joined and its comma dropped.
-  assertEq(stable(src(["val f = xs.map(x -> [", "  x,", "])"])), "val f = xs.map(x -> [x])\n")
+  // A lambda's body breaks as any value does, so a list kept broken there breaks the call around it.
+  assertEq(
+    stable(src(["val f = xs.map(x -> [", "  x,", "])"])),
+    src(["val f = xs.map(", "  x -> [", "    x,", "  ],", ")"])
+  )
 
 @test("an empty bracketed list written with a comma is written empty")
 formattedEmptyTrailingComma()
@@ -1076,6 +1079,69 @@ formattedArmChainUnder()
         "      + a",
         s"      + \"$q\"",
         "  none -> \"\""
+      ]
+    )
+  )
+
+@test("a function value whose body does not fit breaks its body after its `->`, as a value after `=` breaks")
+formattedLambdaBodyBreaks()
+  val a = "a".repeat(30)
+  val b = "b".repeat(30)
+  val c = "c".repeat(20)
+  // A call as the body breaks at its arguments.
+  assertEq(
+    stable(s"val r = xs.map(x -> foo(\"$a\", \"$b\", \"$c\", x))\n"),
+    src(["val r = xs.map(", s"  x -> foo(", s"    \"$a\",", s"    \"$b\",", s"    \"$c\",", "    x,", "  ),", ")"])
+  )
+  // An operator chain breaks at its operators.
+  assertEq(
+    stable(s"val r = xs.filter(x -> x.startsWith(\"$a\") && x.endsWith(\"$b\"))\n"),
+    src(["val r = xs.filter(", s"  x -> x.startsWith(\"$a\")", s"    && x.endsWith(\"$b\"),", ")"])
+  )
+  // Two parameters, in a chain of method calls.
+  assertEq(
+    stable(s"val r = xs.zip(ys).map((p, q) -> bar(\"$a\", \"$b\", p, q)).mkString(\"$c\")\n"),
+    src(
+      [
+        "val r = xs.zip(ys)",
+        "  .map(",
+        "    (p, q) -> bar(",
+        s"      \"$a\",",
+        s"      \"$b\",",
+        "      p,",
+        "      q,",
+        "    ),",
+        "  )",
+        s"  .mkString(\"$c\")"
+      ]
+    )
+  )
+
+@test("a function value that fits stays whole, and one holding only a long string stays on its line")
+formattedLambdaWhole()
+  assertEq(stable("val r = xs.map(x -> \"--publish=$x\")\n"), "val r = xs.map(x -> \"--publish=$x\")\n")
+  val wide = "s".repeat(80)
+  assertEq(stable(s"val r = xs.map(x -> \"$wide\")\n"), src(["val r = xs.map(", s"  x -> \"$wide\",", ")"]))
+
+@test("a `replacement` function too long for its line stays after its `=`, its body broken")
+formattedLambdaField()
+  val a = "a".repeat(30)
+  val b = "b".repeat(30)
+  val text = src(
+    ["role r()", "  replaceInFile \"/f\"", "    pattern = \"x\"", s"    replacement = m -> join(\"$a\", \"$b\", m)"]
+  )
+  assertEq(
+    stable(text),
+    src(
+      [
+        "role r()",
+        "  replaceInFile \"/f\"",
+        "    pattern = \"x\"",
+        "    replacement = m -> join(",
+        s"      \"$a\",",
+        s"      \"$b\",",
+        "      m,",
+        "    )"
       ]
     )
   )

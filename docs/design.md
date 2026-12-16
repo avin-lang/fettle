@@ -439,6 +439,8 @@ call in statement position adds its resources; in `val` position it binds the gr
   literal is (`["a"]`, `{ "a": 1 }`), and `Set[T]` (decision 216); optional values `T?`
   with `none`, taken apart by `orElse` or by `match`: after a `none` arm a binding arm binds the `T`,
   and the pattern `Some(x)` matches a present value anywhere (decision 207).
+- **`json`**: any JSON value, a string, int, bool, `none`, or a list or map of them, nested; a
+  literal is one where one is expected, its items each of any JSON type (decision 273).
 - **Facts and hosts:** `Host[V]`, `Distro`, `Arch`, `Os`, `Init` (section 5.1), all enums.
 - **Resource references:** `File`, `Service`, `User`, …, each a subtype of `Resource`. Only a
   reference can appear in `on` and `after`.
@@ -4614,6 +4616,86 @@ user.
     (`its `ok` stopped: …`, `it did not converge: …`) would hold it, and a probe given a secret that
     cannot be run (126, 127) has its error output withheld, as `apply`'s is. Inside `as "user"` the
     probe runs through `su` with the secret on its input, as `apply` does.
+270. **A shell word ends at an operator; `fail` may stand under its arm's `->`; a binding may share
+    a kind's name; `fmt` breaks a function value's body** (2026-12-16; four bugs met writing the
+    Docker package, each against a rule already decided). (a) **Word boundaries in shell text**
+    (completes 267 (a)): a list in `sh"…"` is a whole word where, outside quotes, the text's start,
+    white space or a character after which a command starts (`;`, `&`, `|`, `(`) stands before it,
+    and the text's end, white space or a character that ends a word (`;`, `&`, `|`, `)`, `<`, `>`)
+    after it, so `for x in $xs; do echo "$$x"; done`, `($xs)` and `$xs | wc -w` splice it. After
+    `<` or `>` it is a redirection's one target and after `)` it is joined, so both stay E0287, as
+    does an escaped `\;`. (b) **`fail` under its `->`** (completes 267 (c) by 262 (b)'s rule for
+    an arm over lines): a `match` statement's arm whose line ends at `->` may hold `fail message`
+    alone in the indented block under it, the same arm as one written after the `->`; a statement
+    after that `fail` in the block is a syntax error. `fettle fmt` writes it after the `->` where
+    the line fits and under it where only that fits, as it places an expression arm's value. (c)
+    **A binding may take a kind's name** (narrows 76): a kind is named only before a resource's
+    title, where no value stands, so a parameter, a `val`, a lambda's parameter or a pattern's
+    binding named as a resource kind of the module or an imported one is no shadowing:
+    `kind container(name: string, image: string)` beside `kind image(name: string)`, as `user`'s
+    field `group` beside the kind `group`. Every other top-level name stays E0246. (d) **A function
+    value over lines** (completes 265): `fettle fmt` writes a function value too long for its line
+    with its parameters and `->` on the line and its body after them broken as a value after `=`
+    is: a call at its arguments, an operator chain at its operators, a method chain before each
+    call; a body that cannot break (a long string) stays on its line. A function value inside a
+    call that breaks stands on its own line among the arguments. One after a field's `=`
+    (`replacement`) is never moved under the `=`, where no line end may follow outside brackets.
+271. **`private data`** (user, 2026-12-16; extends 262 (a)). (a) **Meaning**: `private` before
+    `data` (`private data Opts(mode: Mode)`, `private data Mode` with its variants) keeps the type
+    inside its module as it keeps a role, a kind, a function or a `val`: every file of the module
+    names it, builds it and matches its variants; importing it from elsewhere is `E0232`, and its
+    variants are not found by name outside the module, where a variant of a type no import names is
+    otherwise found (decision 250). `fettle fmt` keeps the word. (b) **A private type in a public
+    signature** is `E0334` at the type that names it: a declaration other modules may import (a
+    function's parameters and result, a role's or a kind's parameters, a type's fields and its
+    variants' fields, and a top-level `val`'s value) may not hold a type private to its module, at
+    any depth (`[Mode]`, `Mode?`, `{string: Mode}`). A user would be handed a value whose type it
+    cannot write in its own parameters and whose variants it cannot match, so the type would be
+    private in name only. The message names the declaration, the part and the type (`the function
+    `pick` is not private, but its parameter `m` is of the private type `Mode``), and the help
+    gives both ways out: make the declaration private too, or the type not private. A private
+    declaration may hold a private type anywhere.
+272. **A backslash ending a line of `sh"""…"""` or `cmd"""…"""` is the shell's line continuation**
+    (user, 2026-12-16; narrows `E0112` in those two forms). (a) In `sh"""…"""` a `\` that ends a
+    line passes to the shell as written, the `\` and the line end in the script, so a command copied
+    from a shell script reads the same: `docker run -d \` then `  --name web nginx`. The shell joins
+    the lines; an interpolation's place (decision 267 (a), 270 (a)) is read as the shell reads it,
+    the `\` and line end taken out, so `$args \` then `  nginx` keeps `$args` a whole word and
+    `x\` then `$args` joins it to `x` (`E0287`). An escaped `\\` before a line end is the same text,
+    and `fettle fmt` writes it as the bare `\`. (b) In `cmd"""…"""`, which runs no shell, the same
+    `\` does what the shell would: the `\` and the line end are left out and the line meets the next
+    past its margin, so `ab\` then `cd` is the word `abcd` and `run \` then `  -d` two words. In
+    single quotes both are text, as in the shell; a `\` before anything else stays text, as
+    before. (c) A `\` ending the line before the closing quotes has no line to continue onto and is
+    `E0112` `a backslash ends the text`; in a plain `"""…"""` text and on any one-line string it
+    stays `E0112` `a backslash ends the line`, as those hold no command.
+273. **`json`, a value of any JSON type** (user, 2026-12-16; a gap met writing the Docker package,
+    whose `daemon.json` mixes strings, bools and objects, which a map, its values one type, cannot
+    hold). (a) **The type** `json` is a string, int, bool, `none` (null), or a list or map of them,
+    nested; `daemon: {string: json} = {}` takes `{ "storage-driver": "vfs", "live-restore": true,
+    "log-opts": { "max-size": "10m" } }`. (b) **A literal becomes one by the expected type only**
+    (decision 11's path): where a `json` (or `json?`) is expected, a list literal's items and a map
+    literal's values are each checked against `json`, so each may be of its own type, and a map
+    literal's keys against `string`; the branches of an `if` and the arms of a `match` that 264's
+    `joined()` cannot join are a `json` where one is expected and each is one. Where no `json` is
+    expected a literal infers exactly as before (`{ "a": "x", "b": true }` stays E0203). (c) **What
+    converts**: a value whose type is `string`, `int` (fettle's one number type), `bool`, `path` (its
+    text, as 267b widens it), `none`, `json`, an optional one of these (`none` is null), and lists
+    and maps by `string` keys of them at any depth; a value keeps its own representation, so nothing
+    is copied. Refused, E0203 with help naming what converts: `mode`, `duration`, `size`, `version`
+    (each would be a string whose type the reader loses; write the string), a `data` record or
+    variant (a record's JSON shape is the encoders' business, decision 188; a `json` is plain data a
+    program writes as a literal), `Set`, a tuple, a map by `int` keys (JSON's keys are strings), a
+    `Command`, a reference. A `secret` at any depth is E0210, whose message says a `json` is written
+    as plain text, as every encoder refuses one (188): a `json` has no secret
+    place to go. (d) **Uses**: passed on as itself; `==` and `!=` against a `json` or any value that
+    converts (by value); `toJson`, `toPrettyJson`, `toYaml` write it, and `toToml`, `toIni` take it
+    with its shape checked when written (E0272 at evaluation for a non-table). Not ordered, not
+    interpolated (E0203, help `${x.toJson()}`), and not read into: no `get`, as nothing yet needs a
+    value back out of a `json` a program built itself; reading arrives with a use that needs it.
+    (e) **Key order** is the map's own, the order its literal is written in, as every fettle map
+    keeps it: stable across runs, so a file of `toPrettyJson` replans clean, and it is the order the
+    author chose for a file a person reads; sorting would reorder what the user wrote for no gain.
 275. **A repository's signing key is fetched by fettle, not by the host** (user, 2026-12-16; revises
     53's and 241(b)'s "the host fetches `key` with `curl`, else `wget`"). A minimal host has neither,
     and declaring `package "curl"` first cannot help, as every package comes after every repository

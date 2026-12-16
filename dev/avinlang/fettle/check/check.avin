@@ -130,6 +130,8 @@ class Module(val name: string)
   // The resource kinds the module declares itself (`kind`).
   val ownKinds = Table[string, KindDecl]()
   val vals = Table[string, ValDecl]()
+  // The data types the module declares.
+  val dataTypes = Table[string, DataDecl]()
   val groups = Table[string, GroupDecl]()
   // Each declared name with where it is declared, to report a second declaration.
   val declared = Table[string, Span]()
@@ -367,6 +369,7 @@ class Checker(
           )
         else if !m.ownKinds.contains(name) then m.ownKinds(name) = x
       ValD(x) -> if !m.vals.contains(name) then m.vals(name) = x
+      DataD(x) -> if !m.dataTypes.contains(name) then m.dataTypes(name) = x
       GroupD(x) ->
         if !m.groups.contains(name) then m.groups(name) = x
         for h in x.hosts
@@ -441,6 +444,7 @@ class Checker(
   private isPrivate(m: Module, n: string) -> bool =
     m.roles.get(n).exists(r -> r.isPrivate) || m.ownKinds.get(n).exists(k -> k.isPrivate)
       || m.fns.get(n).exists(f -> f.isPrivate) || m.vals.get(n).exists(v -> v.isPrivate)
+      || m.dataTypes.get(n).exists(d -> d.isPrivate)
 
   // What `pick` finds of `name` as the current file sees it: in its own module, or else in the one
   // it imports the name from, which uses the import.
@@ -503,7 +507,9 @@ class Checker(
         None -> None
 
   // The bindings `bound` added to those around them, `env`. Nothing shadows: a binding whose name is
-  // already bound around it, or is a top-level name the file sees, is refused where it is made.
+  // already bound around it, or is a top-level name the file sees, is refused where it is made. A
+  // resource kind is the one top-level name a binding may share: a kind is named only before a
+  // resource's title, where no value stands, so the two never meet.
   private scoped(bound: List[Local], env: List[Local]) -> List[Local]
     for l in bound
       if l.name == "_" then continue
@@ -519,6 +525,7 @@ class Checker(
             [(outer.span, "first bound here")]
           )
         None -> topLevel(l.name) match
+          Some((what, _)) if what.endsWith("resource kind") -> ()
           Some((what, first)) ->
             error(
               "E0246",
@@ -566,6 +573,7 @@ class Checker(
         ("secret", []) -> SecretTy
         ("Command", []) -> CommandTy
         ("version", []) -> VersionTy
+        ("json", []) -> JsonTy
         ("Set", [e]) -> SetTy(e)
         ("Host", [v]) -> HostTy(v)
         ("Resource", []) -> RefTy("")
@@ -597,7 +605,7 @@ class Checker(
                 didYouMean(
                   n,
                   [
-                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "version", "Set"
+                    "string", "int", "bool", "path", "mode", "duration", "size", "secret", "version", "json", "Set"
                   ] ++ types.names.map(x -> shownType(x))
                 )
               )
@@ -607,7 +615,8 @@ class Checker(
 
   private checkDecl(d: Decl) = d match
     DataD(x) ->
-      checkParams(x.params)
+      val owner = if x.isPrivate then "" else s"the type `${x.name}`"
+      checkParams(x.params, owner, "its field")
       for v in x.variants
         if v.name == "Some"
           error(
@@ -617,18 +626,20 @@ class Checker(
             "reserved name",
             "name it otherwise"
           )
-        checkParams(v.params)
+        checkParams(v.params, owner, s"its variant `${v.name}`'s field")
     FnD(x) ->
       caller = qualified(current.name, x.name)
-      checkParams(x.params)
+      val owner = if x.isPrivate then "" else s"the function `${x.name}`"
+      checkParams(x.params, owner)
       val env = bindParams(x.params)
       val r = resolveType(x.result)
+      exposed(r, owner, "its result", x.result.extent)
       val t = expr(x.body, env, Some(r))
-      mismatch(t, r, x.body, s"`${x.name}` returns")
+      mismatch(t, r, x.body, s"the result of `${x.name}`")
       caller = ""
     RoleD(x) ->
       caller = qualified(current.name, x.name)
-      checkParams(x.params)
+      checkParams(x.params, if x.isPrivate then "" else s"the role `${x.name}`")
       val env = bindParams(x.params)
       block(x.body, env, Where(x.name, ""))
       duplicateTitles(x.body)
@@ -638,9 +649,9 @@ class Checker(
       checkKind(x)
       caller = ""
     ValD(x) -> x.pattern match
-      BindP(n, _) ->
-        valType(n)
-        ()
+      BindP(n, s) ->
+        val t = valType(n)
+        if !x.isPrivate then exposed(t, s"the value `$n`", "its value", s)
       p ->
         scoped(bindPattern(p, expr(x.value, [], None), false), [])
         ()
@@ -656,12 +667,47 @@ class Checker(
       for f in x.fields
         connectionField(f, None)
 
-  private checkParams(params: List[Param])
+  // Checks each parameter's type and default; where `owner`, a declaration other modules may use, is
+  // given, a type private to the module is refused among them (`exposed`), each named as `part` and
+  // its name.
+  private checkParams(params: List[Param], owner: string = "", part: string = "its parameter")
     for p in params
       val t = resolveType(p.declared)
+      exposed(t, owner, s"$part `${p.name}`", p.declared.extent)
       p.default match
         Some(d) -> mismatch(expr(d, [], Some(t)), t, d, s"the default of `${p.name}`")
         None -> ()
+
+  // Refuses `t`, the type of `part` of `owner`, a declaration other modules may import, where it
+  // holds a type private to its module: a user of `owner` could be handed a value whose type it
+  // cannot name. Nothing where `owner` is empty, a private declaration.
+  private exposed(t: Ty, owner: string, part: string, at: Span)
+    if owner.isEmpty then return
+    privateIn(t) match
+      Some(id) ->
+        val name = shownType(id)
+        error(
+          "E0334",
+          s"$owner is not private, but $part is of the private type `$name`",
+          at,
+          "a private type",
+          s"make $owner private too, or `$name` not private"
+        )
+      None -> ()
+
+  // The program-wide name of the first private data type `t` holds.
+  private privateIn(t: Ty) -> Option[string] = t match
+    DataTy(id) -> if types.get(id).exists(d -> d.isPrivate) then Some(id) else None
+    ListTy(e) -> privateIn(e)
+    SetTy(e) -> privateIn(e)
+    OptTy(e) -> privateIn(e)
+    MapTy(k, v) -> privateIn(k).orElse(privateIn(v))
+    TupleTy(items) ->
+      for i in items
+        val found = privateIn(i)
+        if found.isDefined then return found
+      None
+    _ -> None
 
   private bindParams(params: List[Param]) -> List[Local]
     var env: List[Local] = []
@@ -682,7 +728,7 @@ class Checker(
   // to `probe`, `makes` and the actions as the result itself is (decision 237). It takes no part's
   // name and, as any binding, shadows nothing.
   private checkKind(k: KindDecl)
-    checkParams(k.params)
+    checkParams(k.params, if k.isPrivate then "" else s"the kind `${k.name}`")
     k.params.headOption match
       None -> error(
         "E0279",
@@ -2192,7 +2238,24 @@ class Checker(
 
   // Reports a type mismatch of `e`, whose type is `actual`, where `expected` is wanted by `what`.
   private mismatch(actual: Ty, expected: Ty, e: Expr, what: string)
-    if !fits(actual, expected)
+    if fits(actual, expected) then return
+    if holdsJson(expected) && holdsSecret(actual)
+      error(
+        "E0210",
+        "a secret cannot be a `json`, as a `json` is written as plain text",
+        e.extent,
+        "a secret",
+        "pass it as a field that takes a secret; `secret.concat` joins text to a secret"
+      )
+    else if holdsJson(expected)
+      error(
+        "E0203",
+        s"$what is ${quotedWithArticle(expected.shown)}, but this is ${quotedWithArticle(actual.shown)}",
+        e.extent,
+        s"${article(actual.shown)} ${actual.shown}",
+        "a `json` is a string, int, bool, path or `none`, or a list of them or a map of them by `string` keys"
+      )
+    else
       error(
         "E0203",
         s"$what is ${quotedWithArticle(expected.shown)}, but this is ${quotedWithArticle(actual.shown)}",
@@ -2275,11 +2338,16 @@ class Checker(
       val wanted = target match
         Some(ListTy(t)) -> Some(t)
         Some(SetTy(t)) -> Some(t)
+        // A JSON array: its items are each a `json`, of any types (decision 273).
+        Some(JsonTy) -> Some(JsonTy)
         _ -> None
       var element: Ty = NothingTy
       for i in items
         val t = expr(i, env, wanted.orElse(if element == NothingTy then None else Some(asText(element))))
-        if element == NothingTy || element == ErrTy
+        if wantsJson(wanted)
+          element = wanted.getOrElse(JsonTy)
+          mismatch(t, element, i, "an item of this list")
+        else if element == NothingTy || element == ErrTy
           element = t
         else if fits(t, element) && fits(element, t)
           element = joined(element, t).getOrElse(element)
@@ -2296,19 +2364,30 @@ class Checker(
     MapE(entries, _) ->
       // The wanted key and value types are passed down, so a value literal may be a set.
       val wanted = expected.map(t -> withoutOpt(t))
+      // A JSON object: its keys are strings and its values each a `json`, of any types (decision 273).
       val wantedKey = wanted match
         Some(MapTy(k, _)) -> Some(k)
+        Some(JsonTy) -> Some(StrTy)
         _ -> None
       val wantedValue = wanted match
         Some(MapTy(_, v)) -> Some(v)
+        Some(JsonTy) -> Some(JsonTy)
         _ -> None
       var kt: Ty = NothingTy
       var vt: Ty = NothingTy
       for (k, v) in entries
         val a = expr(k, env, wantedKey)
         val b = expr(v, env, wantedValue)
-        if kt == NothingTy then kt = a else mismatch(a, kt, k, "a key of this map")
-        if vt == NothingTy then vt = b else mismatch(b, vt, v, "a value of this map")
+        if wanted == Some(JsonTy)
+          mismatch(a, StrTy, k, "a key of a `json`")
+          kt = StrTy
+        else if kt == NothingTy then kt = a
+        else mismatch(a, kt, k, "a key of this map")
+        if wantsJson(wantedValue)
+          vt = wantedValue.getOrElse(JsonTy)
+          mismatch(b, vt, v, "a value of this map")
+        else if vt == NothingTy then vt = b
+        else mismatch(b, vt, v, "a value of this map")
       MapTy(kt, vt)
     TupleE(items, _) -> TupleTy(items.map(i -> expr(i, env, None)))
     UnaryE(op, x, s) ->
@@ -2323,7 +2402,7 @@ class Checker(
       mismatch(expr(c, env, Some(BoolTy)), BoolTy, c, "an `if` condition")
       val a = expr(t, env, expected)
       val b = expr(f, env, expected.orElse(Some(asText(a))))
-      val one = if t is FailE(_, _) then Some(b) else if f is FailE(_, _) then Some(a) else joined(a, b)
+      val one = if t is FailE(_, _) then Some(b) else if f is FailE(_, _) then Some(a) else joinedFor(expected, a, b)
       one match
         Some(j) -> j
         None ->
@@ -2353,7 +2432,7 @@ class Checker(
         seen = true
         if result == ErrTy || first then result = bt
         else
-          joined(result, bt) match
+          joinedFor(expected, result, bt) match
             Some(j) -> result = j
             None ->
               error(
@@ -2583,7 +2662,8 @@ class Checker(
         "E0203",
         s"${article(t.shown)} `${t.shown}` cannot be interpolated into a string",
         x.extent,
-        s"${article(t.shown)} ${t.shown}"
+        s"${article(t.shown)} ${t.shown}",
+        if t == JsonTy then s"`$${${showExpr(x)}.toJson()}` writes it as JSON text" else ""
       )
 
   private name(n: string, s: Span, env: List[Local]) -> Ty
@@ -3062,7 +3142,8 @@ class Checker(
       (ListTy(ListTy(e)), "flatten") ->
         takes(method, args, [], s, env)
         ListTy(e)
-      (ListTy(StrTy), "mkString") ->
+      // A list already reported wrong joins as strings would, so one mistake is one error.
+      (ListTy(StrTy), "mkString") | (ListTy(ErrTy), "mkString") ->
         if args.length > 1
           takes(method, args, [("separator", StrTy)], s, env)
         else
@@ -3338,7 +3419,8 @@ class Checker(
   // with no name — or none when `t` is not a table.
   private tableFields(t: Ty) -> Option[List[(string, Ty)]] = t match
     MapTy(_, v) -> Some([("", v)])
-    DataTy("") | ErrTy -> Some([])
+    // A `json`'s shape is its value's: the encoder checks it when it writes it.
+    DataTy("") | ErrTy | JsonTy -> Some([])
     DataTy(n) -> types.get(n) match
       Some(d) if d.variants.isEmpty -> Some(d.params.map(p -> (p.name, reportedType(p.declared))))
       _ -> None
@@ -3409,7 +3491,7 @@ class Checker(
   // Whether a value of type `t` is one INI writes as a key's value: a scalar, or a variant of an
   // algebraic type none of whose variants has fields.
   private iniPlain(t: Ty) -> bool = t match
-    StrTy | IntTy | BoolTy | PathTy | ModeTy | DurationTy | SizeTy | VersionTy | ErrTy | NothingTy -> true
+    StrTy | IntTy | BoolTy | PathTy | ModeTy | DurationTy | SizeTy | VersionTy | ErrTy | NothingTy | JsonTy -> true
     DataTy(n) -> types.get(n) match
       Some(d) -> d.variants.nonEmpty && d.variants.forall(v -> v.params.isEmpty)
       None -> false
