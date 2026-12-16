@@ -406,6 +406,12 @@ class Engine(
   // with that one, so that what comes after them is skipped too.
   private val barred = Table[int, int]()
 
+  // While a plan is applied, the change each resource changed so far was given, by its index, and
+  // the actions a source fired after that resource changed: a change does the work of an action of
+  // its resource only when no source of it changes later (`changeDid`).
+  private val changes = Table[int, Delta]()
+  private val firedLater = Buffer[(int, string)]()
+
   // The plan of `graph` on the host `host`, whose facts are `facts`: every resource's probe, the
   // pending record and the directories paths are to be created in read in one round trip. A
   // resource whose path would be created in a directory that is neither on the host nor declared,
@@ -570,7 +576,7 @@ class Engine(
             merged = merged with {sources = merged.sources ++ b.sources.filter(s -> !merged.sources.contains(s))}
         kept += merged
     val n = graph.nodes.length
-    kept.toVector.sortBy(a -> a.after * n + a.target)
+    kept.toVector.filter(a -> !changeCovers(graph, entries, a)).sortBy(a -> a.after * n + a.target)
 
   // Tells the providers whether the host can be restarted from here, where a resource of `graph` asks.
   private setReach(graph: Graph)
@@ -623,7 +629,36 @@ class Engine(
             }
         kept += merged
     val n = graph.nodes.length
-    kept.toVector.sortBy(a -> a.after * n + a.target)
+    kept.toVector.filter(a -> !changeCovers(graph, entries, a)).sortBy(a -> a.after * n + a.target)
+
+  // Whether the planned change of the action's resource does the action's work, so the action is not
+  // run as well: the resource changes after every source that changes, and its provider says the
+  // change does what the action would (a container remade from new settings, a service started after
+  // its configuration changed).
+  private changeCovers(graph: Graph, entries: Vector[Entry], a: PlannedAction) -> bool
+    val e = entries(a.target)
+    if !e.changing || a.sources.exists(s -> s > a.target) then return false
+    e.delta match
+      Ok(d) -> providers(e.node.id.kind).exists(p -> p.changeDoes(e.node, d, a.action, ctx))
+      Err(_) -> false
+
+  // Whether the change the resource at `j` was given in this run did the work of its action `a`: no
+  // source fired `a`, or an action one of them does the work of, after it changed, and its provider
+  // says the change does what `a` would.
+  private changeDid(g: Graph, j: int, a: string) -> bool = changes.get(j) match
+    Some(d) ->
+      val late = firedLater.exists((k, b) -> k == j && (b == a || subsumes(j, g, a, b) || subsumes(j, g, b, a)))
+      !late && providers(g.nodes(j).id.kind).exists(p -> p.changeDoes(g.nodes(j), d, a, ctx))
+    None -> false
+
+  // Clears the action `a` on `node`, and every action it does the work of, from the record, as having
+  // been done; why the record could not be written, if it could not.
+  private clearDone(node: Node, a: string, record: Buffer[Pending]) -> Option[Failure]
+    val provider = providers(node.id.kind)
+    val done = (x: Pending) -> x.id == node.id && (x.action == a || provider.exists(p -> p.subsumes(a, x.action)))
+    if !record.exists(done) then return None
+    record.filterInPlace(x -> !done(x))
+    writeRecord(record)
 
   // Whether the action `action` on the resource at `target` also does what `other` would.
   private subsumes(target: int, graph: Graph, action: string, other: string) -> bool =
@@ -812,6 +847,8 @@ class Engine(
     for e in plan.entries
       if !e.selected then ctx.left(e.node.id) = !e.probed || e.outOfDate
     barred.clear()
+    changes.clear()
+    firedLater.clear()
     val outcomes = Buffer[Outcome]()
     for _ in 0 ..< g.nodes.length
       outcomes += Unchanged
@@ -848,6 +885,15 @@ class Engine(
           // An action on a resource that failed, or whose run failed, does not run.
           if blocked(outcomes, j) then continue
           val target = g.nodes(j)
+          // The resource's own change after every source did the action's work; it is not run again.
+          if sourceBlocked(g, j, a, outcomes).isEmpty && changeDid(g, j, a)
+            clearDone(target, a, record) match
+              Some(f) ->
+                outcomes(j) = Failed(f)
+                recordBlocked(target, outcomes(j))
+                listener(target, a, outcomes(j))
+              None -> ()
+            continue
           if !ends(i) then span = 1
           val outcome = sourceBlocked(g, j, a, outcomes) match
             Some(k) -> Skipped(k)
@@ -1400,6 +1446,8 @@ class Engine(
         Err(f) -> Failed(f)
         Ok(Some(after)) -> settled(g, k, provider, after, triggers, fired)
         Ok(None) -> settled(g, k, provider, d, triggers, fired)
+      if outcome == Changed
+        changes(k) = d
       out += outcome
     out.toVector
 
@@ -1416,7 +1464,9 @@ class Engine(
     if after.inSync then note(k, g.nodes(k), provider, after)
     ctx.changed += g.nodes(k).id
     for t in triggers
-      if t.sources.contains(k) && !fired.contains((t.target, t.action)) then fired += (t.target, t.action)
+      if t.sources.contains(k)
+        if !fired.contains((t.target, t.action)) then fired += (t.target, t.action)
+        if changes.contains(t.target) then firedLater += (t.target, t.action)
     Changed
 
   // Keeps the notes `provider` has of `node`, the resource at `k`, from the probe that found it as

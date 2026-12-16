@@ -1346,7 +1346,9 @@ user.
     resource, so its dependents not yet applied are skipped. Review with the user.
 40. **Secrets are read when a run needs them**, not at evaluation: a `SecretV` keeps its source
     (`env NAME`, `file PATH`, `command TEXT`, `vault FILE NAME`), or for `literal` and `concat` the
-    values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`.
+    values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`
+    and reads a relative path relative to the project, as `local(…)` does, wherever fettle is run
+    from.
     A vault is opened, and its passphrase asked for, only when a secret from it is actually read,
     so a run that reads none of its secrets never opens it. A step that carries a secret never shows its error output, and no secret's hash is put in a
     probe. Review with the user.
@@ -3318,7 +3320,12 @@ user.
     action fails its resource, which skips what depends on it and is still to apply. (b) Actions of
     one resource one of which does the other's work (a `restart` and a `reload`, a `restart` and a
     `start`) run as one, after the last source of any of them; a pending action no trigger names runs
-    right after its resource (39). (c) The plan shows each action at that place, in today's words,
+    right after its resource (39). An action whose resource itself changes after every source that
+    changed, by a change that does the action's work, does not run as well, and is cleared from the
+    record: a service the run starts reads its new configuration as it starts (no `restart` after
+    the start), and a declared kind's `apply` that is the very command of the action (a container's
+    `apply` and its `action recreate`, both its `replace`) remakes the resource once. A source that
+    changes after the resource still runs the action. (c) The plan shows each action at that place, in today's words,
     `> service nginx  reload (file /etc/nginx/conf.d/a.conf)`, so a deferred one follows its last
     source's line. `fettle graph` lists no edge for a trigger; its `triggers:` line names where the
     action runs when that is not its resource: `file /etc/nginx/conf.d/a.conf -> service nginx
