@@ -2557,6 +2557,76 @@ authorizedKeyDebian() = authorizedKeyOn("fettle-debian12")
 @test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on alpine3")
 authorizedKeyAlpine() = authorizedKeyOn("fettle-alpine3")
 
+// This run's user of the `groupMember` tests, the group it is put in, and one it joins outside fettle.
+private val memberUser: string = account("fettlegm")
+private val memberGroup: string = account("fettlegma")
+private val otherGroup: string = account("fettlegmb")
+
+// The script that removes `memberUser`, `memberGroup` and `otherGroup` where they are.
+private val membersGone: string =
+  s"id $memberUser >/dev/null 2>&1 && { userdel -r $memberUser 2>/dev/null || deluser --remove-home $memberUser; }; "
+    + s"for g in $memberGroup $otherGroup; do grep -q \"^$$g:\" /etc/group && { groupdel $$g 2>/dev/null || delgroup $$g; }; done; true"
+
+// The two groups, the user, and the user in `memberGroup`, present as said.
+private memberBody(present: bool) -> Vector[string] = [
+  s"group \"$memberGroup\"",
+  s"group \"$otherGroup\"",
+  s"user \"$memberUser\"",
+  "  shell = \"/bin/sh\"",
+  s"groupMember \"$memberGroup\"",
+  s"  user = \"$memberUser\"",
+  s"  present = $present"
+]
+
+// One membership on the target `alias`: added in the apply that makes the user and the group, no
+// change once there, a group the user joins outside fettle left alone, then the membership removed
+// and that other group kept.
+groupMemberOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  _ = root.run(membersGone, Array.empty[byte]())
+  val show = s"getent group $memberGroup | cut -d: -f4; getent group $otherGroup | cut -d: -f4"
+
+  // The user, the groups and the membership in one apply.
+  writeProject(dir, target, "Sudo", memberBody(true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), s"$memberUser\n\n")
+  assertEq(planCommand(args), 0)
+
+  // A group the user joins outside fettle is not the program's.
+  val join = s"usermod -a -G $otherGroup $memberUser 2>/dev/null || addgroup $memberUser $otherGroup"
+  _ = root.run(join, Array.empty[byte]())
+  assertEq(outOf(root, show), s"$memberUser\n$memberUser\n")
+  assertEq(planCommand(args), 0)
+
+  // Declared absent, the membership goes and the other stays.
+  writeProject(dir, target, "Sudo", memberBody(false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), s"\n$memberUser\n")
+  assertEq(outOf(root, s"id -un $memberUser"), s"$memberUser\n")
+  assertEq(planCommand(args), 0)
+  _ = root.run(membersGone, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on debian12")
+groupMemberDebian() = groupMemberOn("fettle-debian12")
+
+@test(
+  "ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on ubuntu2604"
+)
+groupMemberUbuntu2604() = groupMemberOn("fettle-ubuntu2604")
+
+@test("ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on alpine3")
+groupMemberAlpine() = groupMemberOn("fettle-alpine3")
+
 @test("ssh target: a user and its primary group both declared absent go in one apply on debian12")
 accountsRemovedTogether() = accountsRemovedTogetherOn("fettle-debian12")
 

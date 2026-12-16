@@ -1,0 +1,105 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node, ResourceId, removal}
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `groupMember`, Ansible's `user` with `append: true` (decision 266): one user in one
+// group, whose other members and whose user's other groups are not the program's. The probe reads the
+// user's entry and the group's (`getent`, or `/etc/passwd` and `/etc/group`); the user is a member
+// when the group's member list names it, or when the group is its primary group. A member is added
+// with `usermod -a -G` (the shadow utilities) or busybox's `addgroup <user> <group>`, and removed
+// with `gpasswd -d` or busybox's `delgroup <user> <group>`. A primary group is never taken away: the
+// user's `group` field says which group that is.
+
+// What a `groupMember` declares: its group, its user, and whether the user is to be in the group.
+private data WantedMember(group: string, user: string, present: bool)
+
+private wantedMember(node: Node) -> Result[WantedMember, string]
+  val user = text(node, "user") match
+    Some(u) -> u
+    None -> return Err("a `groupMember` needs the field `user`")
+  Ok(WantedMember(accountName(node.id.title)?, accountName(user)?, present(node)))
+
+// The probe of the user `user` and the group `group`: `tools=`, then `passwd=` with the user's
+// entry and `group=` with the group's, each empty when there is none.
+private memberProbe(w: WantedMember) -> Result[Command, string]
+  val out = StringWriter()
+  out.write(accountTools)
+  out.write(s"n=${quote(w.user)?}\n")
+  out.write(entryLines("passwd"))
+  out.write("printf 'passwd=%s\\n' \"$e\"\n")
+  out.write(s"n=${quote(w.group)?}\n")
+  out.write(entryLines("group"))
+  out.write("printf 'group=%s\\n' \"$e\"")
+  Ok(Shell(out.text))
+
+// The lack of the user `name` that a `groupMember` names: a `user` of that name, or a `package` or a
+// `command`, whose scripts make accounts (decision 259).
+private memberUserLack(name: string) -> Lack = Lack(
+  s"there is no user `$name`",
+  n -> !removal(n) && (n.id.kind == "user" && n.id.title == name || n.id.kind == "package" || n.id.kind == "command"),
+  n -> n.id == ResourceId("user", name)
+)
+
+// The lack of the group `name` that a `groupMember` adds to: a `group` of that name, or a `package`
+// (Docker's makes `docker`) or a `command`.
+private memberGroupLack(name: string) -> Lack = Lack(
+  s"there is no group `$name`",
+  n -> !removal(n) && (n.id.kind == "group" && n.id.title == name || n.id.kind == "package" || n.id.kind == "command"),
+  n -> n.id == ResourceId("group", name)
+)
+
+class GroupMemberProvider(): Provider
+  override steady(node: Node) -> bool = true
+
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] =
+    Ok([memberProbe(wantedMember(node)?)?])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = accountProbed(outputs)?
+    val w = wantedMember(node)?
+    val userLine = p.value("passwd")
+    val groupLine = p.value("group")
+    if userLine.isEmpty || groupLine.isEmpty
+      if !w.present then return Ok(Delta(InSync, "", [], None, p))
+      val missing = Buffer[string]()
+      if userLine.isEmpty
+        leftToEarlier(
+          node,
+          ctx,
+          memberUserLack(w.user),
+          s"there is no user `${w.user}` on the host, and a `groupMember` does not create one: declare user \"${w.user}\""
+        )?
+        missing += s"user `${w.user}`"
+      if groupLine.isEmpty
+        leftToEarlier(
+          node,
+          ctx,
+          memberGroupLack(w.group),
+          s"there is no group `${w.group}` on the host, and a `groupMember` does not create one: declare group \"${w.group}\", or the package that makes it"
+        )?
+        missing += s"group `${w.group}`"
+      return Ok(Delta(Create, s"no ${missing.mkString(" or ")} yet", [], None, p))
+    val user = passwdEntry(userLine)?
+    val group = groupEntry(groupLine)?
+    val primary = user.gid == group.gid
+    val listed = group.members.contains(w.user)
+    if !w.present
+      if primary then return Err(
+        s"`${w.group}` is the primary group of `${w.user}`, which a `groupMember` does not take away: give the user another `group`"
+      )
+      if !listed then return Ok(Delta(InSync, "", [], None, p))
+      _ = accountToolsOf(p)?
+      return Ok(Delta(Remove, "", [], None, p))
+    if listed || primary then return Ok(Delta(InSync, "", [], None, p))
+    _ = accountToolsOf(p)?
+    Ok(Delta(Create, "", [], None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val w = wantedMember(node)?
+    val busybox = accountToolsOf(delta.current)? == "busybox"
+    val (u, g) = (quote(w.user)?, quote(w.group)?)
+    val line = delta.op match
+      Remove -> if busybox then s"delgroup $u $g" else s"gpasswd -d $u $g"
+      _ -> if busybox then s"addgroup $u $g" else s"usermod -a -G $g $u"
+    Ok([Step(script(line + "\n"), Array.empty[byte](), line)])
