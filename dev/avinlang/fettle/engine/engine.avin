@@ -93,17 +93,23 @@ runs(op: Op) -> bool = op match
 // are made in that it leaves to resources applied before it (`parentCheck`). One that the run leaves
 // as it is (`standing`) needs nothing done; its `delta` still says what is out of date about it when
 // a selected resource comes after it, and is `InSync` when none does, as it was not `probed`.
+// `follows` are the resources applied before it that change what it reads (decision 260): with them,
+// one found in sync may change, and one that needs a change needs it for them.
 data Entry(
     node: Node,
     delta: Result[Delta, string],
     awaits: Vector[Awaited] = [],
     standing: Standing = Selected,
-    probed: bool = true
+    probed: bool = true,
+    follows: Vector[Follow] = []
 )
 
 impl Entry
   // Whether the run plans and applies it.
   selected -> bool = standing == Selected
+
+  // Whether it is as declared when planned and may change by what resources before it change.
+  may -> bool = selected && !follows.isEmpty && delta.exists(d -> d.inSync)
 
   // What the run does to the resource, when it could be planned.
   op -> Option[Op] = delta match
@@ -124,8 +130,9 @@ impl Entry
 
 // An action the plan runs: `action` on the resource at `target`, because the resources at
 // `sources` change, or because an earlier run left it pending; it runs right after the resource at
-// `after`, the last of its target and every source of a trigger of it (decision 233).
-data PlannedAction(target: int, action: string, sources: Vector[int], pending: bool, after: int)
+// `after`, the last of its target and every source of a trigger of it (decision 233). One that runs
+// only if a source that `may` change does (decision 260) is `may`.
+data PlannedAction(target: int, action: string, sources: Vector[int], pending: bool, after: int, may: bool = false)
 
 // What a run of part of the program leaves undone that bears on what it does (decision 248).
 data Aside
@@ -141,7 +148,8 @@ data Aside
 // actions to run, what the host's pending record holds, and the pending actions the kind of a resource
 // the program declares no longer offers, which are dropped; and, in a run of part of the program,
 // what it leaves undone. `boots` is what its pending record keeps of the host's boots, `boot` being the
-// one it runs now where a `reboot` had it asked for.
+// one it runs now where a `reboot` had it asked for. `mayActions` are the actions that run only if a
+// resource that may change does (decision 260); the apply runs them as their triggers fire.
 data Plan(
     host: string,
     facts: Facts,
@@ -151,7 +159,8 @@ data Plan(
     recorded: Vector[Pending],
     dropped: Vector[Pending],
     asides: Vector[Aside] = [],
-    boots: Boots = Boots()
+    boots: Boots = Boots(),
+    mayActions: Vector[PlannedAction] = []
 )
 
 impl Plan
@@ -160,6 +169,9 @@ impl Plan
 
   // The number of resources that need `op`.
   count(op: Op) -> int = entries.count(e -> e.op == Some(op))
+
+  // The number of resources that are as declared but may change by what is applied before them.
+  mayChange -> int = entries.count(e -> e.may)
 
   // The number of resources that cannot be planned.
   errors -> int = entries.count(e -> e.op.isEmpty)
@@ -173,7 +185,9 @@ impl Plan
   )
 
   // Whether applying the plan may restart the host, though it is not certain to.
-  mayReboot -> bool = !willReboot && entries.exists(e -> e.op == Some(Reboot(true)))
+  mayReboot -> bool = !willReboot && (
+    entries.exists(e -> e.op == Some(Reboot(true))) || mayActions.exists(a -> isReboot(graph.nodes(a.target).id))
+  )
 
   // Whether applying the plan would change anything.
   hasWork -> bool = entries.exists(e -> e.changing) || !actions.isEmpty || !dropped.isEmpty
@@ -481,6 +495,8 @@ class Engine(
         Ok((d, _)) if d.inSync -> ()
         _ -> ctx.toApply += node.id
       i += 1
+    // What reads a path a resource before it changes may change too, or does (decision 260).
+    val planned = follow(entries.toVector)
     // A pending action of a resource the program does not declare stays in the record and is neither
     // run nor shown: another program may apply to this host too and owe it (decision 247). One of a
     // declared resource whose kind no longer offers the action is dropped.
@@ -494,17 +510,56 @@ class Engine(
     )
     val declared = ours.filter(offered)
     val dropped = ours.filter(r -> !offered(r) && inPart(r))
-    val all = actionsOf(graph, entries.toVector, declared.filter(inPart))
+    val all = actionsOf(graph, planned, declared.filter(inPart))
     val actions = all.filter(a -> standings(a.target) != SetAside)
     val kept = declared.filter(
       p -> !inPart(p) && !all.exists(
         a -> graph.nodes(a.target).id == p.id && (a.action == p.action || subsumes(a.target, graph, a.action, p.action))
       )
     )
-    val asides = neededFor(graph, entries.toVector, actions) ++ all.filter(
+    val maybe = mayActionsOf(graph, planned, all)
+    val asides = neededFor(graph, planned, actions) ++ (all ++ maybe).filter(
       a -> standings(a.target) == SetAside
     ).map(a -> Held(a)) ++ kept.map(p -> Kept(p))
-    Ok(Plan(host, facts, graph, entries.toVector, actions, recorded, dropped, asides, now))
+    Ok(
+      Plan(
+        host,
+        facts,
+        graph,
+        planned,
+        actions,
+        recorded,
+        dropped,
+        asides,
+        now,
+        maybe.filter(a -> standings(a.target) != SetAside)
+      )
+    )
+
+  // The actions that run only if a resource that may change does (decision 260): each trigger none of
+  // whose sources changes for certain and one of which may, unless an action of `certain` on its
+  // target does its work; one another of them does the work of is folded into that one.
+  private mayActionsOf(graph: Graph, entries: Vector[Entry], certain: Vector[PlannedAction]) -> Vector[PlannedAction]
+    val out = Buffer[PlannedAction]()
+    for t in graph.triggers
+      val maybe = t.sources.filter(s -> entries(s).may).toVector
+      if maybe.isEmpty || t.sources.exists(s -> entries(s).changing) then continue
+      if certain.exists(
+        a -> a.target == t.target && (a.action == t.action || subsumes(t.target, graph, a.action, t.action))
+      ) then continue
+      val at = out.indexWhere(a -> a.target == t.target && a.action == t.action)
+      if at < 0 then out += PlannedAction(t.target, t.action, maybe, false, actionAfter(graph, t.target, t.action), true)
+      else out(at) = out(at) with {sources = out(at).sources ++ maybe.filter(s -> !out(at).sources.contains(s))}
+    val kept = Buffer[PlannedAction]()
+    for a in out
+      if !out.exists(b -> b.target == a.target && subsumes(a.target, graph, b.action, a.action))
+        var merged = a
+        for b in out
+          if b.target == a.target && subsumes(a.target, graph, a.action, b.action)
+            merged = merged with {sources = merged.sources ++ b.sources.filter(s -> !merged.sources.contains(s))}
+        kept += merged
+    val n = graph.nodes.length
+    kept.toVector.sortBy(a -> a.after * n + a.target)
 
   // Tells the providers whether the host can be restarted from here, where a resource of `graph` asks.
   private setReach(graph: Graph)
@@ -1099,7 +1154,8 @@ class Engine(
   // need the plan did not foresee shows that changes lead to others here, so few probes are run ahead
   // of the next.
   private current(plan: Plan, p: Provider, i: int) -> Result[Delta, string]
-    if !touched && ctx.blocked.isEmpty then return plan.entries(i).delta
+    // What follows others (decision 260) depends on what they did, so it is always probed again.
+    if !touched && ctx.blocked.isEmpty && plan.entries(i).follows.isEmpty then return plan.entries(i).delta
     val delta = probeAt(plan, p, i)
     if !ends(i) && !delta.exists(d -> d.inSync) then span = 1
     delta

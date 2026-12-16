@@ -46,7 +46,8 @@ private planLine(mark: string, id: ResourceId, description: string) -> string
   s"  $mark $padded$description\n"
 
 // The mark of an operation: `+` create, `~` change, `-` remove, `!` a command that runs every time,
-// `>` one its guards say will run, or a restart of the host.
+// `>` one its guards say will run, or a restart of the host. A resource or an action that may change
+// or run by what is applied before it is marked `*` (decision 260).
 private mark(op: Op) -> string = op match
   Create -> "+"
   Modify -> "~"
@@ -62,12 +63,17 @@ private mark(op: Op) -> string = op match
 diffHunks(before: string, after: string) -> Vector[string] =
   renderUnified(diffLines(before, after), "", "", 0).lines.drop(2)
 
-// What an action line says: the action and why it runs.
+// What an action line says: the action and why it runs; for one that may run (decision 260), the
+// resources that may change that would start it.
 private actionText(p: Plan, a: PlannedAction) -> string
+  if a.may then return s"${a.action} if ${a.sources.map(s -> resourceLabel(p.graph.nodes(s).id)).mkString(" or ")} changes"
   val why = Buffer[string]()
   if !a.sources.isEmpty then why += a.sources.map(s -> resourceLabel(p.graph.nodes(s).id)).mkString(", ")
   if a.pending then why += "pending from an earlier run"
   s"${a.action} (${why.mkString("; ")})"
+
+// What a resource that may change by what is applied before it may do: run, for a command.
+private mayWord(id: ResourceId) -> string = if id.kind == "command" then "may run" else "may change"
 
 // What applying a resource would do, as the line of one that is not selected says it.
 private wouldDo(op: Op) -> string = op match
@@ -110,11 +116,19 @@ showHostPlan(p: Plan) -> string
         for h in d.hunks
           out.write(s"      $h\n")
         lines += 1
+      Ok(_) if e.may ->
+        out.write(planLine("*", e.node.id, s"${mayWord(e.node.id)}: ${e.follows.map(f -> f.why).mkString("; ")}"))
+        lines += 1
       _ -> ()
     for a in p.actions
       if a.after == i
         val id = p.graph.nodes(a.target).id
         out.write(planLine(">", id, actionText(p, a) + (if id.kind == "reboot" then ": the host will reboot" else "")))
+        lines += 1
+    for a in p.mayActions
+      if a.after == i
+        val id = p.graph.nodes(a.target).id
+        out.write(planLine("*", id, actionText(p, a) + (if id.kind == "reboot" then ": the host may reboot" else "")))
         lines += 1
     i += 1
   for d in p.dropped
@@ -175,6 +189,13 @@ planSummary(hosts: Vector[Result[Plan, Unplanned]]) -> string
   )
   val waits = plans.map(p -> p.count(Wait)).sum
   if waits > 0 then out.write(s" ${counted(waits, "condition")} to wait for.")
+  // What may change or run by what is applied before it (decision 260), counted apart from the rest.
+  val mayChange = plans.map(p -> p.mayChange).sum
+  val mayRun = plans.map(p -> p.mayActions.length).sum
+  val maybe = Buffer[string]()
+  if mayChange > 0 then maybe += s"${counted(mayChange, "resource")} may change"
+  if mayRun > 0 then maybe += s"${counted(mayRun, "action")} may run"
+  if !maybe.isEmpty then out.write(s" ${maybe.mkString(", ")}.")
   val will = plans.count(p -> p.willReboot)
   if will > 0 then out.write(s" ${counted(will, "host")} will reboot.")
   val may = plans.count(p -> p.mayReboot)
@@ -251,25 +272,57 @@ private troubleWord(t: Trouble) -> string = t match
   TimedOut -> "timed out"
   NotRun -> "not run"
 
-// The number of items a host's apply works through: the resources to change or that cannot be
-// planned, and the actions; and how many of them it got to.
-private progress(a: Applied) -> (int, int)
+// How many items a host's apply got to, and how many it works through (decision 260): the resources
+// the plan shows, to change, that may change or that cannot be planned, and the actions it shows, that
+// will run or may; and, beyond them, each resource and action that did work the plan did not show. An
+// item skipped because of a failure is not got to. An action run in place of a planned one on the same
+// resource (a restart doing a reload's work) answers for it. Got to never exceeds the whole.
+progress(a: Applied) -> (int, int)
   var total = 0
   var done = 0
   var i = 0
   for e in a.plan.entries
-    if e.changing || e.op.isEmpty
+    val skipped = isSkipped(a.outcomes(i))
+    if e.changing || e.op.isEmpty || e.may
       total += 1
-      a.outcomes(i) match
-        Skipped(_) -> ()
-        _ -> done += 1
+      if !skipped then done += 1
+    else if !skipped && a.outcomes(i) != Unchanged
+      total += 1
+      done += 1
     i += 1
-  total += a.plan.actions.length
-  done += a.actions.count(r -> r.outcome match
-    Skipped(_) -> false
-    _ -> true
-  )
+  val planned = (a.plan.actions ++ a.plan.mayActions).map(x -> (x.target, x.action))
+  total += planned.length
+  val met = Buffer[(int, string)]()
+  val seen = Buffer[(int, string)]()
+  for r in a.actions.reverse
+    val key = (r.target, r.action)
+    if seen.contains(key) then continue
+    seen += key
+    if isSkipped(r.outcome) then continue
+    if planned.contains(key) && !met.contains(key)
+      met += key
+      done += 1
+    else
+      val stand = planned.find(
+        p -> p.0 == r.target && !met.contains(p) && !a.actions.exists(x -> x.target == p.0 && x.action == p.1)
+      )
+      stand match
+        Some(p) ->
+          met += p
+          done += 1
+        None if r.outcome != Unchanged ->
+          total += 1
+          done += 1
+        None -> ()
+  // An action that may run and did not, as nothing that would start it changed, was got to.
+  for x in a.plan.mayActions
+    if !met.contains((x.target, x.action)) && x.sources.forall(s -> a.outcomes(s) == Unchanged) then done += 1
   (done, total)
+
+// Whether `o` is a resource or an action skipped because of a failure.
+private isSkipped(o: Outcome) -> bool = o match
+  Skipped(_) -> true
+  _ -> false
 
 // What of a host's apply did not come about: each failure, and each resource and action skipped
 // because of one.

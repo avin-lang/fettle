@@ -802,7 +802,8 @@ and the language server use. Custom facts (a typed probe) come later.
 ### 5.2 Plan
 
 Text as in section 2.7: per host, one line per resource that is not `ok` (`+` create, `~` change,
-`-` remove, `>` action, `!` command that always runs), unified diffs under changed text, secrets as
+`-` remove, `>` action, `!` command that always runs, `*` a resource or action that may change or run
+by what is applied before it, decision 260), unified diffs under changed text, secrets as
 `(secret)`, then a summary line. `--json` writes the same plan for machines. `fettle plan -o plan.fettle-plan`
 saves it; `fettle apply plan.fettle-plan` applies exactly that, refusing any host whose probes no longer
 match what the plan saw (Terraform's saved plan). Exit status: 0 no changes, 2 changes, 1 error.
@@ -4308,3 +4309,52 @@ user.
     `file` below it, a `user` with `authorizedKeys` whose home it is) cannot be planned and names
     that resource, as the apply would refuse it after changing the host. So a deploy key and the
     checkout it reads are in different directories.
+260. **The plan says what a change brings along: a resource that reads a path an earlier resource
+    changes is shown changing, or `*` may change, and so is each action it would start.** The probe
+    sees the host before anything is applied, so a `venv` whose requirements file is in a checkout
+    that moves would look in sync, and the apply, which probes it again at its turn, would reinstall
+    it and restart a service the plan never named. An operator approves a plan for what it says.
+    (a) **What reads a path**: a `venv` its requirements file and every file that file includes
+    (`-r`, `-c`; its probe prints each as `read=`), whose SHA-256 it records; a `nodeModules` the
+    lock file npm reads, whose SHA-256 it records, its `package.json`, and an `npm-shrinkwrap.json`
+    that would take over from a `package-lock.json`; a `command`'s `creates` and `removes`; an
+    archive's `creates`; a `lineInFile`, `blockInFile`, `replaceInFile` or `iniSetting` its file; a
+    `recurse` its tree, of which only an archive's unpacking bears on it (it leaves a checkout, an
+    environment, `node_modules` and what other resources declare whole). Not counted: a `file`,
+    `directory` or `archive` `source`, which is on the operator's machine; an archive or `download`
+    from a `file://` URL on the host, pinned by its `sha256`, so what the URL holds does not change
+    its plan; a `file`'s own path, as it declares its whole content and a checkout leaves a file it
+    does not track alone, so a `.env` in a checkout would be cried wolf on at every deploy. (b)
+    **What writes a path**: a `file`, `symlink`, `download`, `directory`, `purge`, `gitCheckout`,
+    `venv` and edit at their path, an archive also at its `into`, a `nodeModules` at its
+    `node_modules`, when the plan found them to change content: made, removed, or changed in more
+    than `owner`, `group`, `mode` and `fileMode`. A `command` or a `package` writes what it writes;
+    it is not counted, or every resource after a command would be in doubt. (c) **Certain where the
+    plan can tell**: the very file a `venv` or a `nodeModules` hashes, rewritten by a resource before
+    it (a `file`, an edit), changes the hash, so the resource is shown as a change: ``~ venv /opt/app
+    it reads /srv/app/requirements.txt, which `file /srv/app/requirements.txt` changes first``; a
+    `creates` removed, or a `removes` made, at that path, runs a command whose only guard it is (``>
+    command reindex  `file /var/lib/app/reindex` makes its `removes` /var/lib/app/reindex
+    first``; removals apply last, so a `creates` is seldom removed before its command); a
+    `creates` rewritten or made, or a `removes` removed, cannot, and nothing is shown. Everything
+    else may: ``* venv /opt/app  may change: it reads /srv/app/requirements.txt, in `gitCheckout
+    /srv/app`, which changes first``; a command `may run`; what reads a path of a resource that may
+    change itself may change (`which may change first`). A checkout's new commit is not compared:
+    the host has only the objects it fetched before, and a plan may not fetch into the checkout,
+    which writes its object store and refs, while a fetch elsewhere would download the project at
+    every plan. (d) **Actions**: a trigger none of whose sources changes for certain and one of
+    which may is shown `* service app  restart if venv /opt/app or nodeModules /srv/app changes`
+    (`: the host may reboot` for a `reboot`), unless a certain action on its target does its work;
+    the apply runs it as its trigger fires. (e) **Counts and status**: the summary adds `2 resources
+    may change, 1 action may run.` after the certain counts, of which they are no part; a host a
+    `reboot` may restart so is counted as one that may reboot. A `*` line never stands alone, as a
+    resource before it changes for certain, so `plan` exits 2 exactly when it would without them,
+    and a program in which nothing reads what changes plans as it would without this decision, with
+    no `*` line and no added round trip: every link is found from the one probe. (f) **Apply**: a
+    resource that follows another is probed again at its turn whatever happened before it. (g)
+    **The apply's count** (`web1  [4/4]  changed 4`) takes in what the plan showed, `*` lines
+    included, and every resource and action that did work the plan did not show (a resource a
+    `command` before it changed), so it never shows more done than the whole: an item is got to
+    unless a failure skipped it, an action that may run and was not wanted is got to, and an action
+    run in place of a planned one on the same resource (a restart for a reload) answers for it. `*`
+    is not `?`, which marks what a run of part of the program leaves undone.
