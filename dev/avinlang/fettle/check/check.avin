@@ -438,6 +438,7 @@ class Checker(
 
   private isPrivate(m: Module, n: string) -> bool =
     m.roles.get(n).exists(r -> r.isPrivate) || m.ownKinds.get(n).exists(k -> k.isPrivate)
+      || m.fns.get(n).exists(f -> f.isPrivate) || m.vals.get(n).exists(v -> v.isPrivate)
 
   // What `pick` finds of `name` as the current file sees it: in its own module, or else in the one
   // it imports the name from, which uses the import.
@@ -2684,7 +2685,8 @@ class Checker(
         else if a == SizeTy && b == SizeTy then SizeTy
         else
           a match
-            ListTy(_) -> if fits(b, a) then a else
+            // The empty list `[]` joins any list, on either side.
+            ListTy(_) -> if fits(b, a) then a else if fits(a, b) then b else
               error("E0203", s"`+` joins lists of one type, not `${a.shown}` and `${b.shown}`", s, "different types")
               ErrTy
             _ ->
@@ -2959,6 +2961,9 @@ class Checker(
       (MapTy(k, v), "get") ->
         takes(method, args, [("key", k)], s, env)
         OptTy(v)
+      (ListTy(e), "get") ->
+        takes(method, args, [("index", IntTy)], s, env)
+        OptTy(e)
       (MapTy(k, _), "keys") ->
         takes(method, args, [], s, env)
         ListTy(k)
@@ -3079,9 +3084,12 @@ class Checker(
           s"${article(t.shown)} `${t.shown}` has no function `$method`",
           s,
           "unknown function",
-          fettleName(method).filter(n -> functionsOf(t).contains(n)).map(n -> s"fettle calls it `$n`").getOrElse(
-            didYouMean(method, functionsOf(t))
-          )
+          (t, method) match
+            (ListTy(_), "first" | "head") -> "write `get(0)`, which is `none` where the list is empty"
+            (ListTy(_), "last") -> "write `get(-1)`, which is `none` where the list is empty"
+            _ -> fettleName(method).filter(n -> functionsOf(t).contains(n)).map(n -> s"fettle calls it `$n`").getOrElse(
+              didYouMean(method, functionsOf(t))
+            )
         )
         ErrTy
 

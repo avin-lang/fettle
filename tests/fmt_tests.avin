@@ -763,6 +763,75 @@ formattedNextLineValue()
     src(["kind k(n: string)", "  val w = n", "  probe = cmd(w)"])
   )
 
+@test("a `match` arm whose value does not fit after its `->` goes alone on the line under it")
+formattedArmNextLine()
+  val wide = "\"" + "o".repeat(72) + "\""
+  val under = src(["val v = match 1", "  1 ->", s"    $wide", "  _ -> \"other\""])
+  assertEq(stable(src(["val v = match 1", s"  1 -> $wide", "  _ -> \"other\""])), under)
+  // Written so, it stays; one that fits after its `->` goes back there.
+  assertEq(stable(under), under)
+  assertEq(
+    stable(src(["val v = match 1", "  1 ->", "    \"one\"", "  _ -> \"other\""])),
+    src(["val v = match 1", "  1 -> \"one\"", "  _ -> \"other\""])
+  )
+  // Deeper, in a role's `val`, the level counts.
+  assertEq(
+    stable(
+      src(["role r()", "  val v = match 1", s"    1 -> $wide", "    _ -> \"x\"", "  file \"/a\"", "    content = v"])
+    ),
+    src(
+      [
+        "role r()",
+        "  val v = match 1",
+        "    1 ->",
+        s"      $wide",
+        "    _ -> \"x\"",
+        "  file \"/a\"",
+        "    content = v"
+      ]
+    )
+  )
+
+@test("a `match` arm of exactly 80 characters stays whole, and one of 81 goes under its `->`")
+formattedArmWidth()
+  // `  1 -> ` is 7 characters.
+  val fits = "\"" + "o".repeat(71) + "\""
+  assertEq(
+    stable(src(["val v = match 1", s"  1 -> $fits", "  _ -> \"x\""])),
+    src(["val v = match 1", s"  1 -> $fits", "  _ -> \"x\""])
+  )
+  val over = "\"" + "o".repeat(72) + "\""
+  assertEq(
+    stable(src(["val v = match 1", s"  1 -> $over", "  _ -> \"x\""])),
+    src(["val v = match 1", "  1 ->", s"    $over", "  _ -> \"x\""])
+  )
+
+@test("an arm too long for the line under its `->` breaks there as a value after `=` does")
+formattedArmBreaks()
+  val a = "a".repeat(40)
+  val b = "b".repeat(40)
+  // A call breaks at its arguments after the `->`.
+  assertEq(
+    stable(src(["val v = match 1", s"  1 -> cmd(\"$a\", \"$b\")", "  _ -> cmd(\"x\")"])),
+    src(["val v = match 1", "  1 -> cmd(", s"    \"$a\",", s"    \"$b\",", "  )", "  _ -> cmd(\"x\")"])
+  )
+  // An `if` goes under the `->`, its `else` lined up under its `if`.
+  val x = "x".repeat(40)
+  val y = "y".repeat(40)
+  assertEq(
+    stable(src(["f(c: bool) -> string = match 1", s"  1 -> if c then \"$x\" else \"$y\"", "  _ -> \"z\""])),
+    src(["f(c: bool) -> string = match 1", "  1 ->", s"    if c then \"$x\"", s"    else \"$y\"", "  _ -> \"z\""])
+  )
+  // A `match` in an arm stays after its `->`, its arms under it.
+  val nested = src(["val v = match 1", "  1 -> match 2", "    2 -> \"two\"", "    _ -> \"other\"", "  _ -> \"x\""])
+  assertEq(stable(nested), nested)
+  assertEq(stable(src(["val v = match 1", "  1 -> match 2 { 2 -> \"two\"; _ -> \"other\" }", "  _ -> \"x\""])), nested)
+
+@test("a comment inside an arm's value under its `->` keeps it there")
+formattedArmComment()
+  val kept = src(["val v = match 1", "  1 ->", "    // the one", "    \"one\"", "  _ -> \"x\""])
+  assertEq(reformat(kept).contains("// the one"), true)
+
 @test("an `if` after `=` that does not fit goes under it: `else` on its own line, or each branch in a block")
 formattedIfValue()
   val x = "x".repeat(30)
@@ -889,7 +958,15 @@ formattedDocumentedNextLine()
     "state(report: string) -> string = report.split(\"\\n\")",
     "  .filter(l -> l.startsWith(\"Status: \"))",
     "  .mkString(\"\")",
-    "  .replace(\"Status: \", \"\")"
+    "  .replace(\"Status: \", \"\")",
+    "",
+    "role backup(name: string, init: string)",
+    "  val unit = match init",
+    "    \"systemd\" ->",
+    "      \"/etc/systemd/system/$name-backup-and-rotate-nightly-archive.service\"",
+    "    _ -> \"/etc/init.d/$name-backup\"",
+    "  file unit",
+    "    content = name"
   ]
   assertEq(stable(src(forms)), src(forms))
   assertEq(errorsIn(forms), "")

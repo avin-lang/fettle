@@ -316,7 +316,23 @@ private syntaxError(file: string, e: ParseError, tokens: Vector[Token], help: st
     )
     None ->
       val span = if i < 0 then Span(file, at, at) else tokens(i).extent
-      Diagnostic("E0150", e.msg, span, "", [], help)
+      if indexing(tokens, i)
+        Diagnostic(
+          "E0600",
+          "a list or a map is not indexed with `[…]`",
+          span,
+          "indexing",
+          [],
+          "write `.get(i)`, which gives the element, or `none` where there is none: `xs.get(0)`, `xs.get(-1)` the last, `m.get(key)`"
+        )
+      else Diagnostic("E0150", e.msg, span, "", [], help)
+
+// Whether the token at `i`, where a syntax error was found, is a `[` written directly after a value: a
+// name or a closing bracket, as `xs[0]` indexes a list in other languages.
+private indexing(tokens: Vector[Token], i: int) -> bool =
+  i >= 1 && isSym(tokens(i), "[") && touching(tokens(i - 1), tokens(i)) && (
+    isName(tokens(i - 1)) || isSym(tokens(i - 1), ")") || isSym(tokens(i - 1), "]") || isSym(tokens(i - 1), "}")
+  )
 
 // The `host` of the line a syntax error at token `i` stands on, where that line declares a host
 // outside a group: `host <name>` beginning a line the grammar could not read at its name (at the top
@@ -612,7 +628,11 @@ object Grammar: TokenParsers[Token]
     match (arms, close) -> (arms, close.extent)
   )
 
-  lazy val blockArms: P[(List[Arm], Span)] = newline ~> indent ~> rep1(exprArm <~ lineEnd) <~ dedent ^^ (
+  // An arm on a line of its own: its value after the `->` on that line, or alone in the indented
+  // block under a line that ends at the `->`, as a value after `=` may be.
+  lazy val lineArm: P[Arm] = pattern ~ (sym("->") ~> rhs) ^^ (match (p, e) -> Arm(p, e, p.extent.through(e.extent)))
+
+  lazy val blockArms: P[(List[Arm], Span)] = newline ~> indent ~> rep1(lineArm) <~ dedent ^^ (
     arms -> (arms, arms.last.span)
   )
 
@@ -888,12 +908,16 @@ object Grammar: TokenParsers[Token]
     t -> isName(t) || isWord(t, "apply")
   ) ^^ (t -> (textOf(t), t.extent))
 
-  lazy val valDecl: P[Decl] = kw("val") ~! (pattern ~ (sym("=") ~> rhs)) ^^ (
-    match (v, (p, e)) -> ValD(ValDecl(p, e, v.extent.through(e.extent)))
+  lazy val valDecl: P[Decl] = opt(kw("private")) ~ (kw("val") ~! (pattern ~ (sym("=") ~> rhs))) ^^ (
+    match (q, (v, (p, e))) ->
+      val start = q.map(t -> t.extent).getOrElse(v.extent)
+      ValD(ValDecl(p, e, q.isDefined, start.through(e.extent)))
   )
 
-  lazy val fnDecl: P[Decl] = name ~ params ~ (sym("->") ~! (typeExpr ~ (sym("=") ~> rhs))) ^^ (
-    match (((n, s), ps), (_, (t, body))) -> FnD(FnDecl(n, ps, t, body, s.through(body.extent)))
+  lazy val fnDecl: P[Decl] = opt(kw("private")) ~ (name ~ params ~ (sym("->") ~! (typeExpr ~ (sym("=") ~> rhs)))) ^^ (
+    match (q, (((n, s), ps), (_, (t, body)))) ->
+      val start = q.map(p -> p.extent).getOrElse(s)
+      FnD(FnDecl(n, ps, t, body, q.isDefined, start.through(body.extent)))
   )
 
   lazy val applyCalls: P[List[Expr]] = newline ~> indent ~> rep1(postfixExpr <~ newline) <~ dedent

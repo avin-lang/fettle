@@ -1,6 +1,6 @@
 module tests
 
-import dev.avinlang.fettle.syntax.{FnD, IfE, ValD, parseSource}
+import dev.avinlang.fettle.syntax.{FnD, IfE, MatchE, ValD, parseSource}
 
 // A value on the line after `=` (decision 237): a line ending at its `=` takes the value alone in the
 // indented block under it, wherever a value follows `=`; and an `if` written over lines there.
@@ -135,3 +135,51 @@ nextLineIf()
 nextLineIfErrors()
   assertEq(syntaxOf(src(["val v =", "  if true", "    1"])).contains("E0150"), true)
   assertEq(syntaxOf(src(["val v =", "  if true then 1", "    else 2"])).contains("E0150"), true)
+
+@test("a `match` arm's value may start on the line after its `->`, as a value after `=` may")
+nextLineArm()
+  val oneLine = ifValue(["pick(n: int) -> string = match n", "  2 -> \"many\"", "  1 -> \"one\"", "  _ -> \"none\""])
+  assertEq(oneLine.contains("\"manyonenone\""), true)
+  assertEq(
+    ifValue(["pick(n: int) -> string = match n", "  2 ->", "    \"many\"", "  1 -> \"one\"", "  _ ->", "    \"none\""]),
+    oneLine
+  )
+  // In a role's `val`, in a kind's part, and as the last arm before the block ends.
+  val inRole = [
+    "role r()", "  val v = match 1", "    1 ->", "      \"x\" + \"y\"", "    _ ->", "      \"z\"", "  file \"/srv/a\"",
+    "    content = v"
+  ]
+  assertEq(graphText(inRole).contains("\"xy\""), true)
+  parseSource("t.fettle", src(["val v = match 1", "  1 ->", "    2", "  _ -> 3"])).file.decls match
+    [ValD(v)] -> v.value match
+      MatchE(_, arms, s) ->
+        assertEq(arms.head.span.start.line, 2)
+        assertEq(arms.head.span.end.line, 3)
+        assertEq(s.end.line, 4)
+      _ -> fail("not a `match`")
+    other -> fail(s"parsed to ${other.length} declarations")
+
+@test("an arm's value under its `->` may be an `if` over lines, a call chain over lines or a `match`")
+nextLineArmForms()
+  val forms = [
+    "pick(n: int) -> string = match n",
+    "  2 ->",
+    "    if n > 1 then \"many\"",
+    "    else \"few\"",
+    "  1 ->",
+    "    \"o,n,e\".split(\",\")",
+    "      .mkString(\"\")",
+    "  _ ->",
+    "    match n",
+    "      0 -> \"none\"",
+    "      _ -> \"neg\""
+  ]
+  assertEq(ifValue(forms).contains("\"manyonenone\""), true)
+
+@test("an arm ending at `->` with nothing under it, or two values under it, is an error")
+nextLineArmErrors()
+  assertEq(
+    syntaxOf(src(["val v = match 1", "  1 ->", "  _ -> 3"])).split("\n").head,
+    "t.fettle:3:3 E0150 expected an indented block, found `_`"
+  )
+  assertEq(syntaxOf(src(["val v = match 1", "  1 ->", "    2", "    3", "  _ -> 4"])).contains("E0150"), true)

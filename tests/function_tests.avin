@@ -264,6 +264,91 @@ mapFunctions()
   assertEq(valueOf("if m.contains(\"a\") && !m.contains(\"z\") then \"yes\" else \"no\"", m), "yes")
   assertEq(valueOf("if [\"a\", \"b\"].contains(\"b\") && ![\"a\"].contains(\"c\") then \"yes\" else \"no\""), "yes")
 
+@test("a list's `get` is its element at an index from 0, a negative one counting from the end")
+listGet()
+  val xs = "val xs = [\"a\", \"b\", \"c\"]\n\n"
+  assertEq(valueOf("xs.get(0).orElse(\"-\")", xs), "a")
+  assertEq(valueOf("xs.get(2).orElse(\"-\")", xs), "c")
+  assertEq(valueOf("xs.get(-1).orElse(\"-\")", xs), "c")
+  assertEq(valueOf("xs.get(-3).orElse(\"-\")", xs), "a")
+  assertEq(valueOf("xs.get(1 + 1).orElse(\"-\")", xs), "c")
+
+@test("a list's `get` past either end, or on an empty list, is `none`")
+listGetOutside()
+  val xs = "val xs = [\"a\", \"b\", \"c\"]\n\n"
+  assertEq(valueOf("xs.get(3).orElse(\"-\")", xs), "-")
+  assertEq(valueOf("xs.get(-4).orElse(\"-\")", xs), "-")
+  assertEq(valueOf("xs.get(9223372036854775807).orElse(\"-\")", xs), "-")
+  assertEq(valueOf("e([]).orElse(\"-\")", "e(ys: [string]) -> string? = ys.get(0)\n\n"), "-")
+  assertEq(valueOf("e([]).orElse(\"-\")", "e(ys: [string]) -> string? = ys.get(-1)\n\n"), "-")
+
+@test("a list's `get` is a `T?`, taken apart with `match` as any optional value is")
+listGetMatch()
+  val first = "first(ys: [string]) -> string = match ys.get(0)\n  none -> \"empty\"\n  y -> y\n\n"
+  assertEq(valueOf("first([\"x\", \"y\"])", first), "x")
+  assertEq(valueOf("first([])", first), "empty")
+  assertEq(
+    valueOf("[\"a\"].get(0)"),
+    "E0207 the field `content` of `file` is a `string or secret`, but this is a `string?`"
+  )
+
+@test("a list's `get` takes one `int`")
+listGetRefused()
+  assertEq(
+    valueOf("[\"a\"].get(\"0\").orElse(\"-\")"),
+    "E0267 `get`'s index is an `int`, but this is a `string`"
+  )
+  assertEq(
+    valueOf("[\"a\"].get().orElse(\"-\")"),
+    "E0267 `get` takes one argument, its index (an `int`), and this call gives none"
+  )
+
+@test("`first`, `head` and `last` are refused with the `get` that writes each")
+listFirstLast()
+  assertEq(
+    valueOf("[\"a\"].first()"),
+    "E0202 a `[string]` has no function `first` | write `get(0)`, which is `none` where the list is empty"
+  )
+  assertEq(
+    valueOf("[\"a\"].head()"),
+    "E0202 a `[string]` has no function `head` | write `get(0)`, which is `none` where the list is empty"
+  )
+  assertEq(
+    valueOf("[\"a\"].last()"),
+    "E0202 a `[string]` has no function `last` | write `get(-1)`, which is `none` where the list is empty"
+  )
+
+@test("a list or a map indexed with `[…]` is E0600, whose help writes `get`")
+bracketIndexing()
+  val help = "write `.get(i)`, which gives the element, or `none` where there is none: `xs.get(0)`, `xs.get(-1)` the last, `m.get(key)`"
+  val xs = "val xs = [\"a\"]\n\n"
+  assertEq(valueOf("xs[0]", xs), s"E0600 a list or a map is not indexed with `[…]` | $help")
+  assertEq(valueOf("xs.unique()[0]", xs), s"E0600 a list or a map is not indexed with `[…]` | $help")
+  assertEq(valueOf("[\"a\"][0]"), s"E0600 a list or a map is not indexed with `[…]` | $help")
+  assertEq(valueOf("{\"a\": \"b\"}[\"a\"]"), s"E0600 a list or a map is not indexed with `[…]` | $help")
+  // A `[` after a space is a list of its own, not an index: the error is the parser's.
+  assertEq(valueOf("xs [0]", xs).startsWith("E0150"), true)
+
+@test("`+` joins two lists, the left one's elements first")
+listConcat()
+  assertEq(valueOf("([\"a\", \"b\"] + [\"c\"]).mkString(\",\")"), "a,b,c")
+  assertEq(valueOf("([] + [\"c\"]).mkString(\",\")"), "c")
+  assertEq(valueOf("([\"a\"] + []).mkString(\",\")"), "a")
+  assertEq(valueOf("([\"a\"] + [\"a\"]).length().toString()"), "2")
+  assertEq(valueOf("([] + []).length().toString()"), "0")
+  assertEq(valueOf("(more([]) + []).mkString(\",\")", "more(xs: [string]) -> [string] = [] + xs + [\"z\"]\n\n"), "z")
+
+@test("`+` of lists of two element types is refused")
+listConcatRefused()
+  assertEq(
+    valueOf("([\"a\"] + [1]).mkString(\",\")"),
+    "E0203 `+` joins lists of one type, not `[string]` and `[int]`"
+  )
+  assertEq(
+    valueOf("([1] + [\"a\"]).mkString(\",\")"),
+    "E0203 `+` joins lists of one type, not `[int]` and `[string]`"
+  )
+
 @test("`merge` gives a map another's entries: a shared key keeps its place and takes the new value")
 mergeMaps()
   val m = "val m = {\"a\": \"1\", \"b\": \"2\"}.merge({\"b\": \"3\", \"c\": \"4\"})\n\n"

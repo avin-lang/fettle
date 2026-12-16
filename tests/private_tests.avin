@@ -1,0 +1,96 @@
+module tests
+
+import dev.avinlang.fettle.fmt.{format}
+import dev.avinlang.fettle.syntax.{FnD, ValD, parseSource}
+
+// `private` on a function and on a top-level `val` (decision 262): kept inside its module, as a
+// private role or kind is, and usable from anywhere inside it.
+
+// A module `lib` whose public role `site` uses a private function and a private `val`.
+private val libModule: string = src(
+  [
+    "module lib",
+    "",
+    "private val suffix = \".conf\"",
+    "",
+    "private confOf(name: string) -> string = \"/etc/$name$suffix\"",
+    "",
+    "role site(name: string)",
+    "  file \"/srv/$name\"",
+    "    content = confOf(name)"
+  ]
+)
+
+private val privateInventory: Vector[string] = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+
+@test("`private` parses before a function and a top-level `val`, and the declaration knows it")
+privateParses()
+  val f = parseSource(
+    "t.fettle",
+    src(["private twice(s: string) -> string = s + s", "", "private val x = 1", "", "val y = 2"])
+  )
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [FnD(t), ValD(x), ValD(y)] ->
+      assertEq(t.isPrivate, true)
+      assertEq(t.span.start.column, 1)
+      assertEq(x.isPrivate, true)
+      assertEq(x.span.start.column, 1)
+      assertEq(y.isPrivate, false)
+    other -> fail(s"parsed to ${other.length} declarations")
+
+@test("a private function and `val` are used inside their module, by a role others import")
+privateUsedInside()
+  val main = src(["import lib.{site}", "", "role r()", "  site(\"app\")"] ++ privateInventory)
+  assertEq(projectDiags([("lib/lib.fettle", libModule), ("main.fettle", main)]), "")
+
+@test("a private function or `val` imported from another module is E0232")
+privateImported()
+  val fnImport = src(
+    ["import lib.{confOf}", "", "role r()", "  file \"/a\"", "    content = confOf(\"a\")"] ++ privateInventory
+  )
+  assertEq(
+    projectDiags([("lib/lib.fettle", libModule), ("main.fettle", fnImport)]),
+    "main.fettle:1:13 E0232 `confOf` is private to module `lib`\nmain.fettle:5:15 E0201 there is no function `confOf`"
+  )
+  val valImport = src(["import lib.{suffix}", "", "role r()", "  file \"/a$suffix\""] ++ privateInventory)
+  assertEq(
+    projectDiags([("lib/lib.fettle", libModule), ("main.fettle", valImport)]).startsWith(
+      "main.fettle:1:13 E0232 `suffix` is private to module `lib`"
+    ),
+    true
+  )
+
+@test("a private function is private to its module, not its file: another file of the module uses it")
+privateAcrossFiles()
+  val other = src(
+    ["module lib", "", "role db(name: string)", "  file \"/db/$name\"", "    content = confOf(name) + suffix"]
+  )
+  val main = src(["import lib.{db}", "", "role r()", "  db(\"pg\")"] ++ privateInventory)
+  assertEq(projectDiags([("lib/lib.fettle", libModule), ("lib/db.fettle", other), ("main.fettle", main)]), "")
+
+@test("a private function in the main module works as any function does")
+privateEvaluates()
+  val lines = [
+    "private twice(s: string) -> string = s + s",
+    "",
+    "role r()",
+    "  file \"/srv/a\"",
+    "    content = twice(\"ab\")"
+  ]
+  assertEq(graphText(lines).contains("\"abab\""), true)
+
+@test("`private` before anything but a role, a kind, a function or a top-level `val` is an error")
+privateElsewhere()
+  assertEq(syntaxOf(src(["private data D(x: int)"])).contains("E0150"), true)
+  assertEq(syntaxOf(src(["private group web"])).contains("E0150"), true)
+  assertEq(syntaxOf(src(["role r()", "  private val x = 1"])).contains("E0150"), true)
+
+@test("fmt writes `private` before a function and a `val`, a broken header too")
+privateFormatted()
+  val text = src(["private twice(s: string) -> string = s + s", "", "private val x = 1"])
+  assertEq(format(parseSource("t.fettle", text).file), text)
+  val a = "a".repeat(30)
+  val broken = src(["private joined(", s"  $a: string,", s"  b$a: string,", s") -> string = $a + b$a"])
+  val whole = src([s"private joined($a: string, b$a: string) -> string = $a + b$a"])
+  assertEq(format(parseSource("t.fettle", whole).file), broken)

@@ -402,7 +402,8 @@ share a module.
 file      = [module] {import} {decl}
 decl      = data | val | role | fn | kind | apply | group | connect | test
 data      = "data" Name ["(" params ")"] [NEWLINE INDENT {variant} DEDENT]
-fn        = Name "(" params ")" "->" type "=" expr
+val       = ["private"] "val" pattern "=" expr
+fn        = ["private"] Name "(" params ")" "->" type "=" expr
 role      = ["private"] "role" name "(" params ")" block
 kind      = ["private"] "kind" name "(" params ")" NEWLINE INDENT {part} DEDENT
 part      = ("probe" | "ok" | "apply" | "show") "=" expr   // each once
@@ -531,6 +532,8 @@ E0202, naming fettle's name where a Jinja filter's was written (`lower` → `toL
 | `contains(k)`, `keys()`, `values()` | `{K: V}` | `bool`, `[K]`, `[V]` | Whether `k` is a key; the keys and values in the map's order |
 | `merge(m)` | `{K: V}` | `{K: V}` | `m`'s entries over this map's: a shared key keeps its place and takes `m`'s value (182) |
 | `contains(x)` | list, set | `bool` | Whether `x` is an element |
+| `get(i)` | `[T]` | `T?` | The element at index `i` from 0, a negative `i` from the end (`-1` the last); `none` past either end (262) |
+| `+` | `[T]`, `[T]` | `[T]` | The two lists joined, the left one's elements first (262) |
 | `map(f)`, `filter(f)` | `[T]` | list | Each element through `f`; the elements for which `f` holds |
 | `sort()` | `[T]`, `Set[T]` | `[T]` | In order: strings, ints, paths, modes, durations, sizes (E0269 otherwise) (182) |
 | `sortBy(f)` | `[T]` | `[T]` | In the order of `f`'s key, one of those types; stable |
@@ -4396,3 +4399,27 @@ user.
     unless a failure skipped it, an action that may run and was not wanted is got to, and an action
     run in place of a planned one on the same resource (a restart for a reload) answers for it. `*`
     is not `?`, which marks what a run of part of the program leaves undone.
+262. **A function and a top-level `val` may be `private`; a `match` arm's value may start under its
+    `->`; a list's element is `xs.get(i)`, a `T?`.** Each closes a gap met writing a package. (a)
+    **`private`** stands before a function (`private confOf(name: string) -> string = …`) and a
+    top-level `val` (`private val suffix = ".conf"`) with the meaning it has on a role and a kind:
+    the declaration is usable from every file of its module and from nowhere else, so a package's
+    helpers are not its API. Importing one is `E0232`. A `val` in a block is never importable, so
+    `private` there, like `private` before `data`, `group` or anything else, is a syntax error.
+    `fettle fmt` keeps the word. (b) **An arm over lines**: in a `match` whose arms stand on lines of
+    their own, an arm whose line ends at its `->` takes its value alone in the indented block under
+    it, exactly as a value after `=` does (decision 237): an `if` over lines, a call chain broken
+    before its `.`, or a `match` may stand there. An arm ending at `->` with nothing under it is
+    `E0150`. `fettle fmt` writes an arm whose line would pass 80 columns with its value alone on the
+    line under the `->`, where it fits there; else after the `->`, broken as a value after `=` is,
+    an `if` going under the `->`; and puts a value written under its `->` back after it where the
+    line fits. A `match` in an arm stays after its `->`, its arms on the lines under it. (c) **A
+    list's element**: `xs.get(i)` is the element at index `i` from 0, a negative `i` counting from
+    the end (`xs.get(-1)` the last), and `none` past either end or on an empty list, so it is a `T?`
+    taken apart as any optional value is (`orElse`, `match`). It is the lookup a map has (`m.get(k)`), so a list and a map are read the
+    same way, and no lookup can stop a plan. There is no `xs[i]`: a `[` written against a name or a
+    closing bracket is `E0600`, whose help writes `.get(i)`; and no `first`, `head` or `last`, which
+    `E0202`'s help writes as `get(0)` and `get(-1)`. Indexing that fails at run time, or a check-time
+    error for a known index, would be a second way to do one thing, and one that can stop a plan on
+    an empty list. `+` joins two lists of one element type, the left one's elements first, and `[]`
+    joins any list on either side.

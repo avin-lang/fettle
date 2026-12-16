@@ -1,11 +1,11 @@
 module dev.avinlang.fettle.fmt
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment, ConnectD, DataD,
-  Decl, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE, KindD, IfS, Import, IntE,
-  IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param, Pattern, ReE,
-  ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE, TupleP, TypeExpr, UnaryE, ValD,
-  ValS, VariantP, WildP, WithE, octal, rawText
+  ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment, ConnectD,
+  DataD, Decl, DurationE, Expr, ExprP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE, KindD, IfS,
+  Import, IntE, IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param,
+  Pattern, ReE, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE, TupleP, TypeExpr,
+  UnaryE, ValD, ValS, VariantP, WildP, WithE, octal, rawText
 }
 
 // The canonical text of a file: two spaces a level, nothing aligned, operators spaced. One blank line
@@ -234,10 +234,11 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
           else paramLines(1, v.name, v.params, "", v.span.start.line)
       FnD(x) ->
         val result = s") -> ${showType(x.result)} ="
-        if paramsWhole(0, s"${x.name}(${showParams(x.params)}$result", x.params, at)
-          fnBody(s"${x.name}(${showParams(x.params)}$result", x.body, at)
+        val named = if x.isPrivate then s"private ${x.name}" else x.name
+        if paramsWhole(0, s"$named(${showParams(x.params)}$result", x.params, at)
+          fnBody(s"$named(${showParams(x.params)}$result", x.body, at)
         else
-          openParams(0, x.name, x.params, at)
+          openParams(0, named, x.params, at)
           fnBody(result, x.body, x.params.last.span.end.line)
       RoleD(x) ->
         val p = if x.isPrivate then "private " else ""
@@ -247,7 +248,9 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         val p = if x.isPrivate then "private " else ""
         paramLines(0, s"${p}kind ${x.name}", x.params, "", at)
         block(x.body, 1)
-      ValD(x) -> value(s"val ${showPattern(x.pattern)} = ", x.value, 0, at, "")
+      ValD(x) ->
+        val p = if x.isPrivate then "private " else ""
+        value(s"${p}val ${showPattern(x.pattern)} = ", x.value, 0, at, "")
       ApplyD(x) ->
         val a = if x.alias.isEmpty then "" else s" as ${x.alias}"
         val head = s"apply ${x.target}$a ->"
@@ -355,11 +358,13 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         line(level, s"${head}match ${showExpr(scrutinee)}", at)
         for a in arms
           gap(a.span.start.line, level + 1, false)
-          line(level + 1, s"${showPattern(a.pattern)} -> ${showExpr(a.body)}", a.span.start.line)
+          arm(a, level + 1)
       _ ->
         val whole = s"$head${showExpr(v)}$tail"
         // An `if` that may go under its `=` does so where a branch holds a text over lines.
-        val ifUnder = (v is IfE(_, _, _, _)) && tail.isEmpty && (head.isEmpty || head.endsWith("= "))
+        val ifUnder = (v is IfE(_, _, _, _)) && tail.isEmpty && (
+          head.isEmpty || head.endsWith("= ") || head.endsWith("-> ")
+        )
         if fits(level, whole) && !forced(v) && !commentWithin(at, v.extent.end.line) && !(
           ifUnder && whole.contains("\n")
         )
@@ -414,6 +419,20 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
               val last = i == operands.length - 2
               operandLine(s"$o ", x, p + 1, level + 1, x.extent.start.line, if last then tail else "")
           _ -> line(level, whole, at)
+
+  // A `match` arm at `level`: its value after the `->` where the line fits, and a `match` there with
+  // its arms under it; else alone on the line under it, a level in, where it fits there whole; else
+  // after the `->`, broken as any value is, an `if` going under the `->` as it goes under an `=`.
+  private arm(a: Arm, level: int)
+    val head = s"${showPattern(a.pattern)} ->"
+    val at = a.span.start.line
+    val shown = showExpr(a.body)
+    val free = !forced(a.body) && !commentWithin(at, a.body.extent.end.line)
+    if !(fits(level, s"$head $shown") && free) && oneLine(level + 1, shown) && free && !(a.body is MatchE(_, _, _))
+      line(level, head, at)
+      line(level + 1, shown, a.body.extent.start.line)
+    else
+      value(s"$head ", a.body, level, at, "")
 
   // Whether the call `target.n(…)` written after `head` at `level` breaks before its `.n(`, which
   // then carries on the line above a level in: where `target` is written without parentheses and
