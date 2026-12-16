@@ -439,6 +439,8 @@ call in statement position adds its resources; in `val` position it binds the gr
   literal is (`["a"]`, `{ "a": 1 }`), and `Set[T]` (decision 216); optional values `T?`
   with `none`, taken apart by `orElse` or by `match`: after a `none` arm a binding arm binds the `T`,
   and the pattern `Some(x)` matches a present value anywhere (decision 207).
+- **`json`**: any JSON value, a string, int, bool, `none`, or a list or map of them, nested; a
+  literal is one where one is expected, its items each of any JSON type (decision 273).
 - **Facts and hosts:** `Host[V]`, `Distro`, `Arch`, `Os`, `Init` (section 5.1), all enums.
 - **Resource references:** `File`, `Service`, `User`, …, each a subtype of `Resource`. Only a
   reference can appear in `on` and `after`.
@@ -4667,3 +4669,30 @@ user.
     before. (c) A `\` ending the line before the closing quotes has no line to continue onto and is
     `E0112` `a backslash ends the text`; in a plain `"""…"""` text and on any one-line string it
     stays `E0112` `a backslash ends the line`, as those hold no command.
+273. **`json`, a value of any JSON type** (user, 2026-12-16; a gap met writing the Docker package,
+    whose `daemon.json` mixes strings, bools and objects, which a map, its values one type, cannot
+    hold). (a) **The type** `json` is a string, int, bool, `none` (null), or a list or map of them,
+    nested; `daemon: {string: json} = {}` takes `{ "storage-driver": "vfs", "live-restore": true,
+    "log-opts": { "max-size": "10m" } }`. (b) **A literal becomes one by the expected type only**
+    (decision 11's path): where a `json` (or `json?`) is expected, a list literal's items and a map
+    literal's values are each checked against `json`, so each may be of its own type, and a map
+    literal's keys against `string`; the branches of an `if` and the arms of a `match` that 264's
+    `joined()` cannot join are a `json` where one is expected and each is one. Where no `json` is
+    expected a literal infers exactly as before (`{ "a": "x", "b": true }` stays E0203). (c) **What
+    converts**: a value whose type is `string`, `int` (fettle's one number type), `bool`, `path` (its
+    text, as 267b widens it), `none`, `json`, an optional one of these (`none` is null), and lists
+    and maps by `string` keys of them at any depth; a value keeps its own representation, so nothing
+    is copied. Refused, E0203 with help naming what converts: `mode`, `duration`, `size`, `version`
+    (each would be a string whose type the reader loses; write the string), a `data` record or
+    variant (a record's JSON shape is the encoders' business, decision 188; a `json` is plain data a
+    program writes as a literal), `Set`, a tuple, a map by `int` keys (JSON's keys are strings), a
+    `Command`, a reference. A `secret` at any depth is E0210, whose message says a `json` is written
+    as plain text, as every encoder refuses one (188): a `json` has no secret
+    place to go. (d) **Uses**: passed on as itself; `==` and `!=` against a `json` or any value that
+    converts (by value); `toJson`, `toPrettyJson`, `toYaml` write it, and `toToml`, `toIni` take it
+    with its shape checked when written (E0272 at evaluation for a non-table). Not ordered, not
+    interpolated (E0203, help `${x.toJson()}`), and not read into: no `get`, as nothing yet needs a
+    value back out of a `json` a program built itself; reading arrives with a use that needs it.
+    (e) **Key order** is the map's own, the order its literal is written in, as every fettle map
+    keeps it: stable across runs, so a file of `toPrettyJson` replans clean, and it is the order the
+    author chose for a file a person reads; sorting would reorder what the user wrote for no gain.
