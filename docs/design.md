@@ -773,7 +773,8 @@ checks which tools exist with `command -v`. The result is typed:
 ```fettle
 data Host[V](name: string, address: string, vars: V, os: Os, distro: Distro, arch: Arch,
              init: Init, cpus: int, memory: size, hostname: string, user: string, login: string,
-             root: bool, kernel: string, swap: size, vm: string?, container: string?,
+             root: bool, codename: string?, kernel: string, swap: size, vm: string?,
+             container: string?,
              defaultInterface: string?, ipv4: string?, ipv6: string?, allIpv4: [string],
              allIpv6: [string], interfaces: {string: HostInterface}, mounts: {string: HostMount})
 data HostInterface(name: string, mac: string?, ipv4: string?, ipv6: string?,
@@ -4464,6 +4465,24 @@ user.
     `get(-1)`. Indexing that fails at run time, or a check-time error for a known index, would be a
     second way to do one thing, and one that can stop a plan on an empty list. `+` joins two lists
     of one element type, the left one's elements first, and `[]` joins any list on either side.
+263. **`host.codename` is the release's codename, a `string?`** (2026-12-16; extends 249). Debian's
+    and Ubuntu's own apt repositories, and Docker's, are laid out by codename (`bookworm`, `noble`),
+    so a role adding one writes `suites = [host.codename.orElse("stable")]` or takes the codename
+    apart with `match`. It is `VERSION_CODENAME` from `/etc/os-release`, read by the facts script
+    with `ID` and `VERSION_ID`. Fedora writes it empty, and RHEL, Rocky, Alpine, Arch and macOS lack
+    it: each is `none`, as a codename one distribution lacks is ordinary and a `string` that stopped
+    the plan would hide the case from `check`. The integration targets give `bookworm` (Debian 12),
+    `noble` (Ubuntu 24.04) and `resolute` (Ubuntu 26.04), and `none` on Alpine 3, Fedora 44 and
+    Rocky 9. Facts an earlier fettle wrote lack it, and a program that reads it is refused (E0490),
+    as 249 (g) says. Ubuntu's `UBUNTU_CODENAME` is not read: on Ubuntu it is the word
+    `VERSION_CODENAME` holds.
+264. **The branches of an `if` and the arms of a `match` are one type, joined one way** (2026-12-16;
+    a bug found writing the Docker package, where `match f` with `none -> []` and `x -> [x]` was
+    refused while the same `if` checked). One join gives both their type, in any order of the
+    branches or arms: an empty list or map takes the type of a list or map in the others; `none`
+    beside a `T` makes a `T?` (181: an absent value is `none` of a `T?`), beside a `T?` stays that
+    `T?`, and beside only `none` is `none`; a branch or arm that is a `fail(…)` gives no value and is
+    left out of the join. Two types neither of which fits the other are E0203, naming both.
 265. **`fmt` puts a value under its `=` or `->` where it reads narrower or breaks only at its
     operators there** (found writing the postgresql package; completes decision 215(a)). A value
     after the `=` of a `val`, a field, an action or a function header, or after a `match` arm's

@@ -2,7 +2,7 @@ module tests
 
 import avin.fs
 import dev.avinlang.fettle.eval.{evaluate}
-import dev.avinlang.fettle.facts.{Facts, parseFacts, readFacts, showFacts}
+import dev.avinlang.fettle.facts.{Facts, factsJson, parseFacts, readFacts, showFacts}
 import dev.avinlang.fettle.graph.{StrV}
 import dev.avinlang.fettle.project.{checkProject}
 
@@ -292,6 +292,60 @@ programMachine()
   assertEq(on(f, "if host.container is none then \"a machine\" else \"a container\""), "a machine")
   assertEq(on(recordedOn("container-debian12"), "host.container.orElse(\"none\")"), "docker")
 
+@test("the codename is os-release's VERSION_CODENAME, quoted or not, and none where it is empty or absent")
+codenames()
+  val of = (lines: Vector[string]) -> withLines(lines).codename
+  assertEq(of(["os-release.VERSION_CODENAME=bookworm"]), Some("bookworm"))
+  assertEq(of(["os-release.VERSION_CODENAME=\"noble\""]), Some("noble"))
+  assertEq(of(["os-release.VERSION_CODENAME='trixie'"]), Some("trixie"))
+  assertEq(of(["os-release.VERSION_CODENAME=\"\""]), None)
+  assertEq(of(["os-release.VERSION_CODENAME="]), None)
+  assertEq(of([]), None)
+  assertEq(recordedOn("debian12").codename, Some("bookworm"))
+  assertEq(recordedOn("ubuntu2404").codename, Some("noble"))
+  assertEq(recordedOn("ubuntu2604").codename, Some("resolute"))
+  for name in ["fedora44", "rocky93", "rhel94", "alpine320", "arch", "macos15"]
+    assertEq(recordedOn(name).codename, None)
+
+@test("a program reads the codename, as a `string?`")
+programCodename()
+  assertEq(on(recordedOn("debian12"), "host.codename.orElse(\"-\")"), "bookworm")
+  assertEq(on(recordedOn("fedora44"), "host.codename.orElse(\"-\")"), "-")
+  assertEq(on(recordedOn("ubuntu2404"), "[host.codename.orElse(\"-\"), \"stable\"].mkString(\" \")"), "noble stable")
+  assertEq(
+    on(recordedOn("debian12"), "\"deb ${host.codename}\""),
+    "E0203 a `string?` cannot be interpolated into a string"
+  )
+  assertEq(on(facts("debian12"), "host.codename.orElse(\"-\")"), "bookworm")
+  assertEq(on(facts("rocky93"), "host.codename.orElse(\"-\")"), "-")
+
+@test("an apt repository laid out by codename names it from the host, as the facts page shows")
+codenameSuites()
+  val role = [
+    "role docker(keySha256: string)",
+    "  aptRepository \"docker\"",
+    "    uris = [\"https://download.docker.com/linux/debian\"]",
+    "    suites = [host.codename.orElse(\"bookworm\")]",
+    "    components = [\"stable\"]",
+    "    key = \"https://download.docker.com/linux/debian/gpg\"",
+    "    keySha256 = keySha256"
+  ]
+  assertEq(errorsIn(role), "")
+  val bare = role.map(l -> l.replace(".orElse(\"bookworm\")", ""))
+  assertEq(errorsIn(bare).contains("E0207"), true)
+
+@test("facts written before the codename was gathered load, and reading it says to write them again")
+factsWithoutCodename()
+  val json = factsJson(recordedOn("debian12")).replace("\"codename\": \"bookworm\", ", "")
+  val older = readFacts(json).ok.get
+  assertEq(older.missing.mkString(" "), "codename")
+  assertEq(on(older, "host.kernel"), "6.1.0-28-amd64")
+  assertEq(showFacts(older).contains("codename"), false)
+  assertEq(
+    on(older, "host.codename.orElse(\"\")"),
+    "eval E0490 the facts given do not hold `codename`: an earlier fettle wrote them, so write them again with `fettle facts <host> --json`"
+  )
+
 @test("an interface or a mount the host does not have stops its plan, naming those it has")
 absentEntries()
   val f = recordedOn("debian12")
@@ -320,6 +374,7 @@ olderFacts()
   assertEq(on(f, "\"${host.hostname} ${host.cpus}\""), "web1 2")
   val again = "an earlier fettle wrote them, so write them again with `fettle facts <host> --json`"
   for (e, name) in [
+    ("host.codename.orElse(\"\")", "codename"),
     ("host.kernel", "kernel"),
     ("host.swap.toString()", "swap"),
     ("host.vm.orElse(\"\")", "vm"),
