@@ -4464,3 +4464,19 @@ user.
     `get(-1)`. Indexing that fails at run time, or a check-time error for a known index, would be a
     second way to do one thing, and one that can stop a plan on an empty list. `+` joins two lists
     of one element type, the left one's elements first, and `[]` joins any list on either side.
+265. **`fmt` puts a value under its `=` or `->` where it reads narrower or breaks only at its
+    operators there** (found writing the postgresql package; completes decision 215(a)). A value
+    after the `=` of a `val`, a field, an action or a function header, or after a `match` arm's
+    `->`, that does not fit on the line goes on the lines under it, a level in, the `=` ending its
+    line, in two cases. (a) It is an operator chain whose first operand would break after the `=`
+    but fits whole under it, so the chain breaks only at its operators:
+    `private hasAny(xs: [string]) -> bool =` then `  xs.filter(x -> …).length()` and `    > 0`,
+    and `… -> string =` then `  settingsHeader` and `    + names.map(…).mkString("")`, never the
+    first operand hanging on the header line. (b) A line written after the `=` would not fit, and
+    the widest line written under it is narrower: a string too long for the line after its `=`
+    stands alone under it (`val message =` then `  "…"`), so no line `fmt` writes is longer than
+    one written so by hand. Otherwise the value stays after the `=`, broken as decision 215 breaks
+    it: a bracketed list or call keeps its `(` or `[` on the `=` line, and a chain whose first
+    operand fits after the `=` breaks there. Each layout is measured by writing it, so the choice
+    holds for whatever the value holds; a value written under its `=` that fits after it is joined.
+    A `match` and an `if` keep their own placement (decisions 215, 262).

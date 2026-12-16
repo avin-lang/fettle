@@ -21,7 +21,11 @@ import dev.avinlang.fettle.syntax.{
 // that breaks follows its closing bracket (`].flatten()`). A value after `=` that is an `if` and does
 // not fit goes on the lines under the `=`: `if c then a` and `else b`, or each branch in a block of
 // its own where a branch does not fit on one line. A function's body that does not fit after its
-// header goes alone on the line under it where it fits there. A bracketed list written with a comma
+// header goes alone on the line under it where it fits there. A value after the `=` of a `val`, a
+// field, an action or a function header, or after a `match` arm's `->`, goes on the lines under it,
+// a level in, where it is an operator chain whose first operand would break after the `=` and fits
+// whole under it, or where a line after the `=` does not fit and the widest under it is narrower;
+// so a string too long for its line stands alone under its `=`. A bracketed list written with a comma
 // after its last item stays broken though it would fit, and one the formatter breaks gets that
 // comma, so a list once broken stays so. A string is never split: a line holding one too long to fit
 // stays long.
@@ -79,6 +83,8 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
   private val pending = Buffer[Comment]()
   // The last source line written.
   private var lastLine = 0
+  // The widest line of code written, comments aside, measured as `fits` measures one.
+  private var widest = 0
 
   text -> string
     flushAll(0)
@@ -157,6 +163,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       val written = s"${placed(pending.remove(0), col)} "
       out.write(written)
       col = endColumn(col, written)
+    widest = max(widest, codeWidth(level, text))
     val code = indented(text, level + 1)
     out.write(code)
     col = endColumn(col, code)
@@ -250,7 +257,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         block(x.body, 1)
       ValD(x) ->
         val p = if x.isPrivate then "private " else ""
-        value(s"${p}val ${showPattern(x.pattern)} = ", x.value, 0, at, "")
+        assigned(s"${p}val ${showPattern(x.pattern)} = ", x.value, 0, at)
       ApplyD(x) ->
         val a = if x.alias.isEmpty then "" else s" as ${x.alias}"
         val head = s"apply ${x.target}$a ->"
@@ -281,7 +288,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
 
   // A function's body after its header's last line `head`, which ends at its `=`: on that line where
   // it fits there or is a `match`; else alone on the line under it, a level in, where it fits there
-  // whole; else after the `=`, broken as any value is.
+  // whole; else broken as any value after an `=` is (`assigned`).
   private fnBody(head: string, body: Expr, at: int)
     val shown = showExpr(body)
     val free = !forced(body) && !commentWithin(at, body.extent.end.line)
@@ -289,7 +296,47 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       line(0, head, at)
       line(1, shown, body.extent.start.line)
     else
-      value(s"$head ", body, 0, at, "")
+      assigned(s"$head ", body, 0, at)
+
+  // `head`, which ends at an `=` or a `->`, and the value `v` at `level`: after the head, as `value`
+  // writes it, unless it reads better on the lines under the head, a level in (`under`). A `match`
+  // and an `if` place themselves (`value`).
+  private assigned(head: string, v: Expr, level: int, at: int)
+    if under(head, v, level, at)
+      line(level, head.trim, at)
+      gap(v.extent.start.line, level + 1, false)
+      value("", v, level + 1, v.extent.start.line, "")
+    else
+      value(head, v, level, at, "")
+
+  // Whether `assigned` writes `v` on the lines under `head`, the head alone on its line: where `v` is
+  // an operator chain whose first operand would break after the head and stays whole under it, so
+  // the chain breaks only at its operators; or where a line after the head does not fit and the
+  // widest under it is narrower.
+  private under(head: string, v: Expr, level: int, at: int) -> bool
+    if (v is MatchE(_, _, _)) || (v is IfE(_, _, _, _)) || fits(level, s"$head${showExpr(v)}") then return false
+    if firstOperandWholeUnder(head, v, level) then return true
+    val after = measured(head, v, level, at)
+    after > width && measured("", v, level + 1, v.extent.start.line) < after
+
+  // Whether `v` is an operator chain whose first operand, which may break, does not fit after `head`
+  // at `level` and fits whole a level in.
+  private firstOperandWholeUnder(head: string, v: Expr, level: int) -> bool = v match
+    BinaryE(op, _, _, _) if continuing(op) ->
+      val p = precedence(op)
+      val x = chain(v, p).head.1
+      val shown = showExpr(x)
+      tightness(x) >= leftLeast(x, p) && !forced(x) && !fits(level, s"$head$shown") && oneLine(level + 1, shown)
+    _ -> false
+
+  // The widest line of code `value` writes for `head`, `v` at `level`, written to a printer of its own
+  // that has this one's comments still to place.
+  private measured(head: string, v: Expr, level: int, at: int) -> int
+    val p = Printer(comments, blankLines, trailingCommas)
+    p.pending ++= pending
+    p.lastLine = lastLine
+    p.value(head, v, level, at, "")
+    p.widest
 
   private writeHost(h: HostDecl)
     gap(h.span.start.line, 1, false)
@@ -308,7 +355,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         val bind = if name.isEmpty then "" else s"val $name = "
         line(level, s"$bind${r.kind} ${showExpr(r.title)}", at)
         block(r.body, level + 1)
-      ValS(p, v, _) -> value(s"val ${showPattern(p)} = ", v, level, at, "")
+      ValS(p, v, _) -> assigned(s"val ${showPattern(p)} = ", v, level, at)
       CallS(call, after, name, _) ->
         val bind = if name.isEmpty then "" else s"val $name = "
         val a = if after.isEmpty then "" else s" after ${after.map(e -> showExpr(e)).mkString(", ")}"
@@ -331,8 +378,8 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         block(body, level + 1)
       OnS(sources, action, _) -> line(level, s"on ${sources.map(e -> showExpr(e)).mkString(", ")} -> $action", at)
       AfterS(refs, _) -> line(level, s"after ${refs.map(e -> showExpr(e)).mkString(", ")}", at)
-      FieldS(name, v, _) -> value(s"$name = ", v, level, at, "")
-      ActionS(name, v, _) -> value(s"action $name = ", v, level, at, "")
+      FieldS(name, v, _) -> assigned(s"$name = ", v, level, at)
+      ActionS(name, v, _) -> assigned(s"action $name = ", v, level, at)
       AssertS(c, message, _) -> value("assert ", c, level, at, message.map(m -> s" else ${showExpr(m)}").getOrElse(""))
     lastLine = max(lastLine, s.extent.end.line)
 
@@ -432,7 +479,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
       line(level, head, at)
       line(level + 1, shown, a.body.extent.start.line)
     else
-      value(s"$head ", a.body, level, at, "")
+      assigned(s"$head ", a.body, level, at)
 
   // Whether the call `target.n(…)` written after `head` at `level` breaks before its `.n(`, which
   // then carries on the line above a level in: where `target` is written without parentheses and
@@ -561,10 +608,14 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
 // Whether `text` fits at `level`. Text holding a `"""…"""` text spans lines (`indented`): what
 // counts is its first line and its last, which carry the code around the text; the lines between
 // are the text's own, which no layout shortens.
-private fits(level: int, text: string) -> bool
-  if !text.contains("\n") then return level * 2 + text.charCount <= width
+private fits(level: int, text: string) -> bool = codeWidth(level, text) <= width
+
+// How wide `text` written at `level` is, as `fits` counts: for a `"""…"""` text over lines, the wider
+// of its first line and its last.
+private codeWidth(level: int, text: string) -> int
+  if !text.contains("\n") then return level * 2 + text.charCount
   val lines = text.split("\n")
-  level * 2 + lines.head.charCount <= width && (level + 1) * 2 + lines.last.charCount <= width
+  max(level * 2 + lines.head.charCount, (level + 1) * 2 + lines.last.charCount)
 
 // `text` with every line after its first, except an empty one, moved `level` levels in. Only a
 // `"""…"""` text puts line ends in code, so its lines and its closing quotes line up one level past

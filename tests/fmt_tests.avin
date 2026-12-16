@@ -210,8 +210,10 @@ formattedWidthBoundary()
 
 @test("a string never splits: a line holding one too long to fit stays long")
 formattedLongString()
-  val whole = s"val x = \"${"a".repeat(89)}\"\n"
-  assertEq(reformat(whole), whole)
+  // Alone under its `=` it is as short as it can be, and no longer than it was written.
+  val alone = src(["val x =", s"  \"${"a".repeat(89)}\""])
+  assertEq(stable(s"val x = \"${"a".repeat(89)}\"\n"), alone)
+  assertEq(stable(alone), alone)
   val inCall = s"val x = f(\"${"a".repeat(89)}\")\n"
   assertEq(reformat(inCall), src(["val x = f(", s"  \"${"a".repeat(89)}\",", ")"]))
   assertEq(reformat(reformat(inCall)), reformat(inCall))
@@ -928,7 +930,13 @@ formattedComparisonOfComparison()
   val y = "y".repeat(40)
   assertEq(
     stable(s"val ok = (\"$x\" == \"$y\") == allowed\n"),
-    src([s"val ok = (\"$x\" == \"$y\")", "  == allowed"])
+    src(["val ok =", s"  (\"$x\" == \"$y\")", "    == allowed"])
+  )
+  // Where the parenthesised operand fits after the `=`, the chain breaks only at its operator.
+  val x20 = "x".repeat(20)
+  assertEq(
+    stable(s"val ok = (\"$x20\" == \"$y\") == allowed\n"),
+    src([s"val ok = (\"$x20\" == \"$y\")", "  == allowed"])
   )
 
 @test("the language page's values over lines are written as the formatter writes them")
@@ -970,3 +978,157 @@ formattedDocumentedNextLine()
   ]
   assertEq(stable(src(forms)), src(forms))
   assertEq(errorsIn(forms), "")
+
+@test("a function's operator chain whose first line does not fit after the header goes under it")
+formattedBodyChainUnderHeader()
+  val header = "private settingsFile(settings: {string: string}, names: [string]) -> string ="
+  val body = "settingsHeader + names.map(n -> settingLine(settings, n)).mkString(\"\") + trailerTextHere"
+  val expected = src(
+    [
+      header,
+      "  settingsHeader",
+      "    + names.map(n -> settingLine(settings, n)).mkString(\"\")",
+      "    + trailerTextHere"
+    ]
+  )
+  assertEq(stable(s"$header $body\n"), expected)
+  // The layout the header line once ran past 80 columns in comes back the same.
+  val hanging = [
+    s"$header settingsHeader",
+    "  + names.map(n -> settingLine(settings, n)).mkString(\"\")",
+    "  + trailerTextHere"
+  ]
+  assertEq(stable(src(hanging)), expected)
+
+@test("a function's body that fits after its header stays there, and one a character over goes under it")
+formattedBodyChainBoundary()
+  // `f(a: string) -> string = a + "` is 30 characters, the closing quote one more.
+  val exact = s"f(a: string) -> string = a + \"${"x".repeat(49)}\"\n"
+  assertEq(exact.charCount, 81)
+  assertEq(stable(exact), exact)
+  assertEq(
+    stable(s"f(a: string) -> string = a + \"${"x".repeat(50)}\"\n"),
+    src(["f(a: string) -> string =", s"  a + \"${"x".repeat(50)}\""])
+  )
+
+@test("an operator chain of 80 characters after `=` stays whole, and one of 81 breaks at its operator")
+formattedValChainBoundary()
+  val exact = s"val s = a + \"${"x".repeat(66)}\"\n"
+  assertEq(exact.charCount, 81)
+  assertEq(stable(exact), exact)
+  // Under the `=` it would fit on one line, but take as many lines: it stays after the `=`.
+  assertEq(stable(s"val s = a + \"${"x".repeat(67)}\"\n"), src(["val s = a", s"  + \"${"x".repeat(67)}\""]))
+
+@test("a string too long for the line after its `=` or `->` goes alone on the line under it")
+formattedLongStringUnder()
+  val wide = s"\"${"a".repeat(76)}\""
+  assertEq(stable(s"val message = $wide\n"), src(["val message =", s"  $wide"]))
+  // One that fits after the `=` is joined to it, though the source put it under.
+  assertEq(stable(src(["val short =", "  \"fits\""])), "val short = \"fits\"\n")
+  // In a block, under a field, a `val` and an action.
+  val inBlock = src(["role r()", s"  val greeting = $wide", "  file \"/f\"", s"    content = $wide"])
+  assertEq(
+    stable(inBlock),
+    src(["role r()", "  val greeting =", s"    $wide", "  file \"/f\"", "    content =", s"      $wide"])
+  )
+  val action = s"cmd\"systemctl reload ${"u".repeat(60)}\""
+  assertEq(
+    stable(src(["kind k(name: string)", s"  action reload = $action"])),
+    src(["kind k(name: string)", "  action reload =", s"    $action"])
+  )
+  // A string too long for any line still goes under, the shortest line it can have; a function's
+  // body and an arm's value do the same.
+  val longer = s"\"${"b".repeat(90)}\""
+  assertEq(stable(s"f(a: int) -> string = $longer\n"), src(["f(a: int) -> string =", s"  $longer"]))
+  assertEq(
+    stable(src(["f(a: int) -> string = match a", s"  1 -> $longer", "  _ -> \"\""])),
+    src(["f(a: int) -> string = match a", "  1 ->", s"    $longer", "  _ -> \"\""])
+  )
+
+@test("an arm's operator chain goes under its `->` only where its first line does not fit after it")
+formattedArmChainUnder()
+  val q = "q".repeat(30)
+  val fitting = src(
+    ["f(x: string?) -> string = match x", s"  Some(a) -> \"${"p".repeat(60)}\" + a + \"$q\"", "  none -> \"\""]
+  )
+  assertEq(
+    stable(fitting),
+    src(
+      [
+        "f(x: string?) -> string = match x",
+        s"  Some(a) -> \"${"p".repeat(60)}\"",
+        "    + a",
+        s"    + \"$q\"",
+        "  none -> \"\""
+      ]
+    )
+  )
+  val over = src(
+    ["f(x: string?) -> string = match x", s"  Some(a) -> \"${"p".repeat(70)}\" + a + \"$q\"", "  none -> \"\""]
+  )
+  assertEq(
+    stable(over),
+    src(
+      [
+        "f(x: string?) -> string = match x",
+        "  Some(a) ->",
+        s"    \"${"p".repeat(70)}\"",
+        "      + a",
+        s"      + \"$q\"",
+        "  none -> \"\""
+      ]
+    )
+  )
+
+@test("nested calls too long after `=` stay after it, broken at the outer call's arguments")
+formattedNestedCallsStayHugged()
+  val a = "a".repeat(30)
+  val b = "b".repeat(30)
+  val c = "c".repeat(20)
+  assertEq(
+    stable(s"val result = outer(inner(\"$a\", \"$b\"), other(\"$c\"))\n"),
+    src(["val result = outer(", s"  inner(\"$a\", \"$b\"),", s"  other(\"$c\"),", ")"])
+  )
+
+@test("a comparison whose left side is a method chain breaks at its operator, under the `=`")
+formattedComparisonOfCallChain()
+  val header = "private hasAny(xs: [string]) -> bool ="
+  val left = "xs.filter(x -> x.startsWith(\"postgresql-\") && x.endsWith(\".conf\")).length()"
+  val expected = src([header, s"  $left", "    > 0"])
+  assertEq(stable(s"$header $left > 0\n"), expected)
+  // The layout it once had without the comma that keeps a call broken.
+  assertEq(
+    stable(
+      src(
+        [
+          s"$header xs.filter(",
+          "  x -> x.startsWith(\"postgresql-\") && x.endsWith(\".conf\")",
+          ")",
+          "  .length()",
+          "  > 0"
+        ]
+      )
+    ),
+    expected
+  )
+  // A first operand that fits after the head keeps it there, its chain broken before each call.
+  val two = "xs.filter(x -> x.startsWith(\"pg\")).map(x -> x.trim()).filter(x -> x != \"\").length()"
+  assertEq(
+    stable(s"val n = $two > 0\n"),
+    src(
+      [
+        "val n = xs.filter(x -> x.startsWith(\"pg\"))",
+        "  .map(x -> x.trim())",
+        "  .filter(x -> x != \"\")",
+        "  .length()",
+        "  > 0"
+      ]
+    )
+  )
+  // One that fits under the header whole goes there whole.
+  assertEq(
+    stable("private hasAny(xs: [string]) -> bool = xs.filter(x -> x.startsWith(\"pg\")).length() > 0\n"),
+    src([header, "  xs.filter(x -> x.startsWith(\"pg\")).length() > 0"])
+  )
+  // In a `val`, the same.
+  assertEq(stable(s"val any = $left > 0\n"), src(["val any =", s"  $left", "    > 0"]))
