@@ -3,7 +3,7 @@ module dev.avinlang.fettle.eval
 import avin.collections.mutable.{Map as Table}
 import dev.avinlang.fettle.facts.{Facts, FileSystem, Interface, IpAddress}
 import dev.avinlang.fettle.fmt.{showExpr, showPattern}
-import dev.avinlang.fettle.shell.{Bare, contextAfter, quoteIn}
+import dev.avinlang.fettle.shell.{quoteIn}
 
 import dev.avinlang.fettle.check.{
   Names, Unopened, Unreadable, VaultNames, base64Of, base64Text, baseName, builtinData, connectionFields, dirName,
@@ -12,7 +12,10 @@ import dev.avinlang.fettle.check.{
 
 import avin.regex.{Match, MatchError, Regex}
 
-import dev.avinlang.fettle.kinds.{KindSpec, PathT, kindNamed, normalAbsolute}
+import dev.avinlang.fettle.kinds.{
+  ContentT, FieldType, KindSpec, ListT, MapT, PathT, ReplacementT, StringT, kindNamed, normalAbsolute
+}
+
 import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
 
 import dev.avinlang.fettle.graph.{
@@ -28,7 +31,7 @@ import dev.avinlang.fettle.syntax.{
   MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
   ResourceS, RoleD, RoleDecl, Scopes, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE,
   TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, qualified,
-  ProgramKinds, ProgramTypes
+  ProgramKinds, ProgramTypes, shellHoles
 }
 
 // The evaluator: a checked program, the inventory in it and one host's facts, into that host's
@@ -490,9 +493,21 @@ class Evaluator(
         None -> v
       None -> v
 
+  // `v` as the value of a built-in kind's field of type `t`: a path given where a string is wanted, at
+  // any depth, is that string.
+  private asField(v: Value, t: FieldType) -> Value = (v, t) match
+    (PathV(p), StringT) -> StrV(p)
+    (PathV(p), ContentT) -> StrV(p)
+    (PathV(p), ReplacementT) -> StrV(p)
+    (ListV(xs), ListT(e)) -> ListV(xs.map(x -> asField(x, e)))
+    (MapV(es), MapT(k, e)) -> MapV(es.map((x, y) -> (asField(x, k), asField(y, e))))
+    _ -> v
+
   // `v` as a value of the declared type `t`: a list given where a set is declared, at any depth,
-  // becomes that set, each element once, in the order of its first place.
+  // becomes that set, each element once, in the order of its first place; a path given where a
+  // string is declared, that string.
   private conform(v: Value, t: TypeExpr) -> Value = (v, t) match
+    (PathV(p), NamedT("string", [], _)) -> StrV(p)
     (_, OptionalT(inner, _)) -> conform(v, inner)
     (ListV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
     (SetV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
@@ -619,7 +634,9 @@ class Evaluator(
           spec.field(n) match
             Some(f) if n == "source" && f.kind == PathT && mountOf(v.extent.file).isDefined ->
               value = packageSource(text(value), mountOf(v.extent.file).get, v.extent)
-            Some(f) -> if f.kind == PathT then value = PathV(normalPath(text(value), v.extent))
+            Some(f) -> value = if f.kind == PathT then PathV(
+              normalPath(text(value), v.extent)
+            ) else asField(value, f.kind)
             None -> ()
           given(n) = (value, touched.toList)
         OnS(sources, action, sp) -> ons += (sources, action, sp)
@@ -897,20 +914,28 @@ class Evaluator(
 
   // The text of an `sh"…"` form: its literal text as shell, each interpolation quoted for the shell
   // quoting it stands in (one word outside quotes, escaped inside double quotes). A value holding a
-  // NUL, which no shell word can carry, is an error.
+  // NUL, which no shell word can carry, is an error. A list, which stands only as a whole word, is
+  // its elements, each quoted as one word, with a space between.
   private shellText(parts: List[StrPart], env: List[(string, Value)], s: Span) -> string
     val out = StringWriter()
-    var context = Bare
+    var holes = shellHoles(parts)
     for p in parts
       p match
-        TextP(t) ->
-          out.write(t)
-          context = contextAfter(context, t)
-        ExprP(x) -> quoteIn(text(expr(x, env)), context) match
-          Ok(w) -> out.write(w)
-          Err(e) ->
-            error("E0320", e, x.extent, "not a shell word")
-            return ""
+        TextP(t) -> out.write(t)
+        ExprP(x) ->
+          val h = holes.head
+          holes = holes.tail
+          val words: List[Value] = expr(x, env) match
+            ListV(xs) if h.whole -> xs
+            v -> [v]
+          for (v, i) in words.zipWithIndex
+            quoteIn(text(v), h.context) match
+              Ok(w) ->
+                if i > 0 then out.write(" ")
+                out.write(w)
+              Err(e) ->
+                error("E0320", e, x.extent, "not a shell word")
+                return ""
     out.text
 
   // The command a `cmd"…"` stands for, as the `cmd(…)` of its words: a word that is one interpolation
@@ -946,9 +971,11 @@ class Evaluator(
     val a = expr(l, env)
     val b = expr(r, env)
     (op, a, b) match
-      ("==", _, _) -> BoolV(a == b)
-      ("!=", _, _) -> BoolV(a != b)
+      ("==", _, _) -> BoolV(asText(a) == asText(b))
+      ("!=", _, _) -> BoolV(asText(a) != asText(b))
       ("+", StrV(x), StrV(y)) -> StrV(x + y)
+      ("+", StrV(x), PathV(y)) -> StrV(x + y)
+      ("+", PathV(x), StrV(y)) -> StrV(x + y)
       ("+", ListV(x), ListV(y)) -> ListV(x ++ y)
       ("+", DurationV(x), DurationV(y)) -> add(x, y, s).map(v -> DurationV(v)).getOrElse(NoneV)
       ("+", SizeV(x), SizeV(y)) -> add(x, y, s).map(v -> SizeV(v)).getOrElse(NoneV)
@@ -1193,7 +1220,19 @@ class Evaluator(
         error("E0273", why, s, "not base64")
         NoneV
     (StrV(t), "sha256") -> StrV(sha256Hex(t))
+    // A path widens to a string, so a string's methods take one.
+    (PathV(t), _) -> methodCall(StrV(t), method, args, s, env)
     _ -> NoneV
+
+  // `v` with each path in it a string, as `==` compares values: a path widens to a string.
+  private asText(v: Value) -> Value = v match
+    PathV(p) -> StrV(p)
+    ListV(xs) -> ListV(xs.map(x -> asText(x)))
+    SetV(xs) -> SetV(xs.map(x -> asText(x)))
+    MapV(es) -> MapV(es.map((k, x) -> (asText(k), asText(x))))
+    RecordV(n, fs) -> RecordV(n, fs.map((k, x) -> (k, asText(x))))
+    VariantV(t, n, fs) -> VariantV(t, n, fs.map((k, x) -> (k, asText(x))))
+    _ -> v
 
   // An encoder's text, or its refusal as an error for this host at the call.
   private encoded(r: Result[string, Refusal], s: Span) -> Value = r match
@@ -1293,6 +1332,8 @@ class Evaluator(
     (ModeV(x), ModeV(y)) -> sign(x, y)
     (StrV(x), StrV(y)) -> x.compare(y)
     (PathV(x), PathV(y)) -> x.compare(y)
+    (PathV(x), StrV(y)) -> x.compare(y)
+    (StrV(x), PathV(y)) -> x.compare(y)
     (VersionV(x), VersionV(y)) -> compareVersions(x.text, y.text)
     _ -> 0
 

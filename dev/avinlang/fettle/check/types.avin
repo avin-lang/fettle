@@ -84,8 +84,11 @@ fits(actual: Ty, expected: Ty) -> bool = (actual, expected) match
   (StrTy, ContentTy) | (SecretTy, ContentTy) -> true
   // A computed string stands for a path; evaluation checks it is absolute, a literal is checked here.
   (StrTy, PathTy) -> true
+  // A path is text: it widens to a string wherever one is wanted.
+  (PathTy, StrTy) | (PathTy, ContentTy) -> true
   (RefTy(_), RefTy("")) -> true
   (GroupTy, RefTy("")) -> true
+  (OptTy(a), OptTy(i)) -> fits(a, i)
   (a, OptTy(i)) -> a == expected || fits(a, i)
   (ListTy(a), ListTy(b)) -> fits(a, b)
   (SetTy(a), SetTy(b)) -> fits(a, b)
@@ -96,12 +99,37 @@ fits(actual: Ty, expected: Ty) -> bool = (actual, expected) match
 
 // The one type of a value of `a` or of `b`, as the branches of an `if` and the arms of a `match`
 // have it: `none` beside a `T` makes a `T?`; otherwise the wider of the two where one fits the other
-// (an empty list takes the type of a list of strings); `None` where neither does. A branch that
-// fails gives no value and is not joined.
+// (an empty list takes the type of a list of strings), and of two that fit each other the one with a
+// `string` where the other has a `path`; `None` where neither fits the other. A branch that fails
+// gives no value and is not joined.
 joined(a: Ty, b: Ty) -> Option[Ty]
   if a == NothingTy then return Some(optional(b))
   if b == NothingTy then return Some(optional(a))
-  if fits(b, a) then Some(a) else if fits(a, b) then Some(b) else None
+  if fits(b, a) && fits(a, b) then Some(widest(a, b))
+  else if fits(b, a) then Some(a)
+  else if fits(a, b) then Some(b)
+  else None
+
+// Of two types that fit each other, the one that takes both: a `string` where one has a `path` and
+// the other a `string`, at any depth.
+private widest(a: Ty, b: Ty) -> Ty = (a, b) match
+  (PathTy, StrTy) -> StrTy
+  (ListTy(x), ListTy(y)) -> ListTy(widest(x, y))
+  (SetTy(x), SetTy(y)) -> SetTy(widest(x, y))
+  (MapTy(ka, va), MapTy(kb, vb)) -> MapTy(widest(ka, kb), widest(va, vb))
+  (TupleTy(xs), TupleTy(ys)) -> TupleTy(xs.zip(ys).map((x, y) -> widest(x, y)).toList)
+  _ -> a
+
+// `t` with a `string` for each `path` in it, at any depth: the type a branch, an arm or a list's item
+// is checked against after one of `t`, so a string literal in it is a string, which the join keeps.
+asText(t: Ty) -> Ty = t match
+  PathTy -> StrTy
+  ListTy(e) -> ListTy(asText(e))
+  SetTy(e) -> SetTy(asText(e))
+  MapTy(k, v) -> MapTy(asText(k), asText(v))
+  TupleTy(xs) -> TupleTy(xs.map(x -> asText(x)))
+  OptTy(i) -> OptTy(asText(i))
+  _ -> t
 
 // `t` as a value that may be `none`.
 private optional(t: Ty) -> Ty = t match

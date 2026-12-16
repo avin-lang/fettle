@@ -1,5 +1,38 @@
 module dev.avinlang.fettle.syntax
 
+import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, ShellContext, contextAfter}
+
+// One interpolation of an `sh"…"` form: the shell quoting it stands in, and whether it is a whole
+// word, the one place a list may stand, its elements spliced in as words: outside any quotes, with
+// the text's start or unescaped white space before it and the text's end or white space after it.
+data ShellHole(expr: Expr, context: ShellContext, whole: bool)
+
+// The interpolations of the shell text `parts`, in order.
+shellHoles(parts: List[StrPart]) -> List[ShellHole]
+  val holes = Buffer[ShellHole]()
+  var context = Bare
+  // Whether the text read so far ends at a word's start: the text's start, or unescaped white space
+  // outside quotes.
+  var boundary = true
+  var pending: Option[(Expr, ShellContext, bool)] = None
+  for p in parts
+    p match
+      ExprP(x) ->
+        pending.foreach((e, c, _) -> holes += ShellHole(e, c, false))
+        pending = Some((x, context, context == Bare && boundary))
+        boundary = false
+        // An interpolation after a backslash takes the escape's place.
+        context = if context == EscapedDouble then InDouble else if context == EscapedBare then Bare else context
+      TextP(t) ->
+        for c in t.charIterator()
+          val space = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+          pending.foreach((e, ctx, whole) -> holes += ShellHole(e, ctx, whole && space))
+          pending = None
+          boundary = context == Bare && space
+          context = contextAfter(context, c.toString())
+  pending.foreach((e, c, whole) -> holes += ShellHole(e, c, whole))
+  holes.toList
+
 // The words of a `cmd"…"` form, which runs no shell. Its literal text splits at white space; a
 // stretch in single quotes is literal text, white space and all, with no escape inside it; each
 // interpolation is part of the word it stands in, so one with no white space around it joins the

@@ -1,0 +1,76 @@
+module tests
+
+// A `match` among a role's statements whose arm is `fail …` on the arm's own line: the host's plan
+// stops with the message where that arm is taken, as a failing arm of a `match` expression does.
+
+// The graph of a role `r()` whose body binds `n` and then holds `body`, or its diagnostics.
+private failGraph(body: Vector[string], n: int) -> string = graphText(
+  ["role r()", s"  val n = $n"] ++ body.map(l -> s"  $l")
+)
+
+@test("`_ -> fail \"…\"` is the last arm of a role-level `match`")
+failLastArm()
+  val m = ["match n", "  1 ->", "    file \"/one\"", "  _ -> fail \"n must be 1\""]
+  assertEq(failGraph(m, 1).contains("/one"), true)
+  assertEq(failGraph(m, 2), "main.fettle:6:10 E0315 n must be 1")
+
+@test("a failing arm may come first, or between others")
+failFirstAndMiddleArm()
+  val first = ["match n", "  0 -> fail \"n is 0\"", "  _ ->", "    file \"/any\""]
+  assertEq(failGraph(first, 0), "main.fettle:4:10 E0315 n is 0")
+  assertEq(failGraph(first, 5).contains("/any"), true)
+  val middle = ["match n", "  1 ->", "    file \"/one\"", "  2 -> fail \"not 2\"", "  _ ->", "    file \"/any\""]
+  assertEq(failGraph(middle, 2), "main.fettle:6:10 E0315 not 2")
+  assertEq(failGraph(middle, 1).contains("/one"), true)
+  assertEq(failGraph(middle, 3).contains("/any"), true)
+
+@test("`fail(…)` with parentheses, and an interpolated message, are the same arm")
+failParenthesised()
+  val m = ["match n", "  1 ->", "    file \"/one\"", "  _ -> fail(\"n is $n, not 1\")"]
+  assertEq(failGraph(m, 7), "main.fettle:6:10 E0315 n is 7, not 1")
+
+@test("the arm's pattern binds a name the message may use")
+failArmBinds()
+  val m = ["match n", "  1 ->", "    file \"/one\"", "  other -> fail \"n is $other\""]
+  assertEq(failGraph(m, 4), "main.fettle:6:14 E0315 n is 4")
+
+@test("a failing arm's message is a string, as `fail`'s is anywhere")
+failArmMessageType()
+  assertEq(
+    failGraph(["match n", "  1 ->", "    file \"/one\"", "  _ -> fail 3"], 1),
+    "main.fettle:6:15 E0203 `fail`'s message is a `string`, but this is an `int`"
+  )
+
+@test("a failing arm leaves the `match` exhaustive, and a missing arm is still reported")
+failArmExhaustive()
+  assertEq(
+    failGraph(["match n", "  1 -> fail \"one\""], 1),
+    "main.fettle:3:3 E0204 this `match` on an `int` does not cover every value"
+  )
+  assertEq(failGraph(["match n", "  1 -> fail \"one\"", "  _ -> fail \"other\""], 1), "main.fettle:4:10 E0315 one")
+
+@test("the site's example: a proxy role whose last arm fails")
+failSiteExample()
+  val role = (engine: string) -> graphText(
+    [
+      "role r()",
+      s"  proxy(\"$engine\")",
+      "",
+      "role proxy(engine: string)",
+      "  match engine",
+      "    \"nginx\" ->",
+      "      package \"nginx\"",
+      "    \"caddy\" ->",
+      "      package \"caddy\"",
+      "    _ -> fail \"no proxy named $$engine\""
+    ]
+  )
+  assertEq(role("caddy"), "1. package \"caddy\"\n")
+  assertEq(role("apache"), "main.fettle:10:10 E0315 no proxy named apache")
+
+@test("`fmt` keeps a failing arm on its own line, and a block arm under its pattern")
+failArmFormats()
+  val text = "role r(n: int)\n  match n\n    1 ->\n      file \"/one\"\n    _ -> fail \"n must be 1\"\n"
+  assertEq(reformat(text), text)
+  val paren = "role r(n: int)\n  match n\n    _ -> fail(\"no\")\n"
+  assertEq(reformat(paren), "role r(n: int)\n  match n\n    _ -> fail \"no\"\n")

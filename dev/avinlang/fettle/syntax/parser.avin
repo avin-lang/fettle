@@ -819,9 +819,13 @@ object Grammar: TokenParsers[Token]
     match (f, ((p, over), body)) -> ForS(p, over, body, blockSpan(f.extent.through(over.extent), body))
   )
 
-  lazy val stmtArm: P[StmtArm] = pattern ~ (sym("->") ~> newline ~> block) ^^ (
+  // An arm of a `match` statement: its block on the lines under it, or `fail message` on its own
+  // line, the statement `val _ = fail message`, which stops the host's plan where the arm is taken.
+  lazy val stmtArm: P[StmtArm] = pattern ~ (sym("->") ~> (failArm | newline ~> block)) ^^ (
     match (p, body) -> StmtArm(p, body, blockSpan(p.extent, body))
   )
+
+  lazy val failArm: P[List[Stmt]] = failExpr <~ lineEnd ^^ (f -> List[Stmt](ValS(WildP(f.extent), f, f.extent)))
 
   lazy val matchStmt: P[Stmt] = kw("match") ~! (expr ~ (newline ~> indent ~> rep1(stmtArm) <~ dedent)) ^^ (
     match (m, (s, arms)) -> MatchS(s, arms, m.extent.through(arms.last.span))

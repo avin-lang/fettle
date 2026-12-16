@@ -447,7 +447,8 @@ call in statement position adds its resources; in `val` position it binds the gr
 - **`Command`**: built by `cmd(program, args…)`; by the `cmd"…"` form, the same command written as
   one string, its literal text split into words at white space and each interpolation one word, no
   shell run (decision 213); or by the `sh"…"` form, whose literal text is shell (pipes,
-  redirections) and whose interpolations are each quoted as one word. Never a string.
+  redirections) and whose interpolations are each quoted as one word, a list standing as a whole
+  word outside quotes giving each element a word of its own (decision 266). Never a string.
 - **`regex`**: made by `re"…"`, a pattern the regex functions take (section 3.6), with the number
   of its groups known to the checker. Never a string, and never interpolated (decision 238).
   `.stdin(text)` gives it input, a `string` or a `secret`; standard input is the only way a secret
@@ -1195,7 +1196,8 @@ user.
     and `Become` is `Sudo | SudoPassword(secret) | Doas | NoBecome`, so no variant is named `None`
     beside the value `none`. Review with the user.
 11. **A computed `string` may stand where a `path` is wanted**; the checker checks literals (absolute)
-    and evaluation checks computed values, normalising `//`, `.` and `..`. Review with the user.
+    and evaluation checks computed values, normalising `//`, `.` and `..`. The other way, a `path`
+    widens to a `string` wherever a string is wanted (decision 266). Review with the user.
 12. **A trigger orders its action, not its target** (decision 233): the action runs after its
     sources, the target's state applies where the order puts it. `on` names references only, and a
     name bound nowhere in its role (233's scope) is an unknown name, so a trigger on an undeclared
@@ -2743,9 +2745,10 @@ user.
     evaluation by flattening, so every place a command is accepted (`run`, `unless`, `validate`,
     triggers, cron) takes it, and a plan shows the flattened words. The checker's E0203 now reads "a
     command's arguments are strings or paths, or lists of them". A nested list or a list of another
-    type is E0203; a list of secrets is E0209 as a single secret is; `sh"…"` still refuses a list in
-    `${…}`. An empty list literal as the only argument of a program-less call, `cmd([])`, evaluates to
-    `none` as `cmd()` does. Review with the user.
+    type is E0203; a list of secrets is E0209 as a single secret is; `sh"…"` splices a list that is
+    a whole word outside quotes the same way (decision 266). An empty list literal as the only
+    argument of a program-less call, `cmd([])`, evaluates to `none` as `cmd()` does. Review with the
+    user.
 209. **Template comments `@/* … */`** (user, 2026-12-13): the template's text, which decision 199
     left with no comment form, takes one. (a) `@/*` in text opens a comment that runs to the `*/` that
     closes it, over lines; everything inside, `${…}` and `@for` included, is dropped from the output.
@@ -4499,3 +4502,33 @@ user.
     operand fits after the `=` breaks there. Each layout is measured by writing it, so the choice
     holds for whatever the value holds; a value written under its `=` that fits after it is joined.
     A `match` and an `if` keep their own placement (decisions 215, 262).
+266. **A list in `sh"…"` splices as words; a `path` widens to a `string`; a statement arm may be
+    `fail …`** (user, 2026-12-16; three gaps met writing the Docker package). (a) **A list in shell
+    text**: an interpolation of a list in `sh"…"` or `sh"""…"""` that is a whole word outside quotes
+    (the text's start or unescaped white space before it, the text's end or white space after it)
+    stands for its elements, each quoted as one word as an interpolation is (decision 27), with a
+    space between, as `cmd"…"` splices one (decisions 208, 213, 217); an empty list stands for no
+    word. So `val args = ports.map(p -> "--publish=$p")` and `docker run -d --name $name $args nginx`
+    run `docker run -d --name web '--publish=80:80' nginx`, and `fettle graph` shows the run as
+    that text. The elements are what a single interpolation may be, `[string]`, `[path]`, `[int]`
+    and the like; a list of lists is E0203. A list inside `"…"` or `'…'`, or joined to other text
+    (`x$args`, `$a$args`), has no one place for its words and is E0287, as in `cmd"…"`, labelled
+    `inside quotes` or `joined to other text`, whose help writes white space around it or a
+    `mkString` for one word. A secret in a list is E0209, as a secret anywhere in a command's
+    arguments is. (b) **A `path` widens to a `string`** wherever a string is wanted, the converse
+    of decision 11: a `string` parameter, a record's field, a kind's `string` field (and `content`,
+    a string or secret), `+` beside a string, and an interpolation take a path as its text, and a
+    `[path]` is a `[string]`, at any depth. A list of a path and a string, `["--env-file", f]`, is
+    a `[string]` in either order, and the join of a path and a string in the branches of an `if`
+    and the arms of a `match` (decision 264) is a `string`, as is that of `[path]` and `[string]`:
+    the later items, branches and arms are checked against the first's type with each `path` read
+    as `string`, so a literal there is a string and need not be absolute. A path equals and orders
+    against the string of its text, and a string's methods take a path. Two paths stay a `path`,
+    where a path is wanted a path stays one (a `file` title, `p.dirname()`), and two paths are not
+    joined by `+` (`pathJoin` does that). `.stdin(…)` and `secret.concat` keep taking a string or a
+    secret only. (c) **A `match` statement's arm may be `pattern -> fail message`** on the arm's
+    own line, `fail(…)` alike, in any place among the arms: where it is taken the host's plan stops
+    with the message (E0315), as a failing arm of a `match` expression does, and it adds no value.
+    Its message is a `string` (E0203), the arm's pattern binds names the message may use, and the
+    `match` must still cover every value (E0204). `fettle fmt` keeps it on its line; an arm with a
+    block still ends its line at the `->`.

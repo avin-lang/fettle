@@ -1,0 +1,119 @@
+module tests
+
+// A `path` widens to a `string` wherever a string is wanted: in a list beside strings, as a string
+// parameter, field or interpolation, and a `[path]` as a `[string]`; the join of a path and a string
+// in the branches of an `if` and the arms of a `match` is a string. Where a path is wanted it stays
+// a path.
+
+// The graph of `main.fettle` holding `decls` and then a role `r()` of `body`, or its diagnostics.
+private widened(decls: Vector[string], body: Vector[string]) -> string = graphText(
+  decls ++ ["", "role r()", "  val p = pathJoin(\"/srv\", \"app.env\")"] ++ body.map(l -> s"  $l")
+)
+
+// The `content` of the one file `/out` a role makes from `value`, after `decls`.
+private contentOf(value: string, decls: Vector[string] = []) -> string =
+  widened(decls, ["file \"/out\"", s"  content = $value"])
+
+@test("a path in a list beside strings makes a `[string]`, in either order")
+pathInStringList()
+  assertEq(
+    contentOf("[\"--env-file\", p].mkString(\" \")"),
+    "1. file \"/out\"\n     content = \"--env-file /srv/app.env\"\n"
+  )
+  assertEq(
+    contentOf("[p, \"--env-file\"].mkString(\" \")"),
+    "1. file \"/out\"\n     content = \"/srv/app.env --env-file\"\n"
+  )
+  assertEq(
+    contentOf("[p, \"relative\"].map(x -> x.toUpper()).mkString(\" \")"),
+    "1. file \"/out\"\n     content = \"/SRV/APP.ENV RELATIVE\"\n"
+  )
+
+@test("a path is a `string` argument, a `[path]` a `[string]` one")
+pathAsStringParameter()
+  val fns = ["shout(s: string) -> string = s.toUpper()", "joined(xs: [string]) -> string = xs.mkString(\",\")"]
+  assertEq(contentOf("shout(p)", fns), "1. file \"/out\"\n     content = \"/SRV/APP.ENV\"\n")
+  assertEq(contentOf("joined([p, p])", fns), "1. file \"/out\"\n     content = \"/srv/app.env,/srv/app.env\"\n")
+  val opt = ["or(s: string?) -> string = s.orElse(\"-\")"]
+  assertEq(contentOf("or(p)", opt), "1. file \"/out\"\n     content = \"/srv/app.env\"\n")
+
+@test("a path is a `string` field of a record, and of a built-in kind")
+pathAsStringField()
+  val cfg = ["data Cfg(name: string)"]
+  assertEq(contentOf("Cfg(p).name.toUpper()", cfg), "1. file \"/out\"\n     content = \"/SRV/APP.ENV\"\n")
+  assertEq(contentOf("p"), "1. file \"/out\"\n     content = \"/srv/app.env\"\n")
+
+@test("a path's text joins a string with `+`; two paths do not")
+pathPlusString()
+  assertEq(contentOf("\"--env-file=\" + p"), "1. file \"/out\"\n     content = \"--env-file=/srv/app.env\"\n")
+  assertEq(contentOf("p + \".bak\""), "1. file \"/out\"\n     content = \"/srv/app.env.bak\"\n")
+  assertEq(
+    contentOf("p + p"),
+    "main.fettle:5:15 E0203 `+` adds ints, durations or sizes, or joins strings or lists, not `path` and `path`"
+  )
+
+@test("a path equals, and orders against, the string of its text")
+pathComparesWithString()
+  assertEq(
+    contentOf("if p == \"/srv/app.env\" then \"same\" else \"other\""),
+    "1. file \"/out\"\n     content = \"same\"\n"
+  )
+  assertEq(
+    contentOf("if \"/srv/app.env\" != p then \"other\" else \"same\""),
+    "1. file \"/out\"\n     content = \"same\"\n"
+  )
+  assertEq(contentOf("if p < \"/z\" then \"before\" else \"after\""), "1. file \"/out\"\n     content = \"before\"\n")
+
+@test("the join of a path and a string in `if` branches and `match` arms is a `string`")
+pathJoinIsString()
+  assertEq(
+    contentOf("[if true then p else \"x\"]"),
+    "main.fettle:5:15 E0207 the field `content` of `file` is a `string or secret`, but this is a `[string]`"
+  )
+  assertEq(
+    contentOf("[if true then \"x\" else p]"),
+    "main.fettle:5:15 E0207 the field `content` of `file` is a `string or secret`, but this is a `[string]`"
+  )
+  val m = ["val v = match 1", "  1 -> p", "  _ -> \"relative\"", "file \"/out\"", "  content = v.toUpper()"]
+  assertEq(widened([], m), "1. file \"/out\"\n     content = \"/SRV/APP.ENV\"\n")
+  assertEq(contentOf("(if false then p else \"rel\").toUpper()"), "1. file \"/out\"\n     content = \"REL\"\n")
+
+@test("lists of a path and of a string join to a `[string]`")
+pathListJoin()
+  assertEq(
+    contentOf("if true then [p] else [\"x\"]"),
+    "main.fettle:5:15 E0207 the field `content` of `file` is a `string or secret`, but this is a `[string]`"
+  )
+
+@test("the site's example: a path beside strings in a command's list of words")
+pathSiteExample()
+  val role = [
+    "role r()",
+    "  app(\"/srv/app.env\", \"web\")",
+    "",
+    "role app(envFile: path, name: string)",
+    "  val args = [\"--env-file\", envFile]",
+    "  command \"start\"",
+    "    run = cmd(\"docker\", \"run\", \"--name\", name, args, \"nginx\")",
+    "    always = true"
+  ]
+  assertEq(
+    graphText(role),
+    "1. command \"start\"\n     run = cmd(\"docker\", \"run\", \"--name\", \"web\", \"--env-file\", \"/srv/app.env\", \"nginx\")\n     always = true\n"
+  )
+
+@test("where a path is wanted a path stays a path")
+pathStaysPath()
+  assertEq(widened([], ["file p.dirname()"]), "1. file \"/srv\"\n")
+  assertEq(
+    widened([], ["file p", "  content = p.basename()"]),
+    "1. file \"/srv/app.env\"\n     content = \"app.env\"\n"
+  )
+  assertEq(
+    contentOf("[p, p]"),
+    "main.fettle:5:15 E0207 the field `content` of `file` is a `string or secret`, but this is a `[path]`"
+  )
+  assertEq(
+    widened([], ["file \"/out\"", "  mode = if true then p else p"]),
+    "main.fettle:5:12 E0207 the field `mode` of `file` is a `mode`, but this is a `path`"
+  )

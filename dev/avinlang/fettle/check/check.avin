@@ -16,7 +16,7 @@ import dev.avinlang.fettle.kinds.{
 
 import dev.avinlang.fettle.fmt.{showExpr}
 import dev.avinlang.fettle.graph.{ResourceId, authorizedKeyResource, identityField, iniKey, versionError, versionHelp}
-import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InDouble, InSingle, contextAfter}
+import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InSingle}
 
 import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
@@ -25,7 +25,7 @@ import dev.avinlang.fettle.syntax.{
   MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, ResourceDecl,
   ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE, TupleP,
   TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, ProgramKinds, ProgramTypes,
-  Scopes, qualified, shownType
+  Scopes, qualified, shellHoles, shownType
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -2213,8 +2213,7 @@ class Checker(
         StrTy
     ShE(parts, _, _) ->
       // Each interpolation of shell text is a word of the command's arguments.
-      interpolations(parts, env, true)
-      shellQuoting(parts)
+      shellString(parts, env)
       CommandTy
     CmdE(parts, _, s) -> commandString(parts, s, env)
     ReE(parts, s) ->
@@ -2244,9 +2243,11 @@ class Checker(
         _ -> None
       var element: Ty = NothingTy
       for i in items
-        val t = expr(i, env, wanted.orElse(if element == NothingTy then None else Some(element)))
+        val t = expr(i, env, wanted.orElse(if element == NothingTy then None else Some(asText(element))))
         if element == NothingTy || element == ErrTy
           element = t
+        else if fits(t, element) && fits(element, t)
+          element = joined(element, t).getOrElse(element)
         else if !fits(t, element)
           error(
             "E0203",
@@ -2286,7 +2287,7 @@ class Checker(
     IfE(c, t, f, _) ->
       mismatch(expr(c, env, Some(BoolTy)), BoolTy, c, "an `if` condition")
       val a = expr(t, env, expected)
-      val b = expr(f, env, expected.orElse(Some(a)))
+      val b = expr(f, env, expected.orElse(Some(asText(a))))
       val one = if t is FailE(_, _) then Some(b) else if f is FailE(_, _) then Some(a) else joined(a, b)
       one match
         Some(j) -> j
@@ -2310,7 +2311,7 @@ class Checker(
         val bt = expr(
           a.body,
           scoped(bound, env),
-          expected.orElse(if result == NothingTy then None else Some(result))
+          expected.orElse(if result == NothingTy then None else Some(asText(result)))
         )
         if a.body is FailE(_, _) then continue
         val first = !seen
@@ -2401,31 +2402,43 @@ class Checker(
       n = n / 8
     d
 
-  // Refuses an interpolation of shell text that stands where no quoting can make its value land
+  // Checks the interpolations of shell text, each a word of the command's arguments: text-like, or a
+  // list of text-like values where it is a whole word outside quotes (its elements spliced in as
+  // words), never a secret; and refuses one that stands where no quoting can make its value land
   // exactly: inside single quotes, or straight after a backslash.
-  private shellQuoting(parts: List[StrPart])
-    var context = Bare
-    for p in parts
-      p match
-        TextP(t) -> context = contextAfter(context, t)
-        ExprP(x) ->
-          if context == InSingle
+  private shellString(parts: List[StrPart], env: List[Local])
+    for h in shellHoles(parts)
+      val x = h.expr
+      val context = h.context
+      expr(x, env, None) match
+        ListTy(e) if !holdsSecret(e) ->
+          if h.whole
+            interpolation(e, x, true)
+          else
             error(
-              "E0244",
-              "an interpolation cannot stand inside single quotes in shell text, where no escaping is possible",
+              "E0287",
+              "a list in shell text splices its elements in as separate words, so it must be a whole word outside quotes",
               x.extent,
-              "inside '…'",
-              "close the single quotes before it and open them after, or interpolate it outside any quotes or inside double quotes"
+              if context == Bare then "joined to other text" else "inside quotes",
+              "put white space around it, outside any quotes, or build one word with `mkString`"
             )
-          else if context == EscapedBare || context == EscapedDouble
-            error(
-              "E0244",
-              "an interpolation cannot follow a backslash in shell text, where the backslash would escape its quoting",
-              x.extent,
-              "after `\\`",
-              "remove the backslash, or put the interpolation inside double quotes"
-            )
-          context = if context == EscapedDouble then InDouble else if context == EscapedBare then Bare else context
+        t -> interpolation(t, x, true)
+      if context == InSingle
+        error(
+          "E0244",
+          "an interpolation cannot stand inside single quotes in shell text, where no escaping is possible",
+          x.extent,
+          "inside '…'",
+          "close the single quotes before it and open them after, or interpolate it outside any quotes or inside double quotes"
+        )
+      else if context == EscapedBare || context == EscapedDouble
+        error(
+          "E0244",
+          "an interpolation cannot follow a backslash in shell text, where the backslash would escape its quoting",
+          x.extent,
+          "after `\\`",
+          "remove the backslash, or put the interpolation inside double quotes"
+        )
 
   // Checks `t`, the type of a command's argument at `at` in the form `form`: a string, a path or an
   // int, or a list of them; never a secret. Whether it is one.
@@ -2492,48 +2505,51 @@ class Checker(
     _ -> None
 
   // Checks a string's interpolations: each may be text-like, never a secret.
-  private interpolations(parts: List[StrPart], env: List[Local], inCommand: bool = false)
+  private interpolations(parts: List[StrPart], env: List[Local])
     for p in parts
       p match
-        ExprP(x) ->
-          val t = expr(x, env, None)
-          if holdsSecret(t) && inCommand
-            error(
-              "E0209",
-              "a secret cannot be in a command's argument list",
-              x.extent,
-              "a secret",
-              "pass it on standard input: `sh\"…\".stdin(secret)`"
-            )
-          else if holdsSecret(t)
-            error(
-              "E0210",
-              "a secret cannot be interpolated into a string",
-              x.extent,
-              "a secret",
-              "pass it as a field that takes a secret, or on a command's standard input with `.stdin(…)`; `secret.concat` joins text to a secret"
-            )
-          else if !(
-            t == StrTy
-              || t == IntTy
-              || t == PathTy
-              || t == BoolTy
-              || t == ModeTy
-              || t == DurationTy
-              || t == SizeTy
-              || t == VersionTy
-              || t == ErrTy
-              || t == NothingTy
-              || t == RefTy("")
-              || t.isData
-          )
-            error(
-              "E0203",
-              s"${article(t.shown)} `${t.shown}` cannot be interpolated into a string",
-              x.extent,
-              s"${article(t.shown)} ${t.shown}"
-            )
+        ExprP(x) -> interpolation(expr(x, env, None), x, false)
         TextP(_) -> ()
+
+  // Checks `t`, the type of the interpolation `x`: text-like, never a secret. `inCommand` where it is
+  // a word of a command's arguments.
+  private interpolation(t: Ty, x: Expr, inCommand: bool)
+    if holdsSecret(t) && inCommand
+      error(
+        "E0209",
+        "a secret cannot be in a command's argument list",
+        x.extent,
+        "a secret",
+        "pass it on standard input: `sh\"…\".stdin(secret)`"
+      )
+    else if holdsSecret(t)
+      error(
+        "E0210",
+        "a secret cannot be interpolated into a string",
+        x.extent,
+        "a secret",
+        "pass it as a field that takes a secret, or on a command's standard input with `.stdin(…)`; `secret.concat` joins text to a secret"
+      )
+    else if !(
+      t == StrTy
+        || t == IntTy
+        || t == PathTy
+        || t == BoolTy
+        || t == ModeTy
+        || t == DurationTy
+        || t == SizeTy
+        || t == VersionTy
+        || t == ErrTy
+        || t == NothingTy
+        || t == RefTy("")
+        || t.isData
+    )
+      error(
+        "E0203",
+        s"${article(t.shown)} `${t.shown}` cannot be interpolated into a string",
+        x.extent,
+        s"${article(t.shown)} ${t.shown}"
+      )
 
   private name(n: string, s: Span, env: List[Local]) -> Ty
     lookupLocal(n, env) match
@@ -2659,7 +2675,7 @@ class Checker(
 
   private binary(op: string, l: Expr, r: Expr, s: Span, env: List[Local]) -> Ty
     val a = expr(l, env, None)
-    val b = expr(r, env, Some(a))
+    val b = expr(r, env, Some(asText(a)))
     if (
       op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
     ) && (holdsSecret(a) || holdsSecret(b))
@@ -2689,7 +2705,8 @@ class Checker(
         mismatch(b, IntTy, r, "a range's end")
         ListTy(IntTy)
       "+" ->
-        if a == StrTy && b == StrTy then StrTy
+        // A path beside a string widens to one; two paths join with `pathJoin`, not `+`.
+        if (a == StrTy && (b == StrTy || b == PathTy)) || (a == PathTy && b == StrTy) then StrTy
         else if fits(a, IntTy) && fits(b, IntTy) then IntTy
         else if a == DurationTy && b == DurationTy then DurationTy
         else if a == SizeTy && b == SizeTy then SizeTy
