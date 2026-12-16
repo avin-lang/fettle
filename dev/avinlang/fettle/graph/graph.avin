@@ -33,6 +33,8 @@ data Why
   Owner(field: string)
   // `from` is a group the user `to` lists.
   Member
+  // `from` is the group the `groupMember` `to` adds its user to.
+  Joined
   // `from` is the managed target of the symlink `to`.
   Target
   // `from` is the `file` whose lines the `lineInFile` `to` edits.
@@ -120,6 +122,7 @@ impl Why
     Parent -> "it is in that directory"
     Owner(f) -> s"its `$f` names it"
     Member -> "the user is in that group"
+    Joined -> "it adds a member to that group"
     Target -> "the link points at it"
     Edited -> "it edits a line of that file"
     SameFile -> "both edit that file, in the order declared"
@@ -502,7 +505,15 @@ class GraphBuilder
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)
           None -> ()
-      if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download" || kind == "archive" || kind == "gitCheckout" || kind == "recurse" || kind == "venv" || kind == "nodeModules"
+      if (kind == "file"
+          || kind == "directory"
+          || kind == "symlink"
+          || kind == "download"
+          || kind == "archive"
+          || kind == "gitCheckout"
+          || kind == "recurse"
+          || kind == "venv"
+          || kind == "nodeModules")
         for f in ["owner", "group"]
           node.field(f) match
             Some(StrV(name)) ->
@@ -558,6 +569,7 @@ class GraphBuilder
           Some(i) if i != k -> order(i, k, Mounted, node.span)
           _ -> ()
       if kind == "authorizedKey" then authorizedKeyOrder(k)
+      if kind == "groupMember" then groupMemberOrder(k)
       if kind == "cron"
         node.field("user") match
           Some(StrV(name)) -> find(ResourceId("user", name)) match
@@ -660,6 +672,33 @@ class GraphBuilder
             [(user.span, s"`${user.id.shown}` declared here")]
           )
       None -> ()
+
+  // The `groupMember` `k` after the `group` it adds to and the `user` it adds (decision 266). A
+  // `user` of that name declaring `groups` owns all of its groups, so a membership beside it is
+  // `E0465`: one would take back on every run what the other adds.
+  private groupMemberOrder(k: int)
+    val node = nodes(k)
+    find(ResourceId("group", node.id.title)) match
+      Some(i) -> order(i, k, Joined, node.span)
+      None -> ()
+    node.field("user") match
+      Some(StrV(name)) -> find(ResourceId("user", name)) match
+        Some(i) ->
+          order(i, k, Owner("user"), node.span)
+          val user = nodes(i)
+          if user.field("groups").isDefined && !removal(user)
+            diagnostics += Diagnostic(
+              "E0465",
+              s"`${node.id.shown}` puts `$name` in a group, and `${user.id.shown}` declares all its groups with `groups`",
+              node.span,
+              "a membership of a user whose groups are declared whole",
+              [],
+              s"put `${node.id.title}` in the user's `groups`, or drop `groups` and declare each membership",
+              false,
+              [(user.span, s"`${user.id.shown}` declared here")]
+            )
+        None -> ()
+      _ -> ()
 
   // The `lineInFile` or `blockInFile` `k` after the one of its path declared just before it, of
   // either kind, so that the lines of a path are edited in the order declared (decisions 133 and

@@ -605,6 +605,7 @@ before acting on it, because an earlier resource may have changed it (a package 
 | `service` | name (and `user`) | `running`, `enabled`, `masked`, `user` (243); actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
 | `group` | name | `present`, `gid`, `system` |
+| `groupMember` | group and user | `user`, `present`; one user in one group, the group's other members and the user's other groups not the program's (266) |
 | `authorizedKey` | user and key | `key` (one public key line), `options`, `path` (another file), `present`; one key of `authorized_keys`, the rest not the program's (245) |
 | `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168), `recurse` (hand `owner`, `group`, `mode` and `fileMode` down to all it holds, off by default, 252) |
@@ -4499,3 +4500,40 @@ user.
     operand fits after the `=` breaks there. Each layout is measured by writing it, so the choice
     holds for whatever the value holds; a value written under its `=` that fits after it is joined.
     A `match` and an `if` keep their own placement (decisions 215, 262).
+266. **One user in one group: the kind `groupMember`, Ansible's `user` with `append: yes`**
+    (2026-12-16). (a) **Shape**: `groupMember "docker"` with `user = "deploy"`; the title is the
+    group, `user` (required) the account, and `present`. `user`'s `groups` (exclusive, 43) stays
+    for a user the program declares whole, and `group` has no member list; this kind puts one user
+    in one group without owning either, as `usermod -aG docker deploy` does: a package's group for
+    an account it did not make, a cloud image's `ubuntu`, `root`. It is 245's pattern: one item
+    beside an exclusive list. (b) **Identity**: the group and the user, so one group holds several
+    members and one user is in several groups; it is named `groupMember docker deploy`, the user
+    unquoted as the group is. Two declarations of one membership merge when identical and are
+    `E0401` when they differ (`E0218` in a role). (c) **The probe** reads the user's entry and
+    the group's with `getent` (or `/etc/passwd` and `/etc/group`), as `user` and `group` do. The
+    user is a member when the group's member list names it, or when the group is its primary
+    group, which is what the kernel grants. (d) **Present**: a user not a member is added
+    (`+ groupMember docker deploy`), by `usermod -a -G docker deploy` with the shadow utilities
+    (Debian, Ubuntu, Fedora, Rocky, Alpine with `shadow`) and `addgroup deploy docker` with
+    busybox (Alpine). (e) **Absent**: a listed member is removed (`-`), by `gpasswd -d deploy docker` or `delgroup deploy docker`; the
+    group's other members and the user's other groups stay. A missing user or group has no
+    membership, so it is in sync. A primary group is never taken away: it is the user's `group`
+    field's to change, so an absent membership of the user's primary group cannot be planned
+    (`docker is the primary group of deploy, which a groupMember does not take away`), whether or
+    not the member list names it too, as removing it from the list would leave it a member still.
+    (f) **A user or group not there yet**: a membership comes after the `group` of its
+    title and the `user` it names. A present membership whose user or group the host lacks is
+    planned as `+ … no user deploy yet` (or `no group docker yet`, or both) while a resource
+    before it that may make it is still to apply, and the apply's probe, made again, finds it; else it
+    cannot be planned, naming what to declare (`there is no group docker on the host, and a
+    groupMember does not create one: declare group "docker", or the package that makes it`). What
+    may make a user is a `user` of that name, a `package` or a `command`; a group a `group` of that
+    name, a `package` or a `command`, as 259 counts them, since packages' scripts make accounts and
+    groups (Docker's makes `docker`). (g) **The hosts**: what `user` and `group` support, so a host
+    with neither the shadow utilities nor busybox (macOS) cannot be planned when a membership must
+    change, in the words `user` uses. (h) **Beside `user`'s `groups`**: both would own the user's
+    supplementary groups, one setting them to its list on every run and the other adding to it, so
+    the graph refuses a membership of a present `user` of that name that declares `groups`
+    (`E0465`, both positions shown), present or absent and whether or not the list names the
+    group, as 245(i) refuses a key beside `authorizedKeys`. A `user` that leaves `groups` unset,
+    or only sets its primary `group`, is fine.
