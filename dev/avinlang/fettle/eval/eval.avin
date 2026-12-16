@@ -28,7 +28,7 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
   FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindDecl, LambdaE, ListE, LitP, MapE, MatchE,
-  MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
+  MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, RefT, ResourceDecl,
   ResourceS, RoleD, RoleDecl, Scopes, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE,
   TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, qualified,
   ProgramKinds, ProgramTypes, shellHoles
@@ -505,9 +505,10 @@ class Evaluator(
 
   // `v` as a value of the declared type `t`: a list given where a set is declared, at any depth,
   // becomes that set, each element once, in the order of its first place; a path given where a
-  // string is declared, that string.
+  // string or a reference (a title, decision 276) is declared, that string.
   private conform(v: Value, t: TypeExpr) -> Value = (v, t) match
     (PathV(p), NamedT("string", [], _)) -> StrV(p)
+    (PathV(p), RefT(_, _)) -> StrV(p)
     (_, OptionalT(inner, _)) -> conform(v, inner)
     (ListV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
     (SetV(xs), NamedT("Set", [e], _)) -> SetV(distinct(xs.map(x -> conform(x, e))))
@@ -732,12 +733,40 @@ class Evaluator(
     made += id
     for (field, t) in refs
       builder.find(t).foreach(from -> builder.order(from, index, Reference(field), r.span))
+    // A parameter of a type `ref K` names resources of the kind `K` by title, wherever they are
+    // declared, so the graph orders them once every resource is known (decision 276).
+    for p in k.params
+      val (target, pathTitle) = refKind(p.declared) match
+        None -> ("", false)
+        Some(n) -> kindNamed(n) match
+          Some(spec) -> (n, spec.title == PathT)
+          None -> ownKinds.resolve(n, k.span.file) match
+            Some(q) -> (q, isPathType(ownKinds.get(q).get.params.head.declared))
+            None -> ("", false)
+      if target.isEmpty then continue
+      val value = bound.find((x, _) -> x == p.name).map((_, v) -> v).getOrElse(NoneV)
+      for t in titlesIn(value)
+        builder.names(index, p.name, target, if pathTitle then normalPath(t, r.span) else t, r.span)
     for (sources, action, sp) in ons
       trigger(sources, env, index, action, sp)
     for (list, sp) in afters
       for t in list
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
     id
+
+  // The kind `t` references, `ref K` alone, a list's element or an optional value (decision 276).
+  private refKind(t: TypeExpr) -> Option[string] = t match
+    RefT(n, _) -> Some(n)
+    ListOfT(e, _) -> refKind(e)
+    OptionalT(inner, _) -> refKind(inner)
+    _ -> None
+
+  // The titles a reference's value names: one, a list's, none for `none`.
+  private titlesIn(v: Value) -> List[string] = v match
+    StrV(t) -> [t]
+    PathV(t) -> [t]
+    ListV(xs) -> xs.flatMap(x -> titlesIn(x))
+    _ -> []
 
   // Whether `t` is `path` or `path?`.
   private isPathType(t: TypeExpr) -> bool = t match
