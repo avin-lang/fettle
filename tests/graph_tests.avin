@@ -132,10 +132,29 @@ cycles()
     errorsOf(b),
     "5 E0402 the resources form an ordering cycle: package a -> package c -> package d -> package a"
   )
+  val cycle = b.diagnostics(0)
+  assertEq(s"${cycle.span.start.line}: ${cycle.label}", "5: `package c` after `package a`: its field `x` refers to it")
   assertEq(
-    b.diagnostics(0).secondary.map((s, l) -> s"${s.start.line}: $l").mkString("; "),
-    "5: `package c` after `package a`: its field `x` refers to it; 6: `package d` after `package c`: `after` says so; 7: `package a` after `package d`: `after` says so"
+    cycle.secondary.map((s, l) -> s"${s.start.line}: $l").mkString("; "),
+    "6: `package d` after `package c`: `after` says so; 7: `package a` after `package d`: `after` says so"
   )
+
+@test("a cycle's diagnostic shows each of its lines once: its first edge is the primary span, not a secondary one too")
+cycleLinesOnce()
+  val b = GraphBuilder()
+  val curl = b.add(node("package", "curl", 1))
+  val repo = b.add(node("aptRepository", "docker", 2))
+  b.order(curl, repo, After, at(9))
+  _ = b.finish()
+  val d = b.diagnostics(0)
+  assertEq(d.message, "the resources form an ordering cycle: package curl -> aptRepository docker -> package curl")
+  assertEq(s"${d.span.start.line}: ${d.label}", "9: `aptRepository docker` after `package curl`: `after` says so")
+  assertEq(
+    d.secondary.map((s, l) -> s"${s.start.line}: $l").mkString("; "),
+    "1: `package curl` after `aptRepository docker`: packages and upgrades come after package repositories"
+  )
+  assertEq(d.secondary.exists((s, _) -> s == d.span), false)
+  assertEq(b.diagnostics.length, 1)
 
 @test("a resource ordered after itself adds no edge")
 selfEdge()
