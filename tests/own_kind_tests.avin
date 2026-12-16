@@ -1046,6 +1046,113 @@ kindActionParams()
   assertEq(logOf(dir), "setpw app-rotated\nnotify dba\n")
   _ = fs.removeDirAll(dir)
 
+// A box made from its `setting` by one command, which `apply` and the action `recreate` both run, as
+// the Docker package's container is: it logs `remake <name>` and writes the setting to `box/<name>`.
+val boxKind: Vector[string] = [
+  "kind box(name: string, setting: string)",
+  "  probe = cmd(\"sh\", \"-c\", \"cat \\\"$$STUB/box/$$1\\\"\", \"sh\", name)",
+  "  ok = probe.exit == 0 && probe.stdout == \"$setting\\n\"",
+  "  val remake = cmd(",
+  "    \"sh\",",
+  "    \"-c\",",
+  "    \"echo \\\"remake $$1\\\" >>\\\"$$STUB/log\\\"; echo \\\"$$2\\\" >\\\"$$STUB/box/$$1\\\"\",",
+  "    \"sh\",",
+  "    name,",
+  "    setting,",
+  "  )",
+  "  apply = remake",
+  "  show = \"remake $name\"",
+  "  action recreate = remake"
+]
+
+// `box "b"` with `setting`, recreated when the file `<dir>/env` changes to `env`; the file comes
+// before the box unless `boxFirst`, and `triggers` are its `on` lines.
+boxProgram(
+    dir: string,
+    setting: string,
+    env: string,
+    boxFirst: bool = false,
+    triggers: Vector[string] = ["on v -> recreate"]
+) -> Evaluated
+  val file = [s"  val v = file \"$dir/env\"", s"    content = \"$env\""]
+  val box = ["  box \"b\"", s"    setting = \"$setting\""] ++ triggers.map(l -> s"    $l")
+  kindProgram(boxKind ++ ["", "role r()"] ++ (if boxFirst then box ++ file else file ++ box))
+
+// A stub host for boxes, whose box `b` holds `setting`.
+boxHost(name: string, setting: string) -> string
+  val dir = kindHost(name)
+  put(dir, "box/b", setting)
+  dir
+
+@test("a kind's resource whose change runs its action's own command is not made again by the action")
+kindChangeDoesAction()
+  val dir = boxHost("kind-box", "one")
+  val e = boxProgram(dir, "two", "e1")
+  val p = kindPlan(dir, e)
+  assertEq(p.actions.length, 0)
+  assertEq(
+    planText(p, dir),
+    "web1 (debian 12, amd64)\n + file /T/env 1 line\n ~ box b remake b\n\nPlan: 1 host; 1 to create, 1 to change, 0 to remove, 0 actions.\n"
+  )
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "changed changed")
+  assertEq(a.actions.length, 0)
+  assertEq(logOf(dir), "remake b\n")
+  assertEq(textAt(s"$dir/box/b"), "two\n")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a kind's action still runs when only its source changes, or the source changes after the resource")
+kindActionAfterChange()
+  // Only the source changes: the action remakes the box.
+  val dir = boxHost("kind-box-source", "two")
+  _ = kindApply(dir, boxProgram(dir, "two", "e1"))
+  assertEq(logOf(dir), "remake b\n")
+  _ = fs.removeDirAll(dir)
+  // The box changes before its source: made from the new setting, then made again after the source.
+  val first = boxHost("kind-box-first", "one")
+  val e = boxProgram(first, "two", "e1", true)
+  assertEq(kindPlan(first, e).actions.map(x -> x.action), ["recreate"])
+  val a = kindApply(first, e)
+  assertEq(a.actions.map(x -> x.action), ["recreate"])
+  assertEq(logOf(first), "remake b\nremake b\n")
+  _ = fs.removeDirAll(first)
+
+@test("a kind's action whose command differs from `apply` runs after a change; two triggers of one action, once")
+kindOtherActionAfterChange()
+  // `rotate` is not `apply`'s command: the password is set, then rotated.
+  val dir = kindHost("kind-rotate-after-set")
+  val a = kindApply(dir, appUserProgram(dir, "v1"))
+  assertEq(a.actions.map(x -> x.action), ["rotate"])
+  assertEq(logOf(dir), "setpw app\nsetpw app-rotated\n")
+  _ = fs.removeDirAll(dir)
+  // Two `on` lines asking for one recreate fire it once, and the box's change does it.
+  val two = boxHost("kind-box-two", "one")
+  _ = kindApply(two, boxProgram(two, "two", "e1", triggers = ["on v -> recreate", "on v -> recreate"]))
+  assertEq(logOf(two), "remake b\n")
+  _ = fs.removeDirAll(two)
+  val same = boxHost("kind-box-two-same", "two")
+  val e = boxProgram(same, "two", "e1", triggers = ["on v -> recreate", "on v -> recreate"])
+  assertEq(kindPlan(same, e).actions.length, 1)
+  _ = kindApply(same, e)
+  assertEq(logOf(same), "remake b\n")
+  _ = fs.removeDirAll(same)
+
+@test("a recreate left pending by an earlier run is done by this run's change of the resource, and cleared")
+kindPendingUnderChange()
+  val dir = boxHost("kind-box-pending", "one")
+  _ = fs.writeText(s"$dir/env", "e1")
+  _ = fs.createDirAll(s"$dir/state")
+  _ = fs.writeText(pendingIn(dir), "[\"box\",\"b\",\"recreate\"]\n")
+  val e = boxProgram(dir, "two", "e1")
+  assertEq(kindPlan(dir, e).actions.length, 0)
+  val a = kindApply(dir, e)
+  assertEq(kindOutcomes(a), "ok changed")
+  assertEq(logOf(dir), "remake b\n")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  _ = fs.removeDirAll(dir)
+
 @test("a failed action stays pending, its secret withheld; the next run fires it with no change, and clears it")
 kindActionPending()
   val dir = kindHost("kind-action-pending")

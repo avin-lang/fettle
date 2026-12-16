@@ -546,6 +546,83 @@ restartTakesInReload()
   assertEq(logOf(dir), "systemctl restart caddy\nsystemctl reload caddy\n")
   _ = fs.removeDirAll(dir)
 
+// A graph of the file `Caddyfile` holding `conf` and the running, enabled service `caddy`, whose
+// `action` it triggers; the file comes first unless `serviceFirst`.
+confAndService(dir: string, conf: string, action: string, serviceFirst: bool = false) -> Graph
+  val b = GraphBuilder()
+  val file = node("file", s"$dir/Caddyfile", 1, [("content", StrV(conf))])
+  val service = svc("caddy", 2, upAndOn)
+  var s = 0
+  var c = 0
+  if serviceFirst
+    s = b.add(service)
+    c = b.add(file)
+  else
+    c = b.add(file)
+    s = b.add(service)
+  b.trigger([c], s, action, at(2))
+  b.finish()
+
+@test("a service the run starts after its configuration changed is not restarted or reloaded as well")
+startDoesRestart()
+  for action in ["restart", "reload", "start"]
+    val dir = caddyHost(s"svc-start-$action")
+    put(dir, "units/caddy.service.active", "inactive")
+    val e = stubEngine(dir, StubTransport(dir))
+    val p = stubPlan(e, confAndService(dir, "a\n", action), "debian12")
+    assertEq(p.actions.length, 0)
+    assertEq(
+      planText(p, dir),
+      "web1 (debian 12, amd64)\n + file /T/Caddyfile 1 line\n ~ service caddy start\n\nPlan: 1 host; 1 to create, 1 to change, 0 to remove, 0 actions.\n"
+    )
+    val a = e.apply(p)
+    assertEq(outcomesOf(a), "changed changed")
+    assertEq(a.actions.length, 0)
+    assertEq(logOf(dir), "systemctl start caddy\n")
+    // The action was recorded before the file changed; the start did it, so it is cleared.
+    assertEq(fs.exists(pendingIn(dir)), false)
+    _ = fs.removeDirAll(dir)
+
+@test("a service started before its configuration changes, or only enabled, still runs the action; `stop` too")
+startBeforeSourceRestarts()
+  val dir = caddyHost("svc-start-first")
+  put(dir, "units/caddy.service.active", "inactive")
+  val p = stubPlan(stubEngine(dir, StubTransport(dir)), confAndService(dir, "a\n", "restart", true), "debian12")
+  assertEq(p.actions.map(a -> a.action), ["restart"])
+  _ = stubEngine(dir, StubTransport(dir)).apply(p)
+  assertEq(logOf(dir), "systemctl start caddy\nsystemctl restart caddy\n")
+  _ = fs.removeDirAll(dir)
+  // Running already, only enabled: the enable reads no configuration.
+  val on = caddyHost("svc-enable-only")
+  put(on, "units/caddy.service.enabled", "disabled")
+  val q = stubPlan(stubEngine(on, StubTransport(on)), confAndService(on, "a\n", "restart"), "debian12")
+  assertEq(q.actions.map(a -> a.action), ["restart"])
+  _ = stubEngine(on, StubTransport(on)).apply(q)
+  assertEq(logOf(on), "systemctl enable caddy\nsystemctl restart caddy\n")
+  _ = fs.removeDirAll(on)
+  // A start does nothing a stop would.
+  val stop = caddyHost("svc-start-stop")
+  put(stop, "units/caddy.service.active", "inactive")
+  val r = stubPlan(stubEngine(stop, StubTransport(stop)), confAndService(stop, "a\n", "stop"), "debian12")
+  assertEq(r.actions.map(a -> a.action), ["stop"])
+  _ = fs.removeDirAll(stop)
+
+@test("a restart left pending by an earlier run is done by this run's start of the service, and cleared")
+pendingRestartUnderStart()
+  val dir = caddyHost("svc-pending-start")
+  put(dir, "units/caddy.service.active", "inactive")
+  _ = fs.writeText(s"$dir/Caddyfile", "a\n")
+  _ = fs.createDirAll(s"$dir/state")
+  _ = fs.writeText(pendingIn(dir), "[\"service\",\"caddy\",\"restart\"]\n")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, confAndService(dir, "a\n", "restart"), "debian12")
+  assertEq(p.actions.length, 0)
+  val a = e.apply(p)
+  assertEq(outcomesOf(a), "ok changed")
+  assertEq(logOf(dir), "systemctl start caddy\n")
+  assertEq(fs.exists(pendingIn(dir)), false)
+  _ = fs.removeDirAll(dir)
+
 @test("a pending reload left by a failed run is done by this run's restart, and cleared")
 pendingReloadUnderRestart()
   val dir = caddyHost("svc-pending")
@@ -694,8 +771,12 @@ userPending()
   assertEq(readPending(keyed.line)(0), keyed)
   _ = fs.createDirAll(s"$dir/state")
   _ = fs.writeText(pendingIn(dir), "[\"service\",\"sync\",\"restart\",\"bea\"]\n")
-  val q = stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12")
+  // The service declared stopped, so no start of this run does the restart's work.
+  val stopped = graphOf([svc("sync", 1, [("user", StrV("bea")), ("running", BoolV(false))])])
+  val q = stubPlan(stubEngine(dir, StubTransport(dir)), stopped, "debian12")
   assertEq(q.actions.map(a -> s"${a.action} ${a.pending}"), ["restart true"])
+  // Declared running, the start the plan makes does it.
+  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12").actions.length, 0)
   _ = fs.removeDirAll(dir)
 
 @test("a service on a host with no init system is an `x` line, and the rest of the plan stands")
