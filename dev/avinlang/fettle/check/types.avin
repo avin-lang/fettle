@@ -19,6 +19,8 @@ data Ty
   CommandTy
   // A Debian package version, made by `version(…)`.
   VersionTy
+  // Any JSON value (decision 273): a string, int, bool, `none`, or a list or map of them, nested.
+  JsonTy
   // A regular expression, made by `re"…"`, with its number of capturing groups.
   RegexTy(groups: int)
   ListTy(element: Ty)
@@ -54,6 +56,7 @@ impl Ty
     SecretTy -> "secret"
     CommandTy -> "Command"
     VersionTy -> "version"
+    JsonTy -> "json"
     RegexTy(0) -> "regex"
     RegexTy(1) -> "regex (1 group)"
     RegexTy(n) -> s"regex ($n groups)"
@@ -95,7 +98,34 @@ fits(actual: Ty, expected: Ty) -> bool = (actual, expected) match
   (MapTy(ka, va), MapTy(kb, vb)) -> fits(ka, kb) && fits(va, vb)
   (TupleTy(xs), TupleTy(ys)) -> xs.length == ys.length && xs.zip(ys).forall((a, b) -> fits(a, b))
   (HostTy(_), HostTy(DataTy(""))) -> true
+  (_, JsonTy) -> isJson(actual)
   _ -> actual == expected
+
+// Whether a value of `t` is a JSON value as it is (decision 273): a `string`, `int`, `bool`, `path`
+// (its text), `none` or a `json`, an optional one (`none` is null), and lists of them and maps of
+// them by `string` keys, at any depth.
+isJson(t: Ty) -> bool = t match
+  StrTy | IntTy | BoolTy | PathTy | JsonTy | NothingTy | ErrTy -> true
+  OptTy(i) -> isJson(i)
+  ListTy(e) -> isJson(e)
+  MapTy(k, v) -> (k == StrTy || k == NothingTy || k == ErrTy) && isJson(v)
+  _ -> false
+
+// Whether `t` is a `json` or a `json?`: an expected type under which a list or map literal's items
+// are each a `json`, and the branches of an `if` or the arms of a `match` join as one.
+wantsJson(t: Option[Ty]) -> bool = t match
+  Some(JsonTy) | Some(OptTy(JsonTy)) -> true
+  _ -> false
+
+// Whether `t` has a `json` in it anywhere, so a secret given to it is refused as plain text.
+holdsJson(t: Ty) -> bool = t match
+  JsonTy -> true
+  ListTy(e) -> holdsJson(e)
+  SetTy(e) -> holdsJson(e)
+  OptTy(e) -> holdsJson(e)
+  MapTy(_, v) -> holdsJson(v)
+  TupleTy(items) -> items.exists(i -> holdsJson(i))
+  _ -> false
 
 // The one type of a value of `a` or of `b`, as the branches of an `if` and the arms of a `match`
 // have it: `none` beside a `T` makes a `T?`; otherwise the wider of the two where one fits the other
@@ -109,6 +139,12 @@ joined(a: Ty, b: Ty) -> Option[Ty]
   else if fits(b, a) then Some(a)
   else if fits(a, b) then Some(b)
   else None
+
+// `joined(a, b)`, or where a `json` is expected and neither fits the other, a `json` when each is
+// one (decision 273): `if c then 1 else "x"` is a `json` where one is wanted.
+joinedFor(expected: Option[Ty], a: Ty, b: Ty) -> Option[Ty] = joined(a, b) match
+  Some(j) -> Some(j)
+  None -> if wantsJson(expected) && fits(a, JsonTy) && fits(b, JsonTy) then expected else None
 
 // Of two types that fit each other, the one that takes both: a `string` where one has a `path` and
 // the other a `string`, at any depth.
