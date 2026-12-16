@@ -244,3 +244,34 @@ walkHiddenNames()
   assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 2 files, 1 host\n", ""))
   assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(0, "", ""))
   _ = fs.removeDirAll(dir)
+
+@test("a directory below the project that holds a fettle.hocon is a project of its own: loads pass it by, fmt goes in")
+walkNestedProject()
+  val dir = walkSite("walk-nested")
+  val ex = s"$dir/site/examples/web"
+  val loose = "group  here\n  host me  at \"localhost\"\n"
+  _ = fs.writeText(s"$ex/fettle.hocon", "", createParents = true)
+  _ = fs.writeText(s"$ex/main.fettle", loose)
+  _ = fs.writeText(s"$ex/motd.tmpl", "@params()\nhello\n")
+  _ = fs.writeText(s"$ex/vendor/lib/x.fettle", "role r(\n", createParents = true)
+  // A directory without one is a module of the project, wherever it stands.
+  _ = fs.writeText(s"$dir/site/examples/notes/n.fettle", walkRole("notes"), createParents = true)
+  val files = ["examples/notes/n.fettle", "main.fettle", "roles/web.fettle"]
+  assertEq(lenient(s"$dir/site", ".fettle"), files)
+  assertEq(strict(s"$dir/site", ".fettle"), Ok(files))
+  assertEq(lenient(s"$dir/site", ".tmpl"), [])
+  assertEq(loaded(s"$dir/site"), Ok(files))
+  assertEq(checkAnswer([s"$dir/site"]), Answer(0, s"checked $dir/site: 3 files, 1 host\n", ""))
+  // The example is checked as a project of its own, its `vendor/` passed by.
+  assertEq(loaded(ex), Ok(["main.fettle", "motd.tmpl"]))
+  assertEq(checkAnswer([ex]), Answer(0, s"checked $ex: 1 file, 1 template, 1 host\n", ""))
+  // `fmt` formats the example's files with the project's, and not those of any `vendor/`.
+  assertEq(
+    findFiles(s"$dir/site", ".fettle", nested = true).map(xs -> xs.toVector),
+    Ok(["examples/notes/n.fettle", "examples/web/main.fettle", "main.fettle", "roles/web.fettle"])
+  )
+  assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(1, s"$ex/main.fettle\n", ""))
+  assertEq(fmtAnswer([s"$dir/site"]), Answer(0, "", ""))
+  assertEq(fmtAnswer(["--check", s"$dir/site"]), Answer(0, "", ""))
+  assertEq(fs.readText(s"$ex/vendor/lib/x.fettle"), Ok("role r(\n"))
+  _ = fs.removeDirAll(dir)

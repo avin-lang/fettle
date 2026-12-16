@@ -223,8 +223,17 @@ private class Reader(val file: string, val text: string)
 
 // A dependency of a manifest: its label (the field's key), its git URL, the least version wanted, the
 // `name` it gives the package, if any, where the version's value stands in the text and the line it is
-// on.
-data Dep(label: string, git: string, version: Version, name: Option[string], versionAt: (int, int), line: int)
+// on. A dependency on a package beside the project has its `path` as written, and no URL or version
+// (`git` is empty, `version` 0.0.0).
+data Dep(
+    label: string,
+    git: string,
+    version: Version,
+    name: Option[string],
+    versionAt: (int, int),
+    line: int,
+    path: Option[string] = None
+)
 
 // What a manifest's `package` says: the name the package is imported by where a dependency gives
 // none, its description and license, which a package index shows, and the oldest fettle that can load
@@ -279,12 +288,13 @@ parseManifest(
         )
   for (d, i) in deps.zipWithIndex
     for e in deps.toList.take(i)
-      if e.git == d.git
-        return Err(s"$file:${d.line}: `${d.git}` is a dependency twice, as `${e.label}` and as `${d.label}`")
+      if e.path.isEmpty && d.path.isEmpty && e.git == d.git || e.path.isDefined && e.path == d.path
+        val what = d.path.getOrElse(d.git)
+        return Err(s"$file:${d.line}: `$what` is a dependency twice, as `${e.label}` and as `${d.label}`")
       // Names that no entry gives are the packages' own, known once those are fetched.
       if e.name.isDefined && e.name == d.name
         return Err(
-          s"$file:${d.line}: `${e.git}` and `${d.git}` are both named `${d.name.getOrElse("")}`; give one a `name` of its own"
+          s"$file:${d.line}: `${e.path.getOrElse(e.git)}` and `${d.path.getOrElse(d.git)}` are both named `${d.name.getOrElse("")}`; give one a `name` of its own"
         )
   Ok(Manifest(deps.toList, text, close, about))
 
@@ -350,6 +360,7 @@ private dependency(file: string, f: HField) -> Result[Dep, string]
         s"$file:${f.line}: the dependency `${f.key}` is an object: `${f.key} { git = \"…\", version = \"…\" }`"
       )
   var git: Option[string] = None
+  var path: Option[string] = None
   var version: Option[(Version, (int, int))] = None
   var name: Option[string] = None
   for x in fields
@@ -358,6 +369,11 @@ private dependency(file: string, f: HField) -> Result[Dep, string]
       _ -> return Err(s"$file:${x.line}: `${f.key}.${x.key}` is a string")
     x.key match
       "git" -> git = Some(text)
+      "path" ->
+        if text.isEmpty then return Err(
+          s"$file:${x.line}: `${f.key}.path` is empty; write the directory, `path = \"../..\"`"
+        )
+        path = Some(text)
       "version" -> parseVersion(text) match
         Some(v) -> version = Some((v, (start, end)))
         None -> return Err(s"$file:${x.line}: `$text` is not a version; a version is three numbers, `1.2.0`")
@@ -365,10 +381,24 @@ private dependency(file: string, f: HField) -> Result[Dep, string]
         if !isModuleName(text)
           return Err(s"$file:${x.line}: `$text` is no module name, which `name` is: $moduleNameRule")
         name = Some(text)
-      other -> return Err(s"$file:${x.line}: a dependency takes `git`, `version` and `name`, not `$other`")
+      other -> return Err(s"$file:${x.line}: a dependency takes `git`, `version`, `path` and `name`, not `$other`")
+  path match
+    Some(p) ->
+      if git.isDefined
+        return Err(
+          s"$file:${f.line}: the dependency `${f.key}` has a `git` URL and a `path`; it is fetched by one or read from the other"
+        )
+      if version.isDefined
+        return Err(
+          s"$file:${f.line}: the dependency `${f.key}` has a `path` and a `version`; a version is a git tag's, and a `path` is the directory as it stands"
+        )
+      return Ok(Dep(f.key, "", Version(0, 0, 0), name, (0, 0), f.line, Some(p)))
+    None -> ()
   val url = git match
     Some(u) if !u.isEmpty -> u
-    _ -> return Err(s"$file:${f.line}: the dependency `${f.key}` needs its `git` URL")
+    _ -> return Err(
+      s"$file:${f.line}: the dependency `${f.key}` needs its `git` URL, or the `path` of a package on this disk"
+    )
   val (v, at) = version match
     Some(x) -> x
     None -> return Err(s"$file:${f.line}: the dependency `${f.key}` needs its `version`, `version = \"1.0.0\"`")

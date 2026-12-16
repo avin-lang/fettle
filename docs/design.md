@@ -4399,6 +4399,47 @@ user.
     unless a failure skipped it, an action that may run and was not wanted is got to, and an action
     run in place of a planned one on the same resource (a restart for a reload) answers for it. `*`
     is not `?`, which marks what a run of part of the program leaves undone.
+261. **A package can carry an example project of itself: a directory with its own `fettle.hocon` is
+    another project, and a dependency can name a package by `path`** (2026-12-15; completes 212).
+    An example holds hosts (`group web`, `apply web -> …`), which no package may declare (`E0158`),
+    so it cannot be part of the package; and it cannot name the package it stands in by `git`, as a
+    dependency on its own repository is circular: its `fettle.sum` is inside the tree whose hash it
+    records. (a) **A directory below a project's root
+    that holds a `fettle.hocon` is a project of its own**, and the walk that reads a project goes
+    round it as it goes round the root's `vendor/`: `check`, `plan`, `apply` and every loading
+    command, the package's own `fettle check` and the reading of a fetched package's tree alike.
+    This is Go's rule for a nested module. The tree's hash, the cache and `vendor/` still hold the
+    whole tree, as fetched. `fmt` with a directory formats every `.fettle` file below it, those of
+    the projects below it included, but no project's `vendor/`: formatting is of files, and a
+    package's `fettle fmt --check` in CI covers its example. (b) **`path`**: `ufw { path = "../.." }`,
+    with an optional `name`, names the package whose root is that directory, relative to the
+    directory of the `fettle.hocon` that says it, or absolute. It takes no `version` and no `git`,
+    each an error naming the line: a path is the directory as it stands, with no tag. Cargo's `path`
+    also takes a `version`, which crates.io uses once the path is stripped on publishing; a fettle
+    package is published by tagging its tree, manifest included, so there is nothing to strip. (c)
+    **It is read where it stands, on every load**, its files under `ufw@path/` in diagnostics, and is
+    not in `fettle.sum`: a hash would be stale after every edit, and the directory is the author's
+    own working copy, as a project's own files are. What its manifest asks for by `git` is chosen
+    with the project's needs by minimum version selection and recorded in the project's
+    `fettle.sum`; its own `fettle.sum` and `vendor/` are not read. (d) **A package fetched by git
+    may name no `path`**: the path is on its author's disk, not on the fetcher's. It is refused when
+    the package is reached, naming it and who needs it (`the package <url> v0.1.0, needed by the
+    project, depends on lib by path = "../lib"; …`). Go keeps `replace` to the main module for the
+    same reason; npm's `file:` has no such guard and breaks on install. (e) **`get`** resolves
+    through path packages and prints them as `ufw <directory> (path)`; `get <url>` adds git
+    dependencies only. **`update`** passes path packages by, and naming one is an error (it has no
+    version). **`vendor`** copies only git packages: a path package is on this disk already, and is
+    read from its path while `vendor/` exists, as Cargo's `vendor` leaves path crates. (f) **Errors**,
+    each naming the dependency's `file:line`: a path that does not exist, that is no directory, or
+    whose directory has no `fettle.hocon` (a package's root holds one); a package whose own name (its
+    `package.name`, else its directory's) is not the dependency's label, which catches a path that
+    leads to another package than meant, `name` still importing it as another; a path that names the
+    project itself, or a circle of path packages, shown as the chain of directories; one directory
+    named both by `git` and by `path`; the same `path` twice. Like the rest of loading's errors
+    (258 g) they have no code. (g) Go's `replace`, which makes a directory stand for a URL through
+    the whole build so that a local change to a package other packages need can be tried, is not
+    taken: a path package and a git package of one name are two packages, and the project is told
+    so (`two packages are named ufw`).
 262. **A function and a top-level `val` may be `private`; a `match` arm's value may start under its
     `->`; a list's element is `xs.get(i)`, a `T?`.** Each closes a gap met writing a package. (a)
     **`private`** stands before a function (`private confOf(name: string) -> string = …`) and a
@@ -4416,10 +4457,10 @@ user.
     line fits. A `match` in an arm stays after its `->`, its arms on the lines under it. (c) **A
     list's element**: `xs.get(i)` is the element at index `i` from 0, a negative `i` counting from
     the end (`xs.get(-1)` the last), and `none` past either end or on an empty list, so it is a `T?`
-    taken apart as any optional value is (`orElse`, `match`). It is the lookup a map has (`m.get(k)`), so a list and a map are read the
-    same way, and no lookup can stop a plan. There is no `xs[i]`: a `[` written against a name or a
-    closing bracket is `E0600`, whose help writes `.get(i)`; and no `first`, `head` or `last`, which
-    `E0202`'s help writes as `get(0)` and `get(-1)`. Indexing that fails at run time, or a check-time
-    error for a known index, would be a second way to do one thing, and one that can stop a plan on
-    an empty list. `+` joins two lists of one element type, the left one's elements first, and `[]`
-    joins any list on either side.
+    taken apart as any optional value is (`orElse`, `match`). It is the lookup a map has
+    (`m.get(k)`), so a list and a map are read the same way, and no lookup can stop a plan. There is
+    no `xs[i]`: a `[` written against a name or a closing bracket is `E0600`, whose help writes
+    `.get(i)`; and no `first`, `head` or `last`, which `E0202`'s help writes as `get(0)` and
+    `get(-1)`. Indexing that fails at run time, or a check-time error for a known index, would be a
+    second way to do one thing, and one that can stop a plan on an empty list. `+` joins two lists
+    of one element type, the left one's elements first, and `[]` joins any list on either side.
