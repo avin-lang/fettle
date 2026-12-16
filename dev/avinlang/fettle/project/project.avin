@@ -10,7 +10,7 @@ import dev.avinlang.fettle.syntax.{
 
 import dev.avinlang.fettle.check.{Unopened, VaultNames, check, leavesPackage}
 import dev.avinlang.fettle.localfile.{notRegular, readText as readLocal, whyNotFile}
-import dev.avinlang.fettle.pkg.{Package, defaultCache, projectPackages, vendorDir}
+import dev.avinlang.fettle.pkg.{Package, defaultCache, manifestFile, projectPackages, vendorDir}
 
 // A project: a directory of `.fettle` files and `.tmpl` templates, its subdirectories its modules,
 // and the packages its `fettle.hocon` depends on.
@@ -91,23 +91,35 @@ moduleOfDir(dir: string) -> string = dir.replace("/", ".")
 // not gone into, so the walk never leaves the tree and a link back up it is no loop; a link to a
 // file is that file under the link's name; a link that names nothing is skipped. The root itself may
 // be a link. The root's `vendor/` holds the project's packages, not its modules, and is not gone into.
-// A directory is a directory whatever its name, so one named `x.fettle` is gone into. An
-// entry with the suffix that is a FIFO, a socket or a device, or a link to one, is no file: it is
-// never opened, and adds to `unread` the reason it cannot be read, naming it.
-private walk(root: string, dir: string, suffix: string, out: Buffer[string], unread: Buffer[string]) -> unit
+// A directory below the root that holds a `fettle.hocon` is a project of its own, such as the example
+// a package carries, and is not gone into either; with `nested` it is, as `fettle fmt` goes, and its
+// own `vendor/` is not. `top` says `dir` is a project's root. A directory is a directory whatever its
+// name, so one named `x.fettle` is gone into. An entry with the suffix that is a FIFO, a socket or a
+// device, or a link to one, is no file: it is never opened, and adds to `unread` the reason it cannot
+// be read, naming it.
+private walk(
+    root: string,
+    dir: string,
+    suffix: string,
+    out: Buffer[string],
+    unread: Buffer[string],
+    nested: bool,
+    top: bool
+) -> unit
   val names: Vector[string] = fs.listDir(under(root, dir)) match
     Ok(es) -> es.sorted
     Err(e) ->
       unread += s"$e"
       []
   for n in names
-    if n.startsWith(".") || dir.isEmpty && n == vendorDir then continue
+    if n.startsWith(".") || top && n == vendorDir then continue
     val rel = if dir.isEmpty then n else s"$dir/$n"
     val at = under(root, rel)
     if fs.isLink(at)
       if n.endsWith(suffix) && fs.exists(at) && !fs.isDir(at) then found(at, rel, out, unread)
     else if fs.isDir(at)
-      walk(root, rel, suffix, out, unread)
+      val project = fs.exists(fs.join(at, manifestFile))
+      if !project || nested then walk(root, rel, suffix, out, unread, nested, project)
     else if n.endsWith(suffix)
       found(at, rel, out, unread)
 
@@ -122,15 +134,16 @@ private found(at: string, rel: string, out: Buffer[string], unread: Buffer[strin
 // relative to the root, empty for the root itself.
 filesUnder(root: string, dir: string, suffix: string) -> List[string]
   val out = Buffer[string]()
-  walk(root, dir, suffix, out, Buffer[string]())
+  walk(root, dir, suffix, out, Buffer[string](), false, dir.isEmpty)
   out.toList
 
 // Every file below `root` whose name ends with `suffix`, as `filesUnder` answers them, or the reason
-// the first directory that cannot be listed gives: a project is read whole or not at all.
-findFiles(root: string, suffix: string) -> Result[List[string], string]
+// the first directory that cannot be listed gives: a project is read whole or not at all. With
+// `nested`, the projects below the root are gone into too.
+findFiles(root: string, suffix: string, nested: bool = false) -> Result[List[string], string]
   val out = Buffer[string]()
   val unread = Buffer[string]()
-  walk(root, "", suffix, out, unread)
+  walk(root, "", suffix, out, unread, nested, true)
   if unread.isEmpty then Ok(out.toList) else Err(unread(0))
 
 private dirOf(rel: string) -> string
