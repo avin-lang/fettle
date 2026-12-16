@@ -667,6 +667,33 @@ serviceAfterPackage()
   assertEq(logOf(dir).lines.slice(2, 3), ["systemctl enable --now caddy"])
   _ = fs.removeDirAll(dir)
 
+@test("a service not installed when planned keeps its restart in the plan; started after its file, it is not restarted")
+startAfterInstallDoesRestart()
+  val dir = stubHost("svc-new-restart")
+  put(dir, "repo/caddy", "2.9.1")
+  val b = GraphBuilder()
+  _ = b.add(node("package", "caddy", 1))
+  val c = b.add(node("file", s"$dir/Caddyfile", 2, [("content", StrV("a\n"))]))
+  val s = b.add(svc("caddy", 3, upAndOn))
+  b.trigger([c], s, "restart", at(3))
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, b.finish(), "debian12")
+  // The package may start the service as it installs it, so the plan cannot drop the restart.
+  assertEq(p.actions.map(a -> a.action), ["restart"])
+  // The install puts the unit in place, stopped: fettle starts it after the file, which does the restart.
+  _ = fs.writeText(
+    s"$dir/bin/apt-get",
+    aptGetStub + "printf 'loaded\\n' >\"$STUB/units/caddy.service.load\"; printf 'disabled\\n' >\"$STUB/units/caddy.service.enabled\"\n"
+  )
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/apt-get")
+  val a = e.apply(p)
+  assertEq(outcomesOf(a), "changed changed changed")
+  assertEq(a.actions.length, 0)
+  assertEq(logOf(dir).contains("systemctl enable --now caddy"), true)
+  assertEq(logOf(dir).contains("restart"), false)
+  assertEq(fs.exists(pendingIn(dir)), false)
+  _ = fs.removeDirAll(dir)
+
 @test("a service declared by an alias of its unit is as enabled as the unit, which the alias enables and disables")
 aliasOnStub()
   val dir = stubHost("svc-alias")
@@ -771,12 +798,9 @@ userPending()
   assertEq(readPending(keyed.line)(0), keyed)
   _ = fs.createDirAll(s"$dir/state")
   _ = fs.writeText(pendingIn(dir), "[\"service\",\"sync\",\"restart\",\"bea\"]\n")
-  // The service declared stopped, so no start of this run does the restart's work.
-  val stopped = graphOf([svc("sync", 1, [("user", StrV("bea")), ("running", BoolV(false))])])
-  val q = stubPlan(stubEngine(dir, StubTransport(dir)), stopped, "debian12")
+  // Its start is planned before the service is known, so it is not taken to do the restart.
+  val q = stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12")
   assertEq(q.actions.map(a -> s"${a.action} ${a.pending}"), ["restart true"])
-  // Declared running, the start the plan makes does it.
-  assertEq(stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12").actions.length, 0)
   _ = fs.removeDirAll(dir)
 
 @test("a service on a host with no init system is an `x` line, and the rest of the plan stands")
