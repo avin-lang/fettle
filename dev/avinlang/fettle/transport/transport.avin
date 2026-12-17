@@ -76,6 +76,29 @@ trait Transport
   // and able to run a script. Where it fails, later calls of `run` fail until a `renew` succeeds.
   renew() -> Result[unit, TransportError] = Err(TransportError("this connection cannot be made again"))
 
+  // Starts `script` as `run` does, writes `input` to its standard input, and answers at once with the
+  // running script, whose input is left open and whose output is read a line at a time. The script
+  // runs until it ends of itself or the answer is closed, which ends its input; where the connection
+  // drops, its input ends too. Other scripts may be run over the connection meanwhile.
+  hold(script: string, input: Array[byte]) -> Result[Holding, TransportError] =
+    Err(TransportError("this connection cannot keep a script running"))
+
+  // Whether this is this machine, where fettle itself runs, not a host reached over a connection.
+  thisMachine -> bool = false
+
+// A script `Transport.hold` keeps running.
+trait Holding
+  // The next line the script printed on standard output, without its line end, waiting for it; `None`
+  // once its output has ended.
+  line() -> Result[Option[string], TransportError]
+
+  // What the script printed on standard error, as far as its output has been read.
+  errors -> string
+
+  // Ends the script's input, which a script that reads it to its end takes as its cue to end, and lets
+  // the script go. Closing again does nothing.
+  close() -> unit
+
 // A connection `open` makes, `first` being the one it made first, which can be made again after the
 // host restarts.
 class RenewableTransport(first: Transport, private val open: () -> Result[Transport, TransportError]): Transport
@@ -88,6 +111,10 @@ class RenewableTransport(first: Transport, private val open: () -> Result[Transp
   override close() -> Result[unit, TransportError] = inner match
     Some(t) -> t.close()
     None -> Ok(())
+
+  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError] = inner match
+    Some(t) -> t.hold(script, input)
+    None -> Err(TransportError("the host is not connected"))
 
   override renewable -> bool = true
 
@@ -129,3 +156,5 @@ class LocalTransport(): Transport
   override close() -> Result[unit, TransportError]
     closed = true
     Ok(())
+
+  override thisMachine -> bool = true

@@ -1,0 +1,233 @@
+module dev.avinlang.fettle.engine
+
+// Where a host keeps fettle's state, and the lock an apply holds on it (decision 294): one apply at a
+// time per host, from before it reads the pending record until after its last write. The lock is
+// `flock` on a file beside the record, held by a script kept running on the host for the whole run,
+// so the kernel lets it go when the script ends, however the run that started it ended.
+
+import avin.fs
+import avin.process
+import avin.threads.{withTimeout}
+import avin.time
+import avin.time.{Duration, minutes, now}
+import dev.avinlang.fettle.graph.{durationText}
+import dev.avinlang.fettle.shell.{quote}
+import dev.avinlang.fettle.transport.{Holding, Ran, Transport, TransportError}
+
+// The environment variable a test run sets on the controller to keep a run's state apart from every
+// other run's on shared hosts: a plain name (letters, digits, `-`, `_`, `.`), the directory under the
+// state directory the run keeps its record and lock in. It is not a user feature.
+val testStateVariable: string = "FETTLE_TEST_STATE"
+
+// The directory a host keeps fettle's state in: `/var/lib/fettle` for a root login, the login's
+// `~/.local/state/fettle` otherwise, or the directory `testState` names under it where that is a
+// plain name (`testStateVariable`); any other value is not used.
+stateDir(root: bool, testState: Option[string] = process.env(testStateVariable)) -> string
+  val base = if root then "/var/lib/fettle" else "~/.local/state/fettle"
+  testState match
+    Some(n) if plainName(n) -> s"$base/$n"
+    _ -> base
+
+// Whether `n` names one directory and nothing else: letters, digits, `-`, `_` and `.`, not `.` or `..`.
+private plainName(n: string) -> bool =
+  n.nonEmpty && n != "." && n != ".." && n.forall(c ->
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+  )
+
+// Where the pending record is kept on a host, in its state directory (`stateDir`).
+pendingRecord(root: bool, testState: Option[string] = process.env(testStateVariable)) -> string =
+  stateDir(root, testState) + "/pending"
+
+// The file an apply locks on a host, beside the pending record.
+applyLock(root: bool, testState: Option[string] = process.env(testStateVariable)) -> string =
+  stateDir(root, testState) + "/lock"
+
+// How long an apply waits for another's lock on a host: ten minutes, or half the host's timeout
+// (`--host-timeout`) where that is shorter, at least a second, so a lock still held fails with the
+// holder named while the other half is left for the plan.
+lockWait(hostTimeout: Option[Duration]) -> Duration
+  val most = 10.minutes
+  hostTimeout match
+    Some(d) if d / 2 < most -> if d.toMillis < 2000 then time.seconds(1) else d / 2
+    _ -> most
+
+@c("int gethostname(char *name, length(name) size_t len)")
+private gethostnameInto(name: Array[byte]) -> int
+
+// The name of the machine fettle runs on, as `gethostname` gives it; empty where it gives none.
+controllerName() -> string
+  val buf = Array.fill(256, byte(0))
+  if gethostnameInto(buf) != 0 then return ""
+  val end = buf.indexWhere(b -> b == byte(0))
+  string.fromUtf8Lossy(buf.slice(0, if end < 0 then buf.length else end))
+
+// What this run writes in a lock it takes, for another run to name it by: the controller's name, its
+// process and when it took the lock, in UTC to the second.
+holderText(host: string, pid: long, at: string) -> string = s"$host, pid $pid, since $at"
+
+// This run, as `holderText` names it.
+thisRun() -> string
+  val at = now().toString()
+  val second = if at.contains(".") then at.slice(0, at.indexOf('.')) + "Z" else at
+  holderText(controllerName(), process.pid(), second)
+
+// The line saying an apply waits for the lock on `host`, which `holder` holds (`holderText`; empty where
+// the lock does not say).
+waitingLine(host: string, holder: string) -> string =
+  s"fettle: waiting for another fettle apply on $host${heldBy(holder)}…"
+
+// Why an apply that waited `wait` for the lock was not run, `holder` holding it still.
+lockHeldText(holder: string, wait: Duration) -> string =
+  s"another fettle apply holds its lock${heldBy(holder)}, and did not let it go in ${durationText(wait.toMillis)}"
+
+private heldBy(holder: string) -> string = if holder.trim.isEmpty then "" else s" (${holder.trim})"
+
+// The script that takes the lock on `file` on a host, `holder` (`holderText`) written in it once taken,
+// waiting at most `waitSeconds` for another holder to let it go; then it holds the lock until its input
+// ends. It prints one line for each thing the taker is told: `fettle-lock: busy <holder>` once where it
+// waits, `fettle-lock: held <holder>` where the wait ran out, `fettle-lock: taken`, or
+// `fettle-lock: no flock`. `flock -n` is tried once a second, as busybox's `flock` has no `-w`.
+lockScript(file: string, holder: string, waitSeconds: long) -> Result[string, string]
+  val f = hostPath(file)?
+  val h = quote(holder)?
+  Ok(
+    [
+      "umask 022",
+      s"f=$f",
+      "mkdir -p \"$(dirname \"$f\")\" || exit 1",
+      "command -v flock >/dev/null 2>&1 || { echo 'fettle-lock: no flock'; exit 3; }",
+      "exec 9>>\"$f\" || exit 1",
+      "if ! flock -n 9; then",
+      "  printf 'fettle-lock: busy %s\\n' \"$(head -n 1 \"$f\")\"",
+      s"  n=$waitSeconds",
+      "  until flock -n 9; do",
+      "    if [ \"$n\" -le 0 ]; then printf 'fettle-lock: held %s\\n' \"$(head -n 1 \"$f\")\"; exit 4; fi",
+      "    sleep 1",
+      "    n=$((n - 1))",
+      "  done",
+      "fi",
+      s"printf '%s\\n' $h >\"$f\"",
+      "echo 'fettle-lock: taken'",
+      "cat >/dev/null"
+    ].mkString("\n")
+  )
+
+// A lock an apply holds on a host.
+trait HostLock
+  // Lets the lock go. Releasing again does nothing.
+  release() -> unit
+
+// The lock as a script on the host holds it.
+private class HeldLock(private val h: Holding): HostLock
+  override release() -> unit = h.close()
+
+// The lock on this machine, held by fettle itself.
+private class LocalLock(private val l: fs.FileLock): HostLock
+  override release() -> unit
+    _ = l.close()
+
+// The lock on `file` taken on the host `t` reaches, `holder` written in it, waiting at most `wait` for
+// another holder, `onWait` told once that it waits with the holder's text; or why it was not taken. On
+// this machine fettle locks the file itself; on another host a script `t` keeps running holds it.
+takeLock(
+    t: Transport,
+    file: string,
+    holder: string,
+    wait: Duration,
+    onWait: (string) -> unit
+) -> Result[HostLock, string] =
+  if t.thisMachine then localLock(file, holder, wait, onWait) else heldLock(t, file, holder, wait, onWait)
+
+private cannotLock(why: string) -> string = s"its apply lock cannot be taken: $why"
+
+private heldLock(t: Transport, file: string, holder: string, wait: Duration, onWait: (string) -> unit) -> Result[
+  HostLock,
+  string
+]
+  val script = lockScript(file, holder, wait.toSeconds).mapErr(e -> cannotLock(e))?
+  val h = t.hold(script, Array.empty[byte]()).mapErr(e -> cannotLock(e.reason))?
+  loop
+    val next = h.line() match
+      Ok(x) -> x
+      Err(e) ->
+        h.close()
+        return Err(cannotLock(e.reason))
+    next match
+      Some("fettle-lock: taken") -> return Ok(HeldLock(h))
+      Some(l) if l.startsWith("fettle-lock: busy") -> onWait(l.stripPrefix("fettle-lock: busy"))
+      Some(l) if l.startsWith("fettle-lock: held") ->
+        h.close()
+        return Err(lockHeldText(l.stripPrefix("fettle-lock: held"), wait))
+      Some("fettle-lock: no flock") ->
+        h.close()
+        return Err(cannotLock("`flock` is not installed on it (util-linux, or busybox's applet)"))
+      Some(_) -> ()
+      None ->
+        val why = h.errors.trim
+        h.close()
+        return Err(cannotLock(if why.isEmpty then "the script that takes it ended" else why))
+
+// A path on this machine, a leading `~/` standing for the home directory.
+localPath(file: string) -> string =
+  if file.startsWith("~/") then process.env("HOME").getOrElse("") + file.slice(1, file.byteLength) else file
+
+// The first line of what `file` holds, empty where it cannot be read.
+private firstLine(file: string) -> string = fs.readText(file).map(
+  t -> t.split('\n').headOption.getOrElse("")
+).getOrElse("")
+
+private localLock(file: string, holder: string, wait: Duration, onWait: (string) -> unit) -> Result[HostLock, string]
+  val path = localPath(file)
+  val dir = path.slice(0, path.lastIndexOf('/'))
+  fs.createDirAll(dir).mapErr(e -> cannotLock(e.message))?
+  val l = fs.tryLock(path, mode = 0o644).mapErr(e -> cannotLock(e.message))? match
+    Some(x) -> x
+    None ->
+      onWait(firstLine(path))
+      withTimeout(wait, _ -> fs.lock(path, mode = 0o644)) match
+        Some(Ok(x)) -> x
+        Some(Err(e)) -> return Err(cannotLock(e.message))
+        None -> return Err(lockHeldText(firstLine(path), wait))
+  fs.writeText(path, holder + "\n") match
+    Ok(_) -> Ok(LocalLock(l))
+    Err(e) ->
+      _ = l.close()
+      Err(cannotLock(e.message))
+
+// `inner` with the apply lock on its host held (`take`, which took `first`) until it is closed. Where the
+// connection is made again after the host restarts, which ended the script that held the lock, the
+// lock is taken again before anything else runs, waiting for it as at first.
+class LockedTransport(
+    private val inner: Transport,
+    first: HostLock,
+    private val take: () -> Result[HostLock, string]
+): Transport
+  private var lock: Option[HostLock] = Some(first)
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] = inner.run(script, input)
+
+  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError] = inner.hold(script, input)
+
+  override thisMachine -> bool = inner.thisMachine
+
+  override renewable -> bool = inner.renewable
+
+  override renew() -> Result[unit, TransportError]
+    lock.foreach(l -> l.release())
+    lock = None
+    inner.renew()?
+    lock = Some(take().mapErr(e -> TransportError(e))?)
+    Ok(())
+
+  override close() -> Result[unit, TransportError]
+    lock.foreach(l -> l.release())
+    lock = None
+    inner.close()
+
+// `t` with the apply lock on `file` taken (`takeLock`) and held until it is closed, or why it was not.
+locked(t: Transport, file: string, holder: string, wait: Duration, onWait: (string) -> unit) -> Result[
+  LockedTransport,
+  string
+]
+  val first = takeLock(t, file, holder, wait, onWait)?
+  Ok(LockedTransport(t, first, () -> takeLock(t, file, holder, wait, onWait)))

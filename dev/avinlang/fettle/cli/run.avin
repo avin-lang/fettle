@@ -5,7 +5,12 @@ import avin.io
 import avin.time
 import avin.time.{Duration}
 import avin.threads.{Mutex, withTimeout}
-import dev.avinlang.fettle.engine.{Applied, Context, Engine, Plan, pendingRecord, providersWith, reveal, thisBoot}
+
+import dev.avinlang.fettle.engine.{
+  Applied, Context, Engine, Plan, applyLock, locked, lockWait, pendingRecord, providersWith, reveal, thisBoot, thisRun,
+  waitingLine
+}
+
 import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.facts.{gather}
 import dev.avinlang.fettle.localfile.{sourceBytes}
@@ -317,7 +322,15 @@ unusable(name: string, e: TransportError) -> Unplanned =
 private connected(reach: Reach, config: ssh.SshConfig, become: bool) -> Result[Transport, TransportError]
   val session = connectSsh(reach.target, config)?
   if !become then return Ok(session)
-  Ok(BecomeTransport(session, reach.become, "root", Some((script, input) -> session.runOnTerminal(script, input))))
+  Ok(
+    BecomeTransport(
+      session,
+      reach.become,
+      "root",
+      Some((script, input) -> session.runOnTerminal(script, input)),
+      Some((script, input) -> session.holdOnTerminal(script, input))
+    )
+  )
 
 // `t`, once an empty script has run over it, so that a host that refuses to run anything (sudo
 // wanting a password, a session that broke) is reported as that before its facts are asked for. A
@@ -359,7 +372,8 @@ private transportOf(t: Target, config: Option[ssh.SshConfig], become: bool = tru
 // resource's outcome when the plan is applied, are printed through `out`. With `stopOnFailure`, the
 // host's apply stops at its first failed resource. The whole program is evaluated, and `part` of it
 // planned. `login` is the account the host is logged in to as
-// (`host.login`), the facts' `user` where it is `None`.
+// (`host.login`), the facts' `user` where it is `None`. With `lockFor`, the engine works through the
+// transport it answers, which holds the host's apply lock.
 private planned(
     p: Project,
     vaults: Vaults,
@@ -368,7 +382,8 @@ private planned(
     login: Option[string],
     out: Out,
     stopOnFailure: bool,
-    part: Selection
+    part: Selection,
+    lockFor: Option[(bool) -> Result[Transport, string]] = None
 ) -> Result[(Engine, Plan), string]
   val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
   val e = evaluate(
@@ -384,13 +399,18 @@ private planned(
   val (text, errors) = rendered(p, e.diagnostics)
   out.err(text)
   if errors > 0 then return Err("the program cannot be evaluated for it; its errors are reported above")
+  // The apply lock, where the run takes one (`lockFor`, told whether the login is root), is taken
+  // before the plan reads the pending record.
+  val reached = lockFor match
+    Some(take) -> take(facts.root)?
+    None -> t
   val ctx = Context(
     facts.root,
     file -> sourceBytes(file),
     v -> reveal(v, (file, secret) -> vaults.secret(file, secret), x -> under(p.root, x))
   )
   val engine = Engine(
-    t,
+    reached,
     ctx,
     pendingRecord(facts.root),
     providersWith(e.kinds),
@@ -445,6 +465,13 @@ appliedWithin(engine: Engine, plan: Plan, limit: Option[Duration]) -> Result[App
     Some(x) -> Ok(x)
     None -> Err(Unplanned(plan.host, TimedOut, applyTimedOut(d.toMillis, engine.atWork, engine.restarting)))
 
+// `t`, the host `name`, with the apply lock on it taken (decision 294), or why it was not: waiting
+// at most `lockWait(hostTimeout)`, and saying so at once on standard error where it waits. The lock
+// sits beside the pending record, in the state directory of the account the scripts run as, root's
+// where `root`.
+lockedFor(name: string, t: Transport, root: bool, hostTimeout: Option[Duration]) -> Result[Transport, string] =
+  locked(t, applyLock(root), thisRun(), lockWait(hostTimeout), holder -> eprintln(waitingLine(name, holder)))
+
 // The work of the host `t` in a run (`fanOut`): reached as `config` says, planned, and applied
 // once its turn says so. Its transport is made, used and closed on the host's own thread, and is
 // closed when the host has no plan, once it is applied, when it is told not to go on, and when it
@@ -455,17 +482,26 @@ private hostWork(
     vaults: Vaults,
     t: Target,
     config: Option[ssh.SshConfig],
-    a: RunArgs
+    a: RunArgs,
+    lock: bool
 ) -> HostWork[HostPlan, HostApplied] = out ->
   var opened: Option[Transport] = None
   val reachAndPlan = () -> transportOf(t, config) match
     Err(u) -> Err(u)
     Ok(transport) ->
       opened = Some(transport)
-      planned(p, vaults, t.name, transport, targetLogin(t, config), out, a.stopOnFailure, a.part) match
+      val lockFor: Option[(bool) -> Result[Transport, string]] = if !lock then None
+      else
+        Some(root ->
+          lockedFor(t.name, transport, root, a.hostTimeout).map(x ->
+            opened = Some(x)
+            x
+          )
+        )
+      planned(p, vaults, t.name, transport, targetLogin(t, config), out, a.stopOnFailure, a.part, lockFor) match
         Ok(x) -> Ok(x)
         Err(why) ->
-          _ = transport.close()
+          opened.foreach(x -> _ = x.close())
           Err(Unplanned(t.name, NotPlanned, why))
   val made: Result[(Engine, Plan), Unplanned] = a.hostTimeout match
     None -> reachAndPlan()
@@ -517,12 +553,18 @@ private prepared(a: RunArgs, sources: Sources) -> Result[Prepared, Refused]
 // and answers which hosts are applied. Vaults are opened with the passphrase from `sources`, asked
 // for at the terminal when needed. A host that was not reached or not planned does not stop the
 // others, unless the run's rollout (`rolloutOf`) allows fewer failed hosts: then the hosts not yet
-// started are not run. The hosts to apply are applied in the rollout's batches.
-private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[bool]) -> Result[Ran, Refused]
+// started are not run. The hosts to apply are applied in the rollout's batches. With `lock`, each host's
+// apply lock is held from before its plan reads the pending record until its transport is closed.
+private run(
+    a: RunArgs,
+    sources: Sources,
+    decide: (Vector[HostPlan]) -> Vector[bool],
+    lock: bool
+) -> Result[Ran, Refused]
   val r = prepared(a, sources)?
   val (made, applied) = fanOut(
     a.parallel,
-    r.ts.map(t -> hostWork(r.p, r.vaults, t, r.config, a)),
+    r.ts.map(t -> hostWork(r.p, r.vaults, t, r.config, a, lock)),
     decide,
     rollout = rolloutOf(r.ts, a.maxFailures),
     planFailed = planFailed,
@@ -535,7 +577,8 @@ private run(a: RunArgs, sources: Sources, decide: (Vector[HostPlan]) -> Vector[b
 plans(a: RunArgs, sources: Sources) -> Result[Vector[HostPlan], Refused] = run(
   a,
   sources,
-  ps -> ps.map(_ -> false)
+  ps -> ps.map(_ -> false),
+  false
 ).map(r -> r.plans)
 
 // The vault options of `args` and the arguments of `plan` or `apply` after them, or the exit status
@@ -613,7 +656,7 @@ apply(args: Vector[string]) -> int
     ended = confirmed(ps, a)
     start = time.monotonic()
     if ended.isDefined then ps.map(_ -> false) else go
-  val r = run(a, sources, decide) match
+  val r = run(a, sources, decide, true) match
     Ok(x) -> x
     Err(e) -> return notStarted(e, "apply")
   ended match

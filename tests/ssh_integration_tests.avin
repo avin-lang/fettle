@@ -35,6 +35,7 @@ import dev.avinlang.fettle.transport.{
 }
 
 import dev.avinlang.ssh
+import dev.avinlang.fettle.engine.{applyLock, lockHeldText, pendingRecord, stateDir, takeLock}
 
 // The directory `tests/integration/targets.zsh` keeps its keypair and `ssh_config` in: the one
 // `FETTLE_INTEGRATION_STATE` names, or `fettle-integration` under the repository's common git
@@ -103,7 +104,9 @@ emptyConfig() -> ssh.SshConfig = ssh.SshConfig.parse("").ok.get
 // run: from the process and the time, lower-case letters and digits starting with a letter, so it is
 // valid in a user name (`account`) and in a path or a cron job's name (`named`). Only what a run
 // cannot make its own stays as it is: the packages and services it installs, the doas rule for the
-// login user, and fettle's own pending-trigger record (`/var/lib/fettle/pending`).
+// login user, and fettle's own state: its pending-trigger record and apply lock (`pendingRecord`,
+// `applyLock`), which a run keeps apart from other runs' where `FETTLE_TEST_STATE` names a directory
+// of its own (`tests/integration/run.zsh` sets it).
 tokenOf(pid: long, millis: long) -> string = s"r${pid}m${millis % 100000}"
 
 // A numeric id of a user or group made from the same process and time as the token, from 20000 up to
@@ -544,6 +547,39 @@ requirettyOverSsh()
   assertEq(h.port > 0, true)
   dropRequirettyUsers("b")
 
+@test("ssh target: the apply lock is held through sudo with requiretty, on a terminal, and let go when released")
+requirettyLock()
+  val config = requirettyUsers("c") match
+    Some(c) -> c
+    None -> return
+  val file = applyLock(true)
+  for (user, how) in [(ttyUser("c"), Sudo), (ttyPwUser("c"), SudoPassword(ttyPwUser("c")))]
+    val t = connectSsh(SshTarget("fettle-ubuntu2404", user = Some(user)), config).ok.get
+    val root = BecomeTransport(
+      t,
+      how,
+      "root",
+      Some((s, i) -> t.runOnTerminal(s, i)),
+      Some((s, i) -> t.holdOnTerminal(s, i))
+    )
+    // The first script finds that sudo wants a terminal.
+    assertEq(outOf(root, "id -un"), "root\n")
+    val held = takeLock(root, file, s"tty $user", 5.seconds, _ -> ())
+    assertEq(held.isOk, true)
+    val other = onTarget("fettle-ubuntu2404").get
+    val plain = BecomeTransport(other, Sudo)
+    assertEq(
+      takeLock(plain, file, "other", 1.seconds, _ -> ()).map(_ -> ()),
+      Err(lockHeldText(s"tty $user", 1.seconds))
+    )
+    held.foreach(l -> l.release())
+    val again = takeLock(plain, file, "other", 5.seconds, _ -> ())
+    assertEq(again.isOk, true)
+    again.foreach(l -> l.release())
+    _ = other.close()
+    _ = t.close()
+  dropRequirettyUsers("c")
+
 @test("ssh target: become Doas on alpine3")
 becomeDoas()
   val t = onTarget("fettle-alpine3") match
@@ -894,7 +930,7 @@ appliesTo(alias: string)
   val args = boxArgs(dir, kh)
   // A host with none of it, and a package index to install from.
   val fresh = [
-    s"rm -rf $webDir /var/lib/fettle/pending",
+    s"rm -rf $webDir ${pendingRecord(true)}",
     "if command -v apk >/dev/null; then apk del nginx >/dev/null 2>&1; apk update >/dev/null 2>&1",
     dnfWithout("nginx"),
     "else apt-get purge -y nginx nginx-common >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
@@ -905,7 +941,7 @@ appliesTo(alias: string)
     skipping(s"$alias has no package index (no network?)")
     return
   val logLines = () -> outOf(root, s"cat $webDir/log 2>/dev/null | wc -l").trim
-  val pending = () -> outOf(root, "cat /var/lib/fettle/pending 2>/dev/null")
+  val pending = () -> outOf(root, s"cat ${pendingRecord(true)} 2>/dev/null")
   val serving = "{ systemctl is-active nginx || rc-service nginx status; } >/dev/null 2>&1 && echo up || echo down"
 
   // The first apply makes everything; both files change, and the command they trigger runs once.
@@ -1002,6 +1038,59 @@ applyAlpine() = appliesTo("fettle-alpine3")
 
 @test("ssh target: plan and apply a package, directory, files, service and triggers on ubuntu2604")
 applyUbuntu2604() = appliesTo("fettle-ubuntu2604")
+
+// The apply lock (decision 294) on the target `alias`, over two connections as root: one holds it, the
+// other waits for it, says so once and fails naming the holder; plan takes none, and an apply waits
+// and fails leaving the host as it was; the holder's connection dropped without letting it go, as a
+// killed run's is, frees it; and the lock sits beside the record in the run's state directory.
+applyLockOn(alias: string)
+  val (a, b) = (onTarget(alias), onTarget(alias)) match
+    (Some(x), Some(y)) -> (x, y)
+    (x, y) ->
+      x.foreach(t -> _ = t.close())
+      y.foreach(t -> _ = t.close())
+      return
+  val (ra, rb) = (BecomeTransport(a, Sudo), BecomeTransport(b, Sudo))
+  val file = applyLock(true)
+  val out = named("/opt/fettle-it-lock")
+  val first = takeLock(ra, file, "first holder", 5.seconds, _ -> ()).ok.get
+  assertEq(outOf(rb, s"cat $file"), "first holder\n")
+  val waits = Buffer[string]()
+  assertEq(
+    takeLock(rb, file, "second", 2.seconds, w -> waits += w).map(_ -> ()),
+    Err(lockHeldText("first holder", 2.seconds))
+  )
+  assertEq(waits.toVector, [" first holder"])
+  val (dir, kh) = scratchKnownHosts()
+  writeProject(dir, direct(alias, kh).get, "Sudo", [s"file \"$out\"", "  content = \"x\\n\""])
+  val args = boxArgs(dir, kh)
+  // A plan that waited for the lock would fail after two seconds, with status 1.
+  assertEq(planCommand(args ++ ["--host-timeout", "4s"]), 2)
+  assertEq(applyCommand(args ++ ["--yes", "--host-timeout", "4s"]), 1)
+  assertEq(outOf(rb, s"test -e $out && echo there || echo absent"), "absent\n")
+  // The holder's connection ends without letting the lock go: the host's kernel does.
+  _ = a.close()
+  val after = takeLock(rb, file, "third", 10.seconds, _ -> ())
+  assertEq(after.isOk, true)
+  after.foreach(l -> l.release())
+  first.release()
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(rb, s"cat $out"), "x\n")
+  assertEq(outOf(rb, s"cat $file").contains(", pid "), true)
+  assertEq(file.startsWith(stateDir(true) + "/"), true)
+  assertEq(pendingRecord(true), stateDir(true) + "/pending")
+  _ = rb.run(s"rm -f $out", Array.empty[byte]())
+  _ = b.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: the apply lock on debian12: waited for and named, plan takes none, a dropped holder frees it")
+applyLockDebian() = applyLockOn("fettle-debian12")
+
+@test("ssh target: the apply lock on alpine3: waited for and named, plan takes none, a dropped holder frees it")
+applyLockAlpine() = applyLockOn("fettle-alpine3")
+
+@test("ssh target: the apply lock on rocky9: waited for and named, plan takes none, a dropped holder frees it")
+applyLockRocky() = applyLockOn("fettle-rocky9")
 
 // A package installed on the target `alias` while another process holds the package manager's
 // lock for `seconds`, as unattended-upgrades does on a fresh host: the install waits for it and
@@ -1485,7 +1574,7 @@ private ownKindActionOn(alias: string)
   writeProject(dir, target, "Sudo", body("2"), kind)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, s"cat $base.log"), "fired\nfired\n")
-  assertEq(outOf(root, "test -e /var/lib/fettle/pending && echo left || echo none"), "none\n")
+  assertEq(outOf(root, s"test -e ${pendingRecord(true)} && echo left || echo none"), "none\n")
   _ = root.run(s"rm -f $base $base.log $base.version", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
@@ -1830,7 +1919,7 @@ applyAsLoginUser()
   val home = outOf(t, "printf '%s' \"$HOME\"")
   val mine = named("fettle-it")
   val denied = named("/etc/fettle-it-denied")
-  _ = t.run(s"rm -rf ~/$mine ~/.local/state/fettle", Array.empty[byte]())
+  _ = t.run(s"rm -rf ~/$mine ${pendingRecord(false)}", Array.empty[byte]())
   val body = (text: string) -> [
     s"val f = file \"$home/$mine/note\"",
     s"  content = \"$text\\n\"",
@@ -1847,8 +1936,9 @@ applyAsLoginUser()
   _ = t.run(s"touch ~/$mine/fail", Array.empty[byte]())
   writeProject(dir, target, "NoBecome", [s"directory \"$home/$mine\""] ++ body("two"))
   assertEq(applyCommand(args ++ ["--yes"]), 1)
-  assertEq(outOf(t, "cat ~/.local/state/fettle/pending").contains("stamp"), true)
-  assertEq(outOf(t, "sudo -n test -e /var/lib/fettle/pending && echo there || echo absent"), "absent\n")
+  assertEq(outOf(t, s"cat ${pendingRecord(false)}").contains("stamp"), true)
+  assertEq(outOf(t, s"sudo -n test -e ${pendingRecord(true)} && echo there || echo absent"), "absent\n")
+  assertEq(outOf(t, s"test -e ${applyLock(false)} && echo there || echo absent"), "there\n")
   _ = t.run(s"rm ~/$mine/fail", Array.empty[byte]())
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(t, s"cat ~/$mine/log"), "ran\nran\n")
@@ -1857,7 +1947,7 @@ applyAsLoginUser()
   writeProject(dir, target, "NoBecome", [s"file \"$denied\"", "  content = \"x\""])
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   assertEq(outOf(t, s"test -e $denied && echo there || echo absent"), "absent\n")
-  _ = t.run(s"rm -rf ~/$mine ~/.local/state/fettle", Array.empty[byte]())
+  _ = t.run(s"rm -rf ~/$mine ${pendingRecord(false)}", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
@@ -2086,7 +2176,7 @@ applyFourInBatches()
   val clear = () ->
     for r in roots
       _ = r.run(
-        s"rm -f $rollFile ${rollFile}.start ${rollFile}.end ${rollFile}.fail /var/lib/fettle/pending",
+        s"rm -f $rollFile ${rollFile}.start ${rollFile}.end ${rollFile}.fail ${pendingRecord(true)}",
         Array.empty[byte]()
       )
   val made = () -> roots.toVector.map(r -> outOf(r, s"cat $rollFile 2>/dev/null || echo none"))

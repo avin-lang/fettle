@@ -122,12 +122,14 @@ refusalText(how: Become, user: string, refusal: Refusal, ran: Ran) -> string
 // `SshTransport`'s `runOnTerminal`); it is used only once sudo has said it wants one
 // (`requiretty`), and only for sudo itself: the script's input, output and error output then go
 // through files in a private scratch directory on the host, made and removed by plain runs, so they
-// stay bytes, and the password through the terminal, never a file.
+// stay bytes, and the password through the terminal, never a file. `holdTerminal`, where given, keeps
+// a script running on one (an `SshTransport`'s `holdOnTerminal`), for `hold` once sudo wants one.
 class BecomeTransport(
     private val inner: Transport,
     val how: Become,
     val user: string = "root",
-    private val terminal: Option[(string, Array[byte]) -> Result[Ran, TransportError]] = None
+    private val terminal: Option[(string, Array[byte]) -> Result[Ran, TransportError]] = None,
+    private val holdTerminal: Option[(string, Array[byte]) -> Result[Holding, TransportError]] = None
 ): Transport
   private var checked = false
   private var needsTerminal = false
@@ -187,6 +189,27 @@ class BecomeTransport(
     afterMarker(ran, marker) match
       Some(r) -> Ok(r)
       None -> Err(refused(refusalText(how, user, refusalOf(ran), ran)))
+
+  // `script` kept running as the user, as `Transport.hold` says: started through sudo or doas, with the
+  // password ahead of `input` for `SudoPassword`, and on a terminal (`holdTerminal`) where sudo has
+  // asked for one. Whether becoming the user worked shows in what the script prints: one that never
+  // started prints nothing and ends, sudo's or doas's words in `errors`, or among the lines on a
+  // terminal.
+  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError]
+    how match
+      NoBecome -> return inner.hold(script, input)
+      SudoPassword(_) if !checked ->
+        _ = attempt(":", Array.empty[byte]())?
+        checked = true
+      _ -> ()
+    val wrapped = becomeScript(how, user, script, newMarker()).mapErr(e -> refused(e))?
+    val given: Array[byte] = how match
+      SudoPassword(p) -> joined(passwordLine(p).mapErr(e -> refused(e))?, input)
+      _ -> input
+    if !needsTerminal then return inner.hold(wrapped, given)
+    holdTerminal match
+      Some(h) -> h(wrapped, given)
+      None -> Err(refused("sudo wants a terminal, and this connection cannot keep a script running on one"))
 
   private refused(reason: string) -> TransportError = TransportError(s"become $user: $reason", BecomeRefused)
 

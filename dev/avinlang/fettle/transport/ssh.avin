@@ -320,10 +320,65 @@ class SshTransport(private val session: ssh.Session, val where: string): Transpo
 
   private broke(e: ssh.SshError) -> TransportError = sshFailure(e, where, false)
 
+  // `script` kept running on a channel of its own, as `Transport.hold` says.
+  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError] = holdOn(script, input, None)
+
+  // `script` kept running as `hold` keeps it, but on a pseudo-terminal, as `runOnTerminal` runs a
+  // script: its standard error arrives among its lines, and closing it hangs the terminal up.
+  holdOnTerminal(script: string, input: Array[byte]) -> Result[Holding, TransportError] =
+    holdOn(script, input, Some(ssh.Pty("dumb", 200, 50, [(ssh.TerminalMode.Echo, 0)])))
+
+  private holdOn(script: string, input: Array[byte], pty: Option[ssh.Pty]) -> Result[Holding, TransportError]
+    if closed then return Err(TransportError(s"ssh $where: the transport is closed"))
+    val (line, ahead) = execRequest(script).mapErr(e -> TransportError(s"ssh $where: the script cannot be sent: $e"))?
+    if pty.isDefined && ahead.length > 0 then
+      return Err(TransportError(s"ssh $where: a script of ${ahead.length} bytes is too long to run on a terminal"))
+    val running = session.exec(line, pty = pty).mapErr(e -> broke(e))?
+    val sent = (if ahead.length > 0 then running.stdin(ahead) else Ok(())).flatMap(_ ->
+      if input.length > 0 then running.stdin(input) else Ok(())
+    )
+    sent match
+      Ok(_) -> Ok(SshHolding(running, where))
+      Err(e) ->
+        _ = running.close()
+        Err(broke(e))
+
   override close() -> Result[unit, TransportError]
     if closed then return Ok(())
     closed = true
     session.close().mapErr(e -> TransportError(s"ssh $where: ${e.message}"))
+
+// A script an `SshTransport` keeps running on a channel of its own.
+private class SshHolding(private val running: ssh.Exec, private val where: string): Holding
+  private val pending = Buffer[byte]()
+  private val err = Buffer[byte]()
+  private var ended = false
+  private var closed = false
+
+  override line() -> Result[Option[string], TransportError]
+    loop
+      val end = pending.indexWhere(b -> b == byte(10))
+      if end >= 0
+        val text = string.fromUtf8Lossy(pending.slice(0, end).toArray())
+        pending.trimStart(end + 1)
+        return Ok(Some(text.stripSuffix("\r")))
+      if ended || closed
+        if pending.isEmpty then return Ok(None)
+        val text = string.fromUtf8Lossy(pending.toArray())
+        pending.clear()
+        return Ok(Some(text))
+      running.next().mapErr(e -> sshFailure(e, where, false))? match
+        Some(ssh.Stdout(bytes)) -> pending.addAll(bytes)
+        Some(ssh.Stderr(bytes)) -> err.addAll(bytes)
+        None -> ended = true
+
+  override errors -> string = string.fromUtf8Lossy(err.toArray())
+
+  override close() -> unit
+    if closed then return
+    closed = true
+    _ = running.closeStdin()
+    _ = running.close()
 
 // The number of the signal SSH names `name` (`KILL`, `TERM`), as Linux numbers it; 0 for a name it
 // does not know.
