@@ -5232,7 +5232,15 @@ user.
     declared, takes the `command` kind's two guards: a command whose success (`unless`), or whose
     failure (`onlyIf`), leaves the resource alone. They run in the host's batch probe (204), after
     the resource's own probe commands, so they cost no round trip; a resource they leave alone is
-    as declared: nothing changes it, and no trigger's action runs on it. A guard that cannot be run
-    (status 126 or 127) leaves the resource unplanned, naming it. Guards are the engine's, judged
-    at plan time against the host before the apply, so the language stays pure: they skip a
-    resource, where `host.file` (302) decides a value. No kind's parameter may take either name.
+    as declared: nothing changes it, no trigger's action runs on it, and it stays so at its turn
+    in the apply, even once a resource before it has changed the host. A guard that cannot be run
+    (status 126 or 127) is treated as a `command`'s is (229), for the same reason: a guard often
+    asks the very program an earlier `package` installs. Where a `package`, `command` or `archive`
+    before it is still to apply, the resource plans as a change with `(ufw is not installed yet)`,
+    and at its turn its guards run again first and decide: left alone, it and the actions on it
+    are skipped; let be, it is probed and applied as any other; still unrunnable, it fails with
+    the guard's error. With nothing before it to install the program, it cannot be planned, naming
+    the guard. Only 126 and 127 wait; any other status is the guard's answer. Guards are the
+    engine's, judged at plan time against the host before the apply, so the language stays pure:
+    they skip a resource, where `host.file` (302) decides a value. No kind's parameter may take
+    either name.

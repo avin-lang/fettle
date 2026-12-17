@@ -1739,6 +1739,93 @@ kernelModuleDebian() = kernelModuleAndSelinuxOn("fettle-debian12")
 )
 kernelModuleAlpine() = kernelModuleAndSelinuxOn("fettle-alpine3")
 
+// Where `host.file` and the guards are tried on a target: a file, a directory, a link to the file, a
+// missing path and a directory only root may look into.
+private val readDir: string = named("/tmp/fettle-it-read")
+
+// What `host.file` gives of `p`, as fettle source: its kind (`l`ink, `d`irectory, `f`ile, `-` for
+// none), mode, owner, SHA-256 and link target, `:` between them, `-` for each it lacks.
+private readOf(p: string) -> string
+  val f = s"host.file(\"$p\")"
+  val kind = s"(if $f.isLink then \"l\" else if $f.isDir then \"d\" else if $f.isFile then \"f\" else \"-\")"
+  s"$kind + \":\" + $f.mode.orElse(\"-\") + \":\" + $f.owner.orElse(\"-\") + \":\" + $f.sha256.orElse(\"-\") + \":\" + $f.linkTarget.orElse(\"-\")"
+
+// `host.file` (decision 302) and the guards (decision 303) on the target `alias`, whose `stat` and
+// `sha256sum` are GNU's on Debian and BusyBox's on Alpine: each kind of path read, a path built
+// from a read in a second round, a path the login may not look at refused, and a file written or
+// left alone by `unless` and `onlyIf`.
+hostFileOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val d = readDir
+  _ = root.run(
+    s"rm -rf $d; mkdir -p $d/d $d/shut; chmod 755 $d $d/d; printf 'hello\\n' >$d/f; chmod 640 $d/f; ln -s $d/f $d/l; touch $d/shut/x; chmod 700 $d/shut",
+    Array.empty[byte](),
+  )
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val out = s"$d/out"
+  val lines = ["f", "d", "l", "missing"].map(n -> readOf(s"$d/$n")).mkString(" + \"\\n\" + ")
+  // The link's target, read in a round after the link's.
+  val second = s"host.file(host.file(\"$d/l\").linkTarget.orElse(\"/nonexistent\")).mode.orElse(\"-\")"
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      s"file \"$out\"",
+      s"  content = $lines + \"\\n\" + $second + \"\\n\"",
+      s"file \"$d/unless\"",
+      "  content = \"u\"",
+      s"  unless = sh\"test -e $d/f\"",
+      s"file \"$d/onlyif\"",
+      "  content = \"o\"",
+      s"  onlyIf = sh\"test -d $d/d\"",
+      s"file \"$d/onlyif-not\"",
+      "  content = \"n\"",
+      s"  onlyIf = sh\"test -e $d/missing\"",
+    ],
+  )
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  val sum = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+  assertEq(
+    outOf(root, s"cat $out"),
+    s"f:0640:root:$sum:-\nd:0755:root:-:-\nl:0640:root:$sum:$d/f\n-:-:-:-:-\n0640\n",
+  )
+  assertEq(outOf(root, s"ls $d | sort").replace("\n", " ").trim, "d f l onlyif out shut")
+  // Converged: the guards still leave their files alone and the reads still agree.
+  assertEq(planCommand(args), 0)
+  // Without root, a path under a directory only root may look into stops the plan (E0421, written
+  // to standard error); with root, the same path reads.
+  val shut = (become: string) -> writeProject(
+    dir,
+    target,
+    become,
+    [s"file \"$d/shut-owner\"", s"  content = host.file(\"$d/shut/x\").owner.orElse(\"-\")"],
+  )
+  shut("NoBecome")
+  assertEq(planCommand(args), 1)
+  val refused = runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
+    noVaults(),
+  ).map(showRunPlan).getOrElse("")
+  assert(refused.contains("the program cannot be evaluated for it"), refused)
+  shut("Sudo")
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, s"cat $d/shut-owner"), "root")
+  _ = root.run(s"rm -rf $d", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: host.file reads, in two rounds, and unless/onlyIf on debian12 (GNU stat)")
+hostFileDebian() = hostFileOn("fettle-debian12")
+
+@test("ssh target: host.file reads, in two rounds, and unless/onlyIf on alpine3 (BusyBox stat)")
+hostFileAlpine() = hostFileOn("fettle-alpine3")
+
 // A `locale` on the target `alias` (decision 240), made the default and then removed, the host put
 // back at the end: on Debian and Ubuntu after `package "locales"`, which their images lack, in one
 // run (decision 229), the locale listed in /etc/locale.gen and made by `locale-gen`, `LANG` in

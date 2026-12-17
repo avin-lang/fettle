@@ -90,24 +90,43 @@ resourceGuards(node: Node) -> Result[Vector[Command], string]
     guardLine(node, name)?.foreach(l -> out += Shell(l))
   Ok(out.toVector)
 
-// Why a resource's guards leave it alone, from their outputs in `resourceGuards`' order: `unless`
-// succeeding or `onlyIf` failing; `None` where it is wanted. A guard that could not be run at all
-// (status 126 or 127) is an error naming it.
-guardSkip(node: Node, outputs: Vector[Output]) -> Result[Option[string], string]
+// What a resource's own `unless` and `onlyIf` decide in the plan (decision 303).
+data Guarded
+  // It has no guard, or its guards let it be planned.
+  Unguarded
+  // Its `unless` succeeds or its `onlyIf` fails: nothing changes it and no action runs on it.
+  GuardedOff
+  // A guard could not be run (status 126 or 127) and a resource still to apply before it may install
+  // the guard's program: the guards run again at its turn (decision 229).
+  GuardsDeferred(program: Option[string])
+
+// What a resource's guards decide, from their outputs in `resourceGuards`' order: off where `unless`
+// succeeds or `onlyIf` fails. A guard that could not be run at all (status 126 or 127) defers them to
+// the resource's turn where a resource before it may still install its program (decision 229, as for
+// a `command`'s guards); with none, or at the resource's turn (`applying`), it is an error naming the
+// guard.
+guardVerdict(
+    node: Node,
+    outputs: Vector[Output],
+    ctx: Context,
+    applying: bool = false,
+) -> Result[Guarded, string]
   var at = 0
   for name in ["unless", "onlyIf"]
     if node.field(name).isDefined
       if at >= outputs.length then return Err("the guards gave no output")
       val o = outputs(at)
       at += 1
-      if couldNotRun(o.code) then return Err(
-        s"its `$name` command could not be run (status ${o.code}): ${o.stderr.trim}"
-      )
-      if name == "unless" && o.succeeded then return Ok(Some("`unless` succeeded"))
-      if name == "onlyIf" && !o.succeeded then return Ok(
-        Some(s"`onlyIf` failed with status ${o.code}")
-      )
-  Ok(None)
+      if couldNotRun(o.code)
+        val why = s"its `$name` command could not be run (status ${o.code}): ${o.stderr.trim}"
+        val program = missingProgram(o.stderr, node.field(name))
+        val lack = programLack(program, o.code)
+        if applying then return Err(lackCause(node, ctx, lack).getOrElse(why))
+        leftToEarlier(node, ctx, lack, why)?
+        return Ok(GuardsDeferred(program))
+      if name == "unless" && o.succeeded then return Ok(GuardedOff)
+      if name == "onlyIf" && !o.succeeded then return Ok(GuardedOff)
+  Ok(Unguarded)
 
 // The guards of the command `node`, checked.
 private guardsOf(node: Node, ctx: Context) -> Result[Guards, string]

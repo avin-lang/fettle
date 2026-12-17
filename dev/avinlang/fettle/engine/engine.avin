@@ -114,14 +114,18 @@ data Entry(
     standing: Standing = Selected,
     probed: bool = true,
     follows: Vector[Follow] = [],
+    guarded: Guarded = Unguarded,
 )
 
 impl Entry
   // Whether the run plans and applies it.
   selected -> bool = standing == Selected
 
+  // Whether its own guards leave it alone (decision 303).
+  guardedOff -> bool = guarded == GuardedOff
+
   // Whether it is as declared when planned and may change by what resources before it change.
-  may -> bool = selected && !follows.isEmpty && delta.exists(d -> d.inSync)
+  may -> bool = selected && !guardedOff && !follows.isEmpty && delta.exists(d -> d.inSync)
 
   // What the run does to the resource, when it could be planned.
   op -> Option[Op] = delta match
@@ -429,6 +433,10 @@ class Engine(
   // with that one, so that what comes after them is skipped too.
   private val barred = Table[int, int]()
 
+  // While a plan is applied, the resources whose guards leave them alone (decision 303), in the plan
+  // or when run again at their turn: no action runs on them, and none is recorded pending for them.
+  private val leftAlone = Buffer[int]()
+
   // While a plan is applied, the change each resource changed so far was given, by its index, and
   // the actions a source fired after that resource changed: a change does the work of an action of
   // its resource only when no source of it changes later (`changeDid`).
@@ -527,7 +535,6 @@ class Engine(
     )?
     val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
-    val guardedOff = Buffer[ResourceId]()
     ctx.toApply.clear()
     ctx.starting.clear()
     ctx.blocked.clear()
@@ -543,20 +550,26 @@ class Engine(
         )
         i += 1
         continue
-      // A resource its guards leave alone is as declared: nothing changes it or runs its actions.
-      val skip = if guardSlots(i).isEmpty then Ok(None) else guardSkip(
+      // A resource its guards leave alone is as declared: nothing changes it or runs its actions. One
+      // whose guard waits for its program to be installed is planned as a change, and its guards run
+      // again at its turn (decision 229).
+      val verdict = if guardSlots(i).isEmpty then Ok(Unguarded) else guardVerdict(
         node,
         guardSlots(i).map(k -> outputs(k)),
+        ctx,
       )
-      if skip is Ok(Some(_)) then guardedOff += node.id
-      val delta = (slots(i), retriesOf(node), skip) match
+      val guarded = verdict.getOrElse(Unguarded)
+      val delta = (slots(i), retriesOf(node), verdict) match
         (_, Err(e), _) -> Err(e)
         (_, _, Err(e)) -> Err(e)
-        (Ok(_), _, Ok(Some(_))) -> Ok(Delta(InSync, "", [], None, Probed([], None)))
+        (Ok(_), _, Ok(GuardedOff)) -> Ok(Delta(InSync, "", [], None, Probed([], None)))
+        (Ok(_), _, Ok(GuardsDeferred(program))) -> Ok(
+          Delta(Modify, notInstalledNote(program), [], None, Probed([], None))
+        )
         (Ok(at), _, _) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
         (Err(e), _, _) -> Err(e)
       if standings(i) != Selected
-        val e = Entry(node, delta, [], standings(i))
+        val e = Entry(node, delta, [], standings(i), guarded = guarded)
         entries += e
         ctx.left(node.id) = e.outOfDate
         i += 1
@@ -571,7 +584,12 @@ class Engine(
           providers,
         ).map(aw -> (awaiting(d, aw), aw))
         Err(e) -> Err(e)
-      entries += Entry(node, checked.map(x -> x.0), checked.map(x -> x.1).getOrElse([]))
+      entries += Entry(
+        node,
+        checked.map(x -> x.0),
+        checked.map(x -> x.1).getOrElse([]),
+        guarded = guarded,
+      )
       checked match
         Ok((d, _)) if d.inSync -> ()
         Ok((d, _)) ->
@@ -596,7 +614,7 @@ class Engine(
     val declared = ours.filter(offered)
     val dropped = ours.filter(r -> !offered(r) && inPart(r))
     val all = actionsOf(graph, planned, declared.filter(inPart)).filter(
-      a -> !guardedOff.contains(graph.nodes(a.target).id)
+      a -> !planned(a.target).guardedOff
     )
     val actions = all.filter(a -> standings(a.target) != SetAside)
     val kept = declared.filter(
@@ -606,7 +624,7 @@ class Engine(
             && (a.action == p.action || subsumes(a.target, graph, a.action, p.action))
         )
     )
-    val maybe = mayActionsOf(graph, planned, all)
+    val maybe = mayActionsOf(graph, planned, all).filter(a -> !planned(a.target).guardedOff)
     val asides = neededFor(graph, planned, actions) ++ (all ++ maybe).filter(
       a -> standings(a.target) == SetAside
     ).map(a -> Held(a)) ++ kept.map(p -> Kept(p))
@@ -988,6 +1006,9 @@ class Engine(
     for e in plan.entries
       if !e.selected then ctx.left(e.node.id) = !e.probed || e.outOfDate
     barred.clear()
+    leftAlone.clear()
+    for (e, k) in plan.entries.zipWithIndex
+      if e.guardedOff then leftAlone += k
     changes.clear()
     firedLater.clear()
     val outcomes = Buffer[Outcome]()
@@ -1357,6 +1378,7 @@ class Engine(
     for p in record
       val j = g.nodes.indexWhere(n -> n.id == p.id)
       if j >= 0 && !wanted.contains((j, p.action)) then wanted += (j, p.action)
+    wanted.filterInPlace((j, _) -> !leftAlone.contains(j))
     wanted.filterInPlace((j, a) -> plan.entries(j).standing match
       Selected -> true
       Unnamed -> fired.contains((j, a)) || plan.actions.exists(x -> x.target == j && x.action == a)
@@ -1381,6 +1403,8 @@ class Engine(
   // need the plan did not foresee shows that changes lead to others here, so few probes are run ahead
   // of the next.
   private current(plan: Plan, p: Provider, i: int) -> Result[Delta, string]
+    // Guards are judged against the host before the apply: one they leave alone stays so (decision 303).
+    if plan.entries(i).guardedOff then return plan.entries(i).delta
     // What follows others (decision 260) depends on what they did, so it is always probed again.
     if !touched && ctx.blocked.isEmpty && plan.entries(
       i
@@ -1406,7 +1430,22 @@ class Engine(
     val provider = providers(node.id.kind) match
       Some(p) -> p
       None -> return Failed(Failure(s"there is no provider for `${node.id.kind}` yet", "", "", []))
-    val planned = current(plan, provider, i) match
+    // Guards that waited for their program are run again first, and decide (decision 229); the
+    // resource they let be is then probed, as the plan did not.
+    val deferred = plan.entries(i).guarded is GuardsDeferred(_)
+    if deferred
+      val verdict = resourceGuards(node).flatMap(gs -> runProbes(gs)).flatMap(
+        os -> guardVerdict(node, os, ctx, true)
+      )
+      verdict match
+        Err(e) -> return Failed(Failure(e, "", "", []))
+        Ok(GuardedOff) ->
+          leftAlone += i
+          return Unchanged
+        Ok(_) -> ()
+    val planned = (
+      if deferred then probeAt(plan, provider, i) else current(plan, provider, i)
+    ) match
       // What the plan could not tell is asked again, whether or not something changed.
       Ok(d) if mayReboot(d.op) -> probeAt(plan, provider, i)
       r -> r
@@ -1431,6 +1470,8 @@ class Engine(
           && !g.edges.exists(
             e -> g.later(e) == j && (g.earlier(e) >= i || blocked(outcomes, g.earlier(e)))
           ))
+        // Guards that waited for their program are run at the resource's own turn.
+        if plan.entries(j).guarded is GuardsDeferred(_) then break
         if plan.entries(j).selected then current(plan, provider, j) match
           Ok(d) if d.waits -> break
           Ok(d) -> if !d.inSync then group += (j, d)
@@ -1503,7 +1544,7 @@ class Engine(
     var added = false
     for t in triggers
       val p = Pending(g.nodes(t.target).id, t.action)
-      if !record.contains(p)
+      if !record.contains(p) && !leftAlone.contains(t.target)
         record += p
         added = true
     if added then writeRecord(record) else None

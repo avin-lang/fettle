@@ -2,7 +2,8 @@ module tests
 
 import avin.fs
 
-import dev.avinlang.fettle.graph.{CommandV, StrV, Value}
+import dev.avinlang.fettle.engine.{Provider, builtinProvider}
+import dev.avinlang.fettle.graph.{CommandV, Graph, GraphBuilder, PathV, StrV, Value}
 import dev.avinlang.fettle.project.{checkProject}
 
 // `unless` and `onlyIf` on a resource of any kind (decision 303): commands of the host's batch probe
@@ -144,4 +145,153 @@ guardBeforeApply()
   _ = fs.writeText(s"$dir/a", "changed")
   assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)), " no changes")
   assertEq(textAt(s"$dir/a"), "changed")
+  _ = fs.removeDirAll(dir)
+
+@test("a resource its guards leave alone stays so once a resource before it has changed the host")
+guardOffAfterChange()
+  val dir = scratchDir("guard-after-change")
+  val g = graphOf(
+    [
+      resourceOf("file", s"$dir/a", [("content", StrV("x"))]),
+      resourceOf("file", s"$dir/b", [("content", StrV("y")), ("unless", guardSh("true"))]),
+    ]
+  )
+  val a = applyWith(engineIn(dir), g)
+  assertEq(outcomesOf(a), "changed ok")
+  assertEq(textAt(s"$dir/a"), "x")
+  assertEq(fs.exists(s"$dir/b"), false)
+  _ = fs.removeDirAll(dir)
+
+// Every kind an `OrderProvider` into `log` but `command`, the built-in one.
+private guardKinds(log: string) -> (string) -> Option[Provider] =
+  k -> if k == "command" then builtinProvider(k) else Some(OrderProvider(log, []))
+
+@test(
+  "the actions triggered on a resource its guards leave alone are dropped from the plan and the apply"
+)
+guardOffDropsActions()
+  val dir = scratchDir("guard-actions")
+  val log = s"$dir/log"
+  val b = GraphBuilder()
+  val web = b.add(node("service", "nginx", 1, [("unless", guardSh("true"))]))
+  val conf = b.add(node("file", "/conf", 2))
+  b.trigger([conf], web, "reload", at(3))
+  val g = b.finish()
+  val p = planWith(engineIn(dir, providers = guardKinds(log)), g)
+  assertEq(bodyOf(planText(p, dir)), " + file /conf")
+  assertEq(p.actions.length, 0)
+  val a = engineIn(dir, providers = guardKinds(log)).apply(p)
+  assertEq(outcomesOf(a), "ok changed")
+  assertEq(a.actions.length, 0)
+  assertEq(textAt(log).trim, "file /conf create")
+  // Nor is the action left pending for a later run.
+  assertEq(fs.exists(pendingIn(dir)), false)
+  // The same graph unguarded runs the reload.
+  val open = GraphBuilder()
+  val web2 = open.add(node("service", "nginx", 1))
+  val conf2 = open.add(node("file", "/conf2", 2))
+  open.trigger([conf2], web2, "reload", at(3))
+  _ = engineIn(dir, providers = guardKinds(log)).apply(
+    planWith(engineIn(dir, providers = guardKinds(log)), open.finish())
+  )
+  assert(textAt(log).contains("nginx reload"), textAt(log))
+  _ = fs.removeDirAll(dir)
+
+// A graph of a command `install` that runs `run` unless `<dir>/flag` exists, then a file `<dir>/a`
+// written unless the program `<dir>/bin/tooly` succeeds.
+private toolGuarded(dir: string, run: string) -> Graph = graphOf(
+  [
+    resourceOf("command", "install", [("run", guardSh(run)), ("creates", PathV(s"$dir/flag"))]),
+    resourceOf(
+      "file",
+      s"$dir/a",
+      [("content", StrV("x")), ("unless", CommandV(s"$dir/bin/tooly", [], None, false))],
+    ),
+  ]
+)
+
+// The script making `<dir>/bin/tooly` a program exiting `code`.
+private makeTool(dir: string, code: int) -> string
+  val tool = sq(s"$dir/bin/tooly")
+  s"printf '#!/bin/sh\\nexit $code\\n' >$tool; chmod +x $tool"
+
+@test(
+  "a guard that cannot run while an earlier resource still to apply may install its program waits for its turn (229)"
+)
+guardWaitsForInstall()
+  val dir = scratchDir("guard-waits")
+  _ = fs.createDirAll(s"$dir/bin")
+  val g = toolGuarded(dir, makeTool(dir, 1))
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)),
+    " > command install /T/flag does not exist\n ~ file /T/a (/T/bin/tooly is not installed yet)",
+  )
+  val a = applyWith(engineIn(dir), g)
+  assertEq(outcomesOf(a), "changed changed")
+  assertEq(textAt(s"$dir/a"), "x")
+  _ = fs.removeDirAll(dir)
+
+@test("a guard run again at the resource's turn may leave it alone, and then no action runs on it")
+guardWaitsThenOff()
+  val dir = scratchDir("guard-waits-off")
+  _ = fs.createDirAll(s"$dir/bin")
+  val a = applyWith(engineIn(dir), toolGuarded(dir, makeTool(dir, 0)))
+  assertEq(outcomesOf(a), "changed ok")
+  assertEq(fs.exists(s"$dir/a"), false)
+  // A trigger's action on it is dropped too.
+  val log = s"$dir/log"
+  val b = GraphBuilder()
+  b.add(
+    resourceOf(
+      "command",
+      "install2",
+      [("run", guardSh(makeTool(dir, 0))), ("creates", PathV(s"$dir/flag2"))],
+    )
+  )
+  _ = fs.remove(s"$dir/bin/tooly")
+  val web = b.add(
+    node("service", "nginx", 2, [("unless", CommandV(s"$dir/bin/tooly", [], None, false))])
+  )
+  val conf = b.add(node("file", "/conf", 3))
+  b.trigger([conf], web, "reload", at(4))
+  val p = planWith(engineIn(dir, providers = guardKinds(log)), b.finish())
+  assertEq(p.actions.length, 1)
+  val applied = engineIn(dir, providers = guardKinds(log)).apply(p)
+  assertEq(outcomesOf(applied), "changed ok changed")
+  assertEq(textAt(log).trim, "file /conf create")
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "a waiting guard that still cannot run at the resource's turn fails it; with no installer, it cannot be planned"
+)
+guardWaitsInVain()
+  val dir = scratchDir("guard-waits-vain")
+  val g = toolGuarded(dir, "true")
+  val a = applyWith(engineIn(dir), g)
+  assertEq(outcomesOf(a), "changed failed")
+  assertEq(whyFailed(a, 1).startsWith("its `unless` command could not be run (status 127): "), true)
+  assertEq(fs.exists(s"$dir/a"), false)
+  _ = fs.writeText(s"$dir/flag", "")
+  assert(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).contains(
+      " x file /T/a cannot be planned: its `unless` command could not be run (status 127)"
+    )
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("only statuses 126 and 127 make a guard wait; any other failure is its answer")
+guardOtherStatus()
+  val dir = scratchDir("guard-status")
+  _ = fs.createDirAll(s"$dir/bin")
+  _ = shOut(makeTool(dir, 125))
+  _ = fs.writeText(s"$dir/flag", "")
+  val g = toolGuarded(dir, "true")
+  assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)), " + file /T/a 1 line")
+  // A program that cannot be executed (126) waits as one not found does.
+  _ = shOut(s"chmod -x ${sq(dir)}/bin/tooly")
+  _ = fs.remove(s"$dir/flag")
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)),
+    " > command install /T/flag does not exist\n ~ file /T/a (/T/bin/tooly is not installed yet)",
+  )
   _ = fs.removeDirAll(dir)
