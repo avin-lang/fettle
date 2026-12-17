@@ -852,6 +852,113 @@ formattedCallChain()
     "val n = xs.map(x -> x).filter(x -> x)\n",
   )
 
+@test("a chain whose first call does not fit after the `=` goes under it, broken before each call")
+formattedChainUnder()
+  // The first call fits under the header, not after it: the chain goes under, so neither the first
+  // call's arguments break nor its receiver stands alone on the header's line.
+  val header = "private named(mounts: [string], others: [string]) -> [string] ="
+  val written = [
+    header,
+    "  mounts",
+    "    .map(m -> mountSource(m))",
+    "    .filter(s -> volumeSource(s) && !others.contains(s))",
+    "    .unique()",
+  ]
+  val chain = [
+    header,
+    "  mounts.map(m -> mountSource(m))",
+    "    .filter(s -> volumeSource(s) && !others.contains(s))",
+    "    .unique()",
+  ]
+  assertEq(stable(src(written)), src(chain))
+  // A long lambda in the first call: before, its arguments broke on the header's line.
+  val lambda = [
+    "private named(mounts: [string]) -> [string] =",
+    "  mounts.map(m -> m.split(\":\").get(0).orElse(\"\").trim())",
+    "    .filter(s -> s != \"\")",
+    "    .unique()",
+  ]
+  assertEq(stable(src(lambda)), src(lambda))
+  assertEq(
+    stable(
+      "private named(mounts: [string]) -> [string] = mounts.map(m -> m.split(\":\").get(0).orElse(\"\").trim()).filter(s -> s != \"\").unique()\n"
+    ),
+    src(lambda),
+  )
+  // A chain written over lines that fits whole after the `=` is joined there.
+  assertEq(
+    stable(
+      src(
+        [
+          "private named(mounts: [string]) -> [string] =",
+          "  mounts",
+          "    .map(m -> m)",
+          "    .unique()",
+        ]
+      )
+    ),
+    "private named(mounts: [string]) -> [string] = mounts.map(m -> m).unique()\n",
+  )
+  // A chain whose first call fits after the `=` breaks there, as before.
+  val after = [
+    "private longer(mounts: [string]) -> [string] = mounts.map(m -> mountSource(m))",
+    "  .filter(s -> volumeSource(s))",
+    "  .unique()",
+    "  .filter(s -> s != \"\")",
+  ]
+  assertEq(stable(src(after)), src(after))
+
+@test("a broken chain in a role's `val`, as an argument and holding a chain in a lambda")
+formattedChainPlaces()
+  val inVal = [
+    "role r(mounts: [string])",
+    "  val ys = mounts.map(m -> mountSource(m))",
+    "    .filter(s -> volumeSource(s))",
+    "    .unique()",
+    "    .filter(s -> s != \"\")",
+  ]
+  assertEq(
+    stable(
+      src(
+        [
+          "role r(mounts: [string])",
+          "  val ys = mounts.map(m -> mountSource(m)).filter(s -> volumeSource(s)).unique().filter(s -> s != \"\")",
+        ]
+      )
+    ),
+    src(inVal),
+  )
+  val argument = [
+    "role r(mounts: [string])",
+    "  file \"/f\"",
+    "    content = f(",
+    "      mounts.map(m -> mountSource(m))",
+    "        .filter(s -> volumeSource(s))",
+    "        .unique()",
+    "        .mkString(\"\"),",
+    "      \"a\",",
+    "    )",
+  ]
+  assertEq(
+    stable(
+      src(
+        [
+          "role r(mounts: [string])",
+          "  file \"/f\"",
+          "    content = f(mounts.map(m -> mountSource(m)).filter(s -> volumeSource(s)).unique().mkString(\"\"), \"a\")",
+        ]
+      )
+    ),
+    src(argument),
+  )
+  // The chain inside a lambda fits on its line and stays whole; only the outer chain breaks.
+  val nested = [
+    "val names = mounts.map(m -> m.split(\":\").get(0).orElse(\"\"))",
+    "  .filter(s -> s.split(\"/\").filter(p -> p != \"\").length() > 1)",
+    "  .unique()",
+  ]
+  assertEq(stable(src(nested)), src(nested))
+
 @test(
   "a function's body that does not fit after its header goes alone on the line under it where it fits there"
 )

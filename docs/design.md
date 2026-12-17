@@ -4546,14 +4546,19 @@ user.
     operators there** (found writing the postgresql package; completes decision 215(a)). A value
     after the `=` of a `val`, a field, an action or a function header, or after a `match` arm's
     `->`, that does not fit on the line goes on the lines under it, a level in, the `=` ending its
-    line, in two cases. (a) It is an operator chain whose first operand would break after the `=`
+    line, in three cases. (a) It is an operator chain whose first operand would break after the `=`
     but fits whole under it, so the chain breaks only at its operators:
     `private hasAny(xs: [string]) -> bool =` then `  xs.filter(x -> …).length()` and `    > 0`,
     and `… -> string =` then `  settingsHeader` and `    + names.map(…).mkString("")`, never the
     first operand hanging on the header line. (b) A line written after the `=` would not fit, and
     the widest line written under it is narrower: a string too long for the line after its `=`
     stands alone under it (`val message =` then `  "…"`), so no line `fmt` writes is longer than
-    one written so by hand. Otherwise the value stays after the `=`, broken as decision 215 breaks
+    one written so by hand. (c) It is a chain of method calls whose first call (with what it is
+    called on and the fields read after it) would not fit after the `=` but fits whole under it, so
+    the chain breaks only before its calls, as 237 (g) breaks one: `… -> [string] =` then
+    `  mounts.map(m -> source(m))`, `    .filter(s -> named(s))` and `    .unique()`, never the
+    receiver alone on the header's line or the first call's arguments broken there with the other
+    calls hanging under them. Otherwise the value stays after the `=`, broken as decision 215 breaks
     it: a bracketed list or call keeps its `(` or `[` on the `=` line, and a chain whose first
     operand fits after the `=` breaks there. Each layout is measured by writing it, so the choice
     holds for whatever the value holds; a value written under its `=` that fits after it is joined.
