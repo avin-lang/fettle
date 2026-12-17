@@ -1362,7 +1362,9 @@ user.
     (`env NAME`, `file PATH`, `command TEXT`, `vault FILE NAME`), or for `literal` and `concat` the
     values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`
     and reads a relative path relative to the project, as `local(…)` does, wherever fettle is run
-    from.
+    from; `secret.command` runs with the project's directory as its working directory (a package's
+    too, the project's being the one that reads it); an inventory's `key` that is a relative path
+    is the project's file likewise, an absolute path and `~/` standing as written.
     A vault is opened, and its passphrase asked for, only when a secret from it is actually read,
     so a run that reads none of its secrets never opens it. A step that carries a secret never shows its error output, and no secret's hash is put in a
     probe. Review with the user.
@@ -1502,7 +1504,8 @@ user.
     copying that line only when its fingerprint is the one shown, so a key that changed in between is
     never recorded; a changed key is refused, its old line to be removed with `ssh-keygen -R`. Review
     with the user.
-60. **Logging in**: agent, then the inventory's `key`, then the configuration's identity files (or
+60. **Logging in**: agent, then the inventory's `key` (a relative path is the project's file, as
+    for `secret.file`, decision 40), then the configuration's identity files (or
     ssh's defaults), a key under a passphrase retried with `FETTLE_SSH_PASSPHRASE` or one typed at the
     terminal, then `password`. A named key that is missing is the error reported. Through a
     `ProxyJump` the session is made by `SshConfig.connect` over a generated configuration (the
