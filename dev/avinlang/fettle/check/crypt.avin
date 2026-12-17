@@ -1,0 +1,154 @@
+module dev.avinlang.fettle.check
+
+import avin.crypto
+import avin.encoding
+
+// The hashes and encodings of the language's text functions that need more than one library call:
+// crypt(3)'s SHA-512 password hash, the digests by name, shell quoting and URL encoding.
+
+// The characters crypt(3) writes a hash and a salt in.
+private val cryptAlphabet: string = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// Why `salt` is no salt of crypt(3)'s SHA-512 hash, or none: 1 to 16 characters of `./0-9A-Za-z`.
+saltProblem(salt: string) -> Option[string]
+  if salt.isEmpty || salt.charCount > 16
+    return Some(s"`passwordHash`'s salt is 1 to 16 characters, and `$salt` has ${salt.charCount}")
+  if !salt.charIterator().toVector.forall(c -> cryptAlphabet.contains(c.toString()))
+    return Some(s"`passwordHash`'s salt is written in `./0-9A-Za-z`, and `$salt` is not")
+  None
+
+// crypt(3)'s SHA-512 hash of `password` with `salt` (`$6$salt$…`, 5000 rounds), as glibc's `crypt`
+// and `mkpasswd -m sha-512 -S salt` write it: the hash `/etc/shadow` holds. `salt` is one
+// `saltProblem` accepts.
+sha512Crypt(password: string, salt: string) -> string
+  val p = password.utf8.toVector
+  val s = salt.utf8.toVector
+  val b = digest512([p, s, p])
+  val a = crypto.Sha512()
+  a.update(p)
+  a.update(s)
+  a.update(repeated(b, p.length))
+  var n = p.length
+  while n > 0
+    a.update(if n % 2 == 1 then b else p)
+    n = n / 2
+  var current = a.finish()
+  val dp = crypto.Sha512()
+  for _ in 0 ..< p.length
+    dp.update(p)
+  val pSeq = repeated(dp.finish(), p.length)
+  val ds = crypto.Sha512()
+  for _ in 0 ..< 16 + unsigned(current(0))
+    ds.update(s)
+  val sSeq = repeated(ds.finish(), s.length)
+  for i in 0 ..< 5000
+    val c = crypto.Sha512()
+    c.update(if i % 2 == 1 then pSeq else current)
+    if i % 3 != 0 then c.update(sSeq)
+    if i % 7 != 0 then c.update(pSeq)
+    c.update(if i % 2 == 1 then current else pSeq)
+    current = c.finish()
+  val out = StringWriter()
+  out.write(s"$$6$$$salt$$")
+  val order = [
+    (0, 21, 42),
+    (22, 43, 1),
+    (44, 2, 23),
+    (3, 24, 45),
+    (25, 46, 4),
+    (47, 5, 26),
+    (6, 27, 48),
+    (28, 49, 7),
+    (50, 8, 29),
+    (9, 30, 51),
+    (31, 52, 10),
+    (53, 11, 32),
+    (12, 33, 54),
+    (34, 55, 13),
+    (56, 14, 35),
+    (15, 36, 57),
+    (37, 58, 16),
+    (59, 17, 38),
+    (18, 39, 60),
+    (40, 61, 19),
+    (62, 20, 41)
+  ]
+  for (x, y, z) in order
+    writeCrypt64(out, (unsigned(current(x)) << 16) | (unsigned(current(y)) << 8) | unsigned(current(z)), 4)
+  writeCrypt64(out, unsigned(current(63)), 2)
+  out.text
+
+// The digest of `text`'s UTF-8 bytes by the hash `name` (`sha1`, `sha512`, `md5`), in lower-case
+// hexadecimal, as `sha1sum`, `sha512sum` and `md5sum` write it.
+digestHex(name: string, text: string) -> string = name match
+  "sha1" ->
+    val h = crypto.Sha1()
+    h.update(text)
+    encoding.toHex(h.finish())
+  "md5" ->
+    val h = crypto.Md5()
+    h.update(text)
+    encoding.toHex(h.finish())
+  _ ->
+    val h = crypto.Sha512()
+    h.update(text)
+    encoding.toHex(h.finish())
+
+// `text` as one word of a POSIX shell, as Python's `shlex.quote` (Ansible's `quote`) writes it: as it
+// is where it holds only characters no shell treats specially, otherwise in single quotes, each `'`
+// in it written `'"'"'`; the empty text is `''`.
+shellQuoted(text: string) -> string
+  val safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./-_"
+  if text.nonEmpty && text.charIterator().toVector.forall(c -> safe.contains(c.toString())) then return text
+  s"'${text.replace("'", "'\"'\"'")}'"
+
+// `text` percent-encoded for a URL, as Jinja's `urlencode` writes a string: every byte of its UTF-8
+// but a letter, a digit, `-`, `.`, `_`, `~` and `/` written `%` and two upper-case hexadecimal digits.
+urlEncoded(text: string, keepSlash: bool = true) -> string
+  val out = StringWriter()
+  for b in text.utf8
+    val n = unsigned(b)
+    val alnum = (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+    val kept = alnum || n == 45 || n == 46 || n == 95 || n == 126 || (keepSlash && n == 47)
+    if kept then out.write(asciiOf(n)) else out.write(s"%${encoding.toHex([b]).toUpper}")
+  out.text
+
+// The one-character text of the ASCII code `n`.
+private asciiOf(n: int) -> string = string.fromUtf8([byte(n)].toArray()) match
+  Ok(t) -> t
+  Err(_) -> ""
+
+// `text` as a name or value of a query string, as Jinja's `urlencode` writes a dict's: percent-encoded
+// with `/` too, and a space written `+`.
+formEncoded(text: string) -> string = urlEncoded(text, false).replace("%20", "+")
+
+// The lines of `text`, as Python's `splitlines` (Ansible's) gives them: split at each `\n`, `\r\n` or
+// `\r`, a line end ending the text making no empty line after it; the empty text has none.
+textLines(text: string) -> List[string]
+  val bare = text.replace("\r\n", "\n").replace("\r", "\n")
+  if bare.isEmpty then return []
+  val cut = if bare.endsWith("\n") then bare.slice(0, bare.byteLength - 1) else bare
+  cut.split("\n").toList
+
+// The digest of the byte strings `parts` one after another.
+private digest512(parts: List[Vector[byte]]) -> Vector[byte]
+  val h = crypto.Sha512()
+  for x in parts
+    h.update(x)
+  h.finish()
+
+// The first `n` bytes of `block` repeated without end.
+private repeated(block: Vector[byte], n: int) -> Vector[byte]
+  val out = Buffer[byte]()
+  for i in 0 ..< n
+    out += block(i % block.length)
+  out.toVector
+
+private unsigned(b: byte) -> int = int(b) & 255
+
+// The low `n` six-bit groups of `w`, lowest first, in crypt(3)'s alphabet.
+private writeCrypt64(out: StringWriter, w: int, n: int)
+  var v = w
+  for _ in 0 ..< n
+    out.write(cryptAlphabet.slice(v & 63, (v & 63) + 1))
+    v = v >> 6

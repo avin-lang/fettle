@@ -2,6 +2,9 @@ module dev.avinlang.fettle.check
 
 import avin.crypto
 import avin.encoding
+import avin.net.{IpAddress}
+import dev.avinlang.json
+import dev.avinlang.json.{Json}
 import avin.regex.{Regex}
 
 import dev.avinlang.fettle.kinds.{normalAbsolute}
@@ -14,15 +17,21 @@ functionsOf(t: Ty) -> List[string]
   val common = ["toString", "orElse", "toJson", "toPrettyJson", "toYaml"]
   val own: List[string] = t match
     StrTy -> [
-      "trim", "toLower", "toUpper", "length", "split", "replace", "startsWith", "endsWith", "contains", "toInt",
-      "basename", "dirname", "toBase64", "fromBase64", "sha256", "matches", "find", "findAll", "groups", "replaceAll"
+      "trim", "toLower", "toUpper", "indent", "length", "split", "replace", "startsWith", "endsWith", "contains",
+      "toInt", "basename", "dirname", "toBase64", "fromBase64", "sha256", "matches", "find", "findAll", "groups",
+      "replaceAll", "sha1", "sha512", "md5", "passwordHash", "splitLines", "shellQuote", "urlEncode", "toBool",
+      "fromJson", "isIpv4", "isIpv6", "network", "inNetwork"
     ]
     PathTy -> ["basename", "dirname"]
     ListTy(_) -> [
-      "length", "contains", "get", "map", "filter", "sortBy", "groupBy", "sort", "unique", "flatten", "mkString"
+      "length", "contains", "get", "map", "filter", "sortBy", "groupBy", "sort", "unique", "flatten", "mkString", "min",
+      "max", "sum", "zip", "toMap"
     ]
     SetTy(_) -> ["length", "contains", "sort"]
-    MapTy(_, _) -> ["length", "contains", "get", "keys", "values", "merge", "toToml", "toIni"]
+    MapTy(_, _) -> [
+      "length", "contains", "get", "keys", "values", "entries", "merge", "mergeDeep", "urlEncode", "toToml", "toIni"
+    ]
+    SecretTy -> ["passwordHash"]
     DataTy(_) | JsonTy -> ["toToml", "toIni"]
     CommandTy -> ["stdin"]
     _ -> []
@@ -48,6 +57,19 @@ fettleName(jinja: string) -> Option[string] = jinja match
   "regex_search" -> Some("find")
   "regex_findall" -> Some("findAll")
   "match" | "search" -> Some("matches")
+  "checksum" -> Some("sha1")
+  "password_hash" -> Some("passwordHash")
+  "dict2items" | "items" -> Some("entries")
+  "items2dict" -> Some("toMap")
+  "selectattr" | "rejectattr" | "select" | "reject" -> Some("filter")
+  "splitlines" -> Some("splitLines")
+  "quote" -> Some("shellQuote")
+  "urlencode" -> Some("urlEncode")
+  "bool" -> Some("toBool")
+  "from_json" -> Some("fromJson")
+  "count" -> Some("length")
+  "ipv4" -> Some("isIpv4")
+  "ipv6" -> Some("isIpv6")
   _ -> None
 
 // Whether a value of type `t` has a text form: what `${…}` interpolates and `toString` writes.
@@ -148,6 +170,94 @@ groupCount(r: Regex) -> int = r.pattern.groupCount
 
 // The pattern an interpolation's `text` stands for in a `re"…"`: the text matched literally.
 quotedPattern(text: string) -> string = Regex.quote(text)
+
+// `text` with each line after the first that holds anything begun with `margin`, as Jinja's `indent`
+// writes it: an empty line stays empty, so no line ends in blanks.
+indentText(text: string, margin: string) -> string
+  val lines = text.split("\n").toList
+  lines.zipWithIndex.map((l, i) -> if i == 0 || l.isEmpty || l == "\r" then l else margin + l).mkString("\n")
+
+// The bool `text` writes, or why it writes none: `true`, `yes`, `on` or `1`, or `false`, `no`, `off`
+// or `0`, in any case, as YAML 1.1 and Ansible's `bool` read a setting; anything else is refused, not
+// taken as false.
+boolOf(text: string) -> Result[bool, string] = text.toLower match
+  "true" | "yes" | "on" | "1" -> Ok(true)
+  "false" | "no" | "off" | "0" -> Ok(false)
+  _ -> Err(s"`toBool` reads `$text`, which is not a bool: `true`, `yes`, `on` or `1`, or `false`, `no`, `off` or `0`")
+
+// Whether `text` is an IPv4 address in dotted decimal (`version` 4) or an IPv6 address (6).
+isIpAddress(text: string, version: int) -> bool = IpAddress.parse(text) match
+  Some(a) -> if version == 4 then a.isIpv4 else a.isIpv6
+  None -> false
+
+// The network `cidr` (`10.1.2.3/24`) is in, written the same way with the host's bits cleared
+// (`10.1.2.0/24`), or why `cidr` is no network.
+networkOf(cidr: string) -> Result[string, string]
+  val (bytes, prefix) = cidrOf(cidr)?
+  val masked = masked(bytes, prefix)
+  IpAddress.fromBytes(masked) match
+    Some(a) -> Ok(s"$a/$prefix")
+    None -> Err(s"`$cidr` is not a network")
+
+// Whether the address `text` is in the network `cidr`, or why either is not what it should be. An
+// address of the other IP version is in no network.
+inNetworkOf(text: string, cidr: string) -> Result[bool, string]
+  val (net, prefix) = cidrOf(cidr)?
+  val a = IpAddress.parse(text) match
+    Some(x) -> x
+    None -> return Err(s"`inNetwork` reads `$text`, which is not an IP address")
+  if a.bytes().length != net.length then return Ok(false)
+  Ok(masked(a.bytes(), prefix) == masked(net, prefix))
+
+// The address and prefix length `cidr` writes, or why it writes none.
+private cidrOf(cidr: string) -> Result[(Vector[byte], int), string]
+  val at = cidr.indexOf("/")
+  val shape = s"`$cidr` is not a network: an address, `/` and a prefix length, as `10.0.0.0/8` or `fd00::/8`"
+  if at < 0 then return Err(shape)
+  val a = IpAddress.parse(cidr.slice(0, at)) match
+    Some(x) -> x
+    None -> return Err(shape)
+  val most = a.bytes().length * 8
+  cidr.slice(at + 1, cidr.byteLength).toIntOption() match
+    Some(n) if n >= 0 && n <= most && !cidr.slice(at + 1, cidr.byteLength).startsWith("+") -> Ok((a.bytes(), n))
+    _ -> Err(s"`$cidr` is not a network: its prefix length is 0 to $most")
+
+// `bytes` with every bit after the first `prefix` cleared.
+private masked(bytes: Vector[byte], prefix: int) -> Vector[byte] = bytes.zipWithIndex.map((b, i) ->
+  val keep = min(max(prefix - i * 8, 0), 8)
+  byte((int(b) & 255) & ((255 << (8 - keep)) & 255))
+)
+
+// The JSON document `text` writes, or why it writes none fettle can hold: a number with a fraction or
+// an exponent is refused, as fettle's one number type is the int.
+jsonValueOf(text: string) -> Result[Json, string]
+  val doc = json.parse(text) match
+    Ok(d) -> d
+    Err(e) -> return Err(s"`fromJson` reads text that is not JSON: ${e.message} at line ${e.line}, column ${e.column}")
+  if holdsReal(doc)
+    return Err("`fromJson` reads a number with a fraction or an exponent, and fettle's numbers are ints")
+  Ok(doc)
+
+private holdsReal(j: Json) -> bool = j match
+  Json.Real(_) -> true
+  Json.Arr(xs) -> xs.exists(x -> holdsReal(x))
+  Json.Obj(ms) -> ms.exists((_, x) -> holdsReal(x))
+  _ -> false
+
+// E0346's message: `indent`'s width is a count of spaces.
+val negativeIndent: string = "`indent` takes how many spaces to put before each line, 0 or more"
+
+// What an interpolation alone on a template's line after the blanks `margin` writes of its `value`:
+// each line after the first indented by them, so a fragment lines up where it is dropped, and a line
+// end ending the value left out where the template's line ends with its own (`ended`); at the end of
+// a template without one, the value's is the text's last line end and stays.
+indentedLine(value: string, margin: string, ended: bool) -> string
+  val bare =
+    if !ended then value
+    else if value.endsWith("\r\n") then value.slice(0, value.byteLength - 2)
+    else if value.endsWith("\n") then value.slice(0, value.byteLength - 1)
+    else value
+  indentText(bare, margin)
 
 private withoutTrailingSlashes(p: string) -> string
   var out = p
