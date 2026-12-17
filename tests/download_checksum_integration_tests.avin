@@ -1,0 +1,62 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.cli.{apply as applyCommand, plan as planCommand}
+import dev.avinlang.fettle.transport.{BecomeTransport, Sudo}
+
+// A `download` checked against its release's published checksum file (decision 310) on the shared
+// debian12 target: jq 1.7.1's binary for the target's machine, its hash read by fettle from the
+// release's `sha256sum.txt` on GitHub, fetched and checked by the host, then left alone. The target
+// reaches the internet, as for Docker's repository.
+
+// jq 1.7.1's release, and the hashes its `sha256sum.txt` lists for the Linux binaries.
+private val jqRelease = "https://github.com/jqlang/jq/releases/download/jq-1.7.1"
+private val jqAmd64 = "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5"
+private val jqArm64 = "4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5"
+
+@test(
+    "ssh target: a download on debian12 is checked against its release's checksum file",
+    timeout: 300,
+)
+downloadFromChecksumFile()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  defer _ = fs.removeDirAll(dir)
+  val target = direct("fettle-debian12", kh).get
+  val (binary, pin) = if outOf(root, "uname -m").trim == "aarch64" then (
+    "jq-linux-arm64",
+    jqArm64,
+  )
+  else ("jq-linux-amd64", jqAmd64)
+  _ = outOf(root, "rm -rf /opt/fettle-sums")
+  _ = outOf(
+    root,
+    "command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl; } >/dev/null 2>&1",
+  )
+  if outOf(root, "command -v curl || true").trim.isEmpty
+    println("skipped: debian12 cannot install curl (no network?)")
+    return
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [
+      "directory \"/opt/fettle-sums\"",
+      "download \"/opt/fettle-sums/jq\"",
+      s"  url = \"$jqRelease/$binary\"",
+      s"  sha256From = \"$jqRelease/sha256sum.txt\"",
+      "  mode = 0o755",
+    ],
+  )
+  val args = boxArgs(dir, kh)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "/opt/fettle-sums/jq --version").trim, "jq-1.7.1")
+  assertEq(outOf(root, "sha256sum /opt/fettle-sums/jq | cut -d' ' -f1").trim, pin)
+  assertEq(planCommand(args), 0)
+  _ = outOf(root, "rm -rf /opt/fettle-sums")
+  _ = t.close()

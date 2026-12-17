@@ -13,11 +13,11 @@ import dev.avinlang.fettle.kinds.{
   pythonError, rebootOnChange, rebootRetriesError, rebootWhenError, recurseFileModeError,
   recurseModeError, recurseNothing, refusedPurge, refusedRecurse, RegexT, ReplacementT,
   requirementError, requirementName, requirementTwice, retriesError, serviceMaskedConflict,
-  sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError, waitAddressError,
-  waitContainsError, waitFieldError, waitStatusEmpty, waitStatusError, waitTargetOf,
-  declaredHostKeys, knownHostError, knownHostName, knownHostPortError, kernelModuleError,
-  moduleParamError, sebooleanError, sefcontextNoRoot, sefcontextPatternError, sefcontextRoot,
-  selinuxModeError, selinuxPolicyError, setypeError
+  sha256BothError, sha256Error, sha256FromError, sysctlKeyError, sysctlValueError, timezoneError,
+  upgradeModeError, waitAddressError, waitContainsError, waitFieldError, waitStatusEmpty,
+  waitStatusError, waitTargetOf, declaredHostKeys, knownHostError, knownHostName,
+  knownHostPortError, kernelModuleError, moduleParamError, sebooleanError, sefcontextNoRoot,
+  sefcontextPatternError, sefcontextRoot, selinuxModeError, selinuxPolicyError, setypeError
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1508,6 +1508,7 @@ class Checker(
     if r.kind == "venv" then venvFields(r)
     if r.kind == "npmPackage" then npmPackage(r)
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
+    if r.kind == "download" then downloadHash(r, set.toVector)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
     if r.kind == "package" then packageHold(r)
@@ -2230,6 +2231,40 @@ class Checker(
           written.flatMap(t -> sha256Error(t)).foreach(
             e -> error("E0275", e, sp, "not a SHA-256 digest")
           )
+        _ -> ()
+
+  // A `download` that sets neither `sha256` nor `sha256From` (`E0245`) or both (`E0442`), and its
+  // `sha256From` written out (without interpolation) as anything but an `https://` URL on one line
+  // (`E0443`). Computed ones are checked when the host is planned, in the same words (decision 310).
+  private downloadHash(r: ResourceDecl, set: Vector[string])
+    val pinned = set.contains("sha256")
+    val from = set.contains("sha256From")
+    if !pinned && !from
+      error(
+        "E0245",
+        "a `download` needs the field `sha256` or `sha256From`",
+        r.span,
+        "no `sha256` or `sha256From`",
+      )
+    for s in r.body
+      s match
+        FieldS("sha256From", StrE(parts, _, sp), _) ->
+          if pinned then error(
+            "E0442",
+            sha256BothError,
+            sp,
+            "`sha256` is set too",
+            "keep `sha256` to pin the file in the program, the stronger form",
+          )
+          val written: Option[string] = parts match
+            [TextP(text)] -> Some(text)
+            [] -> Some("")
+            _ -> None
+          written.flatMap(t -> sha256FromError(t)).foreach(
+            e -> error("E0443", e, sp, "not an https URL")
+          )
+        FieldS("sha256From", _, sp) if pinned ->
+          error("E0442", sha256BothError, sp, "`sha256` is set too")
         _ -> ()
 
   // A `lineInFile`'s `replaces` and a `blockInFile`'s `insertAfter` and `insertBefore`, checked where
