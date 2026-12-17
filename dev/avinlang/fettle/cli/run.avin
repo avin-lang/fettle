@@ -7,8 +7,8 @@ import avin.time.{Duration}
 import avin.threads.{Mutex, withTimeout}
 
 import dev.avinlang.fettle.engine.{
-  Applied, Context, Engine, Plan, applyLockAt, locked, lockWait, pendingRecordAt, providersWith,
-  reveal, thisBoot, thisRun, waitingLine
+  Applied, Checksums, Context, Engine, Plan, applyLockAt, locked, lockWait, pendingRecordAt,
+  providersWith, reveal, thisBoot, thisRun, waitingLine
 }
 
 import dev.avinlang.fettle.eval.{evaluate}
@@ -416,6 +416,7 @@ private planned(
     stopOnFailure: bool,
     part: Selection,
     lockFor: Option[(bool) -> Result[Transport, string]] = None,
+    checksums: Checksums = Checksums(),
 ) -> Result[(Engine, Plan), string]
   val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
   val e = evaluate(
@@ -442,6 +443,7 @@ private planned(
     facts.root,
     file -> sourceBytes(file),
     v -> reveal(v, (file, secret) -> vaults.secret(file, secret), x -> under(p.root, x)),
+    checksums,
   )
   val engine = Engine(
     reached,
@@ -535,6 +537,7 @@ private hostWork(
     config: Option[ssh.SshConfig],
     a: RunArgs,
     lock: bool,
+    checksums: Checksums,
 ) -> HostWork[HostPlan, HostApplied] = out ->
   var opened: Option[Transport] = None
   val reachAndPlan = () -> transportOf(t, config) match
@@ -559,6 +562,7 @@ private hostWork(
         a.stopOnFailure,
         a.part,
         lockFor,
+        checksums,
       ) match
         Ok(x) -> Ok(x)
         Err(why) ->
@@ -627,9 +631,11 @@ private run(
     lock: bool,
 ) -> Result[Ran, Refused]
   val r = prepared(a, sources)?
+  // The checksum files the run's downloads name, fetched once for every host (decision 310).
+  val checksums = Checksums()
   val (made, applied) = fanOut(
     a.parallel,
-    r.ts.map(t -> hostWork(r.p, r.vaults, t, r.config, a, lock)),
+    r.ts.map(t -> hostWork(r.p, r.vaults, t, r.config, a, lock, checksums)),
     decide,
     rollout = rolloutOf(r.ts, a.maxFailures),
     planFailed = planFailed,

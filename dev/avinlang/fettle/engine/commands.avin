@@ -1,7 +1,11 @@
 module dev.avinlang.fettle.engine
 
 import dev.avinlang.fettle.graph.{BoolV, CommandV, IntV, ListV, Node, SecretV, StrV, Value}
-import dev.avinlang.fettle.kinds.{failTextEmpty, okStatusError, sha256Error}
+
+import dev.avinlang.fettle.kinds.{
+  failTextEmpty, okStatusError, sha256BothError, sha256Error, sha256FromError, sha256NeitherError
+}
+
 import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
 
 // The providers of `command` and `download`.
@@ -18,7 +22,8 @@ import dev.avinlang.fettle.shell.{Command, Output, Program, Shell, quote}
 // A download's probe is the file's (the same as `file`'s) and which of `curl` and `wget` the host
 // has. It is fetched into a temporary file beside its place, its SHA-256 checked, its owner, group
 // and mode set, and only then moved over the target, so a hash that does not match leaves the
-// target as it was.
+// target as it was. The hash is its `sha256`, or the one its `sha256From` checksum file lists for
+// it (`checksums.avin`).
 
 // The line of shell running the command `c` (a `cmd(…)` or an `sh"…"`) as `user` (empty for the
 // login): a program as its quoted words, shell text through `/bin/sh -c`, and for a user `su -s
@@ -252,6 +257,23 @@ private sha256Of(node: Node) -> Result[string, string]
     Some(e) -> Err(e)
     None -> Ok(h.toLower)
 
+// The SHA-256 the download `node` is checked against, and the URL of the checksum file it was read
+// from when it was (`sha256From`, decision 310): exactly one of `sha256` and `sha256From` is
+// declared. A checksum file is read through `ctx`, once a run.
+private wantedHash(node: Node, ctx: Context) -> Result[(string, Option[string]), string] = (
+  text(node, "sha256"),
+  text(node, "sha256From"),
+) match
+  (Some(_), Some(_)) -> Err(sha256BothError)
+  (None, None) -> Err(sha256NeitherError)
+  (Some(_), None) -> Ok((sha256Of(node)?, None))
+  (None, Some(from)) ->
+    sha256FromError(from) match
+      Some(e) -> return Err(e)
+      None -> ()
+    val name = checksumFileName(urlOf(node)?)?
+    Ok((hashFromSums(ctx.checksumFile(from)?, name, from)?, Some(from)))
+
 // Whether the host can fetch: the probe found `curl` or `wget`.
 private fetchable(fetcher: string) -> Result[string, string] =
   if fetcher == "curl" || fetcher == "wget" then Ok(fetcher) else Err(
@@ -270,7 +292,7 @@ class DownloadProvider(): Provider
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val url = urlOf(node)?
-    val sha = sha256Of(node)?
+    val (sha, from) = wantedHash(node, ctx)?
     if outputs.length != 2 then return Err("the probe gave no output")
     val (f, probed) = found([outputs(0)])?
     val fetcher = readProbed(outputs(1).stdout).value("fetcher")
@@ -278,7 +300,10 @@ class DownloadProvider(): Provider
     f.kind match
       "absent" ->
         _ = fetchable(fetcher)?
-        Ok(Delta(Create, ([s"from $url"] ++ declaredAttributes(node)).mkString(", "), [], None, p))
+        val source = from match
+          Some(f) -> s"from $url (sha256 ${shortHash(sha)} from $f)"
+          None -> s"from $url"
+        Ok(Delta(Create, ([source] ++ declaredAttributes(node)).mkString(", "), [], None, p))
       "link" ->
         _ = fetchable(fetcher)?
         Ok(
@@ -315,7 +340,7 @@ class DownloadProvider(): Provider
       val lines = changedAttributeLines(node, p, delta.changes)?
       return Ok([Step(script(lines), Array.empty[byte](), lines.trim)])
     val url = quote(urlOf(node)?)?
-    val sha = sha256Of(node)?
+    val (sha, _) = wantedHash(node, ctx)?
     val get = if delta.current.value(
       "fetcher"
     ) == "curl" then s"curl -fsSL -o \"$$t\" $url" else s"wget -q -O \"$$t\" $url"

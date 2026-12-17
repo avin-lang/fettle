@@ -1,0 +1,126 @@
+module dev.avinlang.fettle.engine
+
+import avin.collections.mutable.{Map as Table}
+import avin.net.http.{Client, Request}
+import avin.threads.{Mutex}
+import avin.time
+import avin.time.{Duration}
+
+// A download's published checksum file (decision 310). The file at a `download`'s `sha256From` is
+// fetched by the machine fettle runs on, as a repository's key is (decision 275), once a run for
+// every host that names it, and the line for the download's file name read from it: the
+// `sha256sum` and `shasum` format (`<hash>  <name>`, `<hash> *<name>`), or a file holding one bare
+// hash. The host then checks what it fetches against that hash, as against a `sha256`. A file that
+// cannot be fetched, lists no line for the name, or lists it with two different hashes stops the
+// download from being planned: there is never a download without a hash to check.
+
+// How long a checksum file's fetch may take: connecting (with the TLS handshake), and the whole of
+// it, redirects and the body included.
+private val sumsConnectTimeout = time.seconds(30)
+private val sumsTotalTimeout = time.seconds(60)
+
+// The most a checksum file may be: a release's lists a line for each of its files, a few hundred
+// at most.
+private val sumsMaxBytes: long = 4194304
+
+// The text of the checksum file at `url`, fetched by this machine within `total`; an error names
+// the URL. A status other than `2xx` (after redirects) is an error, as `curl -f` makes it.
+fetchChecksumFile(url: string, total: Duration = sumsTotalTimeout) -> Result[string, string]
+  val client = Client(keepAlive = false, maxResponseBytes = sumsMaxBytes)
+  val request = Request("GET", url)
+    .withConnectTimeout(sumsConnectTimeout)
+    .withTotalTimeout(total)
+    .withoutDecoding()
+  val response = client.send(request).mapErr(
+    e -> s"the checksum file $url cannot be fetched: ${e.message}"
+  )?
+  if response.status < 200 || response.status > 299
+    return Err(
+      s"the checksum file $url cannot be fetched: the server answered ${response.status} ${response.reason}"
+    )
+  Ok(string.fromUtf8Lossy(response.body))
+
+// The name a download's `url` is listed under in a checksum file: the URL's last path segment,
+// without its query or fragment.
+checksumFileName(url: string) -> Result[string, string]
+  var end = url.byteLength
+  val q = url.indexOf("?")
+  if q >= 0 && q < end then end = q
+  val f = url.indexOf("#")
+  if f >= 0 && f < end then end = f
+  val path = url.slice(0, end)
+  val slash = path.lastIndexOf("/")
+  val name = if slash >= 0 then path.slice(slash + 1, path.byteLength) else path
+  if name.isEmpty then Err(
+    s"the URL `$url` ends in no file name to look up in a checksum file"
+  )
+  else Ok(name)
+
+// Whether `h` is a SHA-256 digest: 64 hexadecimal digits, in either case.
+private isDigest(h: string) -> bool =
+  h.byteLength == 64 && h.forall(c -> '0' <= c <= '9' || 'a' <= c <= 'f' || 'A' <= c <= 'F')
+
+// The last segment of the path `p`, as a checksum file lists a file under a directory.
+private baseName(p: string) -> string
+  val slash = p.lastIndexOf("/")
+  if slash >= 0 then p.slice(slash + 1, p.byteLength) else p
+
+// The SHA-256 (lower case) that the checksum file `text`, fetched from `url`, lists for the file
+// `name`. A line is `<hash>  <name>` or `<hash> *<name>` (`sha256sum`'s text and binary forms,
+// `shasum`'s too), the name matched by its last path segment (`./dist/app.tar.gz` lists
+// `app.tar.gz`); a line ends in `\n` or `\r\n`, and an empty line or one starting with `#` is
+// skipped. A file holding only one bare hash is that hash, whatever the name. No line for `name`,
+// one whose hash is no SHA-256, or two lines giving it different hashes is an error.
+hashFromSums(text: string, name: string, url: string) -> Result[string, string]
+  val lines = text.split("\n").map(
+    l -> if l.endsWith("\r") then l.slice(0, l.byteLength - 1) else l
+  )
+  val kept = lines.map(l -> l.trim).filter(l -> l.nonEmpty && !l.startsWith("#"))
+  if kept.length == 1 && isDigest(kept(0)) then return Ok(kept(0).toLower)
+  val found = Buffer[string]()
+  for line in kept
+    val sp = line.indexWhere(c -> c == ' ' || c == '\t')
+    if sp < 0 then continue
+    val hash = line.slice(0, sp)
+    var listed = line.slice(sp + 1, line.byteLength).trim
+    if listed.startsWith("*") then listed = listed.slice(1, listed.byteLength)
+    if baseName(listed) != name then continue
+    if !isDigest(hash) then return Err(
+      s"the checksum file $url lists `$name` with `$hash`, which is not a SHA-256 digest"
+    )
+    val h = hash.toLower
+    if !found.contains(h) then found += h
+  if found.isEmpty then Err(s"the checksum file $url lists no `$name`")
+  else if found.length > 1 then Err(
+    s"the checksum file $url lists `$name` with ${found.length} different SHA-256s: ${found.mkString(", ")}"
+  )
+  else Ok(found(0))
+
+// The checksum files a run has fetched, by URL, shared by the run's hosts, each on a thread of its
+// own: a file is fetched once a run, by the first host that asks for it, while the others asking
+// for it wait, so every host checks its download against the same hash. A fetch that failed stays
+// failed for the run. A URL whose entry is `None` is being fetched.
+class Checksums(): Sendable
+  private val fetched: Mutex[Table[string, Option[Result[string, string]]]] = Mutex(Table())
+  private val ready = fetched.condition()
+
+  // The text of the checksum file at `url`, read by `fetch` on the first ask of the run.
+  textOf(url: string, fetch: (string) -> Result[string, string]) -> Result[string, string]
+    val first = fetched.with(t -> t.get(url) match
+      Some(_) -> false
+      None ->
+        t(url) = None
+        true
+    )
+    if first
+      val r = fetch(url)
+      fetched.with(t ->
+        t(url) = Some(r)
+        ready.notifyAll()
+      )
+      return r
+    fetched.with(t ->
+      while t.get(url).exists(x -> x.isEmpty)
+        ready.wait()
+      t.get(url).flatten.getOrElse(Err(s"the checksum file $url cannot be fetched"))
+    )

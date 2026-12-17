@@ -616,14 +616,17 @@ val commandKind: KindSpec = KindSpec(
   ["run"],
 )
 
-// A single file fetched from a URL and pinned by its SHA-256 (section 10, decision 17).
+// A single file fetched from a URL and pinned by its SHA-256 (section 10, decision 17): the hash
+// written in `sha256`, or read from the published checksum file at `sha256From` (decision 310). It
+// needs exactly one of the two, which the checker asks for.
 val downloadKind: KindSpec = KindSpec(
   "download",
   PathT,
   "Download",
   [
     FieldSpec("url", StringT, required = true),
-    FieldSpec("sha256", StringT, required = true),
+    FieldSpec("sha256", StringT),
+    FieldSpec("sha256From", StringT),
     FieldSpec("owner", StringT),
     FieldSpec("group", StringT),
     FieldSpec("mode", ModeT),
@@ -935,6 +938,25 @@ sha256Error(hash: string) -> Option[string] =
   else Some(
     s"`sha256` is a SHA-256 digest, 64 hexadecimal digits, and `$hash` is not one: what is fetched is checked against it"
   )
+
+// Why a `download` declaring both `sha256` and `sha256From` is refused, at check and at plan.
+val sha256BothError: string =
+  "a `download` takes its SHA-256 from `sha256` or from `sha256From`, not both: `sha256` pins the file itself, `sha256From` names the checksum file to read it from"
+
+// Why a `download` declaring neither `sha256` nor `sha256From` is refused, at plan.
+val sha256NeitherError: string = "a `download` needs the field `sha256` or `sha256From`"
+
+// Why a `download`'s `sha256From` is not an `https://` URL on one line, or `None` when it is one
+// (decision 310): the checksum file is what the download is checked against, so it is fetched only
+// over TLS.
+sha256FromError(url: string) -> Option[string] =
+  if !url.startsWith("https://") || url.byteLength == 8 then Some(
+    s"`sha256From` is the https URL of a checksum file, and `$url` is not one: the file says what the download must hash to, so it is fetched only over TLS"
+  )
+  else if url.exists(c -> int(c) <= 32 || int(c) == 127) then Some(
+    s"the URL `$url` holds a space or a control character"
+  )
+  else None
 
 // Why a command's `okStatus` is refused, at check and at plan: `why` says what is wrong with it.
 okStatusError(why: string) -> string =

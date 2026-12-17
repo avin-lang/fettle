@@ -5204,3 +5204,33 @@ user.
     the others: `fettle facts` shows their count (`packages  612 installed`), `--json` writes them,
     and facts an earlier fettle wrote without them make a call E0490, which says to write them
     again. A host with none of those managers has no packages, so every call is `false`.
+
+310. **A `download` may take its SHA-256 from the release's published checksum file:
+    `sha256From = "https://…/SHA256SUMS"`** (user, 2026-12-17; Ansible's `get_url` with
+    `checksum: sha256:<url>`). (a) **The field**: `sha256From` says what it gives (the `sha256`)
+    and where it comes from, sits beside `sha256` in the table, and reads as the alternative to it;
+    a download declares exactly one of the two: neither is E0245, both is E0442, at `fettle
+    check` and in the same words at plan. (b) **Who fetches what**: the machine fettle runs on
+    fetches the checksum file, as it fetches a repository's key (275), and finds the line for the
+    download's file name, the last segment of `url`'s path without its query or fragment: `sha256sum`'s and
+    `shasum`'s `<hash>  <name>` and `<hash> *<name>`, the listed name matched by its last segment
+    (`./dist/app.tar.gz` lists `app.tar.gz`), `\r\n` read as `\n`, empty lines and `#` lines
+    skipped; a file holding one bare hash is that hash. The host then fetches the download and
+    checks it against that hash exactly as against a `sha256` (48). (c) **Trust**: `sha256From`
+    is an `https://` URL on one line, or E0443 (computed ones at plan). What it trusts is the
+    checksum site's TLS certificate and whoever can publish there: a release replaced together
+    with its checksum file is accepted. A `sha256` written in the program pins the file itself and
+    stays the stronger form; `sha256From` suits a version that moves with a variable. (d)
+    **Errors**: a checksum file that cannot be fetched (with its URL and the status or the cause),
+    lists no line for the name, lists it with a hash that is no SHA-256, or lists it with two
+    different hashes (`linux/amd64/app` and `linux/arm64/app` under one name) makes the download
+    one that cannot be planned, which stops the host's plan; no case falls through to an unchecked
+    fetch. A name listed twice with one hash is that hash. (e) **Plan**: the resolved hash's first
+    12 digits and the file it came from, `+ download /usr/local/bin/app from https://…/app.tar.gz
+    (sha256 0123456789ab from https://…/SHA256SUMS)`; a file to fetch again shows `(sha256 <old>
+    -> <new>)` as with `sha256`. (f) **Once a run**: the run's hosts share one table of fetched
+    checksum files, so each URL is fetched once a run, by the first host to ask while the others
+    asking for it wait, and every host and
+    every download naming it checks against the same text even if the file is republished during
+    the run; a failed fetch stays failed for the run. It is fetched at every plan, the file in
+    sync included, since a new release changes the line.
