@@ -4809,3 +4809,39 @@ user.
     `ref` names); `ref` anywhere but a kind's parameter, a list or an optional of one (a role's,
     a function's or a type's parameter, a function's result, a map's key or value) is E0336, its
     help to write `string`, since only a resource's field orders anything.
+290. **A function's parameters take a tuple apart, as `for`'s pattern does** (user, 2026-12-16;
+    a gap met writing the template tests). `env.entries().map((k, v) -> "$k=$v")`. (a) **Syntax**:
+    a parameter is a name, `_`, or, in parentheses, a tuple of parameters at any depth:
+    `x -> …`, `_ -> …`, `(k, v) -> …`, `((host, port), weight) -> …`, `((k, v)) -> …`. Only these
+    shapes: a parameter cannot test a value (no literal, variant or `|`), as a function given to
+    `map` must take every element. (b) **Telling one parameter from several, by `for`'s rule**: a
+    collection function gives its function one value, the element. One parameter binds it whole, a
+    tuple too, as `for x in` does (`(x) -> …` is `x -> …`); several bind the parts of a tuple
+    element, as `for (k, v) in` does, so `(k, v) -> …` is `((k, v)) -> …`. Parameters that do not fit
+    the element are `for`'s error, E0203 (`a pattern of 3 values cannot match a `(string, int)``);
+    no parameters at all is E0239. (c) **A `replacement` function** (`replaceAll`, `replaceInFile`)
+    is given one `string` for each group, not a tuple: each parameter is a name or `_` for a group
+    it does not read; a tuple there is E0381. (d) `fettle fmt` writes the parameters as they were
+    written, one name without parentheses.
+291. **A `val` may have its type written: `val ports: [int] = []`** (user, 2026-12-16; a gap met
+    writing the template tests, where a function `nothing() -> [int] = []` stood in for it).
+    Everywhere a `val` binds a value: at the top of a file, `private` or not, in a role's or a
+    function's block, and in a kind's block. (a) The type is checked by a function's result
+    type's rule: the value is checked expecting it, so an empty list, an empty map and `none` take
+    it, a map literal written for a `json` is a `json` (273), and a value it does not accept is
+    E0203 (``ports` is a `[int]`, but this is a `[string]``). The name has the written type, not the
+    value's, and a list given for a `Set[T]` becomes that set, as it does for a parameter. (b) A
+    `val` that names a resource or a role call (`val site = file "/a"`, `val db = postgres() after
+    x`) has no type to write; one written before such a value does not parse. (c) A pattern that is
+    a tuple may have a type only where the language writes one for a tuple, which it does not yet,
+    so `val (a, b): T` is E0203 for any `T` written today. (d) `fettle fmt` writes `name: T` as
+    written.
+292. **An expression's type may be written: `(e: T)`** (user, 2026-12-16): `([]: [int])`,
+    `(none: string?)`, `(base: json)`. In parentheses only, so it never reads as a map literal's
+    `key: value`. (a) `T` must accept `e` by 291's rule, the value checked expecting `T`; one it
+    does not accept is E0380, naming both types (`a `string` cannot be given the type `int``),
+    its help what a `json` holds where `T` is one; a secret given a `json` stays E0210. (b) The
+    other forms in parentheses keep their meaning: `(x)` is `x`, `(a, b)` and `(a,)` tuples,
+    `(k, v) -> …` a function, `name = (e: T)` a named argument; a tuple's item cannot be ascribed
+    without its own parentheses (`(1: int, 2)` does not parse; `((1: int), 2)` does). (c) Its value
+    is `e`'s, a list given for a `Set[T]` becoming that set. (d) `fettle fmt` writes `(e: T)`.

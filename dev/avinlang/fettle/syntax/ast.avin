@@ -57,8 +57,11 @@ data Expr
   // `for p in xs [if cond] yield e`.
   ForE(pattern: Pattern, over: Expr, filter: Option[Expr], body: Expr, span: Span)
   WithE(target: Expr, fields: List[FieldInit], span: Span)
-  // `x -> body`, only as an argument of a built-in collection function.
-  LambdaE(params: List[string], body: Expr, span: Span)
+  // `x -> body` or `(p, q) -> body`, only as an argument of a built-in collection function or a
+  // `replacement`. Each parameter is a name, `_`, or a tuple of them, which takes a tuple apart.
+  LambdaE(params: List[Pattern], body: Expr, span: Span)
+  // `(e: T)`: `e` as a `T`, which must accept it.
+  AscribeE(value: Expr, declared: TypeExpr, span: Span)
   // `fail "message"`: evaluation stops for this host at this span.
   FailE(message: Expr, span: Span)
   // `subject is pattern`: whether the pattern matches; the pattern binds no names.
@@ -85,7 +88,8 @@ data StmtArm(pattern: Pattern, body: List[Stmt], span: Span)
 data Stmt
   // A resource, bound by `val name =` when `name` is not empty.
   ResourceS(decl: ResourceDecl, name: string, span: Span)
-  ValS(pattern: Pattern, value: Expr, span: Span)
+  // `val pattern[: T] = value`.
+  ValS(pattern: Pattern, declared: Option[TypeExpr], value: Expr, span: Span)
   // A role called in statement position, optionally after other resources, optionally bound.
   CallS(call: Expr, after: List[Expr], name: string, span: Span)
   IfS(cond: Expr, thenS: List[Stmt], elseS: List[Stmt], span: Span)
@@ -133,7 +137,7 @@ impl KindDecl
     out += "probe"
     for s in body
       s match
-        ValS(p, v, _) if mentions(v, out.toList) -> out ++= patternNames(p)
+        ValS(p, _, v, _) if mentions(v, out.toList) -> out ++= patternNames(p)
         _ -> ()
     out.toList.tail
 
@@ -145,6 +149,14 @@ patternNames(p: Pattern) -> List[string] = p match
   TupleP(items, _) -> items.flatMap(i -> patternNames(i))
   LitP(_, _) -> []
   AltP(alts, _) -> alts.flatMap(a -> patternNames(a))
+
+// The names a function's parameters bind, one for each: a name, or `_` for a parameter that is not
+// one. Only a `replacement`'s function, whose parameters the checker has made names, is read so.
+lambdaNames(ps: List[Pattern]) -> List[string] = ps.map(
+  p -> p match
+    BindP(n, _) -> n
+    _ -> "_"
+)
 
 // Whether `e` names one of `names` anywhere in it. No binding inside it shadows a name around it,
 // so every such name it holds is that one.
@@ -167,6 +179,7 @@ mentions(e: Expr, names: List[string]) -> bool = e match
     mentions(over, names) || filter.exists(c -> mentions(c, names)) || mentions(body, names)
   WithE(t, fields, _) -> mentions(t, names) || fields.exists(f -> mentions(f.value, names))
   LambdaE(_, body, _) -> mentions(body, names)
+  AscribeE(x, _, _) -> mentions(x, names)
   FailE(m, _) -> mentions(m, names)
   IsE(x, _, _) -> mentions(x, names)
   _ -> false
@@ -176,8 +189,9 @@ private partsMention(parts: List[StrPart], names: List[string]) -> bool = parts.
   LineP(x, _, _) -> mentions(x, names)
   TextP(_) -> false)
 
-// A top-level `[private] val pattern = value`; `private` keeps the names it binds inside its module.
-data ValDecl(pattern: Pattern, value: Expr, isPrivate: bool, span: Span)
+// A top-level `[private] val pattern[: T] = value`; `private` keeps the names it binds inside its
+// module.
+data ValDecl(pattern: Pattern, declared: Option[TypeExpr], value: Expr, isPrivate: bool, span: Span)
 
 // `apply target [as h] -> calls`.
 data ApplyDecl(target: string, alias: string, calls: List[Expr], span: Span)
@@ -252,7 +266,7 @@ impl Stmt
   // Where the statement stands.
   extent -> Span = self match
     ResourceS(_, _, x) -> x
-    ValS(_, _, x) -> x
+    ValS(_, _, _, x) -> x
     CallS(_, _, _, x) -> x
     IfS(_, _, _, x) -> x
     ForS(_, _, _, x) -> x
@@ -290,6 +304,7 @@ impl Expr
     ForE(_, _, _, _, s) -> s
     WithE(_, _, s) -> s
     LambdaE(_, _, s) -> s
+    AscribeE(_, _, s) -> s
     FailE(_, s) -> s
     IsE(_, _, s) -> s
 
@@ -311,6 +326,7 @@ subExprs(e: Expr) -> List[Expr] = e match
   ForE(_, over, filter, body, _) -> over :: filter.toList ++ [body]
   WithE(t, fields, _) -> t :: fields.map(f -> f.value)
   LambdaE(_, body, _) -> [body]
+  AscribeE(x, _, _) -> [x]
   FailE(m, _) -> [m]
   IsE(x, _, _) -> [x]
   _ -> []

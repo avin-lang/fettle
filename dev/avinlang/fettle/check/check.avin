@@ -23,13 +23,13 @@ import dev.avinlang.fettle.graph.{
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InSingle}
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
-  DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, LineP,
-  FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP,
-  MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, RefT,
-  ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE,
-  TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, ProgramKinds,
-  ProgramTypes, Scopes, qualified, shellHoles, shownType
+  ActionS, AfterS, AltP, ApplyD, Arg, AscribeE, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
+  commandWords, DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr,
+  ExprP, LineP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE,
+  ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE,
+  RefT, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP,
+  TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, lambdaNames, mentions, patternNames,
+  ProgramKinds, ProgramTypes, Scopes, qualified, shellHoles, shownType
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -697,7 +697,7 @@ class Checker(
         val t = valType(n)
         if !x.isPrivate then exposed(t, s"the value `$n`", "its value", s)
       p ->
-        scoped(bindPattern(p, expr(x.value, [], None), false), [])
+        scoped(bindPattern(p, valValue(p, x.declared, x.value, []), false), [])
         ()
     ApplyD(x) ->
       val vars = targetVars(x.target, x.span)
@@ -830,7 +830,7 @@ class Checker(
     val vals = Buffer[Local]()
     for (s, i) in k.body.zipWithIndex
       laterVals = k.body.drop(i + 1).flatMap(x -> x match
-        ValS(p, _, _) -> patternNames(p)
+        ValS(p, _, _, _) -> patternNames(p)
         _ -> [])
       s match
         FieldS(name, value, sp) ->
@@ -862,8 +862,8 @@ class Checker(
           actions += name
           mismatch(expr(value, plain, Some(CommandTy)), CommandTy, value, s"the action `$name`")
           withoutProbe(value, s"the action `$name`", "an action runs whatever the probe found", readers)
-        ValS(p, value, _) ->
-          val bound = bindPattern(p, expr(value, withProbe, None), true)
+        ValS(p, declared, value, _) ->
+          val bound = bindPattern(p, valValue(p, declared, value, withProbe), true)
           for l in bound
             // `probe` is bound already, the probe's result, which `scoped` reports.
             if l.name != "probe" && kindPartsAll.contains(l.name)
@@ -910,6 +910,19 @@ class Checker(
           s"$why; compute what it needs from the kind's parameters"
         )
 
+  // The type of what the `val` binding `p` binds: the type written after it, which must accept the
+  // value as a function's result type does (an empty list, map or `none` taking it), or else the
+  // value's own.
+  private valValue(p: Pattern, declared: Option[TypeExpr], value: Expr, env: List[Local]) -> Ty = declared match
+    Some(t) ->
+      val r = resolveType(t)
+      val what = p match
+        BindP(n, _) -> s"`$n`"
+        _ -> "this `val`'s value"
+      mismatch(expr(value, env, Some(r)), r, value, what)
+      r
+    None -> expr(value, env, None)
+
   // The type of a top-level `val`, worked out on first use.
   private valType(name: string) -> Ty
     find(name, m -> m.vals.get(name).map(v -> (qualified(m.name, name), v))) match
@@ -919,7 +932,7 @@ class Checker(
           None -> ()
         if computing.contains(q) then return ErrTy
         computing += q
-        val t = inScopeOf(v.span.file, () -> expr(v.value, [], None))
+        val t = inScopeOf(v.span.file, () -> valValue(v.pattern, v.declared, v.value, []))
         computing.remove(computing.length - 1)
         valTypes(q) = t
         t
@@ -1014,7 +1027,7 @@ class Checker(
 
   private stmtSpan(s: Stmt) -> Span = s match
     ResourceS(_, _, x) -> x
-    ValS(_, _, x) -> x
+    ValS(_, _, _, x) -> x
     CallS(_, _, _, x) -> x
     IfS(_, _, _, x) -> x
     ForS(_, _, _, x) -> x
@@ -1051,9 +1064,7 @@ class Checker(
     ResourceS(r, name, sp) ->
       val t = resource(r, env, where)
       if name.isEmpty then [] else [Local(name, t, sp, true)]
-    ValS(p, value, _) ->
-      val t = expr(value, env, None)
-      bindPattern(p, t, true)
+    ValS(p, declared, value, _) -> bindPattern(p, valValue(p, declared, value, env), true)
     CallS(call, after, name, sp) ->
       if !where.inKind.isEmpty
         error("E0234", "a role cannot be called inside a resource's block", sp, "role call")
@@ -1777,9 +1788,9 @@ class Checker(
               s"${count(ps.length)} ${if ps.length == 1 then "parameter" else "parameters"}",
               "write one parameter for each group, in order: `(key, value) -> \"$key = $value\"`"
             )
-          val inner = scoped(ps.map(p -> Local(p, StrTy, ls, false)), env)
+          val inner = scoped(groupParams(ps), env)
           fieldMismatch(expr(body, inner, Some(StrTy)), StrTy, body, r.kind, "replacement")
-          splicedOnly(body, ps, true)
+          splicedOnly(body, lambdaNames(ps), true)
         FieldS("replacement", value, _) ->
           fieldMismatch(expr(value, env, Some(StrTy)), StrTy, value, r.kind, "replacement")
         _ -> ()
@@ -2306,6 +2317,26 @@ class Checker(
         oneName(actual, expected)
       )
 
+  // Reports `(e: T)` where `T`, `declared`, does not accept `e`, whose type is `actual`: by the rule
+  // a `val`'s type follows, its message naming both types (decision 292).
+  private ascribed(actual: Ty, declared: Ty, e: Expr)
+    if fits(actual, declared) then return
+    if holdsJson(declared) && holdsSecret(actual)
+      mismatch(actual, declared, e, "this")
+      return
+    val help =
+      if holdsJson(
+        declared
+      ) then "a `json` is a string, int, bool, path or `none`, or a list of them or a map of them by `string` keys"
+      else oneName(actual, declared)
+    error(
+      "E0380",
+      s"${quotedWithArticle(actual.shown)} cannot be given the type `${declared.shown}`",
+      e.extent,
+      s"${article(actual.shown)} ${actual.shown}",
+      help
+    )
+
   // What tells `actual` from `expected`, two types a message shows alike: a type of the root module
   // and the language's own of its name.
   private oneName(actual: Ty, expected: Ty) -> string =
@@ -2518,6 +2549,10 @@ class Checker(
           s"a ${other.shown}"
         )
       t
+    AscribeE(x, t, _) ->
+      val r = resolveType(t)
+      ascribed(expr(x, env, Some(r)), r, x)
+      r
     LambdaE(_, _, s) ->
       error(
         "E0239",
@@ -3207,7 +3242,7 @@ class Checker(
               s"${count(ps.length)} ${if ps.length == 1 then "parameter" else "parameters"}",
               "write one parameter for each group, in order: `(major, minor) -> \"$minor.$major\"`"
             )
-          val inner = scoped(ps.map(p -> Local(p, StrTy, ls, false)), env)
+          val inner = scoped(groupParams(ps), env)
           val result = expr(body, inner, Some(StrTy))
           if !fits(result, StrTy)
             error(
@@ -3658,13 +3693,36 @@ class Checker(
     OptTy(i) -> i
     _ -> t
 
-  // The result type of a one-parameter lambda passed to a collection function, its parameter of type
-  // `element`.
+  // The result type of a function passed to a collection function, which gives it each element, of
+  // type `element`. One parameter takes the element, as `for x in` does; more take a tuple element
+  // apart, as `for (k, v) in` does, so `(k, v) -> …` is `((k, v)) -> …` (decision 290).
   private lambda(args: List[Arg], element: Ty, env: List[Local], s: Span) -> Ty = args match
-    [Arg(_, LambdaE([p], body, ls), _)] -> expr(body, scoped([Local(p, element, ls, false)], env), None)
+    [Arg(_, LambdaE(ps, body, ls), _)] if !ps.isEmpty ->
+      val p = if ps.length == 1 then ps.head else TupleP(ps, ls)
+      expr(body, scoped(bindPattern(p, element, false), env), None)
     _ ->
-      error("E0239", "this function takes one function of one parameter, as `x -> …`", s, "needs a function")
+      error(
+        "E0239",
+        "this function takes one function of each element, as `x -> …`, or `(k, v) -> …` for a tuple",
+        s,
+        "needs a function"
+      )
       ErrTy
+
+  // The parameters of a function a pattern's groups are given to, each a `string`: a name, or `_` for
+  // a group it does not read.
+  private groupParams(ps: List[Pattern]) -> List[Local] = ps.flatMap(p -> p match
+    BindP(n, s) -> [Local(n, StrTy, s, false)]
+    WildP(_) -> []
+    other ->
+      error(
+        "E0381",
+        "a pattern's groups are each a `string`, given to a name: a tuple cannot take one apart",
+        other.extent,
+        "a tuple",
+        "write one name for each group, in order: `(key, value) -> \"$key = $value\"`"
+      )
+      [])
 
   // Checks a call's arguments against `params`: by position, then by name; every parameter without a
   // default given once.

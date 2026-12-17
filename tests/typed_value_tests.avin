@@ -1,0 +1,148 @@
+module tests
+
+// Three ways of saying what a value is: a function's parameters taking a tuple element apart
+// (decision 290), a `val` with its type written (decision 291), and an ascription `(e: T)` (decision
+// 292). `valueOf` is in `function_tests.avin`.
+
+// --- Tuple parameters --------------------------------------------------------------------------
+
+@test("`(k, v) -> …` takes each pair of a map's entries apart, as `for (k, v) in` does")
+tupleParams()
+  assertEq(valueOf("{\"A\": \"1\", \"B\": \"2\"}.entries().map((k, v) -> \"$k=$v\").mkString(\",\")"), "A=1,B=2")
+  assertEq(
+    valueOf("{\"a\": 1, \"b\": 2}.entries().filter((_, n) -> n > 1).map((k, _) -> k).mkString(\",\")"),
+    "b"
+  )
+  assertEq(valueOf("[(\"a\", 1), (\"b\", 2)].map((k, n) -> n * 10).sum().toString()"), "30")
+
+@test("a parameter may itself be a tuple, at any depth, as a `for` pattern may")
+nestedTupleParams()
+  assertEq(
+    valueOf("[((\"h\", 80), 2), ((\"g\", 443), 1)].map(((host, port), w) -> \"$host:$port*$w\").mkString(\",\")"),
+    "h:80*2,g:443*1"
+  )
+  // One parameter that is a pair is the same as two parameters.
+  assertEq(valueOf("[(\"a\", 1)].map(((k, n)) -> \"$k$n\").mkString(\",\")"), "a1")
+
+@test("one name takes the whole element, a tuple too, as `for x in` does")
+wholeTupleParam()
+  assertEq(valueOf("[(\"a\", 1), (\"b\", 2)].map(p -> (p == (\"a\", 1)).toString()).mkString(\",\")"), "true,false")
+  assertEq(valueOf("[(\"a\", 1)].map((p) -> (p == (\"a\", 1)).toString()).mkString(\",\")"), "true")
+
+@test("parameters that do not fit the element are refused as a `for` pattern is")
+tupleParamsArity()
+  assertEq(
+    valueOf("[(\"a\", 1)].map((k, n, x) -> k).mkString(\",\")"),
+    "E0203 a pattern of 3 values cannot match a `(string, int)`"
+  )
+  assertEq(valueOf("[\"a\"].map((k, v) -> k).mkString(\",\")"), "E0203 a pattern of 2 values cannot match a `string`")
+  assertEq(
+    valueOf("[1].map(() -> 1).length().toString()"),
+    "E0239 this function takes one function of each element, as `x -> …`, or `(k, v) -> …` for a tuple"
+  )
+
+@test("a pattern's groups go to names or `_`, and a tuple there is E0381")
+groupParams()
+  assertEq(valueOf("\"v1.2\".replaceAll(re\"v(\\d+)\\.(\\d+)\", (_, minor) -> minor)"), "2")
+  assertEq(
+    valueOf("\"ab\".replaceAll(re\"(a)(b)\", ((p, q), w) -> p)"),
+    "E0381 a pattern's groups are each a `string`, given to a name: a tuple cannot take one apart | write one name for each group, in order: `(key, value) -> \"$key = $value\"`\nE0201 there is no value `p`"
+  )
+
+@test("fmt writes a function's parameters as they were written")
+formattedTupleParams()
+  val text = "val a = xs.map(((h, p), w) -> h)\n\nval b = xs.map(((k, v)) -> k)\n\nval c = xs.map((_, v) -> v)\n\nval d = xs.map(_ -> 1)\n"
+  assertEq(reformat(text), text)
+  assertEq(reformat("val a = xs.map((x) -> x)\n"), "val a = xs.map(x -> x)\n")
+
+// --- A `val`'s type ----------------------------------------------------------------------------
+
+@test("a top-level `val` with its type gives an empty list, map or `none` that type, and a role reads it")
+typedTopVal()
+  assertEq(valueOf("ports.length().toString()", "val ports: [int] = []\n\n"), "0")
+  assertEq(valueOf("ports.max().orElse(-1).toString()", "val ports: [int] = []\n\n"), "-1")
+  assertEq(valueOf("m.entries().length().toString()", "val m: {string: int} = {}\n\n"), "0")
+  assertEq(valueOf("o.orElse(\"d\")", "val o: string? = none\n\n"), "d")
+  assertEq(valueOf("j.toJson()", "val j: json = { \"a\": 1, \"b\": [true] }\n\n"), "{\"a\":1,\"b\":[true]}")
+  assertEq(valueOf("p.toString()", "private val p: int = 7\n\n"), "7")
+
+@test("a `val` with its type in a role's block and in a function's value")
+typedRoleVal()
+  val lines = [
+    "role r()",
+    "  val ports: [int] = []",
+    "  val names: {string: string} = {}",
+    "  file \"/a\"",
+    "    content = \"${ports.length()} ${names.entries().length()}\""
+  ]
+  assertEq(graphText(lines), "1. file \"/a\"\n     content = \"0 0\"\n")
+
+@test("a `val`'s type must accept its value, as a function's result type must (E0203)")
+typedValMismatch()
+  assertEq(
+    errorsIn(["val ports: [int] = [\"a\"]"]),
+    "main.fettle:1:20 E0203 `ports` is a `[int]`, but this is a `[string]`"
+  )
+  assertEq(
+    errorsIn(["role r()", "  val n: int = \"x\"", "  file \"/a\"", "    content = n.toString()"]),
+    "main.fettle:2:16 E0203 `n` is an `int`, but this is a `string`"
+  )
+  assertEq(
+    errorsIn(["val (a, b): int = (1, 2)"]),
+    "main.fettle:1:19 E0203 this `val`'s value is an `int`, but this is a `(int, int)`\nmain.fettle:1:5 E0203 a pattern of 2 values cannot match an `int`"
+  )
+  assertEq(errorsIn(["val n: Nope = 1"]), "main.fettle:1:8 E0201 there is no type `Nope`")
+
+@test("a kind's `val` may have its type, which must accept its value")
+typedKindVal()
+  val k = [
+    "kind k(name: string)", "  val flags: [string] = []", "  probe = cmd(\"x\", name)", "  ok = flags.length() == 0",
+    "  apply = cmd(\"y\")", "  show = name", "", "role r()", "  k \"a\"", "", "group web",
+    "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"
+  ]
+  assertEq(errorsIn(k), "")
+  assertEq(
+    errorsIn(k.map(l -> if l == "  val flags: [string] = []" then "  val flags: [string] = 1" else l)),
+    "main.fettle:2:25 E0203 `flags` is a `[string]`, but this is an `int`"
+  )
+
+@test("fmt writes a `val`'s type as it was written, at the top, in a role and in a kind")
+formattedTypedVal()
+  val text = "val ports: [int] = []\n\nprivate val o: string? = none\n\nrole r()\n  val m: {string: json} = {}\n\nkind k(name: string)\n  val flags: [string] = []\n  probe = cmd(\"x\", name)\n"
+  assertEq(reformat(text), text)
+
+// --- Ascription --------------------------------------------------------------------------------
+
+@test("`(e: T)` gives an empty list, map or `none` its type where nothing else does")
+ascription()
+  assertEq(valueOf("([]: [int]).max().orElse(-1).toString()"), "-1")
+  assertEq(valueOf("({}: {string: int}).entries().length().toString()"), "0")
+  assertEq(valueOf("(none: string?).orElse(\"d\")"), "d")
+  assertEq(valueOf("({ \"a\": [1, 2] }: json).toJson()"), "{\"a\":[1,2]}")
+  assertEq(valueOf("(n: json).toJson()", "val n = 3\n\n"), "3")
+  assertEq(valueOf("(\"x\": string?).orElse(\"d\")"), "x")
+
+@test("a type that does not accept the value is E0380, naming both")
+ascriptionMismatch()
+  assertEq(valueOf("(\"a\": int).toString()"), "E0380 a `string` cannot be given the type `int`")
+  assertEq(valueOf("([\"a\"]: [int]).length().toString()"), "E0380 a `[string]` cannot be given the type `[int]`")
+  assertEq(
+    valueOf("(cmd\"ls\": json).toJson()"),
+    "E0380 a `Command` cannot be given the type `json` | a `json` is a string, int, bool, path or `none`, or a list of them or a map of them by `string` keys"
+  )
+  assertEq(valueOf("(1: Nope).toString()"), "E0201 there is no type `Nope` | did you mean `mode`?")
+
+@test("an ascription stands beside the other forms in parentheses: a value, a tuple, a function, a named argument")
+ascriptionBesideOtherParens()
+  assertEq(valueOf("(1).toString()"), "1")
+  assertEq(valueOf("((1, \"a\") == (1, \"a\")).toString()"), "true")
+  assertEq(valueOf("((1,) == (1,)).toString()"), "true")
+  assertEq(valueOf("[1].map((x) -> ((x: int) + 1).toString()).mkString(\",\")"), "2")
+  assertEq(valueOf("{ \"a\": ([]: [int]) }.toJson()"), "{\"a\":[]}")
+  assertEq(valueOf("f(xs = ([]: [int]))", "f(xs: [int]) -> string = xs.length().toString()\n\n"), "0")
+  assertEq(syntaxOf("val a = (1: int, 2)\n"), "t.fettle:1:16 E0150 expected `[`, `?` or `)`, found `,`")
+
+@test("fmt writes an ascription as it was written")
+formattedAscription()
+  val text = "val a = ([]: [int])\n\nval b = (none: string?).orElse(\"d\")\n\nval c = ({ \"a\": 1 }: json)\n"
+  assertEq(reformat(text), text)
