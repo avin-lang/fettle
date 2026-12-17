@@ -87,6 +87,56 @@ privateAcrossFiles()
     "",
   )
 
+// A role of module `lib` whose parameter is named as the function `confOf`.
+private val confOfParam: string = src(
+  ["role db(confOf: string)", "  file \"/db/$confOf\""]
+)
+
+// A main module that uses nothing of `lib`.
+private val plainMain: string = src(["role r()", "  file \"/a\""] ++ privateInventory)
+
+@test("a binding named as a private function of its module is E0246, in the function's file or not")
+privateShadowedInModule()
+  val same = libModule + "\n" + confOfParam
+  assertEq(
+    projectDiags([("lib/lib.fettle", same), ("main.fettle", plainMain)]),
+    "lib/lib.fettle:11:9 E0246 `confOf` is already a function (line 5)",
+  )
+  val other = src(["module lib", ""]) + confOfParam
+  assertEq(
+    projectDiags(
+      [("lib/lib.fettle", libModule), ("lib/db.fettle", other), ("main.fettle", plainMain)]
+    ),
+    "lib/db.fettle:3:9 E0246 `confOf` is already a function (lib/lib.fettle:5)",
+  )
+
+@test("a binding named as a public function of its module is E0246, in the function's file or not")
+publicShadowedInModule()
+  val lib = libModule.replace("private confOf", "confOf")
+  val main = plainMain
+  assertEq(
+    projectDiags([("lib/lib.fettle", lib + "\n" + confOfParam), ("main.fettle", main)]),
+    "lib/lib.fettle:11:9 E0246 `confOf` is already a function (line 5)",
+  )
+  val other = src(["module lib", ""]) + confOfParam
+  assertEq(
+    projectDiags([("lib/lib.fettle", lib), ("lib/db.fettle", other), ("main.fettle", main)]),
+    "lib/db.fettle:3:9 E0246 `confOf` is already a function (lib/lib.fettle:5)",
+  )
+
+@test("another module's function is seen only where imported, so only there a binding clashes")
+functionShadowedAcrossModules()
+  val lib = libModule.replace("private confOf", "confOf")
+  val free = src(["role r(confOf: string = \"x\")", "  file \"/a/$confOf\""] ++ privateInventory)
+  assertEq(projectDiags([("lib/lib.fettle", libModule), ("main.fettle", free)]), "")
+  assertEq(projectDiags([("lib/lib.fettle", lib), ("main.fettle", free)]), "")
+  // Imported, it is seen: the parameter clashes, and the import, which nothing reaches, is unused.
+  val imports = src(["import lib.{confOf}", ""]) + free
+  assertEq(
+    projectDiags([("lib/lib.fettle", lib), ("main.fettle", imports)]),
+    "main.fettle:3:8 E0246 `confOf` is already an imported function (line 1)\nmain.fettle:1:13 W0217 `confOf` is imported and never used",
+  )
+
 @test("a private function in the main module works as any function does")
 privateEvaluates()
   val lines = [

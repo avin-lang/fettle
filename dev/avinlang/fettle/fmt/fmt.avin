@@ -24,8 +24,8 @@ import dev.avinlang.fettle.syntax.{
 // its own where a branch does not fit on one line. A function's body that does not fit after its
 // header goes alone on the line under it where it fits there. A value after the `=` of a `val`, a
 // field, an action or a function header, or after a `match` arm's `->`, goes on the lines under it,
-// a level in, where it is an operator chain whose first operand would break after the `=` and fits
-// whole under it, or where a line after the `=` does not fit and the widest under it is narrower;
+// a level in, where it is an operator chain whose first operand, or a chain of method calls whose
+// first call, would break after the `=` and fits whole under it, or where a line after the `=` does not fit and the widest under it is narrower;
 // so a string too long for its line stands alone under its `=`. A bracketed list written with a comma
 // after its last item stays broken though it would fit, and one the formatter breaks gets that
 // comma, so a list once broken stays so. A string is never split: a line holding one too long to fit
@@ -345,7 +345,8 @@ class Printer(
     after > width && measured("", v, level + 1, v.extent.start.line) < after
 
   // Whether `v` is an operator chain whose first operand, which may break, does not fit after `head`
-  // at `level` and fits whole a level in.
+  // at `level` and fits whole a level in; or a chain of method calls whose first call, with what it
+  // is called on and the fields read after it, does so.
   private firstOperandWholeUnder(head: string, v: Expr, level: int) -> bool = v match
     BinaryE(op, _, _, _) if continuing(op) ->
       val p = precedence(op)
@@ -355,6 +356,10 @@ class Printer(
         level,
         s"$head$shown",
       ) && oneLine(level + 1, shown)
+    _ if methodCalls(v) >= 2 ->
+      val x = firstLink(v)
+      val shown = showExpr(x)
+      !forced(x) && !fits(level, s"$head$shown") && oneLine(level + 1, shown)
     _ -> false
 
   // The widest line of code `value` writes for `head`, `v` at `level`, written to a printer of its own
@@ -728,6 +733,13 @@ private methodCalls(e: Expr) -> int = e match
   CallE(FieldE(t, _, _), _, _) if tightness(t) >= 7 -> 1 + methodCalls(t)
   FieldE(t, _, _) if tightness(t) >= 7 -> methodCalls(t)
   _ -> 0
+
+// The first link of the chain of method calls `e`: its first call with what it is called on and the
+// fields read after it, the part a broken chain writes on its first line.
+private firstLink(e: Expr) -> Expr = e match
+  CallE(FieldE(t, _, _), _, _) if methodCalls(e) >= 2 -> firstLink(t)
+  FieldE(t, _, _) if methodCalls(e) >= 2 -> firstLink(t)
+  _ -> e
 
 // Whether a line may begin with `op` to carry on the line before, so a chain of it may be broken.
 private continuing(op: string) -> bool = op != ".." && op != "..<"
