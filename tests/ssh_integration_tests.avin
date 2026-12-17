@@ -21,7 +21,7 @@ import dev.avinlang.fettle.cli.{
   factsText,
   plan as planCommand,
   plans as runPlans,
-  trust
+  trust,
 }
 
 import dev.avinlang.fettle.report.{showRunPlan}
@@ -29,9 +29,9 @@ import dev.avinlang.fettle.vault.{Sources}
 import dev.avinlang.fettle.facts.{factsScript, gather, parseFacts}
 
 import dev.avinlang.fettle.transport.{
-  BecomeRefused, BecomeTransport, Broken, ChangedKey, Doas, ExitCode, HostKeyRefused, HostKeyState, KilledBy, KnownKey,
-  LocalTransport, LoginRefused, PinnedKey, TransportError, Sudo, SudoPassword, SshTarget, SshTransport, Transport,
-  UnknownKey, Unreachable, connectSsh, hostKeyOf, trustHostKey
+  BecomeRefused, BecomeTransport, Broken, ChangedKey, Doas, ExitCode, HostKeyRefused, HostKeyState,
+  KilledBy, KnownKey, LocalTransport, LoginRefused, PinnedKey, TransportError, Sudo, SudoPassword,
+  SshTarget, SshTransport, Transport, UnknownKey, Unreachable, connectSsh, hostKeyOf, trustHostKey
 }
 
 import dev.avinlang.ssh
@@ -43,7 +43,9 @@ import dev.avinlang.fettle.engine.{applyLock, lockHeldText, pendingRecord, state
 // where the checkout is not a git repository.
 integrationState() -> string = process.env("FETTLE_INTEGRATION_STATE") match
   Some(d) if d.nonEmpty -> d
-  _ -> process.Command("git", "rev-parse", "--path-format=absolute", "--git-common-dir").output() match
+  _ -> process.Command(
+    "git", "rev-parse", "--path-format=absolute", "--git-common-dir"
+  ).output() match
     Ok(out) if out.trim.nonEmpty -> out.trim + "/fettle-integration"
     _ -> "tests/integration/.state"
 
@@ -92,7 +94,7 @@ direct(alias: string, knownHosts: string) -> Option[SshTarget]
       user = Some(h.user),
       keys = h.identityFiles,
       knownHosts = Some(knownHosts),
-      connectTimeout = Some(5.seconds)
+      connectTimeout = Some(5.seconds),
     )
   )
 
@@ -189,7 +191,10 @@ factsOf(alias: string, distro: string, version: string, init: string, fixture: s
   assertEq(eth.ipv4.map(a -> a.ip).mkString(" "), f.ipv4.getOrElse(""))
   assertEq(f.mounts.map(m -> m.path).mkString(" "), "/")
   assertEq(f.mounts.head.size > f.mounts.head.free && f.mounts.head.free > 0, true)
-  assertEq(parseFacts(recorded).map(x -> (x.distro, x.version, x.init)), Ok((distro, version, init)))
+  assertEq(
+    parseFacts(recorded).map(x -> (x.distro, x.version, x.init)),
+    Ok((distro, version, init)),
+  )
   _ = t.close()
 
 @test("ssh target: facts of debian12")
@@ -234,10 +239,13 @@ codenameRocky() = codenameOn("fettle-rocky9", None)
 factsCommandOverSsh()
   if targetConfig().isEmpty then return
   factsText(["fettle-debian12", "--ssh-config", targetsConfig, "--json"]) match
-    Ok(text) -> assertEq(text.contains("\"distro\": \"Debian\"") || text.contains("\"distro\":\"Debian\""), true)
+    Ok(text) -> assertEq(
+      text.contains("\"distro\": \"Debian\"") || text.contains("\"distro\":\"Debian\""),
+      true,
+    )
     Err((_, message)) -> skippedFor(
       "fettle-debian12",
-      TransportError(message, if message.contains("cannot connect") then Unreachable else Broken)
+      TransportError(message, if message.contains("cannot connect") then Unreachable else Broken),
     )
 
 @test("ssh target: fettle facts of an inventory host, its connection settings from the inventory")
@@ -253,23 +261,30 @@ factsOfInventoryHost()
     "group edge",
     s"  host box at \"${target.host}\"",
     s"    port = ${target.port.get}",
-    ""
+    "",
   ].mkString("\n")
   _ = fs.writeText(dir + "/inventory.fettle", inventory)
-  factsText(["box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]) match
+  factsText(
+    ["box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
+  ) match
     Ok(text) -> assertEq(text.contains("Alpine"), true)
     Err((_, message)) ->
       _ = fs.removeDirAll(dir)
       skippedFor(
         "fettle-alpine3",
-        TransportError(message, if message.contains("cannot connect") then Unreachable else Broken)
+        TransportError(message, if message.contains("cannot connect") then Unreachable else Broken),
       )
       return
   // The key was recorded by --accept-new, so a strict run now passes.
-  assertEq(factsText(["box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]).isOk, true)
+  assertEq(
+    factsText(["box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]).isOk,
+    true,
+  )
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: exit codes, signals, output and error output apart, Unicode, one session for many runs")
+@test(
+  "ssh target: exit codes, signals, output and error output apart, Unicode, one session for many runs"
+)
 runsOverSsh()
   val t = onTarget("fettle-debian12") match
     Some(x) -> x
@@ -335,19 +350,28 @@ private becomeSudoOn(alias: string)
   assertEq((r.out, r.err, r.ending), ("out\n", "err\n", ExitCode(5)))
   assertEq(root.run("kill -9 $$", Array.empty[byte]()).map(x -> x.ending), Ok(KilledBy(9)))
   assertEq(
-    outOf(root, "cat >/root/fettle-upload && cat /root/fettle-upload && rm /root/fettle-upload", "root-owned\n".utf8),
-    "root-owned\n"
+    outOf(
+      root,
+      "cat >/root/fettle-upload && cat /root/fettle-upload && rm /root/fettle-upload",
+      "root-owned\n".utf8,
+    ),
+    "root-owned\n",
   )
   assertEq(
-    BecomeTransport(t, Sudo, "no-such-user").run("true", Array.empty[byte]()).map(x -> x.out).mapErr(e -> e.failure),
-    Err(BecomeRefused)
+    BecomeTransport(t, Sudo, "no-such-user").run(
+      "true",
+      Array.empty[byte](),
+    ).map(x -> x.out).mapErr(e -> e.failure),
+    Err(BecomeRefused),
   )
   _ = t.close()
 
 @test("ssh target: become Sudo as fettle runs as root or another user, input intact")
 becomeSudo() = becomeSudoOn("fettle-debian12")
 
-@test("ssh target: become Sudo through sudo-rs on ubuntu2604 runs as root or another user, input intact")
+@test(
+  "ssh target: become Sudo through sudo-rs on ubuntu2604 runs as root or another user, input intact"
+)
 becomeSudoRs() = becomeSudoOn("fettle-ubuntu2604")
 
 // Become Sudo on the target `alias`, whose login user's sudo wants a password: refused, saying so.
@@ -375,7 +399,7 @@ becomeSudoPassword()
     "fettle-ubuntu2604-pw",
     "fettle-alpine3-pw",
     "fettle-fedora44-pw",
-    "fettle-rocky9-pw"
+    "fettle-rocky9-pw",
   ]
     val t = onTarget(alias) match
       Some(x) -> x
@@ -422,11 +446,11 @@ private makeUser(t: Transport, name: string, sudoers: string, password: string) 
     s"cp /home/fettle/.ssh/authorized_keys /home/$name/.ssh/authorized_keys",
     s"chown $name:$name /home/$name/.ssh/authorized_keys",
     s"printf '%s\\n' \"$$1\" >/etc/sudoers.d/$name",
-    s"chmod 0440 /etc/sudoers.d/$name"
+    s"chmod 0440 /etc/sudoers.d/$name",
   ].mkString("\n")
   root.run(
     s"set -e\nset -- '${sudoers.replace("'", "'\\''")}'\n$script",
-    Array.empty[byte]()
+    Array.empty[byte](),
   ).map(r -> r.succeeded).getOrElse(false)
 
 @test("ssh target: a script that closes its output early still reports how it ended")
@@ -434,27 +458,45 @@ closesOutputEarly()
   val t = onTarget("fettle-debian12") match
     Some(x) -> x
     None -> return
-  assertEq(t.run("exec >/dev/null 2>&1\nsleep 1\nexit 3", Array.empty[byte]()).map(x -> x.ending), Ok(ExitCode(3)))
   assertEq(
-    t.run("echo before\nexec >/dev/null 2>&1\nsleep 1\nkill -9 $$", Array.empty[byte]()).map(x -> (x.out, x.ending)),
-    Ok(("before\n", KilledBy(9)))
+    t.run("exec >/dev/null 2>&1\nsleep 1\nexit 3", Array.empty[byte]()).map(x -> x.ending),
+    Ok(ExitCode(3)),
+  )
+  assertEq(
+    t.run(
+      "echo before\nexec >/dev/null 2>&1\nsleep 1\nkill -9 $$",
+      Array.empty[byte](),
+    ).map(x -> (x.out, x.ending)),
+    Ok(("before\n", KilledBy(9))),
   )
   _ = t.close()
 
-@test("ssh target: a script on a terminal: a tty, its error output merged, a line of input, its exit code")
+@test(
+  "ssh target: a script on a terminal: a tty, its error output merged, a line of input, its exit code"
+)
 onTerminal()
   val t = onTarget("fettle-debian12") match
     Some(x) -> x
     None -> return
-  val r = t.runOnTerminal("tty; echo err >&2; IFS= read -r line; printf '<%s>' \"$line\"; exit 6", "a line\n".utf8)
+  val r = t.runOnTerminal(
+    "tty; echo err >&2; IFS= read -r line; printf '<%s>' \"$line\"; exit 6",
+    "a line\n".utf8,
+  )
   assertEq(
-    r.map(x -> (x.ending, x.out.startsWith("/dev/pts/"), x.out.contains("err"), x.out.contains("<a line>"))),
-    Ok((ExitCode(6), true, true, true))
+    r.map(
+      x -> (
+        x.ending,
+        x.out.startsWith("/dev/pts/"),
+        x.out.contains("err"),
+        x.out.contains("<a line>"),
+      )
+    ),
+    Ok((ExitCode(6), true, true, true)),
   )
   assertEq(r.map(x -> x.stderr.length), Ok(0))
   assertEq(
     t.runOnTerminal("echo plain", Array.empty[byte]()).map(x -> (x.ending, x.out.trim)),
-    Ok((ExitCode(0), "plain"))
+    Ok((ExitCode(0), "plain")),
   )
   // The session goes on running plain scripts after one on a terminal.
   assertEq(outOf(t, "echo after"), "after\n")
@@ -464,7 +506,7 @@ onTerminal()
 private dropUser(t: Transport, name: string)
   _ = BecomeTransport(t, Sudo).run(
     s"rm -f /etc/sudoers.d/$name; id $name >/dev/null 2>&1 && { userdel -r $name 2>/dev/null || deluser --remove-home $name; }; true",
-    Array.empty[byte]()
+    Array.empty[byte](),
   )
 
 // The users of a requiretty test, `test` naming it: this run's own and the test's own, as the
@@ -480,7 +522,10 @@ private requirettyUsers(test: string) -> Option[ssh.SshConfig]
     Some(x) -> x
     None -> return None
   val (plain, pw) = (ttyUser(test), ttyPwUser(test))
-  assertEq(makeUser(admin, plain, s"Defaults:$plain requiretty\n$plain ALL=(ALL) NOPASSWD:ALL", plain), true)
+  assertEq(
+    makeUser(admin, plain, s"Defaults:$plain requiretty\n$plain ALL=(ALL) NOPASSWD:ALL", plain),
+    true,
+  )
   assertEq(makeUser(admin, pw, s"Defaults:$pw requiretty\n$pw ALL=(ALL) ALL", pw), true)
   _ = admin.close()
   targetConfig()
@@ -517,8 +562,11 @@ terminalClosesOutputEarly()
     Some(x) -> x
     None -> return
   assertEq(
-    t.runOnTerminal("exec >/dev/null 2>&1 </dev/null\nsleep 1\nexit 3", Array.empty[byte]()).map(x -> x.ending),
-    Ok(ExitCode(3))
+    t.runOnTerminal(
+      "exec >/dev/null 2>&1 </dev/null\nsleep 1\nexit 3",
+      Array.empty[byte](),
+    ).map(x -> x.ending),
+    Ok(ExitCode(3)),
   )
   _ = t.close()
 
@@ -540,14 +588,19 @@ requirettyOverSsh()
     assertEq(root.run("cat", big).map(x -> x.stdout.toVector == big.toVector), Ok(true))
     // The scratch directories are gone (this user's own: another run's are not ours to count).
     assertEq(
-      outOf(t, s"find \"$${TMPDIR:-/tmp}\" -maxdepth 1 -name 'fettle.*' -user $user 2>/dev/null | wc -l").trim,
-      "0"
+      outOf(
+        t,
+        s"find \"$${TMPDIR:-/tmp}\" -maxdepth 1 -name 'fettle.*' -user $user 2>/dev/null | wc -l",
+      ).trim,
+      "0",
     )
     _ = t.close()
   assertEq(h.port > 0, true)
   dropRequirettyUsers("b")
 
-@test("ssh target: the apply lock is held through sudo with requiretty, on a terminal, and let go when released")
+@test(
+  "ssh target: the apply lock is held through sudo with requiretty, on a terminal, and let go when released"
+)
 requirettyLock()
   val config = requirettyUsers("c") match
     Some(c) -> c
@@ -560,7 +613,7 @@ requirettyLock()
       how,
       "root",
       Some((s, i) -> t.runOnTerminal(s, i)),
-      Some((s, i) -> t.holdOnTerminal(s, i))
+      Some((s, i) -> t.holdOnTerminal(s, i)),
     )
     // The first script finds that sudo wants a terminal.
     assertEq(outOf(root, "id -un"), "root\n")
@@ -570,7 +623,7 @@ requirettyLock()
     val plain = BecomeTransport(other, Sudo)
     assertEq(
       takeLock(plain, file, "other", 1.seconds, _ -> ()).map(_ -> ()),
-      Err(lockHeldText(s"tty $user", 1.seconds))
+      Err(lockHeldText(s"tty $user", 1.seconds)),
     )
     held.foreach(l -> l.release())
     val again = takeLock(plain, file, "other", 5.seconds, _ -> ())
@@ -587,7 +640,7 @@ becomeDoas()
     None -> return
   val installed = BecomeTransport(t, Sudo).run(
     "command -v doas >/dev/null || apk add --no-cache doas >/dev/null 2>&1 || exit 9\nmkdir -p /etc/doas.d\necho 'permit nopass fettle as root' >/etc/doas.d/fettle.conf\nchmod 0400 /etc/doas.d/fettle.conf",
-    Array.empty[byte]()
+    Array.empty[byte](),
   ).map(r -> r.ending)
   if installed == Ok(ExitCode(9))
     println("skipped: doas could not be installed on alpine3 (no network?)")
@@ -626,7 +679,10 @@ unknownAndTrusted()
       assertEq("another state", "unknown")
       return
   // A fingerprint other than the host's is never recorded.
-  assertEq(trustHostKey(target, config, "SHA256:not-the-key").mapErr(e -> e.failure), Err(HostKeyRefused))
+  assertEq(
+    trustHostKey(target, config, "SHA256:not-the-key").mapErr(e -> e.failure),
+    Err(HostKeyRefused),
+  )
   assertEq(fs.readText(kh), Ok(""))
   assertEq(trustHostKey(target, config, fp), Ok(()))
   assertEq(fs.readText(kh).map(t -> t.split('\n').filter(l -> l.nonEmpty).length), Ok(1))
@@ -641,20 +697,33 @@ unknownAndTrusted()
   val p = connectSsh(pinned, config).ok.get
   _ = p.close()
   assertEq(
-    connectSsh(target with {hostKey = Some("SHA256:AAAA")}, config).map(_ -> ()).mapErr(e -> e.failure),
-    Err(HostKeyRefused)
+    connectSsh(
+      target with {hostKey = Some("SHA256:AAAA")},
+      config,
+    ).map(_ -> ()).mapErr(e -> e.failure),
+    Err(HostKeyRefused),
   )
   // --accept-new records it during a run.
   val t2 = connectSsh(target with {knownHosts = Some(empty), acceptNew = true}, config).ok.get
   _ = t2.close()
-  assertEq(hostKeyOf(target with {knownHosts = Some(empty)}, config).mapErr(e -> e.reason), Ok(KnownKey(fp)))
+  assertEq(
+    hostKeyOf(target with {knownHosts = Some(empty)}, config).mapErr(e -> e.reason),
+    Ok(KnownKey(fp)),
+  )
   _ = fs.removeDirAll(dir)
   _ = fs.removeDirAll(dir2)
 
 // The known-hosts line `ssh-keyscan` writes for `target`'s host key of type `kind`, as OpenSSH records
 // it; `None` where it writes none.
 private scanned(target: SshTarget, kind: string) -> Option[string] =
-  process.Command("ssh-keyscan", "-t", kind, "-p", s"${target.port.getOrElse(22)}", target.host).output() match
+  process.Command(
+    "ssh-keyscan",
+    "-t",
+    kind,
+    "-p",
+    s"${target.port.getOrElse(22)}",
+    target.host,
+  ).output() match
     Ok(out) if out.contains(" ") -> Some(out)
     _ -> None
 
@@ -737,7 +806,9 @@ changedKey()
       return
   _ = t.close()
   val line = fs.readText(kh).getOrElse("").trim
-  val swapped = s"[${debian.host}]:${debian.port.get}" + line.slice(line.indexOf(' '), line.byteLength) + "\n"
+  val swapped = s"[${debian.host}]:${debian.port.get}"
+    + line.slice(line.indexOf(' '), line.byteLength)
+    + "\n"
   _ = fs.writeText(kh, swapped)
   connectSsh(debian, config) match
     Err(e) ->
@@ -745,7 +816,10 @@ changedKey()
       assertEq(e.reason.contains("is not the one known"), true)
     Ok(_) -> assertEq("connected", "refused")
   // --accept-new never takes a changed key.
-  assertEq(connectSsh(debian with {acceptNew = true}, config).map(_ -> ()).mapErr(e -> e.failure), Err(HostKeyRefused))
+  assertEq(
+    connectSsh(debian with {acceptNew = true}, config).map(_ -> ()).mapErr(e -> e.failure),
+    Err(HostKeyRefused),
+  )
   hostKeyOf(debian, config) match
     Ok(ChangedKey(_, file)) -> assertEq(file, kh)
     _ -> assertEq("another state", "changed")
@@ -757,15 +831,17 @@ changedKey()
         "--ssh-config",
         "/dev/null",
         "--known-hosts",
-        kh
+        kh,
       ]
     ),
-    1
+    1,
   )
   assertEq(fs.readText(kh), Ok(swapped))
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a login refused: no such user, a key the host does not take, a key file that is not there")
+@test(
+  "ssh target: a login refused: no such user, a key the host does not take, a key file that is not there"
+)
 authFailures()
   val (dir, kh) = scratchKnownHosts()
   val target = direct("fettle-debian12", kh) match
@@ -782,11 +858,14 @@ authFailures()
       assertEq(e.failure, LoginRefused)
       assertEq(e.reason.startsWith(s"ssh no-such-user@${target.host}:${target.port.get}: "), true)
     Ok(_) -> assertEq("logged in", "refused")
-  val keygen = LocalTransport().run(s"ssh-keygen -q -t ed25519 -N '' -f '$dir/other'", Array.empty[byte]())
+  val keygen = LocalTransport().run(
+    s"ssh-keygen -q -t ed25519 -N '' -f '$dir/other'",
+    Array.empty[byte](),
+  )
   assertEq(keygen.map(r -> r.succeeded), Ok(true))
   assertEq(
     connectSsh(known with {keys = [dir + "/other"]}, config).map(_ -> ()).mapErr(e -> e.failure),
-    Err(LoginRefused)
+    Err(LoginRefused),
   )
   connectSsh(known with {keys = [dir + "/missing"]}, config) match
     Err(e) ->
@@ -795,7 +874,9 @@ authFailures()
     Ok(_) -> assertEq("logged in", "refused")
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a key under a passphrase is used with its passphrase, and refused with a wrong one")
+@test(
+  "ssh target: a key under a passphrase is used with its passphrase, and refused with a wrong one"
+)
 passphraseKeys()
   val (dir, kh) = scratchKnownHosts()
   val target = direct("fettle-alpine3", kh) match
@@ -806,9 +887,9 @@ passphraseKeys()
   assertEq(
     local.run(
       s"ssh-keygen -q -t ed25519 -N 'pass phrase' -C fettle-passphrase -f '$dir/locked'",
-      Array.empty[byte]()
+      Array.empty[byte](),
     ).map(r -> r.succeeded),
-    Ok(true)
+    Ok(true),
   )
   val admin = connectSsh(target with {acceptNew = true}, config) match
     Ok(x) -> x
@@ -820,9 +901,9 @@ passphraseKeys()
   assertEq(
     admin.run(
       "sed -i /fettle-passphrase/d ~/.ssh/authorized_keys && cat >>~/.ssh/authorized_keys",
-      pub
+      pub,
     ).map(r -> r.succeeded),
-    Ok(true)
+    Ok(true),
   )
   _ = admin.close()
   val locked = target with {keys = [dir + "/locked"]}
@@ -835,12 +916,15 @@ passphraseKeys()
     Err(e) -> assertEq(e.reason, "logged in")
   assertEq(asked.with(b -> b.toVector), [dir + "/locked"])
   assertEq(
-    connectSsh(locked with {passphrase = _ -> Some("wrong")}, config).map(_ -> ()).mapErr(e -> e.failure),
-    Err(LoginRefused)
+    connectSsh(
+      locked with {passphrase = _ -> Some("wrong")},
+      config,
+    ).map(_ -> ()).mapErr(e -> e.failure),
+    Err(LoginRefused),
   )
   assertEq(
     connectSsh(locked with {passphrase = _ -> None}, config).map(_ -> ()).mapErr(e -> e.failure),
-    Err(LoginRefused)
+    Err(LoginRefused),
   )
   _ = fs.removeDirAll(dir)
 
@@ -851,7 +935,13 @@ passphraseKeys()
 // Writes into `dir` a project whose host `box` is `target`, logging in as the target's user with its
 // key and becoming root as `become` says (the inventory's words), and whose role holds `body`, after
 // the top-level declarations `top`.
-writeProject(dir: string, target: SshTarget, become: string, body: Vector[string], top: Vector[string] = [])
+writeProject(
+    dir: string,
+    target: SshTarget,
+    become: string,
+    body: Vector[string],
+    top: Vector[string] = [],
+)
   val lines = top ++ ["role r()"] ++ body.map(l -> s"  $l") ++ [
     "",
     "connect all",
@@ -864,7 +954,7 @@ writeProject(dir: string, target: SshTarget, become: string, body: Vector[string
     s"    port = ${target.port.get}",
     "",
     "apply it -> r()",
-    ""
+    "",
   ]
   _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
 
@@ -876,7 +966,10 @@ boxArgs(dir: string, kh: string) -> Vector[string] = [
 
 // What a run against `box` fails with before it has a plan, or `planned` where it has one.
 private runRefusal(dir: string, kh: string, acceptNew: bool) -> string =
-  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), acceptNew, ["box"]), noVaults()) match
+  runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), acceptNew, ["box"]),
+    noVaults(),
+  ) match
     Ok(made) -> made(0) match
       Ok(_) -> "planned"
       Err(u) -> s"fettle: ${u.host}: ${u.why}"
@@ -887,7 +980,7 @@ noVaults() -> Sources = Sources(
   None,
   None,
   None,
-  _ -> Err("no terminal here")
+  _ -> Err("no terminal here"),
 )
 
 // A web server's role: a package, a directory, two files in it, the package's service restarted when
@@ -910,7 +1003,7 @@ private webBody(version: string) -> Vector[string] = [
   "  on conf -> restart",
   "command \"note\"",
   s"  run = sh\"test ! -e $webDir/fail && echo ran >>$webDir/log\"",
-  "  on conf, extra -> run"
+  "  on conf, extra -> run",
 ]
 
 // The branch of a shell `if` on the host's package manager that removes the package `name` from a dnf
@@ -933,7 +1026,7 @@ appliesTo(alias: string)
     s"rm -rf $webDir ${pendingRecord(true)}",
     "if command -v apk >/dev/null; then apk del nginx >/dev/null 2>&1; apk update >/dev/null 2>&1",
     dnfWithout("nginx"),
-    "else apt-get purge -y nginx nginx-common >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
+    "else apt-get purge -y nginx nginx-common >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi",
   ].mkString("\n")
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
@@ -951,7 +1044,10 @@ appliesTo(alias: string)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, s"cat $webDir/app.conf $webDir/extra.conf"), "v1\nextra v1\n")
   assertEq(outOf(root, s"stat -c '%a %U' $webDir $webDir/app.conf"), "750 root\n640 root\n")
-  assertEq(outOf(root, "command -v nginx >/dev/null && echo installed || echo missing"), "installed\n")
+  assertEq(
+    outOf(root, "command -v nginx >/dev/null && echo installed || echo missing"),
+    "installed\n",
+  )
   assertEq(outOf(root, serving), "up\n")
   assertEq(logLines(), "1")
   assertEq(pending(), "")
@@ -989,7 +1085,9 @@ appliesTo(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a failed assert leaves debian12 not planned with its message, and ubuntu2404 beside it planned")
+@test(
+  "ssh target: a failed assert leaves debian12 not planned with its message, and ubuntu2404 beside it planned"
+)
 assertOneHostOfTwo()
   val (dir, kh) = scratchKnownHosts()
   val deb = direct("fettle-debian12", kh) match
@@ -1002,7 +1100,7 @@ assertOneHostOfTwo()
     s"  host $name at \"${t.host}\"",
     s"    port = ${t.port.get}",
     s"    user = \"${t.user.get}\"",
-    s"    key = \"${t.keys(0)}\""
+    s"    key = \"${t.keys(0)}\"",
   ]
   val lines = [
     "role r()",
@@ -1013,10 +1111,13 @@ assertOneHostOfTwo()
     "connect all",
     "  become = Sudo",
     "",
-    "group it"
+    "group it",
   ] ++ hostLines("deb", deb) ++ hostLines("ubu", ubu) ++ ["", "apply it -> r()", ""]
   _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
-  val made = runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["it"]), noVaults())
+  val made = runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["it"]),
+    noVaults(),
+  )
   assertEq(
     made.map(hs -> hs.map(h -> h match
       Ok(p) -> s"${p.host}: planned"
@@ -1024,10 +1125,17 @@ assertOneHostOfTwo()
     Ok(["deb: the program cannot be evaluated for it; its errors are reported above", "ubu: planned"])
   )
   val text = made.map(showRunPlan).getOrElse("")
-  assert(text.contains("deb\n  the program cannot be evaluated for it; its errors are reported above\n"))
+  assert(
+    text.contains("deb\n  the program cannot be evaluated for it; its errors are reported above\n")
+  )
   assert(text.contains("1 host not planned."))
   // A host not planned makes the plan's exit status 1, as `fail` does.
-  assertEq(planCommand(["it", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]), 1)
+  assertEq(
+    planCommand(
+      ["it", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh, "--accept-new"]
+    ),
+    1,
+  )
   _ = fs.removeDirAll(dir)
 
 @test("ssh target: plan and apply a package, directory, files, service and triggers on debian12")
@@ -1058,7 +1166,7 @@ applyLockOn(alias: string)
   val waits = Buffer[string]()
   assertEq(
     takeLock(rb, file, "second", 2.seconds, w -> waits += w).map(_ -> ()),
-    Err(lockHeldText("first holder", 2.seconds))
+    Err(lockHeldText("first holder", 2.seconds)),
   )
   assertEq(waits.toVector, [" first holder"])
   val (dir, kh) = scratchKnownHosts()
@@ -1083,13 +1191,19 @@ applyLockOn(alias: string)
   _ = b.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: the apply lock on debian12: waited for and named, plan takes none, a dropped holder frees it")
+@test(
+  "ssh target: the apply lock on debian12: waited for and named, plan takes none, a dropped holder frees it"
+)
 applyLockDebian() = applyLockOn("fettle-debian12")
 
-@test("ssh target: the apply lock on alpine3: waited for and named, plan takes none, a dropped holder frees it")
+@test(
+  "ssh target: the apply lock on alpine3: waited for and named, plan takes none, a dropped holder frees it"
+)
 applyLockAlpine() = applyLockOn("fettle-alpine3")
 
-@test("ssh target: the apply lock on rocky9: waited for and named, plan takes none, a dropped holder frees it")
+@test(
+  "ssh target: the apply lock on rocky9: waited for and named, plan takes none, a dropped holder frees it"
+)
 applyLockRocky() = applyLockOn("fettle-rocky9")
 
 // A package installed on the target `alias` while another process holds the package manager's
@@ -1108,7 +1222,7 @@ waitsForLock(alias: string, holder: string, seconds: int = 8)
     s"rm -f $held",
     "if command -v apk >/dev/null; then apk del tree >/dev/null 2>&1; apk update >/dev/null 2>&1",
     dnfWithout("tree"),
-    "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi"
+    "else apt-get remove -y tree >/dev/null 2>&1; apt-get update >/dev/null 2>&1; fi",
   ].mkString("\n")
   if !root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false)
     _ = t.close()
@@ -1120,17 +1234,20 @@ waitsForLock(alias: string, holder: string, seconds: int = 8)
     s"setsid sh -c ${sq(holder)} holder $held >/dev/null 2>&1 </dev/null &",
     "i=0",
     s"while [ ! -e $held ] && [ $$i -lt 100 ]; do sleep 0.1; i=$$((i + 1)); done",
-    s"test -e $held"
+    s"test -e $held",
   ].mkString("\n")
   assertEq(root.run(hold, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
   val began = now().epochMillis
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   // The install could only finish once the holder let go, `seconds` after it took the lock.
   assertEq(now().epochMillis - began >= long(seconds - 1) * 1000, true)
-  assertEq(outOf(root, "command -v tree >/dev/null && echo installed || echo missing"), "installed\n")
+  assertEq(
+    outOf(root, "command -v tree >/dev/null && echo installed || echo missing"),
+    "installed\n",
+  )
   _ = root.run(
     s"rm -f $held; { if command -v apk; then apk del tree\n${dnfWithout("tree")}\nelse apt-get remove -y tree; fi; } >/dev/null 2>&1",
-    Array.empty[byte]()
+    Array.empty[byte](),
   )
   _ = t.close()
   _ = fs.removeDirAll(dir)
@@ -1169,8 +1286,8 @@ missingPackages(alias: string)
       "command \"repo\"",
       "  run = cmd\"true\"",
       "  always = true",
-      "package \"fettle-no-such-package\""
-    ]
+      "package \"fettle-no-such-package\"",
+    ],
   )
   assertEq(planCommand(args), 2)
   _ = t.close()
@@ -1182,17 +1299,23 @@ missingDebian() = missingPackages("fettle-debian12")
 @test("ssh target: a package no repository holds cannot be planned on alpine3", timeout: 240)
 missingAlpine() = missingPackages("fettle-alpine3")
 
-@test("ssh target: a package waits for the dpkg lock another process holds on debian12", timeout: 240)
+@test(
+    "ssh target: a package waits for the dpkg lock another process holds on debian12",
+    timeout: 240,
+)
 lockDebian() = waitsForLock(
   "fettle-debian12",
   "python3 -c 'import fcntl, sys, time\n" + "fs = [open(f, \"a\") for f in (\"/var/lib/dpkg/lock-frontend\", \"/var/lib/dpkg/lock\")]\n"
     + "[fcntl.lockf(f, fcntl.LOCK_EX) for f in fs]\n"
     + "open(sys.argv[1], \"w\").close()\n"
-    + "time.sleep(8)' \"$1\""
+    + "time.sleep(8)' \"$1\"",
 )
 
 @test("ssh target: a package waits for the apk lock another process holds on alpine3", timeout: 240)
-lockAlpine() = waitsForLock("fettle-alpine3", "exec 9>>/lib/apk/db/lock; flock -x 9; touch \"$1\"; sleep 8")
+lockAlpine() = waitsForLock(
+  "fettle-alpine3",
+  "exec 9>>/lib/apk/db/lock; flock -x 9; touch \"$1\"; sleep 8",
+)
 
 // A kind the program declares, run on the target `alias` through the commands: `kernel`, setting
 // through the program `sysctl` the container's own `net.ipv4.ip_default_ttl` (a setting of its
@@ -1215,7 +1338,7 @@ private ownKindOn(alias: string)
     "  ok = probe.stdout.trim() == value",
     "  apply = cmd(\"sysctl\", \"-w\", \"${key}=${value}\")",
     "  show = \"${key} = ${probe.stdout.trim()} -> ${value}\"",
-    ""
+    "",
   ]
   writeProject(dir, target, "Sudo", [s"kernel \"$key\"", s"  value = \"$wanted\""], kind)
   assertEq(planCommand(args), 2)
@@ -1253,7 +1376,7 @@ kindAfterPackageDebian()
     "  ok = probe.exit == 0",
     "  apply = cmd\"true\"",
     "  show = n",
-    ""
+    "",
   ]
   writeProject(dir, target, "Sudo", ["package \"tree\"", "treeSeen \"tree\""], kind)
   // Without tree, the kind's probe waits for the package before it rather than stopping the plan.
@@ -1296,7 +1419,7 @@ kindRefDebian()
     "  apply = sh\"for n in $nets; do touch \\\"$$n/$name\\\"; done\"",
     "  remove = sh\"for n in $nets; do rm -f \\\"$$n/$name\\\"; done\"",
     "  show = name",
-    ""
+    "",
   ]
   val net = "/tmp/" + named("fettle-ref")
   val declared = (present: string) -> [
@@ -1304,7 +1427,7 @@ kindRefDebian()
     "  nets = [\"" + net + "\"]",
     "  present = " + present,
     "net \"" + net + "\"",
-    "  present = " + present
+    "  present = " + present,
   ]
   writeProject(dir, target, "Sudo", declared("true"), kind)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
@@ -1339,13 +1462,13 @@ kindPresentDebian()
     "  apply = sh\"printf '%s' $value > $name\"",
     "  remove = cmd\"rm $name\"",
     "  show = value",
-    ""
+    "",
   ]
   val file = "/tmp/" + named("fettle-present")
   val declared = (value: string, present: string) -> [
     "setting \"" + file + "\"",
     "  value = \"" + value + "\"",
-    "  present = " + present
+    "  present = " + present,
   ]
   // Missing: made.
   writeProject(dir, target, "Sudo", declared("one", "true"), kind)
@@ -1367,7 +1490,9 @@ kindPresentDebian()
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a kind's resources wait for the service their probe needs, one apply converging, on debian12")
+@test(
+  "ssh target: a kind's resources wait for the service their probe needs, one apply converging, on debian12"
+)
 kindNeedsDebian()
   val t = onTarget("fettle-debian12") match
     Some(x) -> x
@@ -1393,7 +1518,7 @@ kindNeedsDebian()
     "  apply = sh\"mkdir -p " + store + " && echo made > " + store + "/$name\"",
     "  remove = sh\"rm " + store + "/$name\"",
     "  show = \"make\"",
-    ""
+    "",
   ]
   val declared = (present: string) -> [
     "cubby \"a\"",
@@ -1401,11 +1526,11 @@ kindNeedsDebian()
     "file \"/etc/systemd/system/" + svc + ".service\"",
     "  content = \"[Service]\\nExecStart=/bin/sleep 100000\\n\"",
     "service \"" + svc + "\"",
-    "  running = true"
+    "  running = true",
   ]
   val planned = () -> runPlans(
     RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
-    noVaults()
+    noVaults(),
   ).map(showRunPlan).getOrElse("")
   val waits = s"(waits for service $svc to start)"
   // A unit not yet written: the cubby waits for its first start, declared before it.
@@ -1427,8 +1552,13 @@ kindNeedsDebian()
   assertEq(outOf(root, "test -e " + store + "/a || echo gone").trim, "gone")
   assertEq(planCommand(args), 0)
   _ = root.run(
-    "systemctl stop " + svc + "; rm -rf " + store + " /etc/systemd/system/" + svc + ".service; systemctl daemon-reload",
-    Array.empty[byte]()
+    "systemctl stop " + svc
+      + "; rm -rf "
+      + store
+      + " /etc/systemd/system/"
+      + svc
+      + ".service; systemctl daemon-reload",
+    Array.empty[byte](),
   )
   _ = t.close()
   _ = fs.removeDirAll(dir)
@@ -1468,7 +1598,7 @@ baseSettingsOn(alias: string)
     s"mount \"$point\"",
     "  src = \"tmpfs\"",
     "  fstype = \"tmpfs\"",
-    "  options = \"size=1m\""
+    "  options = \"size=1m\"",
   ]
   writeProject(dir, target, "Sudo", body)
   assertEq(planCommand(args), 2)
@@ -1476,7 +1606,7 @@ baseSettingsOn(alias: string)
   assertEq(outOf(root, s"sysctl -n $key").trim, wanted)
   assertEq(
     outOf(root, s"cat $conf"),
-    s"# Managed by fettle (sysctl $key): changes made here are overwritten.\n$key = $wanted\n"
+    s"# Managed by fettle (sysctl $key): changes made here are overwritten.\n$key = $wanted\n",
   )
   assertEq(outOf(root, "hostname; cat /etc/hostname"), s"$renamed\n$renamed\n")
   assertEq(outOf(root, "readlink /etc/localtime").trim.endsWith("zoneinfo/Europe/Paris"), true)
@@ -1491,14 +1621,25 @@ baseSettingsOn(alias: string)
     dir,
     target,
     "Sudo",
-    [s"mount \"$point\"", "  src = \"tmpfs\"", "  fstype = \"tmpfs\"", "  options = \"size=1m\"", "  mounted = false"]
+    [
+      s"mount \"$point\"",
+      "  src = \"tmpfs\"",
+      "  fstype = \"tmpfs\"",
+      "  options = \"size=1m\"",
+      "  mounted = false",
+    ],
   )
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, s"awk '$$2 == \"$point\"' /proc/mounts"), "")
   assertEq(outOf(root, s"grep -c ' $point ' /etc/fstab").trim, "1")
   assertEq(planCommand(args), 0)
   // Declared absent: the drop-in and the fstab line go; the running value stays until a reboot.
-  writeProject(dir, target, "Sudo", [s"sysctl \"$key\"", "  present = false", s"mount \"$point\"", "  present = false"])
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [s"sysctl \"$key\"", "  present = false", s"mount \"$point\"", "  present = false"],
+  )
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, s"test -e $conf && echo kept || echo gone"), "gone\n")
@@ -1515,20 +1656,20 @@ baseSettingsOn(alias: string)
   val dataBack = if hadData then "true" else "apk del -q tzdata >/dev/null 2>&1 || true"
   _ = root.run(
     s"sysctl -w $key=$was >/dev/null; hostname $name; printf '%s\\n' $name >/etc/hostname; rmdir $point; $zoneBack; $timezoneBack; $dataBack",
-    Array.empty[byte]()
+    Array.empty[byte](),
   )
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
 @test(
     "ssh target: the base settings (sysctl, hostname, timezone, mount) apply, converge and go on debian12",
-    timeout: 240
+    timeout: 240,
 )
 baseSettingsDebian() = baseSettingsOn("fettle-debian12")
 
 @test(
     "ssh target: the base settings (sysctl, hostname, timezone, mount) apply, converge and go on alpine3",
-    timeout: 240
+    timeout: 240,
 )
 baseSettingsAlpine() = baseSettingsOn("fettle-alpine3")
 
@@ -1546,7 +1687,8 @@ private localeOn(alias: string, musl: bool)
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   val name = "fr_CA.UTF-8"
-  val hadLocales = musl || outOf(root, "dpkg -s locales >/dev/null 2>&1 && echo yes || echo no").trim == "yes"
+  val hadLocales = musl
+    || outOf(root, "dpkg -s locales >/dev/null 2>&1 && echo yes || echo no").trim == "yes"
   val link = outOf(root, "test -L /etc/default/locale && readlink /etc/default/locale || true").trim
   val file = if musl then "/etc/profile.d/10-fettle-locale.sh" else "/etc/default/locale"
   val saved = outOf(root, s"cat $file 2>/dev/null || echo MISSING")
@@ -1557,14 +1699,17 @@ private localeOn(alias: string, musl: bool)
   if musl
     assertEq(
       outOf(root, s"cat $file"),
-      s"# Managed by fettle (locale): the host's default locale.\nexport LANG=$name\n"
+      s"# Managed by fettle (locale): the host's default locale.\nexport LANG=$name\n",
     )
     assertEq(outOf(t, "env -u LANG sh -lc 'echo $LANG'").trim, name)
   else
     assertEq(outOf(root, "locale -a | grep -x fr_CA.utf8 || true").trim, "fr_CA.utf8")
     assertEq(outOf(root, s"grep -c '^$name UTF-8$$' /etc/locale.gen").trim, "1")
     assertEq(outOf(root, "grep '^LANG=' /etc/default/locale").trim, s"LANG=$name")
-    assertEq(outOf(root, "test -L /etc/default/locale && readlink /etc/default/locale || true").trim, link)
+    assertEq(
+      outOf(root, "test -L /etc/default/locale && readlink /etc/default/locale || true").trim,
+      link,
+    )
   // Everything is as declared, so a second run changes nothing.
   assertEq(planCommand(args), 0)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
@@ -1597,7 +1742,7 @@ localeUbuntu() = localeOn("fettle-ubuntu2404", false)
 
 @test(
     "ssh target: a locale is made the default and converges on alpine3, where musl needs no locale data",
-    timeout: 240
+    timeout: 240,
 )
 localeAlpine3() = localeOn("fettle-alpine3", true)
 
@@ -1619,14 +1764,14 @@ private ownKindActionOn(alias: string)
     "  apply = cmd(\"touch\", path)",
     "  show = \"make ${path}\"",
     "  action note = cmd(\"sh\", \"-c\", \"echo \\\"$$1\\\" >>\\\"$$2\\\"\", \"sh\", word, \"$path.log\")",
-    ""
+    "",
   ]
   val body = (version: string) -> [
     s"val v = file \"$base.version\"",
     s"  content = \"$version\"",
     s"marker \"$base\"",
     "  word = \"fired\"",
-    "  on v -> note"
+    "  on v -> note",
   ]
   writeProject(dir, target, "Sudo", body("1"), kind)
   assertEq(planCommand(args), 2)
@@ -1645,10 +1790,14 @@ private ownKindActionOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a declared kind's action runs when a trigger fires it, and only then, on debian12")
+@test(
+  "ssh target: a declared kind's action runs when a trigger fires it, and only then, on debian12"
+)
 ownKindActionDebian() = ownKindActionOn("fettle-debian12")
 
-@test("ssh target: a declared kind's action runs when a trigger fires it, and only then, on alpine3")
+@test(
+  "ssh target: a declared kind's action runs when a trigger fires it, and only then, on alpine3"
+)
 ownKindActionAlpine() = ownKindActionOn("fettle-alpine3")
 
 // Two cron jobs, one root's on `schedule` and one the login user's, each present or not; `first`
@@ -1665,7 +1814,7 @@ private cronBody(first: Vector[string], schedule: string, present: bool) -> Vect
   "  schedule = \"@daily\"",
   "  user = \"fettle\"",
   "  command = cmd(\"true\")",
-  s"  present = $present"
+  s"  present = $present",
 ]
 
 // The command of the job `cronJob`, as `cronBody` writes it.
@@ -1738,23 +1887,35 @@ cronOn(alias: string, files: bool, cron: string = "cron")
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(outOf(root, others), before)
   assertEq(
-    outOf(root, if files then s"ls /etc/cron.d | grep -c '^$cronJob'" else s"grep -c '$cronJob' /etc/crontabs/fettle"),
-    "0\n"
+    outOf(
+      root,
+      if files then s"ls /etc/cron.d | grep -c '^$cronJob'" else s"grep -c '$cronJob' /etc/crontabs/fettle",
+    ),
+    "0\n",
   )
   assertEq(planCommand(args), 0)
-  if !files then _ = root.run("[ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle", Array.empty[byte]())
+  if !files then _ = root.run(
+    "[ -s /etc/crontabs/fettle ] || rm -f /etc/crontabs/fettle",
+    Array.empty[byte](),
+  )
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: cron jobs as files in /etc/cron.d on debian12: applied, unchanged, changed, removed")
+@test(
+  "ssh target: cron jobs as files in /etc/cron.d on debian12: applied, unchanged, changed, removed"
+)
 cronDebian() = cronOn("fettle-debian12", true)
 
-@test("ssh target: cron jobs in BusyBox crond's crontabs on alpine3: applied, unchanged, changed, removed")
+@test(
+  "ssh target: cron jobs in BusyBox crond's crontabs on alpine3: applied, unchanged, changed, removed"
+)
 cronAlpine() = cronOn("fettle-alpine3", false)
 
 // The value of `GREETING`: blanks at its start, `"`, `%`, `=`, and a `#` where `hash` (BusyBox crond
 // reads a `#` anywhere in a crontab line as a comment's start, so its host gets none).
-private greeting(hash: bool) -> string = if hash then "  say \"hi\" # 50% a=b" else "  say \"hi\" 50% a=b"
+private greeting(
+    hash: bool
+) -> string = if hash then "  say \"hi\" # 50% a=b" else "  say \"hi\" 50% a=b"
 
 // A job run every minute with variables a job file must quote (`GREETING`) and a crontab line must
 // not expand (`'`, a backquote), which writes what it sees of them to `/tmp/fettleenv`; `first`
@@ -1767,7 +1928,7 @@ private cronEnvBody(first: Vector[string], present: bool, hash: bool) -> Vector[
   "  schedule = \"* * * * *\"",
   s"  environment = {\"GREETING\": \"${greeting(hash).replace("\"", "\\\"")}\", \"OTHER\": \"it's `date`\", \"PATH\": \"/usr/bin:/bin:/fettle-it\"}",
   s"  command = sh\"printf '[%s][%s][%s]' \\\"$$$$GREETING\\\" \\\"$$$$OTHER\\\" \\\"$$$$PATH\\\" >${envFile}.new && mv ${envFile}.new $envFile\"",
-  s"  present = $present"
+  s"  present = $present",
 ]
 
 // A job's variables as the host's own cron gives them to it, on the target `alias`: the job is
@@ -1799,7 +1960,7 @@ cronEnvOn(alias: string, files: bool, cron: string = "cron", daemon: string = "c
   assertEq(planCommand(args), 0)
   val seen = outOf(
     root,
-    s"i=0; while [ ! -s $envFile ] && [ $$i -lt 150 ]; do sleep 2; i=$$((i+2)); done; cat $envFile"
+    s"i=0; while [ ! -s $envFile ] && [ $$i -lt 150 ]; do sleep 2; i=$$((i+2)); done; cat $envFile",
   )
   assertEq(seen, s"[${greeting(files)}][it's `date`][/usr/bin:/bin:/fettle-it]")
   writeProject(dir, target, "Sudo", cronEnvBody(first, false, files))
@@ -1811,33 +1972,47 @@ cronEnvOn(alias: string, files: bool, cron: string = "cron", daemon: string = "c
 
 // The job's name does not begin `cronJob`'s, so the tests of `cronOn`, which may run beside these,
 // neither count nor clear it. A test waits for cron's next minute, so it may take two.
-@test("ssh target: a cron job's variables reach it from its file in /etc/cron.d on debian12", timeout: 240)
+@test(
+    "ssh target: a cron job's variables reach it from its file in /etc/cron.d on debian12",
+    timeout: 240,
+)
 cronEnvDebian() = cronEnvOn("fettle-debian12", true)
 
 @test(
     "ssh target: a cron job's variables reach it from its own crontab line under BusyBox crond on alpine3",
-    timeout: 240
+    timeout: 240,
 )
 cronEnvAlpine() = cronEnvOn("fettle-alpine3", false)
 
-@test("ssh target: cron jobs as files in /etc/cron.d on ubuntu2604: applied, unchanged, changed, removed")
+@test(
+  "ssh target: cron jobs as files in /etc/cron.d on ubuntu2604: applied, unchanged, changed, removed"
+)
 cronUbuntu2604() = cronOn("fettle-ubuntu2604", true)
 
 // A unit of the system's manager named `name` and one of the user `who`'s, both running `sleep`
 // for `secs` seconds, with `drop` the drop-in's `Environment=` line (none when empty), and the
 // system's unit `masked` or not. `who` is created first, and the package `pam`, which holds the PAM
 // module its manager needs.
-private unitsBody(pam: string, name: string, who: string, secs: int, drop: string, masked: bool) -> Vector[string]
+private unitsBody(
+    pam: string,
+    name: string,
+    who: string,
+    secs: int,
+    drop: string,
+    masked: bool,
+) -> Vector[string]
   val unitText = (
       wanted: string
   ) -> s"  content = \"[Service]\\nExecStart=/bin/sleep $secs\\n[Install]\\nWantedBy=$wanted\\n\""
-  val state = if masked then ["  masked = true"] else ["  masked = false", "  running = true", "  enabled = true"]
+  val state = if masked then ["  masked = true"] else [
+    "  masked = false", "  running = true", "  enabled = true"
+  ]
   val dropIn: Vector[string] =
     if drop.isEmpty then []
     else [
       s"directory \"/etc/systemd/system/$name.service.d\"",
       s"val drop = file \"/etc/systemd/system/$name.service.d/fettle.conf\"",
-      s"  content = \"[Service]\\n$drop\\n\""
+      s"  content = \"[Service]\\n$drop\\n\"",
     ]
   val on = if drop.isEmpty then "  on unit -> restart" else "  on unit, drop -> restart"
   // The unit is a vendor's, under /usr/lib: a mask is a link in /etc/systemd/system, where systemctl
@@ -1848,7 +2023,7 @@ private unitsBody(pam: string, name: string, who: string, secs: int, drop: strin
     s"service \"$name\"",
     s"  user = \"$who\"",
     "  running = true",
-    "  enabled = true"
+    "  enabled = true",
   ]
 
 // systemd's extras on the target `alias` (decision 243): a unit file and a drop-in written and
@@ -1874,7 +2049,7 @@ systemdOn(alias: string, pam: string = "libpam-systemd")
   val prop = (p: string) -> outOf(root, s"systemctl show -p $p --value $name")
   val mine = (what: string) -> outOf(
     root,
-    s"uid=$$(id -u $who); runuser -u $who -- env XDG_RUNTIME_DIR=/run/user/$$uid systemctl --user $what $name 2>&1; true"
+    s"uid=$$(id -u $who); runuser -u $who -- env XDG_RUNTIME_DIR=/run/user/$$uid systemctl --user $what $name 2>&1; true",
   )
 
   // The first apply writes both units, reloads, and starts them; the user lingers.
@@ -1915,25 +2090,33 @@ systemdOn(alias: string, pam: string = "libpam-systemd")
   _ = root.run(
     s"systemctl disable --now $name; uid=$$(id -u $who); loginctl disable-linger $who; systemctl stop user@$$uid.service; " + s"userdel -r $who; rm -rf /usr/lib/systemd/system/$name.service /etc/systemd/system/$name.service.d "
       + s"/etc/systemd/user/$name.service; systemctl daemon-reload",
-    Array.empty[byte]()
+    Array.empty[byte](),
   )
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: systemd's extras on debian12: unit files reloaded, masked, a user's own service", timeout: 300)
+@test(
+    "ssh target: systemd's extras on debian12: unit files reloaded, masked, a user's own service",
+    timeout: 300,
+)
 systemdDebian() = systemdOn("fettle-debian12")
 
-@test("ssh target: systemd's extras on ubuntu2604: unit files reloaded, masked, a user's own service", timeout: 300)
+@test(
+    "ssh target: systemd's extras on ubuntu2604: unit files reloaded, masked, a user's own service",
+    timeout: 300,
+)
 systemdUbuntu2604() = systemdOn("fettle-ubuntu2604")
 
-@test("ssh target: apply as a user whose sudo needs a password, and what a wrong or missing one says")
+@test(
+  "ssh target: apply as a user whose sudo needs a password, and what a wrong or missing one says"
+)
 applySudoPassword()
   for alias in [
     "fettle-debian12-pw",
     "fettle-ubuntu2604-pw",
     "fettle-alpine3-pw",
     "fettle-fedora44-pw",
-    "fettle-rocky9-pw"
+    "fettle-rocky9-pw",
   ]
     val t = onTarget(alias) match
       Some(x) -> x
@@ -1951,14 +2134,16 @@ applySudoPassword()
       runRefusal(dir, kh, true).startsWith(
         "fettle: box: its scripts cannot run as root: become root: sudo needs a password"
       ),
-      true
+      true,
     )
     assertEq(applyCommand(args ++ ["--yes"]), 1)
     writeProject(dir, target, "SudoPassword(secret.literal(\"not-it\"))", body)
     val wrong = runRefusal(dir, kh, true)
     assertEq(
-      wrong.startsWith("fettle: box: its scripts cannot run as root: become root: sudo refused the password"),
-      true
+      wrong.startsWith(
+        "fettle: box: its scripts cannot run as root: become root: sudo refused the password"
+      ),
+      true,
     )
     assertEq(wrong.contains("not-it"), false)
     assertEq(planCommand(args), 1)
@@ -1991,19 +2176,25 @@ applyAsLoginUser()
     s"  content = \"$text\\n\"",
     "command \"stamp\"",
     s"  run = sh\"test ! -e $home/$mine/fail && echo ran >>$home/$mine/log\"",
-    "  on f -> run"
+    "  on f -> run",
   ]
   writeProject(dir, target, "NoBecome", [s"directory \"$home/$mine\""] ++ body("one"))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(t, s"cat ~/$mine/note; stat -c %U ~/$mine/note; cat ~/$mine/log"), "one\nfettle\nran\n")
+  assertEq(
+    outOf(t, s"cat ~/$mine/note; stat -c %U ~/$mine/note; cat ~/$mine/log"),
+    "one\nfettle\nran\n",
+  )
   assertEq(planCommand(args), 0)
   // A failed action is recorded under the login user's home, and run by the next apply.
   _ = t.run(s"touch ~/$mine/fail", Array.empty[byte]())
   writeProject(dir, target, "NoBecome", [s"directory \"$home/$mine\""] ++ body("two"))
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   assertEq(outOf(t, s"cat ${pendingRecord(false)}").contains("stamp"), true)
-  assertEq(outOf(t, s"sudo -n test -e ${pendingRecord(true)} && echo there || echo absent"), "absent\n")
+  assertEq(
+    outOf(t, s"sudo -n test -e ${pendingRecord(true)} && echo there || echo absent"),
+    "absent\n",
+  )
   assertEq(outOf(t, s"test -e ${applyLock(false)} && echo there || echo absent"), "there\n")
   _ = t.run(s"rm ~/$mine/fail", Array.empty[byte]())
   assertEq(applyCommand(args ++ ["--yes"]), 0)
@@ -2017,7 +2208,9 @@ applyAsLoginUser()
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: plan refuses a host key no file lists, takes it with --accept-new, and a login refused")
+@test(
+  "ssh target: plan refuses a host key no file lists, takes it with --accept-new, and a login refused"
+)
 applyHostKeyAndLogin()
   val t = onTarget("fettle-debian12") match
     Some(x) -> x
@@ -2026,7 +2219,12 @@ applyHostKeyAndLogin()
   val (dir, kh) = scratchKnownHosts()
   val target = direct("fettle-debian12", kh).get
   val keyFile = named("/root/fettle-it-key")
-  writeProject(dir, target, "Sudo", [s"file \"$keyFile\"", "  content = \"x\"", "  present = false"])
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [s"file \"$keyFile\"", "  content = \"x\"", "  present = false"],
+  )
   val strict = ["box", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
   // Strict by default: nothing is run, and nothing recorded.
   val unknown = runRefusal(dir, kh, false)
@@ -2042,29 +2240,32 @@ applyHostKeyAndLogin()
   // A key the inventory pins that is not the host's.
   val pinned = fs.readText(dir + "/main.fettle").getOrElse("").replace(
     s"    port = ${target.port.get}",
-    s"    port = ${target.port.get}\n    hostKey = \"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\""
+    s"    port = ${target.port.get}\n    hostKey = \"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"",
   )
   _ = fs.writeText(dir + "/main.fettle", pinned)
-  assertEq(runRefusal(dir, kh, false).startsWith("fettle: box: its host key is not trusted: ssh "), true)
+  assertEq(
+    runRefusal(dir, kh, false).startsWith("fettle: box: its host key is not trusted: ssh "),
+    true,
+  )
   // A user the host does not have, and a key file that is not there.
   writeProject(
     dir,
     target with {user = Some("no-such-user")},
     "Sudo",
-    [s"file \"$keyFile\"", "  content = \"x\""]
+    [s"file \"$keyFile\"", "  content = \"x\""],
   )
   assertEq(
     runRefusal(dir, kh, false).startsWith(
       s"fettle: box: the login was refused: ssh no-such-user@${target.host}:${target.port.get}: "
     ),
-    true
+    true,
   )
   assertEq(applyCommand(strict ++ ["--yes"]), 1)
   writeProject(
     dir,
     target with {keys = [dir + "/missing"]},
     "Sudo",
-    [s"file \"$keyFile\"", "  content = \"x\""]
+    [s"file \"$keyFile\"", "  content = \"x\""],
   )
   val missing = runRefusal(dir, kh, false)
   assertEq(missing.startsWith("fettle: box: the login was refused: "), true)
@@ -2081,7 +2282,7 @@ private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
     s"  host $name at \"${t.host}\"",
     s"    port = ${t.port.get}",
     s"    user = \"${t.user.get}\"",
-    s"    key = \"${t.keys(0)}\""
+    s"    key = \"${t.keys(0)}\"",
   ]
   val head = [
     "role r()",
@@ -2091,7 +2292,7 @@ private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
     "connect all",
     "  become = Sudo",
     "",
-    "group it"
+    "group it",
   ]
   val lines = head ++ host("one", first) ++ host("two", second) ++ [
     "",
@@ -2102,13 +2303,16 @@ private writeMultiProject(dir: string, first: SshTarget, second: SshTarget)
     "",
     "apply it -> r()",
     "apply gone -> r()",
-    ""
+    "",
   ]
   _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
 
 // The hosts a run against the selection `words` plans, as `name: planned` or `name: unreachable`.
 private multiOutcomes(dir: string, kh: string, words: Vector[string]) -> Vector[string] =
-  runPlans(RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, words), noVaults()) match
+  runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, words),
+    noVaults(),
+  ) match
     Ok(made) -> made.map(h -> h match
       Ok(p) -> s"${p.host}: planned"
       Err(u) -> s"${u.host}: ${if u.unreachable then "unreachable" else "not planned"}")
@@ -2116,7 +2320,9 @@ private multiOutcomes(dir: string, kh: string, words: Vector[string]) -> Vector[
 
 // The four targets of the tests of several hosts at once, as aliases of the targets' SSH
 // configuration. What those test is the same whatever the hosts run, so the dnf targets stay out.
-private val allTargets: Vector[string] = ["fettle-debian12", "fettle-ubuntu2404", "fettle-ubuntu2604", "fettle-alpine3"]
+private val allTargets: Vector[string] = [
+  "fettle-debian12", "fettle-ubuntu2404", "fettle-ubuntu2604", "fettle-alpine3"
+]
 
 // Writes into `dir` a project whose group `four` holds a host for each of `targets` (`h0` …), each
 // with its address, port, user and key: a file `parFile` whose change runs a command that
@@ -2130,7 +2336,7 @@ private writeFourProject(dir: string, targets: Vector[SshTarget])
       s"  host h$i at \"${t.host}\"",
       s"    port = ${t.port.get}",
       s"    user = \"${t.user.get}\"",
-      s"    key = \"${t.keys(0)}\""
+      s"    key = \"${t.keys(0)}\"",
     ]
   val lines = [
     "role r()",
@@ -2143,7 +2349,7 @@ private writeFourProject(dir: string, targets: Vector[SshTarget])
     "connect all",
     "  become = Sudo",
     "",
-    "group four"
+    "group four",
   ] ++ hosts.toVector ++ ["", "apply four -> r()", ""]
   _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
 
@@ -2169,11 +2375,14 @@ applyFourAtOnce()
   val times = () -> roots.toVector.map(
     r -> (
       outOf(r, s"cat ${parFile}.start").trim.toLongOption().getOrElse(-1),
-      outOf(r, s"cat ${parFile}.end").trim.toLongOption().getOrElse(-1)
+      outOf(r, s"cat ${parFile}.end").trim.toLongOption().getOrElse(-1),
     )
   )
   clear()
-  assertEq(multiOutcomes(dir, kh, ["four"]), ["h0: planned", "h1: planned", "h2: planned", "h3: planned"])
+  assertEq(
+    multiOutcomes(dir, kh, ["four"]),
+    ["h0: planned", "h1: planned", "h2: planned", "h3: planned"],
+  )
   assertEq(planCommand(["four", "--parallel", "4"] ++ options), 2)
   assertEq(applyCommand(["four", "--yes", "--parallel", "4"] ++ options), 0)
   assertEq(roots.toVector.map(r -> outOf(r, s"cat $parFile")), ["par\n", "par\n", "par\n", "par\n"])
@@ -2206,7 +2415,7 @@ private writeRolloutProject(dir: string, targets: Vector[SshTarget])
       s"  host h$i at \"${t.host}\"",
       s"    port = ${t.port.get}",
       s"    user = \"${t.user.get}\"",
-      s"    key = \"${t.keys(0)}\""
+      s"    key = \"${t.keys(0)}\"",
     ]
   val lines = [
     "role r()",
@@ -2220,7 +2429,7 @@ private writeRolloutProject(dir: string, targets: Vector[SshTarget])
     "  become = Sudo",
     "",
     "group four",
-    "  rollout = Batches(size = 2, maxFailures = 0)"
+    "  rollout = Batches(size = 2, maxFailures = 0)",
   ] ++ hosts.toVector ++ ["", "apply four -> r()", ""]
   _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
 
@@ -2243,7 +2452,7 @@ applyFourInBatches()
     for r in roots
       _ = r.run(
         s"rm -f $rollFile ${rollFile}.start ${rollFile}.end ${rollFile}.fail ${pendingRecord(true)}",
-        Array.empty[byte]()
+        Array.empty[byte](),
       )
   val made = () -> roots.toVector.map(r -> outOf(r, s"cat $rollFile 2>/dev/null || echo none"))
   // A failure on h1, in the first batch: h0 and h1 are applied, h2 and h3 are not run.
@@ -2253,7 +2462,7 @@ applyFourInBatches()
   assertEq(made(), ["roll\n", "roll\n", "none\n", "none\n"])
   assertEq(
     roots.toVector.map(r -> outOf(r, s"test -e ${rollFile}.start && echo ran || echo none")),
-    ["ran\n", "ran\n", "none\n", "none\n"]
+    ["ran\n", "ran\n", "none\n", "none\n"],
   )
   // `--max-failures 1` beside the rollout's 0 still stops at the first failure: the stricter wins.
   clear()
@@ -2267,7 +2476,7 @@ applyFourInBatches()
   val times = roots.toVector.map(
     r -> (
       outOf(r, s"cat ${rollFile}.start").trim.toLongOption().getOrElse(-1),
-      outOf(r, s"cat ${rollFile}.end").trim.toLongOption().getOrElse(-1)
+      outOf(r, s"cat ${rollFile}.end").trim.toLongOption().getOrElse(-1),
     )
   )
   assertEq(times(0).0 < times(1).1 && times(1).0 < times(0).1, true)
@@ -2278,7 +2487,9 @@ applyFourInBatches()
     _ = r.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: plan and apply two targets in one run, in the inventory's order, one unreachable host beside them")
+@test(
+  "ssh target: plan and apply two targets in one run, in the inventory's order, one unreachable host beside them"
+)
 applySeveralHosts()
   val t1 = onTarget("fettle-debian12") match
     Some(x) -> x
@@ -2338,7 +2549,7 @@ private linesBody(line: string, check: string) -> Vector[string] = [
   "  present = false",
   "command \"note\"",
   s"  run = sh\"echo ran >>$lineDir/log\"",
-  "  on app -> run"
+  "  on app -> run",
 ]
 
 // `lineInFile` on the target `alias`, whose `awk`, `stat` and `mktemp` are GNU's or busybox's: lines
@@ -2360,7 +2571,7 @@ linesOn(alias: string)
     s"chmod 640 $lineDir/app.conf",
     s"printf 'a\\r\\nb\\r\\n' >$lineDir/crlf.conf",
     s"printf 'keep\\nold\\nolder\\nold\\nlast' >$lineDir/drop.conf",
-    s"chmod 604 $lineDir/drop.conf"
+    s"chmod 604 $lineDir/drop.conf",
   ].mkString("\n")
   assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
   val logLines = () -> outOf(root, s"cat $lineDir/log 2>/dev/null | wc -l").trim
@@ -2406,10 +2617,14 @@ linesOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on debian12")
+@test(
+  "ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on debian12"
+)
 linesDebian() = linesOn("fettle-debian12")
 
-@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on alpine3")
+@test(
+  "ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on alpine3"
+)
 linesAlpine() = linesOn("fettle-alpine3")
 
 // Four `lineInFile`s of `repDir/sshd.conf` with `replaces`, and one of another file whose
@@ -2432,7 +2647,7 @@ private replacesBody(pattern: string) -> Vector[string] = [
   "  present = false",
   s"lineInFile \"$repDir/other.conf\"",
   "  line = \"x\"",
-  s"  replaces = \"$pattern\""
+  s"  replaces = \"$pattern\"",
 ]
 
 // `replaces` on the target `alias`, whose `awk` is mawk or BusyBox's: the first matching line
@@ -2451,13 +2666,13 @@ replacesOn(alias: string)
     s"rm -rf $repDir",
     s"mkdir -p $repDir",
     s"printf '#Port 22\\nPermitRootLogin yes\\nUsePAM yes\\n#PermitRootLogin prohibit-password\\npath=/a/b&c\\\\d %sq%s\\nPort 2200\\r\\nUsePAM no\\nPermitRootLogin no' \"'\" \"'\" >$repDir/sshd.conf",
-    s"printf 'x\\n' >$repDir/other.conf"
+    s"printf 'x\\n' >$repDir/other.conf",
   ].mkString("\n")
   assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
   val conf = s"cat $repDir/sshd.conf"
   assertEq(
     outOf(root, conf),
-    "#Port 22\nPermitRootLogin yes\nUsePAM yes\n#PermitRootLogin prohibit-password\npath=/a/b&c\\d 'q'\nPort 2200\r\nUsePAM no\nPermitRootLogin no"
+    "#Port 22\nPermitRootLogin yes\nUsePAM yes\n#PermitRootLogin prohibit-password\npath=/a/b&c\\d 'q'\nPort 2200\r\nUsePAM no\nPermitRootLogin no",
   )
 
   writeProject(dir, target, "Sudo", replacesBody("y+"))
@@ -2482,10 +2697,14 @@ replacesOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on debian12 (mawk)")
+@test(
+  "ssh target: lineInFile replaces the first matching line and drops the rest, in order, on debian12 (mawk)"
+)
 replacesDebian() = replacesOn("fettle-debian12")
 
-@test("ssh target: lineInFile replaces the first matching line and drops the rest, in order, on alpine3 (BusyBox awk)")
+@test(
+  "ssh target: lineInFile replaces the first matching line and drops the rest, in order, on alpine3 (BusyBox awk)"
+)
 replacesAlpine() = replacesOn("fettle-alpine3")
 
 // The directories of the archive tests, each test's own.
@@ -2499,7 +2718,7 @@ private archiveBody(name: string, source: string) -> Vector[string] = [
   s"  source = \"$source\"",
   s"  sha256 = \"${fileSha(source)}\"",
   s"  into = \"$archDir/tree\"",
-  s"  creates = \"$archDir/tree/app/bin/run\""
+  s"  creates = \"$archDir/tree/app/bin/run\"",
 ]
 
 // An archive's life on the target `alias`: unpacked, left alone, unpacked again when its tree goes,
@@ -2514,8 +2733,16 @@ private archiveOn(alias: string, formats: Vector[string], untooled: Vector[strin
   val target = direct(alias, kh).get
   val args = boxArgs(dir, kh)
   _ = root.run(s"rm -rf $archDir; mkdir $archDir", Array.empty[byte]())
-  val v1 = packed(dir, "v1.tar.gz", [("app/bin/run", "#!/bin/sh\necho v1\n"), ("app/old", "only in v1\n")])
-  val v2 = packed(dir, "v2.tar.gz", [("app/bin/run", "#!/bin/sh\necho v2\n"), ("app/new", "only in v2\n")])
+  val v1 = packed(
+    dir,
+    "v1.tar.gz",
+    [("app/bin/run", "#!/bin/sh\necho v1\n"), ("app/old", "only in v1\n")],
+  )
+  val v2 = packed(
+    dir,
+    "v2.tar.gz",
+    [("app/bin/run", "#!/bin/sh\necho v2\n"), ("app/new", "only in v2\n")],
+  )
   val tree = s"cat $archDir/tree/app/bin/run; ls $archDir/tree/app | sort"
   val kept = s"sha256sum $archDir/app.tar.gz | cut -d' ' -f1; ls -A $archDir"
 
@@ -2566,13 +2793,17 @@ private archiveOn(alias: string, formats: Vector[string], untooled: Vector[strin
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: archives on debian12: unpacked, unchanged, unpacked again, replaced; no unzip refused")
+@test(
+  "ssh target: archives on debian12: unpacked, unchanged, unpacked again, replaced; no unzip refused"
+)
 archiveDebian() = archiveOn("fettle-debian12", ["tar", "tgz"], ["zip", "tar.xz"])
 
 @test("ssh target: archives on alpine3 with BusyBox tar, unzip, bzip2 and xzcat")
 archiveAlpine() = archiveOn("fettle-alpine3", ["tar", "tgz", "tar.bz2", "tar.xz", "zip"], [])
 
-@test("ssh target: archives on ubuntu2604: unpacked, unchanged, unpacked again, replaced; no unzip refused")
+@test(
+  "ssh target: archives on ubuntu2604: unpacked, unchanged, unpacked again, replaced; no unzip refused"
+)
 archiveUbuntu2604() = archiveOn("fettle-ubuntu2604", ["tar", "tgz"], ["zip", "tar.xz"])
 
 // The user and group of the archive ownership tests: this run's own, as the targets are shared.
@@ -2598,7 +2829,7 @@ private archiveFieldsBody(name: string, source: string, strip: int, group: strin
   s"  gid = ${runId(11)}",
   s"user \"$archAccount\"",
   s"  uid = ${runId(11)}",
-  s"  group = \"$archAccount\""
+  s"  group = \"$archAccount\"",
 ]
 
 // An archive's `owner`, `group` and `stripComponents` on the target `alias`, for each of `formats`:
@@ -2615,7 +2846,11 @@ private archiveFieldsOn(alias: string, formats: Vector[string])
   _ = root.run(archiveAccountsGone, Array.empty[byte]())
   for format in formats
     _ = root.run(s"rm -rf $archFieldsDir; mkdir $archFieldsDir", Array.empty[byte]())
-    val a = packed(dir, s"a.$format", [("app-1.0/bin/run", s"$format\n"), ("app-1.0/README", "v1\n")])
+    val a = packed(
+      dir,
+      s"a.$format",
+      [("app-1.0/bin/run", s"$format\n"), ("app-1.0/README", "v1\n")],
+    )
     val name = s"app.$format"
     // `into` itself (`tree`) is fettle's own and stays root's; the archive's entries and the kept
     // archive are given the owner.
@@ -2629,12 +2864,12 @@ private archiveFieldsOn(alias: string, formats: Vector[string])
     assertEq(applyCommand(args ++ ["--yes"]), 0)
     assertEq(
       outOf(root, s"cat $archFieldsDir/tree/bin/run; ls $archFieldsDir/tree"),
-      s"$format\nREADME\nbin\n"
+      s"$format\nREADME\nbin\n",
     )
     assertEq(outOf(root, owners), "root:root\n" + s"$archAccount:$archAccount\n".repeat(4))
     assertEq(
       outOf(root, s"cat $archFieldsDir/$name.unpacked; ls -A $archFieldsDir"),
-      s"1\n$name\n$name.unpacked\ntree\n"
+      s"1\n$name\n$name.unpacked\ntree\n",
     )
     assertEq(planCommand(args), 0)
 
@@ -2668,10 +2903,14 @@ archiveFieldsDebian() = archiveFieldsOn("fettle-debian12", ["tgz"])
 @test("ssh target: an archive's owner, group and stripComponents on ubuntu2604 with GNU tar")
 archiveFieldsUbuntu2604() = archiveFieldsOn("fettle-ubuntu2604", ["tar", "tgz"])
 
-@test("ssh target: an archive's owner, group and stripComponents on alpine3 with BusyBox tar and unzip")
+@test(
+  "ssh target: an archive's owner, group and stripComponents on alpine3 with BusyBox tar and unzip"
+)
 archiveFieldsAlpine() = archiveFieldsOn("fettle-alpine3", ["tar", "tgz", "zip"])
 
-@test("ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on ubuntu2604")
+@test(
+  "ssh target: lineInFile adds and removes lines, keeps owner and mode, validates and triggers on ubuntu2604"
+)
 linesUbuntu2604() = linesOn("fettle-ubuntu2604")
 
 // This run's own user and group of the account tests, and their id.
@@ -2693,7 +2932,7 @@ private accountsBody(shell: string, groupPresent: bool, userPresent: bool) -> Ve
   s"  uid = $acctId",
   s"  group = \"$acctGroup\"",
   s"  shell = \"$shell\"",
-  s"  present = $userPresent"
+  s"  present = $userPresent",
 ]
 
 // A group and a user in it through the commands on the target `alias`: applied, applied again with
@@ -2717,7 +2956,7 @@ accountsOn(alias: string)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   assertEq(
     outOf(root, show),
-    s"uid=$acctId($acctUser) gid=$acctId($acctGroup) groups=$acctId($acctGroup)\n/bin/sh\n$acctGroup:$acctId\n"
+    s"uid=$acctId($acctUser) gid=$acctId($acctGroup) groups=$acctId($acctGroup)\n/bin/sh\n$acctGroup:$acctId\n",
   )
 
   // Nothing is left to do.
@@ -2735,7 +2974,10 @@ accountsOn(alias: string)
   writeProject(dir, target, "Sudo", body("/bin/false", false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, s"id $acctUser >/dev/null 2>&1 || getent group $acctGroup | cut -d: -f1"), s"$acctGroup\n")
+  assertEq(
+    outOf(root, s"id $acctUser >/dev/null 2>&1 || getent group $acctGroup | cut -d: -f1"),
+    s"$acctGroup\n",
+  )
   assertEq(planCommand(args), 0)
 
   // Then the group.
@@ -2766,7 +3008,7 @@ private keyBody(key: string, present: bool) -> Vector[string] = [
   "  shell = \"/bin/sh\"",
   s"authorizedKey \"$keyUser\"",
   s"  key = \"$key\"",
-  s"  present = $present"
+  s"  present = $present",
 ]
 
 // A key of a user made in the same apply on the target `alias`: the file and `~/.ssh` made with the
@@ -2783,7 +3025,8 @@ authorizedKeyOn(alias: string)
   val gone = s"id $keyUser >/dev/null 2>&1 && { userdel -r $keyUser 2>/dev/null || deluser --remove-home $keyUser; }; true"
   _ = root.run(gone, Array.empty[byte]())
   val home = s"h=$$(getent passwd $keyUser | cut -d: -f6); "
-  val show = home + "cat \"$h/.ssh/authorized_keys\"; stat -c '%a %U' \"$h/.ssh\" \"$h/.ssh/authorized_keys\""
+  val show = home
+    + "cat \"$h/.ssh/authorized_keys\"; stat -c '%a %U' \"$h/.ssh\" \"$h/.ssh/authorized_keys\""
   val attrs = s"700 $keyUser\n600 $keyUser\n"
 
   // The user and its key in one apply.
@@ -2814,10 +3057,14 @@ authorizedKeyOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on debian12")
+@test(
+  "ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on debian12"
+)
 authorizedKeyDebian() = authorizedKeyOn("fettle-debian12")
 
-@test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on alpine3")
+@test(
+  "ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on alpine3"
+)
 authorizedKeyAlpine() = authorizedKeyOn("fettle-alpine3")
 
 // This run's user of the `knownHost` tests, and the servers it pins: one in the user's file, one on
@@ -2837,7 +3084,7 @@ private hostsBody(key: string, present: bool) -> Vector[string] =
     "  present = false",
     s"knownHost \"$hostServer\"",
     "  port = 2222",
-    "  present = false"
+    "  present = false",
   ]
   else [
     s"user \"$hostsUser\"",
@@ -2847,7 +3094,7 @@ private hostsBody(key: string, present: bool) -> Vector[string] =
     s"  key = \"$key\"",
     s"knownHost \"$hostServer\"",
     "  port = 2222",
-    s"  key = \"[$hostServer]:2222 $laptopBare\""
+    s"  key = \"[$hostServer]:2222 $laptopBare\"",
   ]
 
 // The keys of two servers on the target `alias`: the user's file made with its ownership and modes
@@ -2907,10 +3154,14 @@ knownHostOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: knownHost pins servers in a user's and the host's known_hosts, hashed and replaced, on debian12")
+@test(
+  "ssh target: knownHost pins servers in a user's and the host's known_hosts, hashed and replaced, on debian12"
+)
 knownHostDebian() = knownHostOn("fettle-debian12")
 
-@test("ssh target: knownHost pins servers in a user's and the host's known_hosts, hashed and replaced, on alpine3")
+@test(
+  "ssh target: knownHost pins servers in a user's and the host's known_hosts, hashed and replaced, on alpine3"
+)
 knownHostAlpine() = knownHostOn("fettle-alpine3")
 
 // This run's user of the `groupMember` tests, the group it is put in, and one it joins outside fettle.
@@ -2931,7 +3182,7 @@ private memberBody(present: bool) -> Vector[string] = [
   "  shell = \"/bin/sh\"",
   s"groupMember \"$memberGroup\"",
   s"  user = \"$memberUser\"",
-  s"  present = $present"
+  s"  present = $present",
 ]
 
 // One membership on the target `alias`: added in the apply that makes the user and the group, no
@@ -2972,7 +3223,9 @@ groupMemberOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on debian12")
+@test(
+  "ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on debian12"
+)
 groupMemberDebian() = groupMemberOn("fettle-debian12")
 
 @test(
@@ -2980,7 +3233,9 @@ groupMemberDebian() = groupMemberOn("fettle-debian12")
 )
 groupMemberUbuntu2604() = groupMemberOn("fettle-ubuntu2604")
 
-@test("ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on alpine3")
+@test(
+  "ssh target: groupMember adds a user made in the same apply, keeps its other groups and removes it, on alpine3"
+)
 groupMemberAlpine() = groupMemberOn("fettle-alpine3")
 
 @test("ssh target: a user and its primary group both declared absent go in one apply on debian12")
@@ -3008,7 +3263,10 @@ accountsRemovedTogetherOn(alias: string)
   writeProject(dir, target, "Sudo", accountsBody("/bin/sh", false, false))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, s"id $acctUser >/dev/null 2>&1 || getent group $acctGroup || echo gone"), "gone\n")
+  assertEq(
+    outOf(root, s"id $acctUser >/dev/null 2>&1 || getent group $acctGroup || echo gone"),
+    "gone\n",
+  )
   assertEq(planCommand(args), 0)
   _ = root.run(accountsGone, Array.empty[byte]())
   _ = t.close()
@@ -3021,8 +3279,8 @@ runNamesAreUnique()
   val (a, b, c) = (tokenOf(4242, 1700000), tokenOf(4243, 1700000), tokenOf(4242, 1700001))
   assertEq([a, b, c].toSet.size, 3)
   val paths = [
-    "/opt/fettle-it", "/opt/fettle-line", "/opt/fettle-rep", "/opt/fettle-archive", "/root/fettle-it-par",
-    "/tmp/fettleenv"
+    "/opt/fettle-it", "/opt/fettle-line", "/opt/fettle-rep", "/opt/fettle-archive",
+    "/root/fettle-it-par", "/tmp/fettleenv"
   ]
   val jobs = ["fettle-it", "fettleenv"]
   val accounts = ["fettleit", "fettleitg", "fettlearch", "fettletty", "fettlettypw"]
@@ -3068,7 +3326,7 @@ runNamesAreUnique()
     gitAccount,
     blockDir,
     treeDir,
-    loginFile
+    loginFile,
   ]
     assertEq(mine.contains(token()), true)
   assertEq(runId() >= 20000 && runId(11) < 50000 + 11, true)
@@ -3082,7 +3340,7 @@ private adHocOverSsh(a: RunArgs, argv: Vector[string]) -> Result[(string, int), 
     a,
     commandScript(argv).ok.get,
     noVaults(),
-    (err, text) -> t.printed.with(b -> b += (if err then "E " else "O ") + text)
+    (err, text) -> t.printed.with(b -> b += (if err then "E " else "O ") + text),
   )
   r.map(hs -> (t.text, ranStatus(hs))).mapErr(e -> e.message)
 
@@ -3111,7 +3369,9 @@ adHocRunOverSsh()
   val a = RunArgs(false, "", false, dir, Some("/dev/null"), Some(kh), true, ["fleet"])
   // As the login user on every host, sudo wanting a password or not.
   val names = ["deb", "alp", "pw"]
-  val asLogin = (0 ..< 3).map(i -> s"O ${names(i)}  exited with status 0\nO   | ${users(i)}\n").mkString("")
+  val asLogin = (0 ..< 3).map(
+    i -> s"O ${names(i)}  exited with status 0\nO   | ${users(i)}\n"
+  ).mkString("")
   assertEq(adHocOverSsh(a, ["id", "-un"]), Ok((asLogin, 0)))
   // The same, byte for byte, one host at a time.
   assertEq(adHocOverSsh(a with {parallel = 1}, ["id", "-un"]), Ok((asLogin, 0)))
@@ -3121,7 +3381,7 @@ adHocRunOverSsh()
       assertEq(code, 1)
       assertEq(
         text.lines.take(4),
-        ["O deb  exited with status 0", "O   | root", "O alp  exited with status 0", "O   | root"]
+        ["O deb  exited with status 0", "O   | root", "O alp  exited with status 0", "O   | root"],
       )
       assertEq(text.lines(4).startsWith("O pw  its scripts cannot run as root: "), true)
     Err(e) -> assertEq(e, "ran")
@@ -3129,11 +3389,16 @@ adHocRunOverSsh()
   val one = a with {selection = ["deb"]}
   assertEq(
     adHocOverSsh(one, ["printf", "[%s]\\n", "a b", "$HOME", "*", "it's", ""]),
-    Ok(("O deb  exited with status 0\nO   | [a b]\nO   | [$HOME]\nO   | [*]\nO   | [it's]\nO   | []\n", 0))
+    Ok(
+      (
+        "O deb  exited with status 0\nO   | [a b]\nO   | [$HOME]\nO   | [*]\nO   | [it's]\nO   | []\n",
+        0,
+      )
+    ),
   )
   assertEq(
     adHocOverSsh(one, ["sh", "-c", "echo out; echo err >&2; exit 3"]),
-    Ok(("O deb  exited with status 3\nO   | out\nE   ! err\n", 1))
+    Ok(("O deb  exited with status 3\nO   | out\nE   ! err\n", 1)),
   )
   // The command line: exit statuses, and a host past --max-failures not run.
   val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
@@ -3141,8 +3406,11 @@ adHocRunOverSsh()
   assertEq(runCommand(["fleet", "--become"] ++ options ++ ["--", "true"]), 1)
   assertEq(runCommand(["deb,alp", "--become"] ++ options ++ ["--", "true"]), 0)
   assertEq(
-    adHocOverSsh(a with {parallel = 1, maxFailures = Some(0), selection = ["deb", "alp"]}, ["false"]),
-    Ok(("O deb  exited with status 1\nO alp  not run: more hosts failed than the run allows\n", 1))
+    adHocOverSsh(
+      a with {parallel = 1, maxFailures = Some(0), selection = ["deb", "alp"]},
+      ["false"],
+    ),
+    Ok(("O deb  exited with status 1\nO alp  not run: more hosts failed than the run allows\n", 1)),
   )
   _ = fs.removeDirAll(dir)
 
@@ -3161,7 +3429,7 @@ private gitBody(revision: string, present: bool = true, field: string = "revisio
   s"  owner = \"$gitAccount\"",
   s"  group = \"$gitAccount\"",
   "  depth = 1",
-  s"  present = $present"
+  s"  present = $present",
 ]
 
 // A gitCheckout's life on the target `alias`: with git removed, planned after the package still to
@@ -3188,7 +3456,7 @@ private gitCheckoutOn(alias: string)
       s"set -e; cd $gitDir; git init -q --bare origin.git; cd src; git init -q; " + s"for i in 1 2; do echo v$$i >f; git add f; $gitCfg commit -q -m c$$i; git rev-parse HEAD >>commits; done; "
         + "git push -q ../origin.git HEAD:refs/heads/main"
     ),
-    "if command -v apk >/dev/null; then apk del -q git; else apt-get remove -y -q git >/dev/null; fi"
+    "if command -v apk >/dev/null; then apk del -q git; else apt-get remove -y -q git >/dev/null; fi",
   ].mkString("\n")
   assertEq(root.run(setup, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
   val commits = outOf(root, s"cat $gitDir/src/commits").trim.split('\n')
@@ -3227,7 +3495,7 @@ private gitCheckoutOn(alias: string)
     root,
     asOwner(
       s"set -e; cd $gitDir/src; echo v3 >f; git add f; $gitCfg commit -q -m c3; git push -q ../origin.git HEAD:refs/heads/main; git rev-parse HEAD"
-    )
+    ),
   )
   writeProject(dir, target, "Sudo", gitBody("main", true, "branch"))
   assertEq(planCommand(args), 2)
@@ -3243,15 +3511,19 @@ private gitCheckoutOn(alias: string)
   assertEq(planCommand(args), 0)
   _ = root.run(
     s"rm -rf $gitDir; id $gitAccount >/dev/null 2>&1 && { userdel -r $gitAccount 2>/dev/null || deluser --remove-home $gitAccount; }; true",
-    Array.empty[byte]()
+    Array.empty[byte](),
   )
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a gitCheckout on debian12: after git's package, as its owner, moved, refused while changed, removed")
+@test(
+  "ssh target: a gitCheckout on debian12: after git's package, as its owner, moved, refused while changed, removed"
+)
 gitCheckoutDebian() = gitCheckoutOn("fettle-debian12")
 
-@test("ssh target: a gitCheckout on alpine3: after git's package, as its owner, moved, refused while changed, removed")
+@test(
+  "ssh target: a gitCheckout on alpine3: after git's package, as its owner, moved, refused while changed, removed"
+)
 gitCheckoutAlpine() = gitCheckoutOn("fettle-alpine3")
 
 // A first run on the target `alias` whose one apply makes an account and checks out as it, by branch:
@@ -3271,7 +3543,7 @@ private freshCheckoutOn(alias: string)
   // A uid free on the target, as git reads a repository on disk only for its owner.
   val uid = outOf(
     root,
-    "u=$((20000 + $$ % 30000)); while id -u $u >/dev/null 2>&1; do u=$((u + 1)); done; echo $u"
+    "u=$((20000 + $$ % 30000)); while id -u $u >/dev/null 2>&1; do u=$((u + 1)); done; echo $u",
   ).trim
   val gitCfg = "git -c user.name=t -c user.email=t@example.com"
   val setup = [
@@ -3289,11 +3561,14 @@ private freshCheckoutOn(alias: string)
     "git add f",
     s"$gitCfg commit -q -m c1",
     "git push -q ../origin.git HEAD:refs/heads/main",
-    s"chown -R $uid $top/origin.git"
+    s"chown -R $uid $top/origin.git",
   ].mkString("\n")
   assertEq(root.run(setup, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
   val tip = outOf(root, s"git -C $top/src rev-parse HEAD")
-  val head = (d: string) -> outOf(root, s"git -c safe.directory='*' -C $d rev-parse HEAD; stat -c %U $d $d/f")
+  val head = (d: string) -> outOf(
+    root,
+    s"git -c safe.directory='*' -C $d rev-parse HEAD; stat -c %U $d $d/f",
+  )
   writeProject(
     dir,
     target,
@@ -3305,8 +3580,8 @@ private freshCheckoutOn(alias: string)
       s"gitCheckout \"$top/app\"",
       s"  repo = \"$top/origin.git\"",
       "  branch = \"main\"",
-      s"  owner = \"$app\""
-    ]
+      s"  owner = \"$app\"",
+    ],
   )
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
@@ -3329,8 +3604,8 @@ private freshCheckoutOn(alias: string)
       s"  owner = \"$dep\"",
       s"file \"$top/home/.gitconfig\"",
       s"  content = \"[url \\\"$top/\\\"]\\n\\tinsteadOf = nowhere:\\n[safe]\\n\\tdirectory = *\\n\"",
-      s"  owner = \"$dep\""
-    ]
+      s"  owner = \"$dep\"",
+    ],
   )
   // With the account there but not the file, the repository cannot be read yet.
   for _ in 0 ..< 2
@@ -3338,7 +3613,10 @@ private freshCheckoutOn(alias: string)
     assertEq(applyCommand(args ++ ["--yes"]), 0)
     assertEq(head(s"$top/site"), s"$tip$dep\n$dep\n")
     assertEq(planCommand(args), 0)
-    assertEq(root.run(s"rm -rf $top/site $top/home/.gitconfig", Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+    assertEq(
+      root.run(s"rm -rf $top/site $top/home/.gitconfig", Array.empty[byte]()).map(r -> r.succeeded),
+      Ok(true),
+    )
   _ = root.run(s"${drop(app)}; ${drop(dep)}; rm -rf $top; true", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
@@ -3392,7 +3670,7 @@ private blocksBody(top: string) -> Vector[string] = [
   "  insertAfter = \"<c>\"",
   s"blockInFile \"$blockDir/drop.conf\"",
   "  name = \"gone\"",
-  "  present = false"
+  "  present = false",
 ]
 
 // `blockInFile` on the target `alias`, whose `awk` is mawk or BusyBox's: blocks added where they are
@@ -3413,7 +3691,7 @@ blocksOn(alias: string)
     s"printf 'Port 22\\nMatch User a\\n  X yes\\n' >$blockDir/sshd.conf",
     s"chmod 640 $blockDir/sshd.conf",
     s"printf '<c>\\r\\n<!-- BEGIN fettle u -->\\r\\nold\\r\\n<!-- END fettle u -->\\r\\n</c>\\r\\n' >$blockDir/a.xml",
-    s"printf 'a\\n# BEGIN fettle gone\\nx\\n# END fettle gone\\nb\\n' >$blockDir/drop.conf"
+    s"printf 'a\\n# BEGIN fettle gone\\nx\\n# END fettle gone\\nb\\n' >$blockDir/drop.conf",
   ].mkString("\n")
   assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
   val conf = s"cat $blockDir/sshd.conf"
@@ -3441,7 +3719,10 @@ blocksOn(alias: string)
   assertEq(outOf(root, conf), applied.replace("# managed\n", "# managed\n# by fettle\n"))
 
   // Markers that do not pair up: the plan fails, and the apply changes nothing.
-  _ = root.run(s"printf '<c>\\n<!-- BEGIN fettle u -->\\n</c>\\n' >$blockDir/a.xml", Array.empty[byte]())
+  _ = root.run(
+    s"printf '<c>\\n<!-- BEGIN fettle u -->\\n</c>\\n' >$blockDir/a.xml",
+    Array.empty[byte](),
+  )
   assertEq(planCommand(args), 1)
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   assertEq(outOf(root, s"cat $blockDir/a.xml"), "<c>\n<!-- BEGIN fettle u -->\n</c>\n")
@@ -3449,10 +3730,14 @@ blocksOn(alias: string)
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on debian12 (mawk)")
+@test(
+  "ssh target: blockInFile adds, places, changes and removes blocks beside a line on debian12 (mawk)"
+)
 blocksDebian() = blocksOn("fettle-debian12")
 
-@test("ssh target: blockInFile adds, places, changes and removes blocks beside a line on alpine3 (BusyBox awk)")
+@test(
+  "ssh target: blockInFile adds, places, changes and removes blocks beside a line on alpine3 (BusyBox awk)"
+)
 blocksAlpine() = blocksOn("fettle-alpine3")
 
 // Lines placed and text replaced under `replaceDir` (decision 239): in `sshd.conf` a line after a
@@ -3478,7 +3763,7 @@ private val replaceBody: Vector[string] = [
   "  onlyBefore = re\"^\\[\"",
   s"replaceInFile \"$replaceDir/crlf.ini\"",
   "  pattern = re\"^(\\w+)=(.*)$$\"",
-  "  replacement = (k, v) -> \"${k} = $v\""
+  "  replacement = (k, v) -> \"${k} = $v\"",
 ]
 
 // `lineInFile` placements and `replaceInFile` on the target `alias`: lines where they are placed,
@@ -3498,7 +3783,7 @@ replaceOn(alias: string)
     s"printf 'Port 22\\nPermitRootLogin yes\\nMatch User a\\n  #PermitRootLogin yes\\n' >$replaceDir/sshd.conf",
     s"chmod 640 $replaceDir/sshd.conf",
     s"printf '[client]\\nport = 1\\n[mysqld]\\nport = 2\\n[other]\\nport = 3\\n' >$replaceDir/my.cnf",
-    s"printf 'a=1\\r\\nb=x y\\r\\n' >$replaceDir/crlf.ini"
+    s"printf 'a=1\\r\\nb=x y\\r\\n' >$replaceDir/crlf.ini",
   ].mkString("\n")
   assertEq(root.run(fresh, Array.empty[byte]()).map(r -> r.succeeded).getOrElse(false), true)
   val conf = "# managed\nPort 22\nAddressFamily inet\nPermitRootLogin no\nMatch User a\n  PermitRootLogin no\n"
@@ -3509,7 +3794,7 @@ replaceOn(alias: string)
   assertEq(outOf(root, s"stat -c %a $replaceDir/sshd.conf").trim, "640")
   assertEq(
     outOf(root, s"cat $replaceDir/my.cnf"),
-    "[client]\nport = 1\n[mysqld]\nport = 3307\n[other]\nport = 3\n"
+    "[client]\nport = 1\n[mysqld]\nport = 3307\n[other]\nport = 3\n",
   )
   assertEq(outOf(root, s"cat $replaceDir/crlf.ini"), "a = 1\r\nb = x y\r\n")
   // Nothing is left to do.
@@ -3573,11 +3858,27 @@ private waitsOn(alias: string, url: bool)
   val args = boxArgs(dir, kh)
   val port = runId(10000)
   val body = Buffer[string]()
-  body ++= [s"waitFor \"port $port\"", "  timeout = 1m", s"waitFor \"$waitDir/ready\"", "  timeout = 1m"]
+  body ++= [
+    s"waitFor \"port $port\"",
+    "  timeout = 1m",
+    s"waitFor \"$waitDir/ready\"",
+    "  timeout = 1m",
+  ]
   if url
-    body ++= [s"waitFor \"http://127.0.0.1:$port/health\"", "  contains = \"status: ok\"", "  timeout = 1m"]
-  body ++= ["command \"after\"", s"  run = cmd\"touch $waitDir/after\"", s"  creates = \"$waitDir/after\""]
-  assertEq(root.run(s"rm -rf $waitDir; mkdir -p $waitDir", Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+    body ++= [
+      s"waitFor \"http://127.0.0.1:$port/health\"",
+      "  contains = \"status: ok\"",
+      "  timeout = 1m",
+    ]
+  body ++= [
+    "command \"after\"",
+    s"  run = cmd\"touch $waitDir/after\"",
+    s"  creates = \"$waitDir/after\"",
+  ]
+  assertEq(
+    root.run(s"rm -rf $waitDir; mkdir -p $waitDir", Array.empty[byte]()).map(r -> r.succeeded),
+    Ok(true),
+  )
   writeProject(dir, target, "Sudo", body.toVector)
   val start = s"setsid sh -c ${sq(listener)} listener $port $waitDir/ready $waitPid >/dev/null 2>&1 </dev/null &"
   assertEq(root.run(start, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
@@ -3590,7 +3891,12 @@ private waitsOn(alias: string, url: bool)
   assertEq(planCommand(args), 0)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
   // A port nothing opens: the apply fails once the wait's timeout has passed.
-  writeProject(dir, target, "Sudo", [s"waitFor \"port ${port + 1}\"", "  timeout = 3s", "  delay = 500ms"])
+  writeProject(
+    dir,
+    target,
+    "Sudo",
+    [s"waitFor \"port ${port + 1}\"", "  timeout = 3s", "  delay = 500ms"],
+  )
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 1)
   _ = root.run(s"kill $$(cat $waitPid) 2>/dev/null; rm -rf $waitDir $waitPid", Array.empty[byte]())
@@ -3616,15 +3922,24 @@ urlWaitsOn(alias: string)
     s"  status = $statuses",
     "  contains = \"status: ok\"",
     s"  timeout = $timeout",
-    "  delay = 500ms"
+    "  delay = 500ms",
   ]
-  val fetcher = outOf(root, "command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 && echo yes")
+  val fetcher = outOf(
+    root,
+    "command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 && echo yes",
+  )
   if fetcher != "yes\n"
     // Nothing before the wait may install one: it cannot be planned.
     writeProject(dir, target, "Sudo", wait("[200]", "1m"))
     assertEq(planCommand(args), 1)
   else if outOf(root, "command -v python3 >/dev/null 2>&1 && echo yes") == "yes\n"
-    assertEq(root.run(s"rm -rf $urlWaitDir; mkdir -p $urlWaitDir", Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+    assertEq(
+      root.run(
+        s"rm -rf $urlWaitDir; mkdir -p $urlWaitDir",
+        Array.empty[byte](),
+      ).map(r -> r.succeeded),
+      Ok(true),
+    )
     val start = s"setsid sh -c ${sq(listener)} listener $port $urlWaitDir/ready $urlWaitPid >/dev/null 2>&1 </dev/null &"
     assertEq(root.run(start, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
     writeProject(dir, target, "Sudo", wait("[204, 200]", "1m"))
@@ -3635,14 +3950,23 @@ urlWaitsOn(alias: string)
     writeProject(dir, target, "Sudo", wait("[204, 401]", "3s"))
     assertEq(planCommand(args), 2)
     assertEq(applyCommand(args ++ ["--yes"]), 1)
-    _ = root.run(s"kill $$(cat $urlWaitPid) 2>/dev/null; rm -rf $urlWaitDir $urlWaitPid", Array.empty[byte]())
+    _ = root.run(
+      s"kill $$(cat $urlWaitPid) 2>/dev/null; rm -rf $urlWaitDir $urlWaitPid",
+      Array.empty[byte](),
+    )
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
-@test("ssh target: a waitFor URL on debian12, which has neither curl nor wget, cannot be planned", timeout: 240)
+@test(
+    "ssh target: a waitFor URL on debian12, which has neither curl nor wget, cannot be planned",
+    timeout: 240,
+)
 urlWaitsDebian() = urlWaitsOn("fettle-debian12")
 
-@test("ssh target: a waitFor URL with a list of statuses on alpine3, BusyBox wget fetching", timeout: 240)
+@test(
+    "ssh target: a waitFor URL with a list of statuses on alpine3, BusyBox wget fetching",
+    timeout: 240,
+)
 urlWaitsAlpine() = urlWaitsOn("fettle-alpine3")
 
 @test("ssh target: waitFor a port and a path on debian12, bash's /dev/tcp connecting", timeout: 240)
@@ -3650,7 +3974,7 @@ waitsDebian() = waitsOn("fettle-debian12", false)
 
 @test(
     "ssh target: waitFor a port, a path and a URL on alpine3, BusyBox awk reading /proc/net/tcp and wget",
-    timeout: 240
+    timeout: 240,
 )
 waitsAlpine() = waitsOn("fettle-alpine3", true)
 
@@ -3662,7 +3986,7 @@ private treeBody(source: string) -> Vector[string] = [
   s"  source = \"$source\"",
   "  owner = \"root\"",
   "  fileMode = 0o640",
-  "  purge = true"
+  "  purge = true",
 ]
 
 // A local tree copied to the target `alias`, what the target held undeclared purged, a second plan
@@ -3680,11 +4004,17 @@ treeOn(alias: string)
   _ = fs.writeText(s"$source/index.html", "<p>hi</p>\n")
   _ = fs.writeText(s"$source/.htaccess", "deny\n")
   _ = fs.writeText(s"$source/css/a.css", "p {}\n")
-  _ = root.run(s"rm -rf $treeDir; mkdir -p $treeDir/stale/deep; echo x > $treeDir/old.html", Array.empty[byte]())
+  _ = root.run(
+    s"rm -rf $treeDir; mkdir -p $treeDir/stale/deep; echo x > $treeDir/old.html",
+    Array.empty[byte](),
+  )
   writeProject(dir, target, "Sudo", treeBody(source))
   assertEq(planCommand(args), 2)
   assertEq(applyCommand(args ++ ["--yes"]), 0)
-  assertEq(outOf(root, s"cd $treeDir && find . | sort"), ".\n./.htaccess\n./css\n./css/a.css\n./index.html\n")
+  assertEq(
+    outOf(root, s"cd $treeDir && find . | sort"),
+    ".\n./.htaccess\n./css\n./css/a.css\n./index.html\n",
+  )
   assertEq(outOf(root, s"stat -c '%a %U' $treeDir/index.html"), "640 root\n")
   assertEq(outOf(root, s"cat $treeDir/css/a.css"), "p {}\n")
   assertEq(planCommand(args), 0)
@@ -3724,7 +4054,7 @@ private handedBody() -> Vector[string] = [
   "  content = \"c\"",
   "command \"unpack\"",
   s"  run = sh\"echo x > $handedDir/unpacked\"",
-  s"  creates = \"$handedDir/unpacked\""
+  s"  creates = \"$handedDir/unpacked\"",
 ]
 
 // What root left in a tree on the target `alias` handed to its new user in one apply: awkward names,
@@ -3751,7 +4081,7 @@ private handedOn(alias: string)
     "odd\"",
     "chmod 755 bin .ssh './-d e' 'mnt a'",
     "chmod 700 bin/run; chmod 4755 bin/su; chmod 600 .ssh/id",
-    "mount -t tmpfs tmpfs 'mnt a'; echo x >'mnt a/f'; chmod 755 'mnt a'; chmod 644 'mnt a/f'"
+    "mount -t tmpfs tmpfs 'mnt a'; echo x >'mnt a/f'; chmod 755 'mnt a'; chmod 644 'mnt a/f'",
   ].mkString("\n")
   _ = root.run(clean, Array.empty[byte]())
   assertEq(root.run(made, Array.empty[byte]()).map(r -> (r.succeeded, r.err)), Ok((true, "")))
@@ -3811,7 +4141,7 @@ planParallelSameText()
       s"  host h$i at \"${t.host}\"",
       s"    port = ${t.port.get}",
       s"    user = \"${t.user.get}\"",
-      s"    key = \"${t.keys(0)}\""
+      s"    key = \"${t.keys(0)}\"",
     ]
   // h4 is where nothing listens; h5 is the first container with a password sudo does not take.
   hosts ++= [
@@ -3820,7 +4150,7 @@ planParallelSameText()
     s"  host h5 at \"${pw.host}\"",
     s"    port = ${pw.port.get}",
     s"    user = \"${pw.user.get}\"",
-    s"    key = \"${pw.keys(0)}\""
+    s"    key = \"${pw.keys(0)}\"",
   ]
   val lines = [
     "role r()",
@@ -3833,32 +4163,48 @@ planParallelSameText()
     "connect h5",
     "  become = SudoPassword(secret.literal(\"not-it\"))",
     "",
-    "group six"
+    "group six",
   ] ++ hosts.toVector ++ ["", "apply six -> r()", ""]
   _ = fs.writeText(dir + "/main.fettle", lines.mkString("\n"))
   val textAt = (n: int, timeout: Option[Duration]) -> runPlans(
-    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["six"], n, hostTimeout = timeout),
-    noVaults()
+    RunArgs(
+      false,
+      "",
+      true,
+      dir,
+      Some("/dev/null"),
+      Some(kh),
+      true,
+      ["six"],
+      n,
+      hostTimeout = timeout,
+    ),
+    noVaults(),
   ).map(showRunPlan)
   val one = textAt(1, None)
   assertEq(one.isOk, true)
   // Four are planned, h4 is not reached, h5 is not planned.
   assertEq(
-    one.map(t -> (t.contains("unreachable") && t.contains("h4"), t.contains("h5"), t.contains("h3"))),
-    Ok((true, true, true))
+    one.map(
+      t -> (t.contains("unreachable") && t.contains("h4"), t.contains("h5"), t.contains("h3"))
+    ),
+    Ok((true, true, true)),
   )
   assertEq(
     multiOutcomes(dir, kh, ["six"]),
     [
-      "h0: planned", "h1: planned", "h2: planned", "h3: planned", "h4: unreachable", "h5: not planned"
-    ]
+      "h0: planned", "h1: planned", "h2: planned", "h3: planned", "h4: unreachable",
+      "h5: not planned"
+    ],
   )
   assertEq(textAt(2, None), one)
   assertEq(textAt(8, None), one)
   assertEq(textAt(8, Some(60.seconds)), one)
   assertEq(
-    planCommand(["six", "--parallel", "8", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]),
-    1
+    planCommand(
+      ["six", "--parallel", "8", "--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", kh]
+    ),
+    1,
   )
   _ = fs.removeDirAll(dir)
 
@@ -3875,7 +4221,7 @@ loginUnderSudo()
   writeProject(dir, target, "Sudo", [])
   val text = fs.readText(dir + "/main.fettle").getOrElse("").replace(
     "role r()\n",
-    s"role r(login: string, user: string)\n  file \"$loginFile\"\n    content = \"$${login} $${user}\\n\"\n"
+    s"role r(login: string, user: string)\n  file \"$loginFile\"\n    content = \"$${login} $${user}\\n\"\n",
   ).replace("apply it -> r()", "apply it as h -> r(h.login, h.user)")
   _ = fs.writeText(dir + "/main.fettle", text)
   assertEq(applyCommand(boxArgs(dir, kh) ++ ["--yes"]), 0)

@@ -12,7 +12,7 @@ import dev.avinlang.fettle.project.{checkProject}
 private shLine(e: string) -> string
   val line = lineOf(
     e,
-    "val name = \"web\"\nval ports = [\"80:80\", \"443:443\"]\nval empty = []\nval odd = [\"a b\", \"it's\", \"$$HOME\", \"x\\ny\", \"\\\"q\\\"\"]\nval nums = [1, 2]\ndirs() -> [path] = [\"/etc\", \"/var/log\"]\n\n"
+    "val name = \"web\"\nval ports = [\"80:80\", \"443:443\"]\nval empty = []\nval odd = [\"a b\", \"it's\", \"$$HOME\", \"x\\ny\", \"\\\"q\\\"\"]\nval nums = [1, 2]\ndirs() -> [path] = [\"/etc\", \"/var/log\"]\n\n",
   )
   if !line.startsWith("/bin/sh -c '") then return line
   // The text was quoted as one word: undo that quoting.
@@ -40,7 +40,7 @@ shListOtherElements()
   assertEq(shLine("sh\"seq $nums\""), "seq 1 2")
   assertEq(
     shLine("sh\"docker run ${ports.map(p -> \"--publish=$p\")} nginx\""),
-    "docker run '--publish=80:80' '--publish=443:443' nginx"
+    "docker run '--publish=80:80' '--publish=443:443' nginx",
   )
 
 @test("a list in `sh\"\"\"…\"\"\"` splices the same way, a line end around it a word boundary")
@@ -61,23 +61,23 @@ shListDocker()
     "      docker rm -f $name",
     "      docker run -d --name $name $args nginx",
     "      \"\"\"",
-    "    always = true"
+    "    always = true",
   ]
   assertEq(
     graphText(role),
-    "1. command \"recreate\"\n     run = sh(\"docker rm -f web\\ndocker run -d --name web '--publish=80:80' '--publish=443:443' nginx\")\n     always = true\n"
+    "1. command \"recreate\"\n     run = sh(\"docker rm -f web\\ndocker run -d --name web '--publish=80:80' '--publish=443:443' nginx\")\n     always = true\n",
   )
   // The site's command page shows this one.
   assertEq(
     graphText(role.map(l -> l.replace("[\"80:80\", \"443:443\"]", "[\"80\"]"))),
-    "1. command \"recreate\"\n     run = sh(\"docker rm -f web\\ndocker run -d --name web '--publish=80' nginx\")\n     always = true\n"
+    "1. command \"recreate\"\n     run = sh(\"docker rm -f web\\ndocker run -d --name web '--publish=80' nginx\")\n     always = true\n",
   )
 
 @test("a list before `;` is a whole word: the `for` loop over a list")
 shListBeforeSemicolon()
   assertEq(
     shLine("sh\"for x in $ports; do echo $$x; done\""),
-    "for x in 80:80 443:443; do echo $x; done"
+    "for x in 80:80 443:443; do echo $x; done",
   )
   assertEq(shLine("sh\"for x in $empty; do echo $$x; done\""), "for x in ; do echo $x; done")
 
@@ -107,11 +107,19 @@ shListOperatorRefused()
   assertEq(shLine("sh\"echo \\\\;$ports\""), notWhole)
   assertEq(shLine("sh\"echo \\\"x;$ports\\\"\""), notWhole)
 
-@test("a line continuation in `sh\"\"\"…\"\"\"` is read as the shell reads it: taken out, the text either side meeting")
+@test(
+  "a line continuation in `sh\"\"\"…\"\"\"` is read as the shell reads it: taken out, the text either side meeting"
+)
 shListLineContinuation()
   val end = "\n      \"\"\""
-  assertEq(shLine(s"sh\"\"\"\n      docker run $$ports \\\n        nginx$end"), "docker run 80:80 443:443 \\\n  nginx")
-  assertEq(shLine(s"sh\"\"\"\n      docker run \\\n      $$ports nginx$end"), "docker run \\\n80:80 443:443 nginx")
+  assertEq(
+    shLine(s"sh\"\"\"\n      docker run $$ports \\\n        nginx$end"),
+    "docker run 80:80 443:443 \\\n  nginx",
+  )
+  assertEq(
+    shLine(s"sh\"\"\"\n      docker run \\\n      $$ports nginx$end"),
+    "docker run \\\n80:80 443:443 nginx",
+  )
   assertEq(shLine(s"sh\"\"\"\n      echo x\\\n      $$ports$end"), notWhole)
   assertEq(shLine(s"sh\"\"\"\n      echo $$ports\\\n      x$end"), notWhole)
 
@@ -138,24 +146,48 @@ shListAfterEscapedQuote()
 
 @test("the refusal's help says why and what to write")
 shListHelp()
-  val lines = ["role r()", "  val ps = [\"a\"]", "  command \"c\"", "    run = sh\"echo x$ps\"", "    always = true"]
+  val lines = [
+    "role r()", "  val ps = [\"a\"]", "  command \"c\"", "    run = sh\"echo x$ps\"",
+    "    always = true"
+  ]
   val d = checkProject(projectOf([("main.fettle", src(lines))])).filter(d -> d.code == "E0287")
   assertEq(d.length, 1)
   assertEq(d(0).label, "joined to other text")
-  assertEq(d(0).help, "put white space around it, outside any quotes, or build one word with `mkString`")
-  val q = ["role r()", "  val ps = [\"a\"]", "  command \"c\"", "    run = sh\"echo \\\"$ps\\\"\"", "    always = true"]
-  assertEq(checkProject(projectOf([("main.fettle", src(q))])).filter(d -> d.code == "E0287")(0).label, "inside quotes")
+  assertEq(
+    d(0).help,
+    "put white space around it, outside any quotes, or build one word with `mkString`",
+  )
+  val q = [
+    "role r()",
+    "  val ps = [\"a\"]",
+    "  command \"c\"",
+    "    run = sh\"echo \\\"$ps\\\"\"",
+    "    always = true",
+  ]
+  assertEq(
+    checkProject(projectOf([("main.fettle", src(q))])).filter(d -> d.code == "E0287")(0).label,
+    "inside quotes",
+  )
 
 @test("a secret in a list is refused in shell text as a secret anywhere in it is")
 shListSecret()
   val decls = "val ks = [secret.env(\"K\")]\n\n"
   assertEq(lineOf("sh\"echo $ks\"", decls), "E0209 a secret cannot be in a command's argument list")
-  assertEq(lineOf("sh\"echo x$ks\"", decls), "E0209 a secret cannot be in a command's argument list")
+  assertEq(
+    lineOf("sh\"echo x$ks\"", decls),
+    "E0209 a secret cannot be in a command's argument list",
+  )
 
 @test("a list of lists, or of a type no string holds, stays refused")
 shListElementType()
-  assertEq(shLine("sh\"echo ${[ports]}\""), "E0203 a `[string]` cannot be interpolated into a string")
-  assertEq(lineOf("sh\"echo ${[{\"a\": 1}]}\""), "E0203 a `{string: int}` cannot be interpolated into a string")
+  assertEq(
+    shLine("sh\"echo ${[ports]}\""),
+    "E0203 a `[string]` cannot be interpolated into a string",
+  )
+  assertEq(
+    lineOf("sh\"echo ${[{\"a\": 1}]}\""),
+    "E0203 a `{string: int}` cannot be interpolated into a string",
+  )
 
 @test("`$$` before a list is a literal `$`, joined to the list")
 shListDollar()

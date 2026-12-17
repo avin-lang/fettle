@@ -3,9 +3,9 @@ module dev.avinlang.fettle.project
 import avin.fs
 
 import dev.avinlang.fettle.syntax.{
-  ApplyD, AsS, BindP, CallE, CallS, ConnectD, Decl, Diagnostic, ForS, GroupD, IfS, Import, MatchS, NameE, Parsed, Pos,
-  ResourceDecl, ResourceS, RoleD, RoleDecl, Scopes, SourceFile, Span, Stmt, StmtArm, Template, ValS, parseSource,
-  parseTemplate, qualified
+  ApplyD, AsS, BindP, CallE, CallS, ConnectD, Decl, Diagnostic, ForS, GroupD, IfS, Import, MatchS,
+  NameE, Parsed, Pos, ResourceDecl, ResourceS, RoleD, RoleDecl, Scopes, SourceFile, Span, Stmt,
+  StmtArm, Template, ValS, parseSource, parseTemplate, qualified
 }
 
 import dev.avinlang.fettle.check.{Unopened, VaultNames, check, leavesPackage}
@@ -29,7 +29,7 @@ data Project(
     templates: List[Template],
     texts: List[(string, string)],
     diagnostics: Vector[Diagnostic],
-    packages: List[Package] = []
+    packages: List[Package] = [],
 )
 
 impl Project
@@ -67,7 +67,9 @@ inside(dir: string, rel: string) -> Result[string, string]
   if !fs.exists(at) then return Ok(at)
   val resolved = fs.canonicalize(at).mapErr(e -> e.message)?
   val base = fs.canonicalize(dir).mapErr(e -> e.message)?
-  if resolved == base || resolved.startsWith(s"$base/") then Ok(at) else Err("leads out of the package through a link")
+  if resolved == base || resolved.startsWith(s"$base/") then Ok(at) else Err(
+    "leads out of the package through a link"
+  )
 
 // `rel` under `root`, a path the file system reads: the root itself for an empty `rel` (`.` where the
 // root is empty too, never the empty path), `rel` alone under the current directory, and otherwise
@@ -104,7 +106,7 @@ private walk(
     out: Buffer[string],
     unread: Buffer[string],
     nested: bool,
-    top: bool
+    top: bool,
 ) -> unit
   val names: Vector[string] = fs.listDir(under(root, dir)) match
     Ok(es) -> es.sorted
@@ -125,7 +127,12 @@ private walk(
 
 // The entry `rel`, at `at`, with the suffix the walk looks for: a file goes to `out`, anything else
 // adds to `unread` why it cannot be read.
-private found(at: string, rel: string, out: Buffer[string], unread: Buffer[string]) -> unit = notRegular(at) match
+private found(
+    at: string,
+    rel: string,
+    out: Buffer[string],
+    unread: Buffer[string],
+) -> unit = notRegular(at) match
   Some(e) -> unread += s"$e"
   None -> out += rel
 
@@ -171,7 +178,9 @@ load(root: string, cache: string = defaultCache()) -> Result[Project, string]
     for rel in findFiles(p.dir, ".fettle")? ++ findFiles(p.dir, ".tmpl")?
       val at = fs.join(p.dir, rel)
       if fs.isLink(at)
-        return Err(s"the package `${p.url}` holds `$rel`, a symbolic link; a package's files are its own, not links")
+        return Err(
+          s"the package `${p.url}` holds `$rel`, a symbolic link; a package's files are its own, not links"
+        )
       readLocal(at) match
         Ok(t) -> texts += (s"${p.prefix}/$rel", t)
         Err(e) -> return Err(s"$e")
@@ -202,7 +211,7 @@ fromTexts(root: string, texts: List[(string, string)], packages: List[Package] =
         first,
         "module line",
         [],
-        if m.isEmpty then "remove the `module` line" else s"write `module $m`"
+        if m.isEmpty then "remove the `module` line" else s"write `module $m`",
       )
     // A module whose first name is a package's would be read as the package.
     val clashing = pkg.map(x -> x.deps).getOrElse(names)
@@ -216,10 +225,18 @@ fromTexts(root: string, texts: List[(string, string)], packages: List[Package] =
         first,
         "module named as a package",
         [],
-        s"rename the directory `$top/`, or give the dependency another `name` in fettle.hocon"
+        s"rename the directory `$top/`, or give the dependency another `name` in fettle.hocon",
       )
     pkg match
-      None -> files += SourceFile(f.path, m, f.imports, f.decls, f.comments, f.blankLines, f.trailingCommas)
+      None -> files += SourceFile(
+        f.path,
+        m,
+        f.imports,
+        f.decls,
+        f.comments,
+        f.blankLines,
+        f.trailingCommas,
+      )
       Some(x) ->
         for d in f.decls
           hostsInPackage(d, x.url) match
@@ -229,20 +246,38 @@ fromTexts(root: string, texts: List[(string, string)], packages: List[Package] =
           i -> if x.deps.contains(i.moduleName.split(".")(0)) then i else Import(
             inPackage(x.name, i.moduleName),
             i.names,
-            i.span
+            i.span,
           )
         )
-        files += SourceFile(f.path, inPackage(x.name, m), imports, f.decls, f.comments, f.blankLines, f.trailingCommas)
+        files += SourceFile(
+          f.path,
+          inPackage(x.name, m),
+          imports,
+          f.decls,
+          f.comments,
+          f.blankLines,
+          f.trailingCommas,
+        )
   val templates = Buffer[Template]()
   for (rel, text) in texts
     if !rel.endsWith(".tmpl") then continue
     val m = packages.find(p -> rel.startsWith(s"${p.prefix}/")) match
-      Some(p) -> inPackage(p.name, moduleOfDir(dirOf(rel.slice(p.prefix.byteLength + 1, rel.byteLength))))
+      Some(p) -> inPackage(
+        p.name,
+        moduleOfDir(dirOf(rel.slice(p.prefix.byteLength + 1, rel.byteLength))),
+      )
       None -> moduleOfDir(dirOf(rel))
     val p = parseTemplate(rel, m, text)
     diagnostics ++= p.diagnostics
     templates += p.template
-  Project(root, resolveRoleCalls(files.toList), templates.toList, texts, diagnostics.toVector, packages)
+  Project(
+    root,
+    resolveRoleCalls(files.toList),
+    templates.toList,
+    texts,
+    diagnostics.toVector,
+    packages,
+  )
 
 // The module `m` of the package `name` as the project names it: `name` for the package's root
 // module, `name.m` for another.
@@ -263,7 +298,7 @@ private hostsInPackage(d: Decl, url: string) -> Option[Diagnostic]
       span,
       s"`$what` in the package `$url`",
       [],
-      "declare roles and kinds in the package, and the hosts in the project that uses it"
+      "declare roles and kinds in the package, and the hosts in the project that uses it",
     )
   )
 
@@ -292,14 +327,25 @@ resolveRoleCalls(files: List[SourceFile]) -> List[SourceFile]
       other -> other), f.comments, f.blankLines, f.trailingCommas)
   )
 
-private stmts(body: List[Stmt], isRole: (string) -> bool) -> List[Stmt] = body.map(s -> resolved(s, isRole))
+private stmts(
+    body: List[Stmt],
+    isRole: (string) -> bool,
+) -> List[Stmt] = body.map(s -> resolved(s, isRole))
 
 private resolved(s: Stmt, isRole: (string) -> bool) -> Stmt = s match
   ValS(BindP(n, _), None, CallE(NameE(r, rs), args, cs), sp) ->
     if isRole(r) then CallS(CallE(NameE(r, rs), args, cs), [], n, sp) else s
-  ResourceS(d, n, sp) -> ResourceS(ResourceDecl(d.kind, d.title, stmts(d.body, isRole), d.span), n, sp)
+  ResourceS(d, n, sp) -> ResourceS(
+    ResourceDecl(d.kind, d.title, stmts(d.body, isRole), d.span),
+    n,
+    sp,
+  )
   IfS(c, t, e, sp) -> IfS(c, stmts(t, isRole), stmts(e, isRole), sp)
   ForS(p, over, body, sp) -> ForS(p, over, stmts(body, isRole), sp)
-  MatchS(x, arms, sp) -> MatchS(x, arms.map(a -> StmtArm(a.pattern, stmts(a.body, isRole), a.span)), sp)
+  MatchS(x, arms, sp) -> MatchS(
+    x,
+    arms.map(a -> StmtArm(a.pattern, stmts(a.body, isRole), a.span)),
+    sp,
+  )
   AsS(u, body, sp) -> AsS(u, stmts(body, isRole), sp)
   other -> other

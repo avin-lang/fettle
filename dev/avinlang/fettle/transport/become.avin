@@ -81,16 +81,21 @@ refusalOf(ran: Ran) -> Refusal
   val err = ran.err.toLower
   val says = (words: Vector[string]) -> words.exists(w -> err.contains(w))
   if says(["must have a tty"]) then return NeedsTerminal
-  if says(["incorrect password", "sorry, try again", "no password was provided", "authentication failed"])
+  if says(
+    ["incorrect password", "sorry, try again", "no password was provided", "authentication failed"]
+  )
     return WrongPassword
   if says(
     [
-      "password is required", "terminal is required", "authentication required", "authentication is required",
-      "authorization required"
+      "password is required", "terminal is required", "authentication required",
+      "authentication is required", "authorization required"
     ]
   ) then return NeedsPassword
   if says(
-    ["not in the sudoers", "not allowed to", "may not run sudo", "operation not permitted", "can't do that"]
+    [
+      "not in the sudoers", "not allowed to", "may not run sudo", "operation not permitted",
+      "can't do that"
+    ]
   ) then return NotPermitted
   if ran.ending == ExitCode(127) then NotInstalled else OtherRefusal
 
@@ -129,7 +134,9 @@ class BecomeTransport(
     val how: Become,
     val user: string = "root",
     private val terminal: Option[(string, Array[byte]) -> Result[Ran, TransportError]] = None,
-    private val holdTerminal: Option[(string, Array[byte]) -> Result[Holding, TransportError]] = None
+    private val holdTerminal: Option[
+      (string, Array[byte]) -> Result[Holding, TransportError],
+    ] = None,
 ): Transport
   private var checked = false
   private var needsTerminal = false
@@ -169,9 +176,11 @@ class BecomeTransport(
     val run = terminal.get
     val made = inner.run(
       "umask 077\nd=$(mktemp -d \"${TMPDIR:-/tmp}/fettle.XXXXXX\") || exit 1\ncat >\"$d/in\" || exit 1\nprintf '%s' \"$d\"",
-      input
+      input,
     )?
-    if !made.succeeded then return Err(refused(s"cannot make a scratch directory on the host: ${made.err.trim}"))
+    if !made.succeeded then return Err(
+      refused(s"cannot make a scratch directory on the host: ${made.err.trim}")
+    )
     val dir = made.out
     val q = quote(dir).mapErr(e -> refused(e))?
     val marker = newMarker()
@@ -180,7 +189,10 @@ class BecomeTransport(
       SudoPassword(p) ->
         val line = passwordLine(p).mapErr(e -> refused(e))?
         val sudo = wrapped.stripPrefix("exec ")
-        run(s"IFS= read -r fettle_p\n{ printf '%s\\n' \"$$fettle_p\"; cat $q/in; } | $sudo >$q/out 2>$q/err", line)
+        run(
+          s"IFS= read -r fettle_p\n{ printf '%s\\n' \"$$fettle_p\"; cat $q/in; } | $sudo >$q/out 2>$q/err",
+          line,
+        )
       _ -> run(s"$wrapped <$q/in >$q/out 2>$q/err", Array.empty[byte]())
     val back = inner.run(s"cat $q/out\ncat $q/err >&2\nrm -rf $q", Array.empty[byte]())
     val ending = viaTerminal?.ending
@@ -209,9 +221,14 @@ class BecomeTransport(
     if !needsTerminal then return inner.hold(wrapped, given)
     holdTerminal match
       Some(h) -> h(wrapped, given)
-      None -> Err(refused("sudo wants a terminal, and this connection cannot keep a script running on one"))
+      None -> Err(
+        refused("sudo wants a terminal, and this connection cannot keep a script running on one")
+      )
 
-  private refused(reason: string) -> TransportError = TransportError(s"become $user: $reason", BecomeRefused)
+  private refused(reason: string) -> TransportError = TransportError(
+    s"become $user: $reason",
+    BecomeRefused,
+  )
 
   // A marker no script can have printed before it ran.
   private newMarker() -> string = "fettle-become-" + random.alphanumeric().take(20).mkString("")

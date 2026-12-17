@@ -3,8 +3,8 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  ActionRun, Applied, Changed, Create, Delta, Entry, FieldChange, InSync, Modify, Op, Probed, Provider, Remove, Run,
-  Skipped, Unchanged, builtinProvider, follow
+  ActionRun, Applied, Changed, Create, Delta, Entry, FieldChange, InSync, Modify, Op, Probed,
+  Provider, Remove, Run, Skipped, Unchanged, builtinProvider, follow
 }
 
 import dev.avinlang.fettle.graph.{BoolV, Graph, GraphBuilder, ModeV, Node, PathV, StrV, Value}
@@ -15,8 +15,16 @@ import dev.avinlang.fettle.report.{planStatus, progress, showApplied}
 
 // An entry of a plan: `node`, found to need `op` with the field changes `changes`, its probe having
 // printed `found`.
-private entryOf(node: Node, op: Op, changes: Vector[string] = [], found: Vector[(string, string)] = []) -> Entry =
-  Entry(node, Ok(Delta(op, "", changes.map(c -> FieldChange(c, "a", "b")), None, Probed(found, None))))
+private entryOf(
+    node: Node,
+    op: Op,
+    changes: Vector[string] = [],
+    found: Vector[(string, string)] = [],
+) -> Entry =
+  Entry(
+    node,
+    Ok(Delta(op, "", changes.map(c -> FieldChange(c, "a", "b")), None, Probed(found, None))),
+  )
 
 // A `venv` at /opt/app of the requirements file `req`, whose probe read `read`.
 private venvOf(req: string, read: Vector[string]) -> Entry =
@@ -24,14 +32,22 @@ private venvOf(req: string, read: Vector[string]) -> Entry =
     node("venv", "/opt/app", 5, [("requirements", PathV(req))]),
     InSync,
     [],
-    read.map(r -> ("read", r))
+    read.map(r -> ("read", r)),
   )
 
 // A `nodeModules` of /srv/app, its probe having found the lock file `lock`.
-private modulesOf(lock: string) -> Entry = entryOf(node("nodeModules", "/srv/app", 6), InSync, [], [("lock", lock)])
+private modulesOf(lock: string) -> Entry = entryOf(
+  node("nodeModules", "/srv/app", 6),
+  InSync,
+  [],
+  [("lock", lock)],
+)
 
 // A `command` with the guards `guards`, found in sync.
-private guarded(guards: List[(string, Value)]) -> Entry = entryOf(command("c", ("run", shc("true")) :: guards), InSync)
+private guarded(guards: List[(string, Value)]) -> Entry = entryOf(
+  command("c", ("run", shc("true")) :: guards),
+  InSync,
+)
 
 // What `follow` makes of `entries`, the last of them shown: `same` when it is left as it was, else
 // `may: <why>` or `<mark> <summary>`.
@@ -43,40 +59,59 @@ private lastOf(entries: Vector[Entry]) -> string
     Ok(d) -> s"${markOf(d.op)} ${d.summary}"
     Err(x) -> s"error $x"
 
-private checkout(op: Op, changes: Vector[string]) -> Entry = entryOf(node("gitCheckout", "/srv/app", 1), op, changes)
+private checkout(op: Op, changes: Vector[string]) -> Entry = entryOf(
+  node("gitCheckout", "/srv/app", 1),
+  op,
+  changes,
+)
 
 private fileAt(
     path: string,
     op: Op,
-    changes: Vector[string] = []
+    changes: Vector[string] = [],
 ) -> Entry = entryOf(node("file", path, 2), op, changes)
 
 @test("a venv whose requirements file is in a checkout that moves may change")
 venvInMovedCheckout()
   assertEq(
-    lastOf([checkout(Modify, ["revision"]), venvOf("/srv/app/requirements.txt", ["/srv/app/requirements.txt"])]),
-    "may: it reads /srv/app/requirements.txt, in `gitCheckout /srv/app`, which changes first"
+    lastOf(
+      [
+        checkout(Modify, ["revision"]),
+        venvOf("/srv/app/requirements.txt", ["/srv/app/requirements.txt"]),
+      ]
+    ),
+    "may: it reads /srv/app/requirements.txt, in `gitCheckout /srv/app`, which changes first",
   )
 
 @test("a checkout whose owner alone changes changes nothing a venv reads")
 checkoutOwnerOnly()
   assertEq(
-    lastOf([checkout(Modify, ["owner", "group"]), venvOf("/srv/app/requirements.txt", ["/srv/app/requirements.txt"])]),
-    "same"
+    lastOf(
+      [
+        checkout(Modify, ["owner", "group"]),
+        venvOf("/srv/app/requirements.txt", ["/srv/app/requirements.txt"]),
+      ]
+    ),
+    "same",
   )
 
 @test("a checkout made from nothing may change a venv that reads in it")
 checkoutCreated()
   assertEq(
     lastOf([checkout(Create, []), venvOf("/srv/app/requirements.txt", [])]),
-    "may: it reads /srv/app/requirements.txt, in `gitCheckout /srv/app`, which changes first"
+    "may: it reads /srv/app/requirements.txt, in `gitCheckout /srv/app`, which changes first",
   )
 
 @test("a venv whose requirements file a file rewrites changes for certain")
 venvFileRewritten()
   assertEq(
-    lastOf([fileAt("/srv/app/requirements.txt", Modify, ["content"]), venvOf("/srv/app/requirements.txt", [])]),
-    "~ it reads /srv/app/requirements.txt, which `file /srv/app/requirements.txt` changes first"
+    lastOf(
+      [
+        fileAt("/srv/app/requirements.txt", Modify, ["content"]),
+        venvOf("/srv/app/requirements.txt", []),
+      ]
+    ),
+    "~ it reads /srv/app/requirements.txt, which `file /srv/app/requirements.txt` changes first",
   )
 
 @test("a file the requirements file includes, rewritten, changes the venv for certain")
@@ -85,51 +120,69 @@ venvIncludeRewritten()
     lastOf(
       [
         fileAt("/srv/common/base.txt", Modify, ["content"]),
-        venvOf("/srv/app/requirements.txt", ["/srv/app/requirements.txt", "/srv/common/base.txt"])
+        venvOf("/srv/app/requirements.txt", ["/srv/app/requirements.txt", "/srv/common/base.txt"]),
       ]
     ),
-    "~ it reads /srv/common/base.txt, which `file /srv/common/base.txt` changes first"
+    "~ it reads /srv/common/base.txt, which `file /srv/common/base.txt` changes first",
   )
 
 @test("a requirements file whose mode alone changes changes nothing")
 venvFileMode()
   assertEq(
-    lastOf([fileAt("/srv/app/requirements.txt", Modify, ["mode"]), venvOf("/srv/app/requirements.txt", [])]),
-    "same"
+    lastOf(
+      [
+        fileAt("/srv/app/requirements.txt", Modify, ["mode"]),
+        venvOf("/srv/app/requirements.txt", []),
+      ]
+    ),
+    "same",
   )
 
 @test("a requirements file removed first may change the venv")
 venvFileRemoved()
   assertEq(
-    lastOf([fileAt("/srv/app/requirements.txt", Remove, ["present"]), venvOf("/srv/app/requirements.txt", [])]),
-    "may: it reads /srv/app/requirements.txt, which `file /srv/app/requirements.txt` changes first"
+    lastOf(
+      [
+        fileAt("/srv/app/requirements.txt", Remove, ["present"]),
+        venvOf("/srv/app/requirements.txt", []),
+      ]
+    ),
+    "may: it reads /srv/app/requirements.txt, which `file /srv/app/requirements.txt` changes first",
   )
 
 @test("a venv with no requirements file follows nothing")
 followsNoRequirements()
-  assertEq(lastOf([checkout(Modify, ["revision"]), entryOf(node("venv", "/srv/app/.venv", 5), InSync)]), "same")
+  assertEq(
+    lastOf([checkout(Modify, ["revision"]), entryOf(node("venv", "/srv/app/.venv", 5), InSync)]),
+    "same",
+  )
 
 @test("a file elsewhere changes nothing a venv reads")
 venvUnrelatedFile()
-  assertEq(lastOf([fileAt("/srv/app/.env", Modify, ["content"]), venvOf("/srv/app/requirements.txt", [])]), "same")
+  assertEq(
+    lastOf([fileAt("/srv/app/.env", Modify, ["content"]), venvOf("/srv/app/requirements.txt", [])]),
+    "same",
+  )
 
 @test("a lock file rewritten changes node_modules for certain; package.json and a checkout may")
 modulesLock()
   assertEq(
-    lastOf([fileAt("/srv/app/package-lock.json", Modify, ["content"]), modulesOf("package-lock.json")]),
-    "~ it reads /srv/app/package-lock.json, which `file /srv/app/package-lock.json` changes first"
+    lastOf(
+      [fileAt("/srv/app/package-lock.json", Modify, ["content"]), modulesOf("package-lock.json")]
+    ),
+    "~ it reads /srv/app/package-lock.json, which `file /srv/app/package-lock.json` changes first",
   )
   assertEq(
     lastOf([fileAt("/srv/app/package.json", Modify, ["content"]), modulesOf("package-lock.json")]),
-    "may: it reads /srv/app/package.json, which `file /srv/app/package.json` changes first"
+    "may: it reads /srv/app/package.json, which `file /srv/app/package.json` changes first",
   )
   assertEq(
     lastOf([fileAt("/srv/app/npm-shrinkwrap.json", Create), modulesOf("package-lock.json")]),
-    "may: it reads /srv/app/npm-shrinkwrap.json, which `file /srv/app/npm-shrinkwrap.json` changes first"
+    "may: it reads /srv/app/npm-shrinkwrap.json, which `file /srv/app/npm-shrinkwrap.json` changes first",
   )
   assertEq(
     lastOf([checkout(Modify, ["revision"]), modulesOf("package-lock.json")]),
-    "may: it reads /srv/app/package-lock.json, in `gitCheckout /srv/app`, which changes first"
+    "may: it reads /srv/app/package-lock.json, in `gitCheckout /srv/app`, which changes first",
   )
 
 @test("node_modules with no lock file found follows nothing")
@@ -140,14 +193,19 @@ modulesNoLock()
 createsRemoved()
   assertEq(
     lastOf([fileAt("/x", Remove, ["present"]), guarded([("creates", PathV("/x"))])]),
-    "> `file /x` removes its `creates` /x first"
+    "> `file /x` removes its `creates` /x first",
   )
 
 @test("a command with another guard as well may run when its `creates` is removed")
 createsRemovedOtherGuard()
   assertEq(
-    lastOf([fileAt("/x", Remove, ["present"]), guarded([("creates", PathV("/x")), ("removes", PathV("/y"))])]),
-    "may: `file /x` removes its `creates` /x first"
+    lastOf(
+      [
+        fileAt("/x", Remove, ["present"]),
+        guarded([("creates", PathV("/x")), ("removes", PathV("/y"))]),
+      ]
+    ),
+    "may: `file /x` removes its `creates` /x first",
   )
 
 @test("a `creates` rewritten or made cannot make a command run")
@@ -159,27 +217,35 @@ createsRewritten()
 createsInCheckout()
   assertEq(
     lastOf([checkout(Modify, ["revision"]), guarded([("creates", PathV("/srv/app/build"))])]),
-    "may: it reads /srv/app/build, in `gitCheckout /srv/app`, which changes first"
+    "may: it reads /srv/app/build, in `gitCheckout /srv/app`, which changes first",
   )
 
 @test("a `removes` an earlier resource makes runs the command; one it removes cannot")
 removesMade()
   assertEq(
     lastOf([fileAt("/y", Create), guarded([("removes", PathV("/y"))])]),
-    "> `file /y` makes its `removes` /y first"
+    "> `file /y` makes its `removes` /y first",
   )
   assertEq(lastOf([fileAt("/y", Remove, ["present"]), guarded([("removes", PathV("/y"))])]), "same")
-  assertEq(lastOf([checkout(Remove, ["present"]), guarded([("removes", PathV("/srv/app/y"))])]), "same")
+  assertEq(
+    lastOf([checkout(Remove, ["present"]), guarded([("removes", PathV("/srv/app/y"))])]),
+    "same",
+  )
 
 @test("an archive's `creates` an earlier resource removes unpacks it again for certain")
 followsArchiveCreates()
   val a = entryOf(
-    node("archive", "/opt/a.tar.gz", 7, [("into", PathV("/opt/a")), ("creates", PathV("/opt/a/bin"))]),
-    InSync
+    node(
+      "archive",
+      "/opt/a.tar.gz",
+      7,
+      [("into", PathV("/opt/a")), ("creates", PathV("/opt/a/bin"))],
+    ),
+    InSync,
   )
   assertEq(
     lastOf([fileAt("/opt/a/bin", Remove, ["present"]), a]),
-    "~ `file /opt/a/bin` removes its `creates` /opt/a/bin first"
+    "~ `file /opt/a/bin` removes its `creates` /opt/a/bin first",
   )
 
 @test("a line in a file of a checkout that moves may change; a file's mode alone changes nothing")
@@ -187,13 +253,17 @@ lineInCheckout()
   val l = entryOf(node("lineInFile", "/srv/app/conf.ini", 8, [("line", StrV("debug = 0"))]), InSync)
   assertEq(
     lastOf([checkout(Modify, ["revision"]), l]),
-    "may: it reads /srv/app/conf.ini, in `gitCheckout /srv/app`, which changes first"
+    "may: it reads /srv/app/conf.ini, in `gitCheckout /srv/app`, which changes first",
   )
   assertEq(lastOf([fileAt("/srv/app/conf.ini", Modify, ["mode"]), l]), "same")
 
 @test("an edit of a file is planned against the edits of it before it, which it does not follow")
 editsOfOneFile()
-  val first = entryOf(node("lineInFile", "/etc/conf", 1, [("line", StrV("a = 1"))]), Modify, ["line"])
+  val first = entryOf(
+    node("lineInFile", "/etc/conf", 1, [("line", StrV("a = 1"))]),
+    Modify,
+    ["line"],
+  )
   val second = entryOf(node("blockInFile", "/etc/conf", 2), InSync)
   assertEq(lastOf([first, second]), "same")
   val other = entryOf(node("lineInFile", "/etc/other", 3, [("line", StrV("b"))]), InSync)
@@ -204,7 +274,10 @@ recurseTree()
   val r = entryOf(node("recurse", "/srv/www", 9), InSync)
   val a = entryOf(node("archive", "/opt/a.tar.gz", 7, [("into", PathV("/srv/www/app"))]), Create)
   assertEq(lastOf([a, r]), "may: `archive /opt/a.tar.gz`, in /srv/www, changes first")
-  assertEq(lastOf([entryOf(node("gitCheckout", "/srv/www/app", 1), Modify, ["revision"]), r]), "same")
+  assertEq(
+    lastOf([entryOf(node("gitCheckout", "/srv/www/app", 1), Modify, ["revision"]), r]),
+    "same",
+  )
 
 @test("what follows a resource that may change may change too")
 followsMaybe()
@@ -213,25 +286,38 @@ followsMaybe()
       [
         checkout(Modify, ["revision"]),
         venvOf("/srv/app/requirements.txt", []),
-        guarded([("creates", PathV("/opt/app/bin/app"))])
+        guarded([("creates", PathV("/opt/app/bin/app"))]),
       ]
     ),
-    "may: it reads /opt/app/bin/app, in `venv /opt/app`, which may change first"
+    "may: it reads /opt/app/bin/app, in `venv /opt/app`, which may change first",
   )
 
 @test("a command or a package changes no path that is known; a later resource, none before it")
 unknownWriters()
   assertEq(
-    lastOf([entryOf(command("build", [("run", shc("make"))]), Run(false)), modulesOf("package-lock.json")]),
-    "same"
+    lastOf(
+      [
+        entryOf(command("build", [("run", shc("make"))]), Run(false)),
+        modulesOf("package-lock.json"),
+      ]
+    ),
+    "same",
   )
-  assertEq(lastOf([entryOf(node("package", "nodejs", 1), Create), modulesOf("package-lock.json")]), "same")
+  assertEq(
+    lastOf([entryOf(node("package", "nodejs", 1), Create), modulesOf("package-lock.json")]),
+    "same",
+  )
   val later = follow([modulesOf("package-lock.json"), checkout(Modify, ["revision"])])
   assertEq(later(0).follows.isEmpty, true)
 
 @test("a resource that already changes, or is not planned, is left as the plan found it")
 alreadyChanging()
-  val changing = entryOf(node("nodeModules", "/srv/app", 6), Modify, ["lock"], [("lock", "package-lock.json")])
+  val changing = entryOf(
+    node("nodeModules", "/srv/app", 6),
+    Modify,
+    ["lock"],
+    [("lock", "package-lock.json")],
+  )
   assertEq(lastOf([checkout(Modify, ["revision"]), changing]), "same")
 
 // A graph of the file `y`, a command `c` whose `creates` is `x` and that `removes` `y`, and the
@@ -246,8 +332,8 @@ private mayGraph(dir: string) -> Graph
       [
         ("run", shc(s"touch ${sq(dir)}/ran")),
         ("creates", PathV(s"$dir/x")),
-        ("removes", PathV(s"$dir/y"))
-      ]
+        ("removes", PathV(s"$dir/y")),
+      ],
     )
   )
   val s = b.add(node("service", "app", 3))
@@ -265,7 +351,7 @@ mayPlanned()
   val p = planWith(engineIn(dir, providers = providers), mayGraph(dir))
   assertEq(
     planText(p, dir),
-    "web1 (debian 12, amd64)\n + file /T/y 1 line\n * command c may run: `file /T/y` makes its `removes` /T/y first\n * service app restart if command c changes\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 0 actions. 1 resource may change, 1 action may run.\n"
+    "web1 (debian 12, amd64)\n + file /T/y 1 line\n * command c may run: `file /T/y` makes its `removes` /T/y first\n * service app restart if command c changes\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 0 actions. 1 resource may change, 1 action may run.\n",
   )
   assertEq(planStatus([p]), 2)
   assertEq(p.actions.length, 0)
@@ -280,7 +366,10 @@ mayPlanned()
 @test("what may change and does not leaves its action unrun, and the count whole")
 mayNotChanged()
   val dir = scratchDir("follows-not")
-  val p = planWith(engineIn(dir, providers = loggingServices(s"$dir/log", s"$dir/flag")), mayGraph(dir))
+  val p = planWith(
+    engineIn(dir, providers = loggingServices(s"$dir/log", s"$dir/flag")),
+    mayGraph(dir),
+  )
   // `c` was still as declared at its turn, so the restart it would start was not wanted.
   assertEq(progress(Applied(p, [Changed, Unchanged, Unchanged], [])), (3, 3))
   // `y` failed, so `c` was skipped and the restart with it.
@@ -294,18 +383,20 @@ noLink()
   val g = graphOf(
     [
       node("file", s"$dir/x", 1, [("mode", ModeV(0o600))]),
-      command("c", [("run", shc("true")), ("creates", PathV(s"$dir/x"))])
+      command("c", [("run", shc("true")), ("creates", PathV(s"$dir/x"))]),
     ]
   )
   _ = local(s"chmod 644 ${sq(dir)}/x")
   val p = planWith(engineIn(dir), g)
   assertEq(
     planText(p, dir),
-    "web1 (debian 12, amd64)\n ~ file /T/x mode 0644 -> 0600\n\nPlan: 1 host; 0 to create, 1 to change, 0 to remove, 0 actions.\n"
+    "web1 (debian 12, amd64)\n ~ file /T/x mode 0644 -> 0600\n\nPlan: 1 host; 0 to create, 1 to change, 0 to remove, 0 actions.\n",
   )
   _ = fs.removeDirAll(dir)
 
-@test("the apply's count takes in work the plan did not show, and never shows more done than planned")
+@test(
+  "the apply's count takes in work the plan did not show, and never shows more done than planned"
+)
 unforeseenCount()
   val dir = scratchDir("follows-count")
   _ = fs.writeText(s"$dir/y", "y")
@@ -314,11 +405,20 @@ unforeseenCount()
   val y = b.add(node("file", s"$dir/y", 2, [("content", StrV("y"))]))
   val s = b.add(node("service", "app", 3))
   b.trigger([y], s, "restart", at(3))
-  val p = planWith(engineIn(dir, providers = loggingServices(s"$dir/log", s"$dir/flag")), b.finish())
+  val p = planWith(
+    engineIn(dir, providers = loggingServices(s"$dir/log", s"$dir/flag")),
+    b.finish(),
+  )
   assertEq(p.actions.length, 0)
   // `y` changed though the plan found it as declared, and its trigger ran.
-  assertEq(progress(Applied(p, [Changed, Changed, Unchanged], [ActionRun(2, "restart", Changed)])), (3, 3))
+  assertEq(
+    progress(Applied(p, [Changed, Changed, Unchanged], [ActionRun(2, "restart", Changed)])),
+    (3, 3),
+  )
   // Skipped work was not got to, and work that was not done is not counted.
-  assertEq(progress(Applied(p, [Changed, Skipped(0), Unchanged], [ActionRun(2, "restart", Skipped(1))])), (1, 1))
+  assertEq(
+    progress(Applied(p, [Changed, Skipped(0), Unchanged], [ActionRun(2, "restart", Skipped(1))])),
+    (1, 1),
+  )
   assertEq(progress(Applied(p, [Skipped(1), Unchanged, Unchanged], [])), (0, 1))
   _ = fs.removeDirAll(dir)

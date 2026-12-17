@@ -23,12 +23,19 @@ private addresses(f: Facts) -> string = f.interfaces.map(
 private defaults(f: Facts) -> string =
   s"${f.defaultInterface.getOrElse("-")} ${f.ipv4.getOrElse("-")} ${f.ipv6.getOrElse("-")}"
 
-private ip4(dev: string, addr: string) -> string = s"net.ip4=2: $dev    inet $addr scope global $dev"
+private ip4(
+    dev: string,
+    addr: string,
+) -> string = s"net.ip4=2: $dev    inet $addr scope global $dev"
 
 private default4(dev: string, metric: int, flags: string = "0003") -> string =
   s"net.route4=$dev 00000000 010200C0 $flags 0 0 $metric 00000000 0 0 0"
 
-private ip6(dev: string, hex: string, flags: string = "80") -> string = s"net.ip6=$hex 02 40 00 $flags $dev"
+private ip6(
+    dev: string,
+    hex: string,
+    flags: string = "80",
+) -> string = s"net.ip6=$hex 02 40 00 $flags $dev"
 
 private default6(dev: string, metric: string, flags: string = "00000003") -> string =
   s"net.route6=$zeros 00 $zeros 00 fe800000000000000000000000000001 $metric 00000001 00000000 $flags $dev"
@@ -41,7 +48,9 @@ private on(f: Facts, e: string) -> string
   val checked = checkProject(p).filter(d -> !d.warning)
   if !checked.isEmpty then return checked.map(d -> s"${d.code} ${d.message}").mkString("\n")
   val r = evaluate(p.files, "web1", f)
-  if !r.diagnostics.isEmpty then return r.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n")
+  if !r.diagnostics.isEmpty then return r.diagnostics.map(
+    d -> s"eval ${d.code} ${d.message}"
+  ).mkString("\n")
   r.graph.nodes.head.field("content") match
     Some(StrV(t)) -> t
     _ -> "(no content)"
@@ -49,21 +58,36 @@ private on(f: Facts, e: string) -> string
 private recordedOn(name: string) -> Facts =
   parseFacts(fs.readText(s"tests/fixtures/facts/$name.txt").getOrElse("")).getOrElse(facts("none"))
 
-@test("the default route of the lowest metric gives the main interface and address, the first of equals")
+@test(
+  "the default route of the lowest metric gives the main interface and address, the first of equals"
+)
 lowestMetric()
   val both = [ip4("eth0", "192.0.2.10/24"), ip4("eth1", "203.0.113.10/24")]
-  assertEq(defaults(withLines(both ++ [default4("eth0", 200), default4("eth1", 100)])), "eth1 203.0.113.10 -")
-  assertEq(defaults(withLines(both ++ [default4("eth0", 100), default4("eth1", 100)])), "eth0 192.0.2.10 -")
+  assertEq(
+    defaults(withLines(both ++ [default4("eth0", 200), default4("eth1", 100)])),
+    "eth1 203.0.113.10 -",
+  )
+  assertEq(
+    defaults(withLines(both ++ [default4("eth0", 100), default4("eth1", 100)])),
+    "eth0 192.0.2.10 -",
+  )
 
 @test("a default route that is down or refuses, and a route to one network, are no default route")
 notDefault()
   val a = ip4("eth0", "192.0.2.10/24")
   assertEq(defaults(withLines([a, default4("eth0", 0, "0002")])), "- - -")
   assertEq(defaults(withLines([a, default4("eth0", 0, "0201")])), "- - -")
-  assertEq(defaults(withLines([a, "net.route4=eth0 00000000 010200C0 0003 0 0 0 00000080 0 0 0"])), "- - -")
   assertEq(
-    defaults(withLines([ip6("eth0", "20010db8000000000000000000000010"), default6("lo", "ffffffff", "00200200")])),
-    "- - -"
+    defaults(withLines([a, "net.route4=eth0 00000000 010200C0 0003 0 0 0 00000080 0 0 0"])),
+    "- - -",
+  )
+  assertEq(
+    defaults(
+      withLines(
+        [ip6("eth0", "20010db8000000000000000000000010"), default6("lo", "ffffffff", "00200200")]
+      )
+    ),
+    "- - -",
   )
 
 @test("a host with no network has interfaces and addresses of none")
@@ -86,7 +110,7 @@ twoDefaults()
       ip4("eth0", "192.0.2.10/24"),
       default4("eth0", 0),
       ip6("sit1", "20010db8000000000000000000000010"),
-      default6("sit1", "00000400")
+      default6("sit1", "00000400"),
     ]
   )
   assertEq(defaults(f), "eth0 192.0.2.10 2001:db8::10")
@@ -104,17 +128,25 @@ interfaceNames()
 @test("link-local addresses are left out, and their interface is kept")
 linkLocal()
   assertEq(
-    addresses(withLines([ip4("eth0", "169.254.10.1/16"), ip6("eth0", "fe8000000000000000005efffe00530a")])),
-    "eth0"
+    addresses(
+      withLines([ip4("eth0", "169.254.10.1/16"), ip6("eth0", "fe8000000000000000005efffe00530a")])
+    ),
+    "eth0",
   )
   assertEq(addresses(withLines([ip6("eth0", "febf0000000000000000000000000001")])), "eth0")
-  assertEq(addresses(withLines([ip6("eth0", "fec00000000000000000000000000001")])), "eth0 fec0::1/64")
+  assertEq(
+    addresses(withLines([ip6("eth0", "fec00000000000000000000000000001")])),
+    "eth0 fec0::1/64",
+  )
 
 @test("temporary, deprecated, tentative and failed IPv6 addresses are left out")
 passingAddresses()
   val hex = "20010db8000000000000000000000010"
   for flags in ["01", "21", "a0", "c0", "88"]
-    assertEq(addresses(withLines(["net.link=eth0 02:00:5e:00:53:0a", ip6("eth0", hex, flags)])), "eth0")
+    assertEq(
+      addresses(withLines(["net.link=eth0 02:00:5e:00:53:0a", ip6("eth0", hex, flags)])),
+      "eth0",
+    )
   assertEq(addresses(withLines([ip6("eth0", hex, "00")])), "eth0 2001:db8::10/64")
 
 @test("IPv6 addresses are in one order however the kernel lists them: routed, set by hand, by text")
@@ -123,7 +155,7 @@ addressOrder()
     ip6("eth0", "fd000000000000000000000000000001"),
     ip6("eth0", "20010db8000000000000000000000022", "00"),
     ip6("eth0", "20010db8000000000000000000000030"),
-    ip6("eth0", "20010db8000000000000000000000020")
+    ip6("eth0", "20010db8000000000000000000000020"),
   ]
   val wanted = "eth0 2001:db8::20/64 2001:db8::30/64 2001:db8::22/64 fd00::1/64"
   assertEq(addresses(withLines(lines)), wanted)
@@ -149,7 +181,7 @@ withoutIp()
     "net.local4=192.0.2.10",
     default4("eth0", 0),
     "net.route4=eth0 000200C0 00000000 0001 0 0 0 00FFFFFF 0 0 0",
-    "net.route4=eth1 C00200C0 00000000 0001 0 0 0 C0FFFFFF 0 0 0"
+    "net.route4=eth1 C00200C0 00000000 0001 0 0 0 C0FFFFFF 0 0 0",
   ]
   assertEq(addresses(withLines(lines)), "eth0 192.0.2.10/24; eth1 192.0.2.200/26; lo 127.0.0.1/8")
 
@@ -188,7 +220,7 @@ garbledLines()
       "disk.mount=ext4",
       "disk.df=/dev/a 1 1 1 1% /",
       "disk.mount=ext4 /dev/a /",
-      "disk.df=nothing here"
+      "disk.df=nothing here",
     ]
   )
   assertEq(defaults(f), "- - -")
@@ -207,17 +239,19 @@ mountLines()
       "disk.mount=xfs /dev/sdd1 /data",
       "disk.df=/dev/sdd1 1 0 1 0% /data",
       "disk.mount=ext4 /dev/sde1 /data",
-      "disk.df=/dev/my disk 2 0 2 - /data"
+      "disk.df=/dev/my disk 2 0 2 - /data",
     ]
   )
   assertEq(
     f.mounts.map(m -> s"${m.path} ${m.device} ${m.fstype} ${m.size} ${m.free}").mkString("; "),
-    "/ /dev/sda1 ext4 102400 0; /data /dev/sde1 ext4 2048 2048; /srv/a b\\040c\td\ne#f /dev/sdb1 ext4 10240 6144"
+    "/ /dev/sda1 ext4 102400 0; /data /dev/sde1 ext4 2048 2048; /srv/a b\\040c\td\ne#f /dev/sdb1 ext4 10240 6144",
   )
 
 @test("the hypervisor, as `systemd-detect-virt` says it or from the firmware's names")
 hypervisors()
-  val firmware = (vendor: string, product: string) -> withLines([s"virt.vendor=$vendor", s"virt.product=$product"]).vm
+  val firmware = (vendor: string, product: string) -> withLines(
+    [s"virt.vendor=$vendor", s"virt.product=$product"]
+  ).vm
   assertEq(withLines(["virt.vm=kvm"]).vm, Some("kvm"))
   assertEq(withLines(["virt.vm=none", "virt.vendor=QEMU"]).vm, None)
   assertEq(withLines([]).vm, None)
@@ -231,7 +265,10 @@ hypervisors()
   assertEq(firmware("Amazon EC2", "m5.metal"), None)
   assertEq(firmware("Google", "Google Compute Engine"), Some("google"))
   assertEq(firmware("Dell Inc.", "PowerEdge R650"), None)
-  assertEq(withLines(["virt.vendor=Unknown", "virt.product=Cloud", "virt.guest=1"]).vm, Some("vm-other"))
+  assertEq(
+    withLines(["virt.vendor=Unknown", "virt.product=Cloud", "virt.guest=1"]).vm,
+    Some("vm-other"),
+  )
 
 @test("the container, as `systemd-detect-virt` says it, or by its manager's mark, or WSL's kernel")
 containers()
@@ -240,10 +277,14 @@ containers()
   assertEq(withLines(["virt.container=none", "virt.mark=podman"]).container, Some("podman"))
   assertEq(withLines(["virt.mark=docker"]).container, Some("docker"))
   assertEq(withLines(["virt.mark="]).container, None)
-  val wsl = debianWith(["release=5.15.167.4-microsoft-standard-WSL2"]).map(l -> s"$l\n").mkString("")
+  val wsl = debianWith(
+    ["release=5.15.167.4-microsoft-standard-WSL2"]
+  ).map(l -> s"$l\n").mkString("")
   assertEq(parseFacts(wsl).map(f -> f.container), Ok(Some("wsl")))
 
-@test("a program reads the main addresses, and gives a default or takes them apart where there are none")
+@test(
+  "a program reads the main addresses, and gives a default or takes them apart where there are none"
+)
 programAddresses()
   val f = recordedOn("ubuntu2404")
   assertEq(on(f, "host.ipv4.orElse(\"127.0.0.1\")"), "203.0.113.20")
@@ -252,7 +293,10 @@ programAddresses()
   assertEq(on(f, "if host.ipv6 is none then \"no\" else \"yes\""), "no")
   assertEq(on(f, "host.allIpv4.mkString(\" \")"), "172.17.0.1 203.0.113.20 192.0.2.20")
   assertEq(on(f, "host.allIpv6.mkString(\" \")"), "fd00::20")
-  assertEq(on(f, "\"listen ${host.ipv4}\""), "E0203 a `string?` cannot be interpolated into a string")
+  assertEq(
+    on(f, "\"listen ${host.ipv4}\""),
+    "E0203 a `string?` cannot be interpolated into a string",
+  )
 
 @test("a program reads one interface by name, and asks whether there is one")
 programInterfaces()
@@ -262,12 +306,18 @@ programInterfaces()
   assertEq(on(f, "host.interface(\"eth0\").mac.orElse(\"-\")"), "02:00:5e:00:53:0a")
   assertEq(on(f, "host.interface(\"lo\").mac.orElse(\"-\")"), "-")
   assertEq(
-    on(f, "host.interface(\"eth0\").ipv4Addresses.map(a -> \"${a.ip}/${a.prefix}\").mkString(\" \")"),
-    "192.0.2.10/24"
+    on(
+      f,
+      "host.interface(\"eth0\").ipv4Addresses.map(a -> \"${a.ip}/${a.prefix}\").mkString(\" \")",
+    ),
+    "192.0.2.10/24",
   )
   assertEq(
-    on(f, "host.interface(\"eth0\").ipv6Addresses.map(a -> \"${a.ip}/${a.prefix}\").mkString(\" \")"),
-    "2001:db8::10/64"
+    on(
+      f,
+      "host.interface(\"eth0\").ipv6Addresses.map(a -> \"${a.ip}/${a.prefix}\").mkString(\" \")",
+    ),
+    "2001:db8::10/64",
   )
   assertEq(on(f, "if host.interfaces.contains(\"wg0\") then \"yes\" else \"no\""), "no")
   assertEq(on(f, "host.interfaces.keys().mkString(\" \")"), "eth0 lo")
@@ -292,7 +342,9 @@ programMachine()
   assertEq(on(f, "if host.container is none then \"a machine\" else \"a container\""), "a machine")
   assertEq(on(recordedOn("container-debian12"), "host.container.orElse(\"none\")"), "docker")
 
-@test("the codename is os-release's VERSION_CODENAME, quoted or not, and none where it is empty or absent")
+@test(
+  "the codename is os-release's VERSION_CODENAME, quoted or not, and none where it is empty or absent"
+)
 codenames()
   val of = (lines: Vector[string]) -> withLines(lines).codename
   assertEq(of(["os-release.VERSION_CODENAME=bookworm"]), Some("bookworm"))
@@ -311,10 +363,13 @@ codenames()
 programCodename()
   assertEq(on(recordedOn("debian12"), "host.codename.orElse(\"-\")"), "bookworm")
   assertEq(on(recordedOn("fedora44"), "host.codename.orElse(\"-\")"), "-")
-  assertEq(on(recordedOn("ubuntu2404"), "[host.codename.orElse(\"-\"), \"stable\"].mkString(\" \")"), "noble stable")
+  assertEq(
+    on(recordedOn("ubuntu2404"), "[host.codename.orElse(\"-\"), \"stable\"].mkString(\" \")"),
+    "noble stable",
+  )
   assertEq(
     on(recordedOn("debian12"), "\"deb ${host.codename}\""),
-    "E0203 a `string?` cannot be interpolated into a string"
+    "E0203 a `string?` cannot be interpolated into a string",
   )
   assertEq(on(facts("debian12"), "host.codename.orElse(\"-\")"), "bookworm")
   assertEq(on(facts("rocky93"), "host.codename.orElse(\"-\")"), "-")
@@ -328,13 +383,15 @@ codenameSuites()
     "    suites = [host.codename.orElse(\"bookworm\")]",
     "    components = [\"stable\"]",
     "    key = \"https://download.docker.com/linux/debian/gpg\"",
-    "    keySha256 = keySha256"
+    "    keySha256 = keySha256",
   ]
   assertEq(errorsIn(role), "")
   val bare = role.map(l -> l.replace(".orElse(\"bookworm\")", ""))
   assertEq(errorsIn(bare).contains("E0207"), true)
 
-@test("facts written before the codename was gathered load, and reading it says to write them again")
+@test(
+  "facts written before the codename was gathered load, and reading it says to write them again"
+)
 factsWithoutCodename()
   val json = factsJson(recordedOn("debian12")).replace("\"codename\": \"bookworm\", ", "")
   val older = readFacts(json).ok.get
@@ -343,7 +400,7 @@ factsWithoutCodename()
   assertEq(showFacts(older).contains("codename"), false)
   assertEq(
     on(older, "host.codename.orElse(\"\")"),
-    "eval E0490 the facts given do not hold `codename`: an earlier fettle wrote them, so write them again with `fettle facts <host> --json`"
+    "eval E0490 the facts given do not hold `codename`: an earlier fettle wrote them, so write them again with `fettle facts <host> --json`",
   )
 
 @test("an interface or a mount the host does not have stops its plan, naming those it has")
@@ -351,19 +408,28 @@ absentEntries()
   val f = recordedOn("debian12")
   assertEq(
     on(f, "host.interface(\"eth1\").ipv4.orElse(\"\")"),
-    "eval E0491 `web1` has no interface `eth1`: it has `eth0`, `lo`"
+    "eval E0491 `web1` has no interface `eth1`: it has `eth0`, `lo`",
   )
-  assertEq(on(f, "host.mount(\"/data\").device"), "eval E0492 `web1` has no mount `/data`: it has `/`, `/boot/efi`")
-  assertEq(on(withLines([]), "host.mount(\"/\").device"), "eval E0492 `web1` has no mount `/`: it has none")
+  assertEq(
+    on(f, "host.mount(\"/data\").device"),
+    "eval E0492 `web1` has no mount `/data`: it has `/`, `/boot/efi`",
+  )
+  assertEq(
+    on(withLines([]), "host.mount(\"/\").device"),
+    "eval E0492 `web1` has no mount `/`: it has none",
+  )
 
 @test("`host.interface` and `host.mount` take one name or path, and a misspelt fact is suggested")
 checkedCalls()
   val f = facts("debian12")
   assertEq(
     on(f, "host.interface().name"),
-    "E0267 `interface` takes one argument, its name (a `string`), and this call gives none"
+    "E0267 `interface` takes one argument, its name (a `string`), and this call gives none",
   )
-  assertEq(on(f, "host.interface(1).name"), "E0267 `interface`'s name is a `string`, but this is an `int`")
+  assertEq(
+    on(f, "host.interface(1).name"),
+    "E0267 `interface`'s name is a `string`, but this is an `int`",
+  )
   assertEq(on(f, "host.mount(1).device"), "E0267 `mount`'s path is a `path`, but this is an `int`")
   assertEq(on(f, "host.ipv5"), "E0202 a host has no field `ipv5`")
   assertEq(on(f, "host.mount(\"/\").used"), "E0202 `HostMount` has no field `used`")
@@ -387,7 +453,7 @@ olderFacts()
     ("host.interfaces.keys().mkString(\"\")", "interfaces"),
     ("host.interface(\"eth0\").name", "interfaces"),
     ("host.mounts.keys().mkString(\"\")", "mounts"),
-    ("host.mount(\"/\").device", "mounts")
+    ("host.mount(\"/\").device", "mounts"),
   ]
     assertEq(on(f, e), s"eval E0490 the facts given do not hold `$name`: $again")
 
@@ -409,7 +475,16 @@ wrongTypes()
   assertEq(read("\"interfaces\": {}"), "the fact `interfaces` is not a list")
   assertEq(read("\"interfaces\": [{}]"), "an interface of the facts has no `name`")
   assertEq(read("\"interfaces\": [{\"name\": \"eth0\"}]"), "read")
-  assertEq(read("\"interfaces\": [{\"name\": \"eth0\", \"ipv4\": [{}]}]"), "an address of the facts has no `ip`")
+  assertEq(
+    read("\"interfaces\": [{\"name\": \"eth0\", \"ipv4\": [{}]}]"),
+    "an address of the facts has no `ip`",
+  )
   assertEq(read("\"mounts\": [{\"device\": \"/dev/sda1\"}]"), "a mount of the facts has no `path`")
-  assertEq(read("\"mounts\": [{\"path\": \"data\"}]"), "the mount `data` of the facts is not an absolute path")
-  assertEq(read("\"mounts\": [{\"path\": \"/data\"}]"), "the mount `/data` of the facts has no `device`")
+  assertEq(
+    read("\"mounts\": [{\"path\": \"data\"}]"),
+    "the mount `data` of the facts is not an absolute path",
+  )
+  assertEq(
+    read("\"mounts\": [{\"path\": \"/data\"}]"),
+    "the mount `/data` of the facts has no `device`",
+  )

@@ -20,8 +20,12 @@ cmdStringRun(e: string, decls: string = "") -> Result[Value, string]
   if !checked.isEmpty
     return Err(checked.map(d -> s"${d.code} ${d.message}").mkString("\n"))
   val r = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
-  if !r.diagnostics.isEmpty then return Err(r.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n"))
-  r.graph.nodes.find(n -> n.id.kind == "command").flatMap(n -> n.fields.find((k, _) -> k == "run")) match
+  if !r.diagnostics.isEmpty then return Err(
+    r.diagnostics.map(d -> s"eval ${d.code} ${d.message}").mkString("\n")
+  )
+  r.graph.nodes.find(n -> n.id.kind == "command").flatMap(
+    n -> n.fields.find((k, _) -> k == "run")
+  ) match
     Some((_, c)) -> Ok(c)
     None -> Err("(no command)")
 
@@ -116,11 +120,11 @@ cmdStringSecret()
 cmdStringNoWord()
   assertEq(
     cmdStringErrors("cmd\"echo ${true}\""),
-    "main.fettle:3:22 E0203 a command's arguments are strings or paths, or lists of them, not `bool`"
+    "main.fettle:3:22 E0203 a command's arguments are strings or paths, or lists of them, not `bool`",
   )
   assertEq(
     cmdStringErrors("cmd\"echo ${[[\"a\"]]}\""),
-    "main.fettle:3:22 E0203 a command's arguments are strings or paths, or lists of them, not `[[string]]`"
+    "main.fettle:3:22 E0203 a command's arguments are strings or paths, or lists of them, not `[[string]]`",
   )
   assert(cmdStringErrors("cmd\"echo ${nope}\"").contains("nope"))
 
@@ -129,19 +133,19 @@ cmdStringShellSyntax()
   for c in ["|", "<", ">", ";", "&", "`", "$$"]
     assertEq(
       cmdStringErrors(s"cmd\"ls $c x\""),
-      s"main.fettle:3:11 E0285 `${c.slice(0, 1)}` is shell syntax, but a command string runs no shell"
+      s"main.fettle:3:11 E0285 `${c.slice(0, 1)}` is shell syntax, but a command string runs no shell",
     )
   assertEq(
     cmdStringErrors("cmd\"echo $$(date)\""),
-    "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell"
+    "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell",
   )
   assertEq(
     cmdStringErrors("cmd\"ls a&&b\""),
-    "main.fettle:3:11 E0285 `&` is shell syntax, but a command string runs no shell"
+    "main.fettle:3:11 E0285 `&` is shell syntax, but a command string runs no shell",
   )
   assertEq(
     cmdStringErrors("cmd\"echo $${x}\""),
-    "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell"
+    "main.fettle:3:11 E0285 `$` is shell syntax, but a command string runs no shell",
   )
   // In single quotes each is text, passed as it is.
   assertEq(cmdStringLine("cmd\"grep 'a|b' f\""), "grep 'a|b' f")
@@ -151,23 +155,32 @@ cmdStringShellSyntax()
 @test("a `$` is `$$` in a command string, outside single quotes too, and the help says so")
 cmdStringDollarHelp()
   commandWords([TextP("echo $HOME")]) match
-    Err(e) -> assertEq(e.help, "use `sh\"…\"` for expansion, or write `'$$'`, in single quotes, to pass a `$` as it is")
+    Err(e) -> assertEq(
+      e.help,
+      "use `sh\"…\"` for expansion, or write `'$$'`, in single quotes, to pass a `$` as it is",
+    )
     Ok(_) -> assert(false)
   assertEq(
     cmdStringErrors("cmd\"echo $(date)\""),
-    "main.fettle:3:20 E0118 a `$` must begin `$name` or `${…}`"
+    "main.fettle:3:20 E0118 a `$` must begin `$name` or `${…}`",
   )
 
 @test("`$name` inside single quotes in a command string interpolates, joining the quoted word")
 cmdStringDollarNameInQuotes()
-  assertEq(cmdStringLine("cmd\"echo '$v and $w' x\"", "val v = \"a b\"\n\nval w = \"c\"\n\n"), "echo 'a b and c' x")
+  assertEq(
+    cmdStringLine("cmd\"echo '$v and $w' x\"", "val v = \"a b\"\n\nval w = \"c\"\n\n"),
+    "echo 'a b and c' x",
+  )
   assert(cmdStringErrors("cmd\"echo '$HOME'\"").contains("HOME"))
 
 @test("a double quote is text inside single quotes, so a word can hold one")
 cmdStringDoubleQuoteInSingle()
   assertEq(cmdStringLine("cmd\"echo 'say \\\"hi\\\"'\""), "echo 'say \"hi\"'")
   assertEq(cmdStringLine("cmd\"echo '\\\"'\""), "echo '\"'")
-  assertEq(cmdStringLine("cmd\"psql -c 'select \\\"id\\\" from t'\""), "psql -c 'select \"id\" from t'")
+  assertEq(
+    cmdStringLine("cmd\"psql -c 'select \\\"id\\\" from t'\""),
+    "psql -c 'select \"id\" from t'",
+  )
   // Joined to an interpolation, the quoted text stays part of the word.
   assertEq(cmdStringLine("cmd\"echo '\\\"'${\"x\"}'\\\"'\""), "echo '\"x\"'")
 
@@ -175,7 +188,10 @@ cmdStringDoubleQuoteInSingle()
 cmdStringEmpty()
   assertEq(cmdStringErrors("cmd\"\""), "main.fettle:3:11 E0284 a command string needs a program")
   assertEq(cmdStringErrors("cmd\"   \""), "main.fettle:3:11 E0284 a command string needs a program")
-  assertEq(cmdStringErrors("cmd\" \\t \""), "main.fettle:3:11 E0284 a command string needs a program")
+  assertEq(
+    cmdStringErrors("cmd\" \\t \""),
+    "main.fettle:3:11 E0284 a command string needs a program",
+  )
 
 @test("single quotes make one word of literal text, with no escape inside; nothing else quotes")
 cmdStringQuoting()
@@ -183,16 +199,19 @@ cmdStringQuoting()
   assertEq(cmdStringLine("cmd\"echo 'a'b c'd e'\""), "echo ab 'cd e'")
   assertEq(cmdStringLine("cmd\"echo '' x\""), "echo '' x")
   assertEq(cmdStringLine("cmd\"echo 'a\\\\b'\""), "echo 'a\\b'")
-  assertEq(cmdStringLine("cmd\"git commit -m 'deploy ${\"v1\"} now'\""), "git commit -m 'deploy v1 now'")
+  assertEq(
+    cmdStringLine("cmd\"git commit -m 'deploy ${\"v1\"} now'\""),
+    "git commit -m 'deploy v1 now'",
+  )
   // A backslash is an ordinary character, not an escape.
   assertEq(cmdStringLine("cmd\"grep a\\\\.b f\""), "grep 'a\\.b' f")
   assertEq(
     cmdStringErrors("cmd\"echo 'a b\""),
-    "main.fettle:3:11 E0286 a single quote in a command string is never closed"
+    "main.fettle:3:11 E0286 a single quote in a command string is never closed",
   )
   assertEq(
     cmdStringErrors("cmd\"echo \\\"a b\\\"\""),
-    "main.fettle:3:11 E0286 a double quote cannot stand in a command string, which runs no shell"
+    "main.fettle:3:11 E0286 a double quote cannot stand in a command string, which runs no shell",
   )
 
 @test("the words of a command string, by `commandWords`")
@@ -208,7 +227,10 @@ cmdStringWords()
 cmdStringEqualsCall()
   sameCommand("cmd\"ls -l /etc\"", "cmd(\"ls\", \"-l\", \"/etc\")")
   sameCommand("cmd\"seq ${1} ${2}\"", "cmd(\"seq\", 1, 2)")
-  sameCommand("cmd\"tar --dir=${\"/a b\"} ${[\"x\", \"y\"]}\"", "cmd(\"tar\", \"--dir=/a b\", [\"x\", \"y\"])")
+  sameCommand(
+    "cmd\"tar --dir=${\"/a b\"} ${[\"x\", \"y\"]}\"",
+    "cmd(\"tar\", \"--dir=/a b\", [\"x\", \"y\"])",
+  )
   val dir = "d() -> path = \"/srv/a b\"\n\n"
   sameCommand("cmd\"ls ${d()}\"", "cmd(\"ls\", d())", dir)
   sameCommand("cmd\"cat\".stdin(\"x\")", "cmd(\"cat\").stdin(\"x\")")

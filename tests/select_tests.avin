@@ -8,13 +8,21 @@ import dev.avinlang.fettle.eval.{evaluate}
 import dev.avinlang.fettle.graph.{Graph, ResourceId}
 import dev.avinlang.fettle.project.{checkProject}
 import dev.avinlang.fettle.report.{planStatus, showApplied}
-import dev.avinlang.fettle.select.{AppliedRoles, ResourceT, RoleT, Selected, Selection, Term, termsOf}
+
+import dev.avinlang.fettle.select.{
+  AppliedRoles, ResourceT, RoleT, Selected, Selection, Term, termsOf
+}
 
 // Part of a program planned and applied: `--only` and `--skip` (decision 248).
 
-private terms(values: Vector[string]) -> Vector[Term] = values.flatMap(v -> termsOf(v).getOrElse([]))
+private terms(values: Vector[string]) -> Vector[Term] = values.flatMap(
+  v -> termsOf(v).getOrElse([])
+)
 
-private part(only: Vector[string] = [], skip: Vector[string] = []) -> Selection = Selection(terms(only), terms(skip))
+private part(
+    only: Vector[string] = [],
+    skip: Vector[string] = [],
+) -> Selection = Selection(terms(only), terms(skip))
 
 // The graph of `web1` in the project of `texts`.
 private graphIn(texts: List[(string, string)]) -> Graph
@@ -35,7 +43,10 @@ private chosen(g: Graph, s: Selection) -> string =
 
 // The plan of the part `s` of `g`, its `command`s logging their actions to `<dir>/log`.
 private planPart(dir: string, g: Graph, s: Selection) -> Plan =
-  engineIn(dir, providers = withLogging(s"$dir/log", s"$dir/flag")).plan("web1", facts("debian12"), g, s) match
+  engineIn(
+    dir,
+    providers = withLogging(s"$dir/log", s"$dir/flag"),
+  ).plan("web1", facts("debian12"), g, s) match
     Ok(p) -> p
     Err(m) -> fail(s"the plan failed: $m")
 
@@ -46,12 +57,15 @@ private applyPart(dir: string, p: Plan) -> string
 // --- What a name selects ----------------------------------------------------------------------
 
 private val roleLines: Vector[string] = [
-  "role shared()", "  package \"common\"", "", "role tls(name: string)", "  package \"tls-$name\"", "", "role nginx()",
-  "  package \"nginx\"", "  tls(\"a\")", "  shared()", "", "role backups()", "  package \"restic\"", "  tls(\"b\")",
-  "  shared()"
+  "role shared()", "  package \"common\"", "", "role tls(name: string)", "  package \"tls-$name\"",
+  "", "role nginx()", "  package \"nginx\"", "  tls(\"a\")", "  shared()", "", "role backups()",
+  "  package \"restic\"", "  tls(\"b\")", "  shared()"
 ]
 
-private nestedGraph() -> Graph = graphFor(roleLines, ["apply web -> nginx()", "apply web -> backups()"])
+private nestedGraph() -> Graph = graphFor(
+  roleLines,
+  ["apply web -> nginx()", "apply web -> backups()"],
+)
 
 @test("a role names what it and every role it calls declare")
 onlyRole()
@@ -88,21 +102,24 @@ oneResource()
 @test("a role called through `val` and inside `if` and `for` is selected")
 callsInBlocks()
   val lines = [
-    "role leaf(n: string)", "  package n", "", "role top()", "  package \"top\"", "  val g = leaf(\"v\")", "  if true",
-    "    leaf(\"i\")", "  for x in [\"f\"]", "    leaf(x)"
+    "role leaf(n: string)", "  package n", "", "role top()", "  package \"top\"",
+    "  val g = leaf(\"v\")", "  if true", "    leaf(\"i\")", "  for x in [\"f\"]", "    leaf(x)"
   ]
   val g = graphFor(lines, ["apply web -> top()"])
   assertEq(chosen(g, part(only = ["leaf"])), "v i f")
   assertEq(
     AppliedRoles(projectOf([("m.fettle", src(lines ++ ["", "apply web -> top()"]))]).files).names,
-    ["top", "leaf"]
+    ["top", "leaf"],
   )
 
 @test("a file's lines are one name together, and each by its whole name")
 severalOfOneTitle()
   val g = graphFor(
-    ["role r()", "  lineInFile \"/etc/c\"", "    line = \"a\"", "  lineInFile \"/etc/c\"", "    line = \"b\""],
-    ["apply web -> r()"]
+    [
+      "role r()", "  lineInFile \"/etc/c\"", "    line = \"a\"", "  lineInFile \"/etc/c\"",
+      "    line = \"b\""
+    ],
+    ["apply web -> r()"],
   )
   assertEq(chosen(g, part(only = ["lineInFile /etc/c"])), "/etc/c /etc/c")
   assertEq(chosen(g, part(only = ["lineInFile /etc/c \"b\""])), "/etc/c")
@@ -115,8 +132,13 @@ moduleRoles()
       ("b/b.fettle", "module b\n\nrole setup()\n  package \"b\"\n\nrole useB()\n  setup()\n"),
       (
         "main.fettle",
-        src(["import a.{setup}", "import b.{useB}"] ++ selectGroup ++ ["apply web -> setup()", "apply web -> useB()"])
-      )
+        src(
+          ["import a.{setup}", "import b.{useB}"] ++ selectGroup ++ [
+            "apply web -> setup()",
+            "apply web -> useB()",
+          ]
+        ),
+      ),
     ]
   )
   assertEq(chosen(g, part(only = ["setup"])), "a b")
@@ -125,26 +147,33 @@ moduleRoles()
 
 // --- Options and mistakes ---------------------------------------------------------------------
 
-@test("--only and --skip take comma lists, any number of times, and a resource to the end of the value")
+@test(
+  "--only and --skip take comma lists, any number of times, and a resource to the end of the value"
+)
 selectionArguments()
   val both = runArgs(["web", "--only", "a, b", "--only", "c", "--skip", "d"], true).map(a -> a.part)
   assertEq(both, Ok(Selection([RoleT("a"), RoleT("b"), RoleT("c")], [RoleT("d")])))
   assertEq(
     runArgs(["--local", "--only", "a,file /etc/x, y"], false).map(a -> a.part),
-    Ok(Selection([RoleT("a"), ResourceT("file", "/etc/x, y")], []))
+    Ok(Selection([RoleT("a"), ResourceT("file", "/etc/x, y")], [])),
   )
   assertEq(termsOf("a , b"), Ok([RoleT("a"), RoleT("b")]))
   for bad in ["", " ", "a,,b", "a,", ",a"]
     assertEq((bad, runArgs(["web", "--only", bad], false).isErr), (bad, true))
   assertEq(
     runArgs(["web", "--skip"], false).map(_ -> ()),
-    Err("fettle: `--skip` needs a value\nrun `fettle plan --help` for its usage")
+    Err("fettle: `--skip` needs a value\nrun `fettle plan --help` for its usage"),
   )
 
 private unknownIn(s: Selection) -> string =
   AppliedRoles(
     projectOf(
-      [("m.fettle", src(roleLines ++ ["", "role unused()", "  package \"u\"", "", "apply web -> nginx()"]))]
+      [
+        (
+          "m.fettle",
+          src(roleLines ++ ["", "role unused()", "  package \"u\"", "", "apply web -> nginx()"]),
+        ),
+      ]
     ).files
   )
     .unknown(s, (n, known) -> nearest(n, known)).getOrElse("")
@@ -152,18 +181,21 @@ private unknownIn(s: Selection) -> string =
 @test("a name the program does not apply is an error naming the near one")
 unknownNames()
   assertEq(unknownIn(part(only = ["nginx"], skip = ["tls"])), "")
-  assertEq(unknownIn(part(only = ["ngnix"])), "the program applies no role `ngnix`; did you mean `nginx`?")
+  assertEq(
+    unknownIn(part(only = ["ngnix"])),
+    "the program applies no role `ngnix`; did you mean `nginx`?",
+  )
   assertEq(
     unknownIn(part(skip = ["unused"])),
-    "the program applies no role `unused`; `fettle roles` lists those it applies"
+    "the program applies no role `unused`; `fettle roles` lists those it applies",
   )
   assertEq(
     unknownIn(part(only = ["package"])),
-    "`package` is a resource kind, not a role; name one resource with its title, as 'package <title>'"
+    "`package` is a resource kind, not a role; name one resource with its title, as 'package <title>'",
   )
   assertEq(
     unknownIn(part(only = ["pakage nginx"])),
-    "there is no resource kind `pakage`, in `pakage nginx`; did you mean `package`?"
+    "there is no resource kind `pakage`, in `pakage nginx`; did you mean `package`?",
   )
 
 @test("a name that is on one host and not another is fine, and one that is on none is an error")
@@ -172,15 +204,18 @@ namesOverHosts()
   val web = graphFor(roleLines, ["apply web -> nginx()"])
   val db = graphFor(roleLines, ["apply web -> backups()"])
   assertEq(part(only = ["nginx"]).mistaken([web, db], near), None)
-  assertEq(part(only = ["nginx"]).mistaken([db], near), Some("the role `nginx` declares nothing on the hosts planned"))
+  assertEq(
+    part(only = ["nginx"]).mistaken([db], near),
+    Some("the role `nginx` declares nothing on the hosts planned"),
+  )
   assertEq(part(skip = ["nginx"]).mistaken([db], near), None)
   assertEq(
     part(only = ["package ngnix"]).mistaken([web], near),
-    Some("no host planned has the resource `package ngnix`; did you mean `package nginx`?")
+    Some("no host planned has the resource `package ngnix`; did you mean `package nginx`?"),
   )
   assertEq(
     part(only = ["nginx"], skip = ["nginx"]).mistaken([web], near),
-    Some("--only and --skip together leave no resource on the hosts planned")
+    Some("--only and --skip together leave no resource on the hosts planned"),
   )
   assertEq(part(only = ["nginx"]).mistaken([], near), None)
 
@@ -200,9 +235,9 @@ private triggerGraph(dir: string) -> Graph = graphFor(
     "",
     "role front()",
     s"  file \"$dir/other\"",
-    "    content = \"o\""
+    "    content = \"o\"",
   ],
-  ["apply web -> site()"]
+  ["apply web -> site()"],
 )
 
 @test("only the selected resources are planned and applied, the rest counted")
@@ -211,7 +246,7 @@ planNarrows()
   val p = planPart(dir, triggerGraph(dir), part(only = ["front"]))
   assertEq(
     planText(p, dir),
-    "web1 (debian 12, amd64)\n + file /T/other 1 line\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 0 actions. 2 resources not selected.\n"
+    "web1 (debian 12, amd64)\n + file /T/other 1 line\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 0 actions. 2 resources not selected.\n",
   )
   assertEq(planStatus([p]), 2)
   assertEq(applyPart(dir, p), "ok changed ok")
@@ -225,7 +260,10 @@ planNarrows()
 triggerOutsideOnly()
   val dir = scratchDir("part-trigger")
   val p = planPart(dir, triggerGraph(dir), part(only = [s"file $dir/conf"]))
-  assertEq(planText(p, dir).lines.slice(1, 3), [" + file /T/conf 1 line", " > command reload run (file /T/conf)"])
+  assertEq(
+    planText(p, dir).lines.slice(1, 3),
+    [" + file /T/conf 1 line", " > command reload run (file /T/conf)"],
+  )
   _ = applyPart(dir, p)
   assertEq(textAt(s"$dir/log"), "reload run\n")
   assertEq(fs.exists(pendingIn(dir)), false)
@@ -238,17 +276,23 @@ triggerSkipped()
   val p = planPart(dir, g, part(skip = ["command reload"]))
   assertEq(
     planText(p, dir),
-    "web1 (debian 12, amd64)\n + file /T/conf 1 line\n + file /T/other 1 line\n ? command reload run (file /T/conf): skipped, so it stays pending\n\nPlan: 1 host; 2 to create, 0 to change, 0 to remove, 0 actions. 1 resource not selected.\n"
+    "web1 (debian 12, amd64)\n + file /T/conf 1 line\n + file /T/other 1 line\n ? command reload run (file /T/conf): skipped, so it stays pending\n\nPlan: 1 host; 2 to create, 0 to change, 0 to remove, 0 actions. 1 resource not selected.\n",
   )
   val a = engineIn(dir, providers = withLogging(s"$dir/log", s"$dir/flag")).apply(p)
-  assertEq(showApplied([a], 0).contains("note: web1 command reload: run: skipped, so it stays pending\n"), true)
+  assertEq(
+    showApplied([a], 0).contains("note: web1 command reload: run: skipped, so it stays pending\n"),
+    true,
+  )
   assertEq(textAt(s"$dir/log"), "(missing)")
   assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("command", "reload"), "run")])
   // A part that does not select it leaves it pending and says so, changing nothing.
   val other = planPart(dir, g, part(only = ["front"]))
   assertEq(
     planText(other, dir).lines.slice(1, 3),
-    [" no changes", " ? command reload run (pending from an earlier run): not selected, so it stays pending"]
+    [
+      " no changes",
+      " ? command reload run (pending from an earlier run): not selected, so it stays pending",
+    ],
   )
   assertEq(planStatus([other]), 0)
   _ = applyPart(dir, other)
@@ -258,13 +302,18 @@ triggerSkipped()
   assertEq(fs.exists(pendingIn(dir)), false)
   _ = fs.removeDirAll(dir)
 
-@test("a run that skips a resource keeps its pending action, and one of a resource the program does not declare")
+@test(
+  "a run that skips a resource keeps its pending action, and one of a resource the program does not declare"
+)
 pendingOfSkipped()
   val dir = scratchDir("part-pending")
   val g = triggerGraph(dir)
   _ = applyPart(dir, planPart(dir, g, part()))
   _ = fs.remove(s"$dir/log")
-  val owed = [Pending(ResourceId("command", "reload"), "run"), Pending(ResourceId("service", "other"), "restart")]
+  val owed = [
+    Pending(ResourceId("command", "reload"), "run"),
+    Pending(ResourceId("service", "other"), "restart"),
+  ]
   val record = owed.map(p -> p.line + "\n").mkString("")
   _ = fs.writeText(pendingIn(dir), record, createParents = true)
   val p = planPart(dir, g, part(skip = ["command reload"]))
@@ -291,12 +340,14 @@ private neededGraph(dir: string) -> Graph = graphFor(
     "",
     "role app()",
     s"  file \"$dir/d/x\"",
-    "    content = \"x\""
+    "    content = \"x\"",
   ],
-  ["apply web -> base()", "apply web -> app()"]
+  ["apply web -> base()", "apply web -> app()"],
 )
 
-@test("a selected file whose directory is not selected and not on the host cannot be planned, and the plan says why")
+@test(
+  "a selected file whose directory is not selected and not on the host cannot be planned, and the plan says why"
+)
 neededMissing()
   val dir = scratchDir("part-needed")
   val p = planPart(dir, neededGraph(dir), part(only = ["app"]))
@@ -311,7 +362,9 @@ neededMissing()
   assertEq(planStatus([p]), 1)
   _ = fs.removeDirAll(dir)
 
-@test("an unselected resource that is out of date is named when a selected change comes after it, and left alone")
+@test(
+  "an unselected resource that is out of date is named when a selected change comes after it, and left alone"
+)
 neededOutOfDate()
   val dir = scratchDir("part-stale")
   _ = fs.createDirAll(s"$dir/d")
@@ -342,9 +395,9 @@ failureThroughUnselected()
       "    after a",
       s"  file \"$dir/c\"",
       "    content = \"c\"",
-      "    after b"
+      "    after b",
     ],
-    ["apply web -> r()"]
+    ["apply web -> r()"],
   )
   val p = planPart(dir, g, part(skip = [s"file $dir/b"]))
   assertEq(applyPart(dir, p), "failed ok skipped")
@@ -364,9 +417,9 @@ partRemovals()
       "",
       "role two()",
       s"  file \"$dir/b\"",
-      "    present = false"
+      "    present = false",
     ],
-    ["apply web -> one()", "apply web -> two()"]
+    ["apply web -> one()", "apply web -> two()"],
   )
   _ = applyPart(dir, planPart(dir, g, part(only = ["one"])))
   assertEq(entriesOf(dir), "b\n")
@@ -386,23 +439,25 @@ partPurge()
       "",
       "role two()",
       s"  file \"$dir/d/kept\"",
-      "    content = \"new\""
+      "    content = \"new\"",
     ],
-    ["apply web -> one()", "apply web -> two()"]
+    ["apply web -> one()", "apply web -> two()"],
   )
   _ = applyPart(dir, planPart(dir, g, part(only = [s"directory $dir/d"])))
   assertEq(entriesOf(s"$dir/d"), "kept\n")
   assertEq(textAt(s"$dir/d/kept"), "k")
   _ = fs.removeDirAll(dir)
 
-@test("a directory names what its `source` copies, and a role what the directories it declares copy")
+@test(
+  "a directory names what its `source` copies, and a role what the directories it declares copy"
+)
 partTree()
   val dir = scratchDir("part-tree")
   _ = fs.createDirAll(s"$dir/src")
   _ = fs.writeText(s"$dir/src/a", "a")
   val g = graphFor(
     ["role r()", s"  directory \"$dir/d\"", s"    source = \"$dir/src\"", "  package \"p\""],
-    ["apply web -> r()"]
+    ["apply web -> r()"],
   )
   assertEq(chosen(g, part(only = [s"directory $dir/d"])), s"$dir/d $dir/d/a")
   assertEq(chosen(g, part(only = ["r"], skip = ["package p"])), s"$dir/d $dir/d/a")
@@ -414,8 +469,14 @@ partLines()
   val dir = scratchDir("part-lines")
   _ = fs.writeText(s"$dir/c", "z\n")
   val g = graphFor(
-    ["role r()", s"  lineInFile \"$dir/c\"", "    line = \"a\"", s"  lineInFile \"$dir/c\"", "    line = \"b\""],
-    ["apply web -> r()"]
+    [
+      "role r()",
+      s"  lineInFile \"$dir/c\"",
+      "    line = \"a\"",
+      s"  lineInFile \"$dir/c\"",
+      "    line = \"b\"",
+    ],
+    ["apply web -> r()"],
   )
   val p = planPart(dir, g, part(only = [s"lineInFile $dir/c \"b\""]))
   assertEq(p.asides.length, 1)
@@ -434,9 +495,9 @@ partAlways()
       "    always = true",
       s"  file \"$dir/f\"",
       "    content = \"f\"",
-      "    after c"
+      "    after c",
     ],
-    ["apply web -> r()"]
+    ["apply web -> r()"],
   )
   val p = planWith(engineIn(dir), g)
   assertEq(p.commandRuns, 1)
@@ -462,9 +523,9 @@ partActionBlocked()
       "  command \"reload\"",
       "    run = cmd\"true\"",
       "    after bad",
-      "    on c -> run"
+      "    on c -> run",
     ],
-    ["apply web -> r()"]
+    ["apply web -> r()"],
   )
   val p = planPart(dir, g, part(only = [s"file $dir/bad", s"file $dir/conf"]))
   assertEq(applyPart(dir, p), "failed changed ok")
@@ -472,7 +533,9 @@ partActionBlocked()
   assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("command", "reload"), "run")])
   _ = fs.removeDirAll(dir)
 
-@test("what a left-out resource was to supply is said to be left out of this run, not failed or skipped")
+@test(
+  "what a left-out resource was to supply is said to be left out of this run, not failed or skipped"
+)
 partSupplier()
   val dir = scratchDir("part-supply")
   val g = graphFor(
@@ -486,9 +549,9 @@ partSupplier()
       "    content = \"a\"",
       "  command \"c\"",
       "    run = cmd\"true\"",
-      "    unless = cmd\"fettle-no-such-tool --check\""
+      "    unless = cmd\"fettle-no-such-tool --check\"",
     ],
-    ["apply web -> tools()", "apply web -> app()"]
+    ["apply web -> tools()", "apply web -> app()"],
   )
   val p = engineIn(dir).plan("web1", facts("debian12"), g, part(only = ["app"])) match
     Ok(x) -> x
@@ -509,7 +572,9 @@ partSupplier()
   assertEq(planStatus([p]), 1)
   _ = fs.removeDirAll(dir)
 
-@test("a left-out resource is named only where none failed or was skipped, and not once found as declared")
+@test(
+  "a left-out resource is named only where none failed or was skipped, and not once found as declared"
+)
 leftOutWords()
   val ids = ["a", "b", "c"].map(t -> ResourceId("package", t)).toVector
   val ctx = testContext()
@@ -524,7 +589,9 @@ leftOutWords()
 
 // --- The commands -----------------------------------------------------------------------------
 
-@test("plan and apply take --only and --skip, and refuse a name that matches nothing before anything changes")
+@test(
+  "plan and apply take --only and --skip, and refuse a name that matches nothing before anything changes"
+)
 partCommands()
   val dir = scratchDir("part-cli")
   val lines = [
@@ -547,7 +614,7 @@ partCommands()
     "",
     "apply here -> one()",
     "apply here -> two()",
-    "apply there -> three()"
+    "apply there -> three()",
   ]
   _ = fs.writeText(s"$dir/main.fettle", src(lines))
   val at = ["--local", "--host", "me", "--dir", dir]
@@ -569,12 +636,21 @@ rolesCommand()
   val dir = scratchDir("roles")
   _ = fs.writeText(
     s"$dir/main.fettle",
-    src(roleLines ++ selectGroup ++ ["apply web -> nginx()", "apply all -> shared()", "apply web -> backups()"])
+    src(
+      roleLines ++ selectGroup ++ [
+        "apply web -> nginx()",
+        "apply all -> shared()",
+        "apply web -> backups()",
+      ]
+    ),
   )
   val a = rolesAnswer([dir])
   assertEq(
     (a.code, a.out),
-    (0, "apply web\n  nginx\n    tls\n    shared\n  backups\n    tls\n    shared\napply all\n  shared\n")
+    (
+      0,
+      "apply web\n  nginx\n    tls\n    shared\n  backups\n    tls\n    shared\napply all\n  shared\n",
+    ),
   )
   assertEq(rolesAnswer([dir, "x"]).code, 2)
   assertEq(rolesAnswer(["--bogus"]).code, 2)

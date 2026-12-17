@@ -23,7 +23,7 @@ data Package(
     hash: string,
     dir: string,
     deps: List[string],
-    local: bool = false
+    local: bool = false,
 )
 
 impl Package
@@ -44,7 +44,10 @@ val sumFile: string = "fettle.sum"
 // The directory `fettle vendor` copies packages into.
 val vendorDir: string = "vendor"
 
-private at(root: string, rel: string) -> string = if root.isEmpty || root == "." then rel else fs.join(root, rel)
+private at(
+    root: string,
+    rel: string,
+) -> string = if root.isEmpty || root == "." then rel else fs.join(root, rel)
 
 // The manifest of the project at `root`: `fettle.hocon`'s, or none where there is no such file.
 readManifest(root: string) -> Result[Option[Manifest], string]
@@ -84,11 +87,20 @@ requireFettle(files: Iterable[string]) -> Result[unit, string]
 // The manifest of the package `url` at `v`, whose tree is at `dir` and which `by` needs; none where it
 // has no `fettle.hocon`. An error names the file by the package's URL: what the package is named may
 // be in the file itself.
-private packageManifest(dir: string, url: string, v: Version, by: string) -> Result[Manifest, string]
+private packageManifest(
+    dir: string,
+    url: string,
+    v: Version,
+    by: string,
+) -> Result[Manifest, string]
   val file = fs.join(dir, manifestFile)
   if !fs.exists(file) then return Ok(emptyManifest)
   val text = fs.readText(file).mapErr(e -> e.message)?
-  parseManifest(s"$url@${v.tag}/$manifestFile", text, Some(s"the package `$url` ${v.tag}, needed by $by,"))
+  parseManifest(
+    s"$url@${v.tag}/$manifestFile",
+    text,
+    Some(s"the package `$url` ${v.tag}, needed by $by,"),
+  )
 
 // A requirement met while walking manifests: the package, the version wanted, the name its dependency
 // entry gives it, if any, and who wants it (`the project`, or a package and its version). One a `path`
@@ -101,7 +113,7 @@ private data Want(
     by: string,
     local: bool = false,
     label: string = "",
-    where: string = ""
+    where: string = "",
 )
 
 // The canonical form of the project directory `root`.
@@ -130,7 +142,7 @@ private wantsOf(
     dir: string,
     file: string,
     by: string,
-    fetched: Option[string]
+    fetched: Option[string],
 ) -> Result[List[Want], string]
   val out = Buffer[Want]()
   for d in m.deps
@@ -143,7 +155,15 @@ private wantsOf(
               s"$pkg depends on `${d.label}` by `path = \"$p\"`; a package others fetch names its packages by `git`, as a path on its author's disk is on no one else's"
             )
           None -> ()
-        out += Want(pathOf(dir, file, d)?, Version(0, 0, 0), d.name, by, true, d.label, s"$file:${d.line}")
+        out += Want(
+          pathOf(dir, file, d)?,
+          Version(0, 0, 0),
+          d.name,
+          by,
+          true,
+          d.label,
+          s"$file:${d.line}",
+        )
   Ok(out.toList)
 
 // The manifest of the package at the directory `w` names, which a `path` names: its own name (its
@@ -172,7 +192,7 @@ private pathsFrom(
     m: Manifest,
     file: string,
     chain: List[string],
-    clear: Table[string, bool]
+    clear: Table[string, bool],
 ) -> Result[unit, string]
   for d in m.deps
     if d.path.isEmpty then continue
@@ -186,7 +206,11 @@ private pathsFrom(
       )
     if clear.contains(abs) then continue
     val pf = fs.join(abs, manifestFile)
-    val pm = parseManifest(pf, fs.readText(pf).mapErr(e -> e.message)?, Some(s"the package at $abs,"))?
+    val pm = parseManifest(
+      pf,
+      fs.readText(pf).mapErr(e -> e.message)?,
+      Some(s"the package at $abs,"),
+    )?
     pathsFrom(abs, pm, pf, chain :+ abs, clear)?
     clear(abs) = true
   Ok(())
@@ -205,7 +229,10 @@ private ownName(url: string, about: About) -> string = about.name.getOrElse(name
 // The name of each package `wants` asks for, by its URL: the one its dependency entry gives, else its
 // own (`ownName`), `abouts` saying what each one's manifest does. A name that is no module name, a
 // URL named two ways and a name given two URLs are errors.
-private namesOf(wants: Iterable[Want], abouts: (string) -> About) -> Result[Table[string, string], string]
+private namesOf(
+    wants: Iterable[Want],
+    abouts: (string) -> About,
+) -> Result[Table[string, string], string]
   val names = Table[string, (string, string)]()
   for w in wants
     val name = w.name.getOrElse(ownName(w.url, abouts(w.url)))
@@ -239,7 +266,12 @@ private projectWants(root: string, m: Manifest) -> Result[List[Want], string]
   wantsOf(m, rootDir(root)?, at(root, manifestFile), "the project", None)
 
 // What a package `w` names reads its manifest `pm`, at `dir`, as asking for.
-private wantsOfPackage(w: Want, dir: string, pm: Manifest, v: Version) -> Result[List[Want], string] =
+private wantsOfPackage(
+    w: Want,
+    dir: string,
+    pm: Manifest,
+    v: Version,
+) -> Result[List[Want], string] =
   if w.local then wantsOf(pm, dir, fs.join(dir, manifestFile), s"the package at ${w.url}", None)
   else
     val by = s"`${w.url}` ${v.tag}"
@@ -248,7 +280,7 @@ private wantsOfPackage(w: Want, dir: string, pm: Manifest, v: Version) -> Result
       dir,
       s"${w.url}@${v.tag}/$manifestFile",
       by,
-      Some(s"the package `${w.url}` ${v.tag}, needed by ${w.by},")
+      Some(s"the package `${w.url}` ${v.tag}, needed by ${w.by},"),
     )
 
 // Chooses the packages of the project at `root` whose manifest is `m` by minimum version selection,
@@ -346,7 +378,9 @@ recorded(root: string, m: Manifest, cache: string) -> Result[List[Package], stri
     val e = sum.find(x -> x.url == w.url) match
       Some(x) -> x
       None ->
-        return Err(s"`${w.url}`, needed by ${w.by}, is not in $sumFile; run `fettle get` to record it")
+        return Err(
+          s"`${w.url}`, needed by ${w.by}, is not in $sumFile; run `fettle get` to record it"
+        )
     if w.version.after(e.version)
       return Err(
         s"$sumFile records `${w.url}` at ${e.version.tag}, but ${w.by} needs ${w.version.tag}; run `fettle get` to record it"
@@ -368,12 +402,24 @@ recorded(root: string, m: Manifest, cache: string) -> Result[List[Package], stri
   val names = namesOf(queue, url -> loaded(url).2.about)?
   val out = Buffer[Package]()
   for (url, (e, dir, _, deps, local)) in loaded
-    out += Package(url, names(url), e.version, e.commit, e.hash, dir, deps.map(d -> names(d)), local)
+    out += Package(
+      url,
+      names(url),
+      e.version,
+      e.commit,
+      e.hash,
+      dir,
+      deps.map(d -> names(d)),
+      local,
+    )
   Ok(out.toVector.sortBy(p -> p.url).toList)
 
 // The packages of the project at `root`: none without a `fettle.hocon`, else those `recorded`
 // answers.
-projectPackages(root: string, cache: string) -> Result[List[Package], string] = readManifest(root)? match
+projectPackages(
+    root: string,
+    cache: string,
+) -> Result[List[Package], string] = readManifest(root)? match
   None -> Ok([])
   Some(m) -> recorded(root, m, cache)
 
@@ -385,7 +431,9 @@ projectPackages(root: string, cache: string) -> Result[List[Package], string] = 
 private record(root: string, text: string, packages: List[Package]) -> Result[string, string]
   if !text.isEmpty
     fs.writeText(at(root, manifestFile), text).mapErr(e -> e.message)?
-  val entries = packages.filter(p -> !p.local).map(p -> SumEntry(p.url, p.version, p.commit, p.hash))
+  val entries = packages.filter(p -> !p.local).map(
+    p -> SumEntry(p.url, p.version, p.commit, p.hash)
+  )
   fs.writeText(at(root, sumFile), sumText(entries)).mapErr(e -> e.message)?
   if fs.isDir(at(root, vendorDir)) then copyVendor(root, packages)?
   Ok(packages.map(p -> p.shown).mkString(""))
@@ -405,7 +453,9 @@ get(root: string, spec: Option[string], cache: string) -> Result[string, string]
         None -> newestVersion(url)?)
   // The name is known once the package is fetched, so the packages are chosen before the text is made.
   val others = m.deps.filter(d -> d.git != url)
-  val dep = m.deps.find(d -> d.git == url).map(d -> d with {version = v}).getOrElse(Dep("", url, v, None, (0, 0), 0))
+  val dep = m.deps.find(d -> d.git == url).map(d -> d with {version = v}).getOrElse(
+    Dep("", url, v, None, (0, 0), 0)
+  )
   val packages = resolve(root, m with {deps = others :+ dep}, cache)?
   val label = packages.find(p -> p.url == url).map(p -> p.name).getOrElse(nameOfUrl(url))
   val text = withDependency(m, label, url, v)
@@ -448,7 +498,10 @@ update(root: string, which: Option[string], cache: string) -> Result[string, str
             Some(p) if p.local -> return unversioned(w)
             Some(p) ->
               // A name that another package's dependency gives it is written, as it is not its own.
-              val own = ownName(p.url, packageManifest(p.dir, p.url, p.version, "the project")?.about)
+              val own = ownName(
+                p.url,
+                packageManifest(p.dir, p.url, p.version, "the project")?.about,
+              )
               val name = if p.name == own then None else Some(p.name)
               text = withDependency(m, p.name, p.url, newestVersion(p.url)?, name)
             None -> return Err(s"the project depends on no package `$w`")
@@ -458,7 +511,9 @@ update(root: string, which: Option[string], cache: string) -> Result[string, str
 
 // The refusal of `update` to update `w`, a package a `path` names.
 private unversioned(w: string) -> Result[string, string] =
-  Err(s"`$w` is a dependency by `path`: it is read as its directory stands, and has no version to update")
+  Err(
+    s"`$w` is a dependency by `path`: it is read as its directory stands, and has no version to update"
+  )
 
 // `fettle vendor` in the project at `root`: the packages `fettle.sum` records, checked, copied into
 // `vendor/<name>`, which is made afresh. A package a `path` names is on this disk already, and is not
@@ -490,5 +545,7 @@ private copyVendor(root: string, packages: List[Package]) -> Result[unit, string
     fs.copyAll(p.dir, to).mapErr(e -> e.message)?
     writable(to)
     val hash = treeHash(to)?
-    if hash != p.hash then return Err(s"the copy of `${p.url}` in $to hashes to $hash, not ${p.hash}")
+    if hash != p.hash then return Err(
+      s"the copy of `${p.url}` in $to hashes to $hash, not ${p.hash}"
+    )
   Ok(())

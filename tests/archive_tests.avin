@@ -15,12 +15,26 @@ import dev.avinlang.fettle.shell.{Output}
 // local `source`, unpacked on this machine.
 
 // An `archive` kept at `path`, fetched from `url`, pinned to `hash` and unpacked into `into`.
-archive(path: string, url: string, hash: string, into: string, more: List[(string, Value)] = []) -> Node =
-  resourceOf("archive", path, ("url", StrV(url)) :: ("sha256", StrV(hash)) :: ("into", PathV(into)) :: more)
+archive(
+    path: string,
+    url: string,
+    hash: string,
+    into: string,
+    more: List[(string, Value)] = [],
+) -> Node =
+  resourceOf(
+    "archive",
+    path,
+    ("url", StrV(url)) :: ("sha256", StrV(hash)) :: ("into", PathV(into)) :: more,
+  )
 
 // An `archive` kept at `path`, uploaded from the local file `source`.
 archiveFrom(path: string, source: string, hash: string, into: string) -> Node =
-  resourceOf("archive", path, [("source", PathV(source)), ("sha256", StrV(hash)), ("into", PathV(into))])
+  resourceOf(
+    "archive",
+    path,
+    [("source", PathV(source)), ("sha256", StrV(hash)), ("into", PathV(into))],
+  )
 
 // The SHA-256 of the file `file` in hexadecimal.
 fileSha(file: string) -> string = fs.readBytes(file) match
@@ -73,7 +87,7 @@ archiveFormats()
   assertEq(f("/opt/a.Zip"), "zip")
   assertEq(
     f("/opt/a.rar"),
-    "error: `/opt/a.rar` names no archive fettle unpacks: its name ends in none of .tar.gz, .tgz, .tar.xz, .txz, .tar.bz2, .tbz2, .tbz, .tar, .zip"
+    "error: `/opt/a.rar` names no archive fettle unpacks: its name ends in none of .tar.gz, .tgz, .tar.xz, .txz, .tar.bz2, .tbz2, .tbz, .tar, .zip",
   )
   assertEq(f("/opt/tar").startsWith("error: "), true)
   assertEq(f("/opt/a.gz").startsWith("error: "), true)
@@ -82,36 +96,16 @@ archiveFormats()
 archiveRequiredFields()
   val good = sha("x")
   assertEq(
-    errorsIn(["role r()", "  archive \"/opt/a.tar.gz\"", "    url = \"https://example.com/a.tar.gz\""]),
-    "main.fettle:2:3 E0245 an `archive` needs the field `sha256`\nmain.fettle:2:3 E0245 an `archive` needs the field `into`"
-  )
-  assertEq(
-    errorsIn(["role r()", "  archive \"/opt/a.tar.gz\"", s"    sha256 = \"$good\"", "    into = \"/opt\""]),
-    "main.fettle:2:3 E0245 an `archive` needs the field `url` or `source`"
+    errorsIn(
+      ["role r()", "  archive \"/opt/a.tar.gz\"", "    url = \"https://example.com/a.tar.gz\""]
+    ),
+    "main.fettle:2:3 E0245 an `archive` needs the field `sha256`\nmain.fettle:2:3 E0245 an `archive` needs the field `into`",
   )
   assertEq(
     errorsIn(
-      [
-        "role r()",
-        "  archive \"/opt/a.tar.gz\"",
-        "    url = \"https://e.com/a\"",
-        s"    sha256 = \"$good\"",
-        "    into = \"/opt\""
-      ]
+      ["role r()", "  archive \"/opt/a.tar.gz\"", s"    sha256 = \"$good\"", "    into = \"/opt\""]
     ),
-    ""
-  )
-  assertEq(
-    errorsIn(
-      [
-        "role r()",
-        "  archive \"/opt/a.tar.gz\"",
-        "    url = \"https://e.com/a\"",
-        s"    sha256 = \"$good\"",
-        "    into = \"opt\""
-      ]
-    ),
-    "main.fettle:5:12 E0220 `opt` is not an absolute path"
+    "main.fettle:2:3 E0245 an `archive` needs the field `url` or `source`",
   )
   assertEq(
     errorsIn(
@@ -121,102 +115,150 @@ archiveRequiredFields()
         "    url = \"https://e.com/a\"",
         s"    sha256 = \"$good\"",
         "    into = \"/opt\"",
-        "    mode = 0o644"
       ]
     ),
-    "main.fettle:6:5 E0202 `archive` has no field `mode`"
+    "",
+  )
+  assertEq(
+    errorsIn(
+      [
+        "role r()",
+        "  archive \"/opt/a.tar.gz\"",
+        "    url = \"https://e.com/a\"",
+        s"    sha256 = \"$good\"",
+        "    into = \"opt\"",
+      ]
+    ),
+    "main.fettle:5:12 E0220 `opt` is not an absolute path",
+  )
+  assertEq(
+    errorsIn(
+      [
+        "role r()",
+        "  archive \"/opt/a.tar.gz\"",
+        "    url = \"https://e.com/a\"",
+        s"    sha256 = \"$good\"",
+        "    into = \"/opt\"",
+        "    mode = 0o644",
+      ]
+    ),
+    "main.fettle:6:5 E0202 `archive` has no field `mode`",
   )
 
 @test("an archive comes after its path's directory and the directory it unpacks into")
 archiveOrdering()
   val g = graphText(
-    [
-      "role r()",
-      "  archive \"/srv/dl/app.tar.gz\"",
-      "    url = \"https://example.com/app.tar.gz\"",
-      "    sha256 = \"" + sha("app") + "\"",
-      "    into = \"/opt/app\"",
-      "  directory \"/opt/app\"",
-      "  directory \"/srv/dl\""
-    ]
+    ["role r()", "  archive \"/srv/dl/app.tar.gz\"", "    url = \"https://example.com/app.tar.gz\"", "    sha256 = \""
+      + sha("app")
+      + "\"", "    into = \"/opt/app\"", "  directory \"/opt/app\"", "  directory \"/srv/dl\""]
   )
   val a = g.indexOf("archive \"/srv/dl/app.tar.gz\"")
   assert(a >= 0)
   assert(g.indexOf("directory \"/opt/app\"") < a)
   assert(g.indexOf("directory \"/srv/dl\"") < a)
   val above = graphText(
-    [
-      "role r()",
-      "  archive \"/srv/app.tar.gz\"",
-      "    url = \"https://example.com/app.tar.gz\"",
-      "    sha256 = \"" + sha("app") + "\"",
-      "    into = \"/opt/app/current\"",
-      "  directory \"/opt\""
-    ]
+    ["role r()", "  archive \"/srv/app.tar.gz\"", "    url = \"https://example.com/app.tar.gz\"", "    sha256 = \""
+      + sha("app")
+      + "\"", "    into = \"/opt/app/current\"", "  directory \"/opt\""]
   )
   assert(above.indexOf("directory \"/opt\"") < above.indexOf("archive \"/srv/app.tar.gz\""))
 
 // The probe outputs of an archive whose kept file is `kept` (a path probe's output), whose `into`
 // and `creates` are as given, lacking `missing`, fetching with `fetcher` (none for a source).
-private probed(kept: string, into: string, more: string = "", fetcher: string = "curl") -> Vector[Output]
+private probed(
+    kept: string,
+    into: string,
+    more: string = "",
+    fetcher: string = "curl",
+) -> Vector[Output]
   val state = printed(s"into=$into\n${more}missing=\n")
-  if fetcher.isEmpty then [printed(kept), state] else [printed(kept), state, printed(s"fetcher=$fetcher\n")]
+  if fetcher.isEmpty then [printed(kept), state] else [
+    printed(kept),
+    state,
+    printed(s"fetcher=$fetcher\n"),
+  ]
 
 @test("an archive's fields are checked when it is planned")
 archiveChecks()
   val good = sha("x")
-  val plan = (node: Node) -> planned(deltaOf(ArchiveProvider(), node, probed("type=absent\n", "dir")))
+  val plan = (node: Node) -> planned(
+    deltaOf(ArchiveProvider(), node, probed("type=absent\n", "dir"))
+  )
   val at = (url: string, hash: string) -> plan(archive("/opt/a.tar.gz", url, hash, "/opt/a"))
   assertEq(at("https://e.com/a.tar.gz", good), "+ from https://e.com/a.tar.gz into /opt/a")
   assertEq(at("https://e.com/a.tar.gz", good.toUpper), "+ from https://e.com/a.tar.gz into /opt/a")
   for h in ["abc", good.slice(0, 63) + "g", "", good + "0"]
     assertEq(at("https://e.com/a", h), s"error: ${notDigest(h)}")
-  assertEq(at("/srv/a.tar.gz", good), "error: `/srv/a.tar.gz` is not an https, http, ftp or file URL")
-  assertEq(at("https://e.com/a b", good), "error: the URL `https://e.com/a b` holds a space or a control character")
+  assertEq(
+    at("/srv/a.tar.gz", good),
+    "error: `/srv/a.tar.gz` is not an https, http, ftp or file URL",
+  )
+  assertEq(
+    at("https://e.com/a b", good),
+    "error: the URL `https://e.com/a b` holds a space or a control character",
+  )
   assertEq(
     plan(archive("/opt/a.rar", "https://e.com/a", good, "/opt/a")),
-    "error: `/opt/a.rar` names no archive fettle unpacks: its name ends in none of .tar.gz, .tgz, .tar.xz, .txz, .tar.bz2, .tbz2, .tbz, .tar, .zip"
+    "error: `/opt/a.rar` names no archive fettle unpacks: its name ends in none of .tar.gz, .tgz, .tar.xz, .txz, .tar.bz2, .tbz2, .tbz, .tar, .zip",
   )
   assertEq(
     plan(archive("/opt/a.tar", "https://e.com/a", good, "/opt/a", [("source", PathV("/x.tar"))])),
-    "error: an archive takes `url` or `source`, not both"
+    "error: an archive takes `url` or `source`, not both",
   )
   assertEq(
     plan(resourceOf("archive", "/opt/a.tar", [("sha256", StrV(good)), ("into", PathV("/opt/a"))])),
-    "error: an archive needs a `url` or a `source`"
+    "error: an archive needs a `url` or a `source`",
   )
   assertEq(
-    plan(resourceOf("archive", "/opt/a.tar", [("url", StrV("https://e.com/a")), ("sha256", StrV(good))])),
-    "error: an archive needs `into`, the directory it is unpacked into"
+    plan(
+      resourceOf(
+        "archive",
+        "/opt/a.tar",
+        [("url", StrV("https://e.com/a")), ("sha256", StrV(good))],
+      )
+    ),
+    "error: an archive needs `into`, the directory it is unpacked into",
   )
   assertEq(
     plan(archiveFrom("/opt/a.tar", "/nonexistent/a.tar", good, "/opt/a")).startsWith(
       "error: the source `/nonexistent/a.tar` cannot be read: "
     ),
-    true
+    true,
   )
   val node = archive("/opt/a.tar", "https://e.com/a.tar", good, "/opt/a")
   val d = (kept: string, into: string, fetcher: string) -> planned(
     deltaOf(ArchiveProvider(), node, probed(kept, into, "", fetcher))
   )
   assertEq(d("type=absent\n", "other", "curl"), "error: `into` /opt/a is not a directory")
-  assertEq(d("type=dir\nattrs=755 root root\n", "dir", "curl"), "error: the path is a directory, not a file")
-  assertEq(d("type=absent\n", "dir", "none"), "error: the host has neither `curl` nor `wget` to fetch with")
+  assertEq(
+    d("type=dir\nattrs=755 root root\n", "dir", "curl"),
+    "error: the path is a directory, not a file",
+  )
+  assertEq(
+    d("type=absent\n", "dir", "none"),
+    "error: the host has neither `curl` nor `wget` to fetch with",
+  )
   assertEq(d(s"type=file\nattrs=644 root root\nsize=1\nsha256=$good\n", "dir", "none"), "=")
   assertEq(
     d(s"type=file\nattrs=644 root root\nsize=1\nsha256=${sha("y")}\n", "dir", "none"),
-    "error: the host has neither `curl` nor `wget` to fetch with"
+    "error: the host has neither `curl` nor `wget` to fetch with",
   )
   assertEq(
     d("type=link\ntarget=2f78\n", "dir", "wget"),
-    "~ replace the symlink with the archive, unpack into /opt/a"
+    "~ replace the symlink with the archive, unpack into /opt/a",
   )
 
-@test("an archive whose tool the host lacks is planned saying so, and its steps stop naming the package")
+@test(
+  "an archive whose tool the host lacks is planned saying so, and its steps stop naming the package"
+)
 archiveMissingTools()
   val good = sha("x")
   val node = archive("/opt/a.tar.xz", "https://e.com/a.tar.xz", good, "/opt/a")
-  val outputs = [printed("type=absent\n"), printed("into=dir\nmissing= xzcat\n"), printed("fetcher=curl\n")]
+  val outputs = [
+    printed("type=absent\n"),
+    printed("into=dir\nmissing= xzcat\n"),
+    printed("fetcher=curl\n"),
+  ]
   val d = deltaOf(ArchiveProvider(), node, outputs)
   assertEq(planned(d), "+ from https://e.com/a.tar.xz into /opt/a (xzcat is not installed yet)")
   val dir = scratchDir("archtools")
@@ -224,18 +266,21 @@ archiveMissingTools()
   _ = fs.writeText(s"$dir/step.sh", steps(0).script)
   assertEq(
     shOut(s"/usr/bin/env PATH=/nonexistent /bin/sh ${sq(dir)}/step.sh 2>&1; echo \"exit $$?\""),
-    "fettle: unpacking a .tar.xz archive needs `tar`, which the host does not have: install `tar`\nexit 1\n"
+    "fettle: unpacking a .tar.xz archive needs `tar`, which the host does not have: install `tar`\nexit 1\n",
   )
   val zip = archive("/opt/a.zip", "https://e.com/a.zip", good, "/opt/a")
   val z = deltaOf(
     ArchiveProvider(),
     zip,
-    [printed("type=absent\n"), printed("into=dir\nmissing= unzip\n"), printed("fetcher=curl\n")]
+    [printed("type=absent\n"), printed("into=dir\nmissing= unzip\n"), printed("fetcher=curl\n")],
   )
-  _ = fs.writeText(s"$dir/zip.sh", ArchiveProvider().steps(zip, z.ok.get, rootContext()).ok.get(0).script)
+  _ = fs.writeText(
+    s"$dir/zip.sh",
+    ArchiveProvider().steps(zip, z.ok.get, rootContext()).ok.get(0).script,
+  )
   assertEq(
     shOut(s"/usr/bin/env PATH=/nonexistent /bin/sh ${sq(dir)}/zip.sh 2>&1; echo \"exit $$?\""),
-    "fettle: unpacking a .zip archive needs `unzip`, which the host does not have: install `unzip`\nexit 1\n"
+    "fettle: unpacking a .zip archive needs `unzip`, which the host does not have: install `unzip`\nexit 1\n",
   )
   _ = fs.removeDirAll(dir)
 
@@ -247,36 +292,47 @@ archiveScripts()
     "https://example.com/app-1.2.tar.gz?x=1&y=2",
     hash,
     "/opt/app",
-    [("creates", PathV("/opt/app/bin/app"))]
+    [("creates", PathV("/opt/app/bin/app"))],
   )
   assertGolden("archive-probe.txt", probeText(ArchiveProvider(), node))
   val steps = (n: Node, outputs: Vector[Output]) -> stepsText(
     ArchiveProvider(),
     n,
-    deltaOf(ArchiveProvider(), n, outputs)
+    deltaOf(ArchiveProvider(), n, outputs),
   )
   assertGolden("archive-curl.txt", steps(node, probed("type=absent\n", "absent", "creates=no\n")))
   assertGolden(
     "archive-wget.txt",
     steps(
       node,
-      probed(s"type=file\nattrs=600 root root\nsize=9\nsha256=${sha("old")}\n", "dir", "creates=yes\n", "wget")
-    )
+      probed(
+        s"type=file\nattrs=600 root root\nsize=9\nsha256=${sha("old")}\n",
+        "dir",
+        "creates=yes\n",
+        "wget",
+      ),
+    ),
   )
   assertGolden(
     "archive-again.txt",
-    steps(node, probed(s"type=file\nattrs=600 root root\nsize=9\nsha256=$hash\n", "absent", "creates=no\n"))
+    steps(
+      node,
+      probed(s"type=file\nattrs=600 root root\nsize=9\nsha256=$hash\n", "absent", "creates=no\n"),
+    ),
   )
   val dir = scratchDir("archscripts")
   _ = fs.writeText(s"$dir/app.zip", "zip bytes")
   val up = archiveFrom("/srv/app.zip", s"$dir/app.zip", sha("zip bytes"), "/opt/app")
   assertGolden(
     "archive-source.txt",
-    steps(up, probed("type=absent\n", "dir", "", "")).replace(dir, "/T")
+    steps(up, probed("type=absent\n", "dir", "", "")).replace(dir, "/T"),
   )
   assertGolden(
     "archive-bz2.txt",
-    steps(archive("/srv/a.tbz", "https://e.com/a", hash, "/opt/a"), probed("type=absent\n", "empty"))
+    steps(
+      archive("/srv/a.tbz", "https://e.com/a", hash, "/opt/a"),
+      probed("type=absent\n", "empty"),
+    ),
   )
   _ = fs.removeDirAll(dir)
 
@@ -286,7 +342,10 @@ archiveCreates()
   val src = packed(dir, "src.tar.gz", [("app/bin/run", "#!/bin/sh\n"), ("app/README", "v1\n")])
   val g = graphOf([archive(s"$dir/app.tar.gz", s"file://$src", fileSha(src), s"$dir/opt")])
   val p = planWith(engineIn(dir), g)
-  assertEq(bodyOf(planText(p, dir)), " + archive /T/app.tar.gz from file:///T/src.tar.gz into /T/opt")
+  assertEq(
+    bodyOf(planText(p, dir)),
+    " + archive /T/app.tar.gz from file:///T/src.tar.gz into /T/opt",
+  )
   assertEq(outcomesOf(engineIn(dir).apply(p)), "changed")
   assertEq(textAt(s"$dir/opt/app/README"), "v1\n")
   assertEq(textAt(s"$dir/opt/app/bin/run"), "#!/bin/sh\n")
@@ -304,7 +363,11 @@ archiveMismatch()
   val g = graphOf([archive(s"$dir/app.tar.gz", s"file://$src", sha("genuine"), s"$dir/opt")])
   val a = applyWith(engineIn(dir), g)
   assertEq(outcomesOf(a), "failed")
-  assert(showApplied([a], 1).contains(s"gave a file whose SHA-256 is ${fileSha(src)}, not ${sha("genuine")}"))
+  assert(
+    showApplied([a], 1).contains(
+      s"gave a file whose SHA-256 is ${fileSha(src)}, not ${sha("genuine")}"
+    )
+  )
   assertEq(entriesOf(s"$dir/opt"), "")
   assertEq(textAt(s"$dir/app.tar.gz"), "(missing)")
   assertEq(temporaries(dir), false)
@@ -321,7 +384,7 @@ archiveChanges()
   val p = planWith(engineIn(dir), g2)
   assertEq(
     bodyOf(planText(p, dir)),
-    s" ~ archive /T/app.tar.gz from file:///T/v2.tar.gz (sha256 ${fileSha(v1).slice(0, 12)} -> ${fileSha(v2).slice(0, 12)}) into /T/opt"
+    s" ~ archive /T/app.tar.gz from file:///T/v2.tar.gz (sha256 ${fileSha(v1).slice(0, 12)} -> ${fileSha(v2).slice(0, 12)}) into /T/opt",
   )
   assertEq(outcomesOf(engineIn(dir).apply(p)), "changed")
   assertEq(textAt(s"$dir/opt/app/old"), "only in v1\n")
@@ -337,28 +400,36 @@ archiveUnpacksAgain()
   val src = packed(dir, "src.tar", [("app/bin/run", "run\n"), ("app/README", "v1\n")])
   val hash = fileSha(src)
   val g = graphOf(
-    [archive(s"$dir/app.tar", s"file://$src", hash, s"$dir/opt", [("creates", PathV(s"$dir/opt/app/bin/run"))])]
+    [
+      archive(
+        s"$dir/app.tar",
+        s"file://$src",
+        hash,
+        s"$dir/opt",
+        [("creates", PathV(s"$dir/opt/app/bin/run"))],
+      ),
+    ]
   )
   assertEq(outcomesOf(applyWith(engineIn(dir), g)), "changed")
   _ = shOut(s"rm -f ${sq(src)}")
   _ = shOut(s"rm -rf ${sq(dir)}/opt/app")
   assertEq(
     bodyOf(planText(planWith(engineIn(dir), g), dir)),
-    " ~ archive /T/app.tar unpack into /T/opt again (/T/opt is empty)"
+    " ~ archive /T/app.tar unpack into /T/opt again (/T/opt is empty)",
   )
   assertEq(outcomesOf(applyWith(engineIn(dir), g)), "changed")
   assertEq(textAt(s"$dir/opt/app/README"), "v1\n")
   _ = shOut(s"rm -rf ${sq(dir)}/opt")
   assertEq(
     bodyOf(planText(planWith(engineIn(dir), g), dir)),
-    " ~ archive /T/app.tar unpack into /T/opt again (/T/opt is missing)"
+    " ~ archive /T/app.tar unpack into /T/opt again (/T/opt is missing)",
   )
   assertEq(outcomesOf(applyWith(engineIn(dir), g)), "changed")
   assertEq(textAt(s"$dir/opt/app/bin/run"), "run\n")
   _ = shOut(s"rm -f ${sq(dir)}/opt/app/bin/run")
   assertEq(
     bodyOf(planText(planWith(engineIn(dir), g), dir)),
-    " ~ archive /T/app.tar unpack into /T/opt again (/T/opt/app/bin/run is missing)"
+    " ~ archive /T/app.tar unpack into /T/opt again (/T/opt/app/bin/run is missing)",
   )
   assertEq(outcomesOf(applyWith(engineIn(dir), g)), "changed")
   assertEq(textAt(s"$dir/opt/app/bin/run"), "run\n")
@@ -371,7 +442,15 @@ archiveCreatesNotMade()
   val dir = scratchDir("archcreates")
   val src = packed(dir, "src.tar", [("app/README", "v1\n")])
   val g = graphOf(
-    [archive(s"$dir/app.tar", s"file://$src", fileSha(src), s"$dir/opt", [("creates", PathV(s"$dir/opt/nope"))])]
+    [
+      archive(
+        s"$dir/app.tar",
+        s"file://$src",
+        fileSha(src),
+        s"$dir/opt",
+        [("creates", PathV(s"$dir/opt/nope"))],
+      ),
+    ]
   )
   val a = applyWith(engineIn(dir), g)
   assertEq(outcomesOf(a), "failed")
@@ -403,7 +482,7 @@ archiveFromSource()
   val bad = graphOf([archiveFrom(s"$dir/other.zip", src, sha("other"), s"$dir/www")])
   assertEq(
     bodyOf(planText(planWith(engineIn(dir), bad), dir)),
-    s" x archive /T/other.zip cannot be planned: the source `/T/src.zip` has the SHA-256 ${fileSha(src)}, not the declared ${sha("other")}"
+    s" x archive /T/other.zip cannot be planned: the source `/T/src.zip` has the SHA-256 ${fileSha(src)}, not the declared ${sha("other")}",
   )
   _ = fs.removeDirAll(dir)
 
@@ -422,17 +501,17 @@ messageArticles()
     ("file", "a"),
     ("string", "a"),
     ("cron", "a"),
-    ("", "a")
+    ("", "a"),
   ]
   for (w, a) in words
     assertEq(s"${article(w)} $w", s"$a $w")
   assertEq(
     errorsIn(["role r()", "  archive 3"]),
-    "main.fettle:2:11 E0203 an `archive`'s title is a `path`, but this is an `int`\nmain.fettle:2:3 E0245 an `archive` needs the field `sha256`\nmain.fettle:2:3 E0245 an `archive` needs the field `into`\nmain.fettle:2:3 E0245 an `archive` needs the field `url` or `source`"
+    "main.fettle:2:11 E0203 an `archive`'s title is a `path`, but this is an `int`\nmain.fettle:2:3 E0245 an `archive` needs the field `sha256`\nmain.fettle:2:3 E0245 an `archive` needs the field `into`\nmain.fettle:2:3 E0245 an `archive` needs the field `url` or `source`",
   )
   assertEq(
     errorsIn(["role r()", "  user \"ana\"", "    uid = \"1\""]),
-    "main.fettle:3:11 E0207 the field `uid` of `user` is an `int`, but this is a `string`"
+    "main.fettle:3:11 E0207 the field `uid` of `user` is an `int`, but this is a `string`",
   )
 
 // The lines of an archive `/opt/a.tar.gz` fetched from a URL into `/opt/a`, then `more`.
@@ -441,32 +520,43 @@ private archiveLines(more: Vector[string]) -> Vector[string] = [
   "  archive \"/opt/a.tar.gz\"",
   "    url = \"https://e.com/a.tar.gz\"",
   s"    sha256 = \"${sha("x")}\"",
-  "    into = \"/opt/a\""
+  "    into = \"/opt/a\"",
 ] ++ more
 
 @test("an archive's `owner` and `group` are strings, its `stripComponents` an int, 0 or more")
 archiveFieldsChecked()
-  assertEq(errorsIn(archiveLines(["    owner = \"app\"", "    group = \"apps\"", "    stripComponents = 2"])), "")
+  assertEq(
+    errorsIn(
+      archiveLines(["    owner = \"app\"", "    group = \"apps\"", "    stripComponents = 2"])
+    ),
+    "",
+  )
   assertEq(errorsIn(archiveLines(["    owner = \"app\""])), "")
   assertEq(errorsIn(archiveLines(["    group = \"apps\""])), "")
   assertEq(errorsIn(archiveLines(["    stripComponents = 0"])), "")
   assertEq(
     errorsIn(archiveLines(["    stripComponents = -1"])),
-    "main.fettle:6:23 E0257 `stripComponents` is 0 or more, and this is -1"
+    "main.fettle:6:23 E0257 `stripComponents` is 0 or more, and this is -1",
   )
   assertEq(
     errorsIn(archiveLines(["    stripComponents = \"1\""])),
-    "main.fettle:6:23 E0207 the field `stripComponents` of `archive` is an `int`, but this is a `string`"
+    "main.fettle:6:23 E0207 the field `stripComponents` of `archive` is an `int`, but this is a `string`",
   )
   assertEq(
     errorsIn(archiveLines(["    owner = 0"])),
-    "main.fettle:6:13 E0207 the field `owner` of `archive` is a `string`, but this is an `int`"
+    "main.fettle:6:13 E0207 the field `owner` of `archive` is a `string`, but this is an `int`",
   )
   val plan = (n: long) -> planned(
     deltaOf(
       ArchiveProvider(),
-      archive("/opt/a.tar.gz", "https://e.com/a.tar.gz", sha("x"), "/opt/a", [("stripComponents", IntV(n))]),
-      probed("type=absent\n", "absent")
+      archive(
+        "/opt/a.tar.gz",
+        "https://e.com/a.tar.gz",
+        sha("x"),
+        "/opt/a",
+        [("stripComponents", IntV(n))],
+      ),
+      probed("type=absent\n", "absent"),
     )
   )
   assertEq(plan(-1), "error: `stripComponents` is 0 or more, not -1")
@@ -476,7 +566,9 @@ archiveFieldsChecked()
 @test("an archive with an owner and a group comes after the user and the group of those names")
 archiveOwnerOrdering()
   val g = graphText(
-    archiveLines(["    owner = \"app\"", "    group = \"apps\"", "  user \"app\"", "  group \"apps\""])
+    archiveLines(
+      ["    owner = \"app\"", "    group = \"apps\"", "  user \"app\"", "  group \"apps\""]
+    )
   )
   val a = g.indexOf("archive \"/opt/a.tar.gz\"")
   assert(a >= 0)
@@ -488,22 +580,33 @@ private digestLines(kind: string, hash: string, more: Vector[string] = []) -> Ve
   ["role r()"] ++ more ++ [
     s"  $kind \"/opt/a.tar.gz\"",
     "    url = \"https://e.com/a.tar.gz\"",
-    s"    sha256 = \"$hash\""
+    s"    sha256 = \"$hash\"",
   ] ++ (if kind == "archive" then ["    into = \"/opt/a\""] else [])
 
-@test("an archive's or a download's sha256 written out must be 64 hexadecimal digits, in either case (E0275)")
+@test(
+  "an archive's or a download's sha256 written out must be 64 hexadecimal digits, in either case (E0275)"
+)
 digestChecked()
   val good = sha("x")
   for kind in ["archive", "download"]
     assertEq(errorsIn(digestLines(kind, good)), "")
     assertEq(errorsIn(digestLines(kind, good.toUpper)), "")
     assertEq(errorsIn(digestLines(kind, good.slice(0, 32) + good.slice(32, 64).toUpper)), "")
-    for h in ["abc", good.slice(0, 63), good + "0", good.slice(0, 63) + "g", good.slice(0, 63) + " ", ""]
+    for h in [
+      "abc",
+      good.slice(0, 63),
+      good + "0",
+      good.slice(0, 63) + "g",
+      good.slice(0, 63) + " ",
+      "",
+    ]
       assertEq(errorsIn(digestLines(kind, h)), s"main.fettle:4:14 E0275 ${notDigest(h)}")
     // An interpolated digest is checked when the host is planned, in the same words.
     assertEq(errorsIn(digestLines(kind, "${h}", ["  val h = \"abc\""])), "")
 
-@test("an unpacked archive whose owner, group or stripComponents changed is unpacked again, not fetched")
+@test(
+  "an unpacked archive whose owner, group or stripComponents changed is unpacked again, not fetched"
+)
 archiveFieldChanges()
   val hash = sha("x")
   val kept = s"type=file\nattrs=644 root root\nsize=1\nsha256=$hash\n"
@@ -511,7 +614,7 @@ archiveFieldChanges()
     deltaOf(
       ArchiveProvider(),
       archive("/srv/a.tar", "https://e.com/a.tar", hash, "/opt/a", more),
-      probed(kept, into, state)
+      probed(kept, into, state),
     )
   )
   val d = (more: List[(string, Value)], state: string) -> at(more, "dir", state)
@@ -522,19 +625,25 @@ archiveFieldChanges()
   assertEq(d([("group", StrV("apps"))], ""), "~ unpack into /opt/a again (group root -> apps)")
   assertEq(
     d([("owner", StrV("app")), ("group", StrV("apps"))], ""),
-    "~ unpack into /opt/a again (owner root -> app, group root -> apps)"
+    "~ unpack into /opt/a again (owner root -> app, group root -> apps)",
   )
-  assertEq(d([("stripComponents", IntV(1))], ""), "~ unpack into /opt/a again (stripComponents 0 -> 1)")
+  assertEq(
+    d([("stripComponents", IntV(1))], ""),
+    "~ unpack into /opt/a again (stripComponents 0 -> 1)",
+  )
   assertEq(d([("stripComponents", IntV(1))], "strip=1\n"), "=")
   assertEq(d([], "strip=2\n"), "~ unpack into /opt/a again (stripComponents 2 -> 0)")
-  assertEq(d([("stripComponents", IntV(0))], "strip=2\n"), "~ unpack into /opt/a again (stripComponents 2 -> 0)")
+  assertEq(
+    d([("stripComponents", IntV(0))], "strip=2\n"),
+    "~ unpack into /opt/a again (stripComponents 2 -> 0)",
+  )
   assertEq(
     d([("stripComponents", IntV(1)), ("owner", StrV("app"))], "strip=2\n"),
-    "~ unpack into /opt/a again (stripComponents 2 -> 1, owner root -> app)"
+    "~ unpack into /opt/a again (stripComponents 2 -> 1, owner root -> app)",
   )
   assertEq(
     at([("owner", StrV("app"))], "empty", ""),
-    "~ unpack into /opt/a again (/opt/a is empty, owner root -> app)"
+    "~ unpack into /opt/a again (/opt/a is empty, owner root -> app)",
   )
   val other = s"type=file\nattrs=644 root root\nsize=1\nsha256=${sha("y")}\n"
   assertEq(
@@ -542,10 +651,10 @@ archiveFieldChanges()
       deltaOf(
         ArchiveProvider(),
         archive("/srv/a.tar", "https://e.com/a.tar", hash, "/opt/a", [("owner", StrV("app"))]),
-        probed(other, "dir", "")
+        probed(other, "dir", ""),
       )
     ),
-    s"~ from https://e.com/a.tar (sha256 ${sha("y").slice(0, 12)} -> ${hash.slice(0, 12)}) into /opt/a"
+    s"~ from https://e.com/a.tar (sha256 ${sha("y").slice(0, 12)} -> ${hash.slice(0, 12)}) into /opt/a",
   )
 
 @test("an archive's staged steps: stripped and given an owner, fetched, uploaded or unpacked again")
@@ -554,13 +663,29 @@ archiveStagedScripts()
   val steps = (n: Node, outputs: Vector[Output]) -> stepsText(
     ArchiveProvider(),
     n,
-    deltaOf(ArchiveProvider(), n, outputs)
+    deltaOf(ArchiveProvider(), n, outputs),
   )
-  val all: List[(string, Value)] = [("owner", StrV("app")), ("group", StrV("apps")), ("stripComponents", IntV(1))]
-  val fetched = archive("/srv/app-1.2.tar.gz", "https://example.com/app-1.2.tar.gz", hash, "/opt/app", all)
+  val all: List[(string, Value)] = [
+    ("owner", StrV("app")),
+    ("group", StrV("apps")),
+    ("stripComponents", IntV(1)),
+  ]
+  val fetched = archive(
+    "/srv/app-1.2.tar.gz",
+    "https://example.com/app-1.2.tar.gz",
+    hash,
+    "/opt/app",
+    all,
+  )
   assertGolden("archive-staged-curl.txt", steps(fetched, probed("type=absent\n", "absent")))
   val kept = s"type=file\nattrs=644 root root\nsize=9\nsha256=$hash\n"
-  val owned = archive("/srv/app.tar", "https://example.com/app.tar", hash, "/opt/app", [("owner", StrV("app"))])
+  val owned = archive(
+    "/srv/app.tar",
+    "https://example.com/app.tar",
+    hash,
+    "/opt/app",
+    [("owner", StrV("app"))],
+  )
   assertGolden("archive-staged-again.txt", steps(owned, probed(kept, "dir", "strip=0\n")))
   val dir = scratchDir("archstaged")
   _ = fs.writeText(s"$dir/app.zip", "zip bytes")
@@ -572,16 +697,21 @@ archiveStagedScripts()
       ("sha256", StrV(sha("zip bytes"))),
       ("into", PathV("/opt/app")),
       ("group", StrV("apps")),
-      ("stripComponents", IntV(2))
-    ]
+      ("stripComponents", IntV(2)),
+    ],
   )
-  assertGolden("archive-staged-source.txt", steps(up, probed("type=absent\n", "dir", "", "")).replace(dir, "/T"))
+  assertGolden(
+    "archive-staged-source.txt",
+    steps(up, probed("type=absent\n", "dir", "", "")).replace(dir, "/T"),
+  )
   val plain = archive("/srv/app.tar", "https://example.com/app.tar", hash, "/opt/app")
   assertGolden("archive-unstripped.txt", steps(plain, probed(kept, "dir", "strip=2\n")))
   _ = fs.removeDirAll(dir)
 
 // The owner and group of `file`, as `owner:group`.
-private ownersOf(file: string) -> string = shOut("ls -ld " + sq(file) + " | awk '{print $3 \":\" $4}'").trim
+private ownersOf(file: string) -> string = shOut(
+  "ls -ld " + sq(file) + " | awk '{print $3 \":\" $4}'"
+).trim
 
 @test("an archive with stripComponents loses that many leading path components, tar and zip alike")
 archiveStrips()
@@ -594,7 +724,7 @@ archiveStrips()
       s"file://$src",
       hash,
       s"$dir/opt",
-      if strip < 0 then [] else [("stripComponents", IntV(strip))]
+      if strip < 0 then [] else [("stripComponents", IntV(strip))],
     )
     val g1 = graphOf([node(1)])
     assertEq(outcomesOf(applyWith(engineIn(dir), g1)), "changed")
@@ -608,7 +738,7 @@ archiveStrips()
     val g2 = graphOf([node(2)])
     assertEq(
       bodyOf(planText(planWith(engineIn(dir), g2), dir)),
-      s" ~ archive /T/$name unpack into /T/opt again (stripComponents 1 -> 2)"
+      s" ~ archive /T/$name unpack into /T/opt again (stripComponents 1 -> 2)",
     )
     assertEq(outcomesOf(applyWith(engineIn(dir), g2)), "changed")
     assertEq(textAt(s"$dir/opt/run"), "run\n")
@@ -618,7 +748,7 @@ archiveStrips()
     val g0 = graphOf([node(-1)])
     assertEq(
       bodyOf(planText(planWith(engineIn(dir), g0), dir)),
-      s" ~ archive /T/$name unpack into /T/opt again (stripComponents 2 -> 0)"
+      s" ~ archive /T/$name unpack into /T/opt again (stripComponents 2 -> 0)",
     )
     assertEq(outcomesOf(applyWith(engineIn(dir), g0)), "changed")
     assertEq(textAt(s"$dir/opt/app-1.0/readme"), "v1\n")
@@ -635,7 +765,15 @@ archiveStripsOver()
   _ = fs.createDirAll(s"$dir/opt")
   _ = fs.writeText(s"$dir/opt/foreign", "not the archive's\n")
   val at = (src: string) -> graphOf(
-    [archive(s"$dir/app.tar", s"file://$src", fileSha(src), s"$dir/opt", [("stripComponents", IntV(1))])]
+    [
+      archive(
+        s"$dir/app.tar",
+        s"file://$src",
+        fileSha(src),
+        s"$dir/opt",
+        [("stripComponents", IntV(1))],
+      ),
+    ]
   )
   assertEq(outcomesOf(applyWith(engineIn(dir), at(v1))), "changed")
   assertEq(outcomesOf(applyWith(engineIn(dir), at(v2))), "changed")
@@ -647,12 +785,22 @@ archiveStripsOver()
   assertEq(planWith(engineIn(dir), at(v2)).hasWork, false)
   _ = fs.removeDirAll(dir)
 
-@test("an archive that strips every path component it has fails before `into` is made, keeping nothing")
+@test(
+  "an archive that strips every path component it has fails before `into` is made, keeping nothing"
+)
 archiveStripsTooMany()
   val dir = scratchDir("archstripmany")
   val src = packed(dir, "src.tar.gz", [("app/README", "v1\n")])
   val g = graphOf(
-    [archive(s"$dir/app.tar.gz", s"file://$src", fileSha(src), s"$dir/opt", [("stripComponents", IntV(2))])]
+    [
+      archive(
+        s"$dir/app.tar.gz",
+        s"file://$src",
+        fileSha(src),
+        s"$dir/opt",
+        [("stripComponents", IntV(2))],
+      ),
+    ]
   )
   val a = applyWith(engineIn(dir), g)
   assertEq(outcomesOf(a), "failed")
@@ -690,8 +838,8 @@ archiveOwnerGroup()
         s"file://$src",
         hash,
         s"$dir/opt",
-        [("owner", StrV(me)), ("group", StrV(group))]
-      )
+        [("owner", StrV(me)), ("group", StrV(group))],
+      ),
     ]
   )
   assertEq(outcomesOf(applyWith(engineIn(dir), at(g1))), "changed")
@@ -706,7 +854,7 @@ archiveOwnerGroup()
     _ = shOut(s"rm -f ${sq(src)}")
     assertEq(
       bodyOf(planText(planWith(engineIn(dir), at(g2)), dir)),
-      s" ~ archive /T/app.tar.gz unpack into /T/opt again (group $g1 -> $g2)"
+      s" ~ archive /T/app.tar.gz unpack into /T/opt again (group $g1 -> $g2)",
     )
     assertEq(outcomesOf(applyWith(engineIn(dir), at(g2))), "changed")
     for f in ["opt/app", "opt/app/bin/run", "opt/app/README", "app.tar.gz"]

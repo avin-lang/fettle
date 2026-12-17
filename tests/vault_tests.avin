@@ -10,9 +10,9 @@ import dev.avinlang.fettle.graph.{showGraph}
 import dev.avinlang.fettle.project.{checkProject, load}
 
 import dev.avinlang.fettle.vault.{
-  Editing, Limits, Malformed, Rejected, Sources, VaultError, Vaults, aeadOpen, aeadSeal, blockOf, create, decrypt,
-  deriveKey, edit, editorOf, encrypt, header, memMin, moderate, openVault, opsMin, passphrase, plainLine, readHeader,
-  readPlain, rekey, sealVault, view
+  Editing, Limits, Malformed, Rejected, Sources, VaultError, Vaults, aeadOpen, aeadSeal, blockOf,
+  create, decrypt, deriveKey, edit, editorOf, encrypt, header, memMin, moderate, openVault, opsMin,
+  passphrase, plainLine, readHeader, readPlain, rekey, sealVault, view
 }
 
 // The vault: libsodium's answers against published vectors, the file format, the plaintext's reader,
@@ -60,21 +60,49 @@ val katSealed: string = "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902
 
 @test("XChaCha20-Poly1305 IETF seals the draft-irtf-cfrg-xchacha test vector, and opens it")
 vaultXchachaVector()
-  val c = aeadSeal(blockOf(katPlain.utf8), bytesOf(katAd), blockOf(bytesOf(katNonce)), blockOf(bytesOf(katKey)))
+  val c = aeadSeal(
+    blockOf(katPlain.utf8),
+    bytesOf(katAd),
+    blockOf(bytesOf(katNonce)),
+    blockOf(bytesOf(katKey)),
+  )
   assertEq(toHex(c.toVector), katSealed)
-  val m = aeadOpen(bytesOf(katSealed), bytesOf(katAd), blockOf(bytesOf(katNonce)), blockOf(bytesOf(katKey)))
+  val m = aeadOpen(
+    bytesOf(katSealed),
+    bytesOf(katAd),
+    blockOf(bytesOf(katNonce)),
+    blockOf(bytesOf(katKey)),
+  )
   assertEq(m.map(b -> textOf(b)), Some(katPlain))
   // Other associated data, a changed tag, or a cut ciphertext does not open.
   assertEq(
-    aeadOpen(bytesOf(katSealed), bytesOf("50"), blockOf(bytesOf(katNonce)), blockOf(bytesOf(katKey))).isDefined,
-    false
+    aeadOpen(
+      bytesOf(katSealed),
+      bytesOf("50"),
+      blockOf(bytesOf(katNonce)),
+      blockOf(bytesOf(katKey)),
+    ).isDefined,
+    false,
   )
   val changed = bytesOf(katSealed)
   changed(changed.length - 1) = byte(int(changed(changed.length - 1)) ^ 1)
-  assertEq(aeadOpen(changed, bytesOf(katAd), blockOf(bytesOf(katNonce)), blockOf(bytesOf(katKey))).isDefined, false)
   assertEq(
-    aeadOpen(bytesOf("0011"), bytesOf(katAd), blockOf(bytesOf(katNonce)), blockOf(bytesOf(katKey))).isDefined,
-    false
+    aeadOpen(
+      changed,
+      bytesOf(katAd),
+      blockOf(bytesOf(katNonce)),
+      blockOf(bytesOf(katKey)),
+    ).isDefined,
+    false,
+  )
+  assertEq(
+    aeadOpen(
+      bytesOf("0011"),
+      bytesOf(katAd),
+      blockOf(bytesOf(katNonce)),
+      blockOf(bytesOf(katKey)),
+    ).isDefined,
+    false,
   )
 
 @test("Argon2id derives the key the reference argon2 command derives")
@@ -83,7 +111,7 @@ vaultArgon2idVector()
   val key = deriveKey(pass("fettle"), blockOf("saltsaltsaltsalt".utf8), 2, 8192)
   assertEq(
     key.map(k -> toHex(k.copy().toVector)),
-    Some("f09201f7644187d03e06137f0a6819a9d8076bfbcb6c82d824287e3dfd4f4adb")
+    Some("f09201f7644187d03e06137f0a6819a9d8076bfbcb6c82d824287e3dfd4f4adb"),
   )
   val other = deriveKey(pass("fettle!"), blockOf("saltsaltsaltsalt".utf8), 2, 8192)
   assert(other.map(k -> toHex(k.copy().toVector)) != key.map(k -> toHex(k.copy().toVector)))
@@ -135,54 +163,57 @@ vaultHeaders()
     Err(e) -> e.shown
   assertEq(shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;3;268435456"), "3 268435456")
   assertEq(shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;16;4294967296"), "16 4294967296")
-  assertEq(shown("$ANSIBLE_VAULT;1.1;AES256"), "is not a vault: its first line is not `$FETTLE_VAULT;…`")
+  assertEq(
+    shown("$ANSIBLE_VAULT;1.1;AES256"),
+    "is not a vault: its first line is not `$FETTLE_VAULT;…`",
+  )
   assertEq(
     shown("$FETTLE_VAULT;2;XCHACHA20-POLY1305;ARGON2ID;3;268435456"),
-    "is not a vault: its format is version `2`, and this fettle reads version 1"
+    "is not a vault: its format is version `2`, and this fettle reads version 1",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;AES256;ARGON2ID;3;268435456"),
-    "is not a vault: its cipher is `AES256`, not `XCHACHA20-POLY1305`"
+    "is not a vault: its cipher is `AES256`, not `XCHACHA20-POLY1305`",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;SCRYPT;3;268435456"),
-    "is not a vault: its key derivation is `SCRYPT`, not `ARGON2ID`"
+    "is not a vault: its key derivation is `SCRYPT`, not `ARGON2ID`",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;3"),
-    "is not a vault: its header has other than six fields"
+    "is not a vault: its header has other than six fields",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;3;268435456;x"),
-    "is not a vault: its header has other than six fields"
+    "is not a vault: its header has other than six fields",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;0;268435456"),
-    "is not a vault: its Argon2id passes `0` are not a number from 1 to 16"
+    "is not a vault: its Argon2id passes `0` are not a number from 1 to 16",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;17;268435456"),
-    "is not a vault: its Argon2id passes `17` are not a number from 1 to 16"
+    "is not a vault: its Argon2id passes `17` are not a number from 1 to 16",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;03;268435456"),
-    "is not a vault: its Argon2id passes `03` are not a number from 1 to 16"
+    "is not a vault: its Argon2id passes `03` are not a number from 1 to 16",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;-3;268435456"),
-    "is not a vault: its Argon2id passes `-3` are not a number from 1 to 16"
+    "is not a vault: its Argon2id passes `-3` are not a number from 1 to 16",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;3;8191"),
-    "is not a vault: its Argon2id memory `8191` is not a number of bytes from 8192 to 4294967296"
+    "is not a vault: its Argon2id memory `8191` is not a number of bytes from 8192 to 4294967296",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;3;4294967297"),
-    "is not a vault: its Argon2id memory `4294967297` is not a number of bytes from 8192 to 4294967296"
+    "is not a vault: its Argon2id memory `4294967297` is not a number of bytes from 8192 to 4294967296",
   )
   assertEq(
     shown("$FETTLE_VAULT;1;XCHACHA20-POLY1305;ARGON2ID;3;99999999999999999999"),
-    "is not a vault: its Argon2id memory `99999999999999999999` is not a number of bytes from 8192 to 4294967296"
+    "is not a vault: its Argon2id memory `99999999999999999999` is not a number of bytes from 8192 to 4294967296",
   )
 
 // The entries of reading `text`, `name=value` each, then its diagnostics.
@@ -199,38 +230,73 @@ vaultPlaintext()
   assertEq(plainOf("a = \"1\""), "a=1")
   assertEq(plainOf("a = \"1\"\n\nb = \"two words\" // the second\n"), "a=1|b=two words")
   assertEq(plainOf("pw = \"pässwörd ✓ 鍵 🔑\"\n"), "pw=pässwörd ✓ 鍵 🔑")
-  assertEq(plainOf("e = \"tab\\tquote\\\" back\\\\ dollar$$ nul\\u{0}\"\n"), "e=tab\tquote\" back\\ dollar$ nul\u{0}")
+  assertEq(
+    plainOf("e = \"tab\\tquote\\\" back\\\\ dollar$$ nul\\u{0}\"\n"),
+    "e=tab\tquote\" back\\ dollar$ nul\u{0}",
+  )
   assertEq(plainOf("dollars = \"$$5 and $$x $${y}\"\n"), "dollars=$5 and $x ${y}")
   assertEq(
-    plainOf("key = \"\"\"\n  -----BEGIN KEY-----\n  abc\n  -----END KEY-----\n  \"\"\"\nafter = \"x\"\n"),
-    "key=-----BEGIN KEY-----\nabc\n-----END KEY-----|after=x"
+    plainOf(
+      "key = \"\"\"\n  -----BEGIN KEY-----\n  abc\n  -----END KEY-----\n  \"\"\"\nafter = \"x\"\n"
+    ),
+    "key=-----BEGIN KEY-----\nabc\n-----END KEY-----|after=x",
   )
   assertEq(plainOf("q = \"a\\\"\\\"\\\"b\"\n"), "q=a\"\"\"b")
   assertEq(plainOf("q = \"\"\"\n  say \\\"\"\" here\n  \"\"\"\n"), "q=say \"\"\" here")
   assertEq(plainOf("empty = \"\"\n"), "empty=")
   // `plainLine` writes a line that reads back as the same text, whatever the text holds.
-  for v in ["", "plain", "multi\nline\n", "\"\"\"", "${not a hole}", "$x $1 $$ $", "tab\there", "ü✓🔑"]
+  for v in [
+    "",
+    "plain",
+    "multi\nline\n",
+    "\"\"\"",
+    "${not a hole}",
+    "$x $1 $$ $",
+    "tab\there",
+    "ü✓🔑",
+  ]
     assertEq(readPlain("s.vault", plainLine("v", v)).get("v"), Some(v))
 
 @test("a duplicate name, a line that is no secret and an interpolation are errors at their place")
 vaultPlaintextErrors()
-  assertEq(plainOf("a = \"1\"\nb = \"2\"\na = \"3\"\n"), "a=1|b=2\ns.vault:3:1 E0502 the secret `a` is given twice")
+  assertEq(
+    plainOf("a = \"1\"\nb = \"2\"\na = \"3\"\n"),
+    "a=1|b=2\ns.vault:3:1 E0502 the secret `a` is given twice",
+  )
   val dup = readPlain("s.vault", "a = \"1\"\na = \"1\"\n").diagnostics(0)
-  assertEq(dup.secondary.map((s, l) -> s"${s.start.line}:${s.start.column} $l").mkString("|"), "1:1 first given here")
+  assertEq(
+    dup.secondary.map((s, l) -> s"${s.start.line}:${s.start.column} $l").mkString("|"),
+    "1:1 first given here",
+  )
   assertEq(
     plainOf("a = 1\nb = \"2\"\n"),
-    "b=2\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`"
+    "b=2\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`",
   )
-  assertEq(plainOf("a \"1\"\n"), "\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`")
+  assertEq(
+    plainOf("a \"1\"\n"),
+    "\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`",
+  )
   assertEq(
     plainOf("a = \"1\" \"2\"\n"),
-    "\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`"
+    "\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`",
   )
-  assertEq(plainOf("= \"1\"\n"), "\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`")
-  assertEq(plainOf("a = \"x${b}\"\n"), "\ns.vault:1:5 E0503 a vault's secret is text, with no `$name` or `${…}` in it")
-  assertEq(plainOf("a = \"x$b\"\n"), "\ns.vault:1:5 E0503 a vault's secret is text, with no `$name` or `${…}` in it")
+  assertEq(
+    plainOf("= \"1\"\n"),
+    "\ns.vault:1:1 E0501 a vault's line is `name = \"text\"` or `name = \"\"\"…\"\"\"`",
+  )
+  assertEq(
+    plainOf("a = \"x${b}\"\n"),
+    "\ns.vault:1:5 E0503 a vault's secret is text, with no `$name` or `${…}` in it",
+  )
+  assertEq(
+    plainOf("a = \"x$b\"\n"),
+    "\ns.vault:1:5 E0503 a vault's secret is text, with no `$name` or `${…}` in it",
+  )
   assertEq(plainOf("a = \"p$1\"\n"), "a=p1\ns.vault:1:7 E0118 a `$` must begin `$name` or `${…}`")
-  assertEq(plainOf("a = \"1\"\n  b = \"2\"\n"), "a=1|b=2\ns.vault:2:1 E0501 a vault's line is not indented")
+  assertEq(
+    plainOf("a = \"1\"\n  b = \"2\"\n"),
+    "a=1|b=2\ns.vault:2:1 E0501 a vault's line is not indented",
+  )
   assertEq(plainOf("a = \"unterminated\n").contains("E01"), true)
 
 // Each thing `src` gives as a passphrase: its text, or its error.
@@ -243,8 +309,14 @@ vaultPassphraseSources()
   val dir = scratch()
   fs.writeText(s"$dir/pw", "from-file\n").getOrElse(())
   val typed: @sendable (string) -> Result[string, string] = _ -> Ok("typed")
-  assertEq(given(Sources(Some(s"$dir/pw"), Some("printf from-command"), Some("from-env"), typed)), "from-file")
-  assertEq(given(Sources(None, Some("printf from-command"), Some("from-env"), typed)), "from-command")
+  assertEq(
+    given(Sources(Some(s"$dir/pw"), Some("printf from-command"), Some("from-env"), typed)),
+    "from-file",
+  )
+  assertEq(
+    given(Sources(None, Some("printf from-command"), Some("from-env"), typed)),
+    "from-command",
+  )
   assertEq(given(Sources(None, None, Some("from-env"), typed)), "from-env")
   assertEq(given(Sources(None, None, None, typed)), "typed")
   // One line end is taken off a file's or a command's text, LF or CRLF; the rest stays.
@@ -255,20 +327,27 @@ vaultPassphraseSources()
   assertEq(given(Sources(None, Some("echo from-echo"), None, typed)), "from-echo")
   // Missing, empty and failing sources are errors, not a fall to the next source.
   assertEq(
-    given(Sources(Some(s"$dir/none"), None, Some("from-env"), typed)).startsWith("error: the vault passphrase file: "),
-    true
+    given(
+      Sources(Some(s"$dir/none"), None, Some("from-env"), typed)
+    ).startsWith("error: the vault passphrase file: "),
+    true,
   )
   fs.writeText(s"$dir/empty", "\n").getOrElse(())
-  assertEq(given(Sources(Some(s"$dir/empty"), None, Some("from-env"), typed)), "error: the vault passphrase is empty")
+  assertEq(
+    given(Sources(Some(s"$dir/empty"), None, Some("from-env"), typed)),
+    "error: the vault passphrase is empty",
+  )
   assertEq(
     given(
       Sources(None, Some("exit 3"), Some("from-env"), typed)
     ).startsWith("error: the vault passphrase command `exit 3` failed"),
-    true
+    true,
   )
   assertEq(given(Sources(None, None, Some(""), typed)), "error: the vault passphrase is empty")
   // Typed twice where it is confirmed; the two must agree. Other sources are not asked twice.
-  val differ: @sendable (string) -> Result[string, string] = q -> Ok(if q == "Vault passphrase: " then "one" else "two")
+  val differ: @sendable (string) -> Result[string, string] = q -> Ok(
+    if q == "Vault passphrase: " then "one" else "two"
+  )
   assertEq(given(Sources(None, None, None, differ), true), "error: the two passphrases differ")
   assertEq(given(Sources(None, None, None, differ)), "one")
   assertEq(given(Sources(None, None, None, typed), true), "typed")
@@ -278,9 +357,15 @@ vaultPassphraseSources()
 
 @test("the editor is $VISUAL, else $EDITOR, else vi")
 vaultEditorChoice()
-  assertEq(editorOf(n -> if n == "VISUAL" then Some("code --wait") else Some("nano")), "code --wait")
+  assertEq(
+    editorOf(n -> if n == "VISUAL" then Some("code --wait") else Some("nano")),
+    "code --wait",
+  )
   assertEq(editorOf(n -> if n == "EDITOR" then Some("nano") else None), "nano")
-  assertEq(editorOf(n -> if n == "VISUAL" then Some("") else if n == "EDITOR" then Some("nano") else None), "nano")
+  assertEq(
+    editorOf(n -> if n == "VISUAL" then Some("") else if n == "EDITOR" then Some("nano") else None),
+    "nano",
+  )
   assertEq(editorOf(_ -> None), "vi")
 
 // An editor script in `dir` that records its directory's permissions and the file it was given, then
@@ -289,14 +374,18 @@ editor(dir: string, body: string) -> Editing
   val script = s"$dir/editor.sh"
   fs.writeText(
     script,
-    s"ls -ld \"$$(dirname \"$$1\")\" | cut -c1-10 >> $dir/modes\necho \"$$1\" >> $dir/files\n$body\n"
+    s"ls -ld \"$$(dirname \"$$1\")\" | cut -c1-10 >> $dir/modes\necho \"$$1\" >> $dir/files\n$body\n",
   ).getOrElse(())
   Editing(s"sh $script", _ -> false)
 
 // Each line of the file `file`.
-linesOf(file: string) -> Vector[string] = fs.readText(file).getOrElse("").split("\n").filter(l -> !l.isEmpty)
+linesOf(file: string) -> Vector[string] = fs.readText(file).getOrElse("").split("\n").filter(
+  l -> !l.isEmpty
+)
 
-@test("edit opens the plaintext in a private directory, seals the result afresh and leaves no plaintext")
+@test(
+  "edit opens the plaintext in a private directory, seals the result afresh and leaves no plaintext"
+)
 vaultEdit()
   val dir = scratch()
   val file = s"$dir/s.vault"
@@ -322,7 +411,7 @@ vaultEdit()
   // The wrong passphrase edits nothing and runs no editor.
   assertEq(
     edit(file, envSource("nope"), editor(dir, "echo x > \"$1\""), fast()),
-    Err(s"$file cannot be opened: the passphrase is wrong, or the file was changed")
+    Err(s"$file cannot be opened: the passphrase is wrong, or the file was changed"),
   )
   assertEq(linesOf(s"$dir/files").length, 2)
   fs.removeDirAll(dir).getOrElse(())
@@ -344,7 +433,7 @@ vaultEditAgain()
   fs.writeText(file, before).getOrElse(())
   assertEq(
     edit(file, envSource("pw"), editor(dir, "printf 'a = \"1\"\\na = \"2\"\\n' > \"$1\""), fast()),
-    Err(s"`$file` was left as it was")
+    Err(s"`$file` was left as it was"),
   )
   assertEq(fs.readText(file).getOrElse(""), before)
   for f in linesOf(s"$dir/files")
@@ -352,7 +441,7 @@ vaultEditAgain()
   // An editor that fails saves nothing either.
   assertEq(
     edit(file, envSource("pw"), editor(dir, "exit 1"), fast()),
-    Err(s"the editor `sh $dir/editor.sh` failed, so nothing was saved")
+    Err(s"the editor `sh $dir/editor.sh` failed, so nothing was saved"),
   )
   assertEq(fs.readText(file).getOrElse(""), before)
   fs.removeDirAll(dir).getOrElse(())
@@ -361,10 +450,16 @@ vaultEditAgain()
 vaultCommands()
   val dir = scratch()
   val file = s"$dir/new.vault"
-  assertEq(create(file, envSource("pw"), editor(dir, "printf 'token = \"t0k\"\\n' > \"$1\""), fast()), Ok(()))
+  assertEq(
+    create(file, envSource("pw"), editor(dir, "printf 'token = \"t0k\"\\n' > \"$1\""), fast()),
+    Ok(()),
+  )
   assertEq(view(file, envSource("pw")), Ok("token = \"t0k\"\n"))
   assertEq(linesOf(s"$dir/files")(0).endsWith("/new.txt"), true)
-  assertEq(create(file, envSource("pw"), editor(dir, "true"), fast()), Err(s"`$file` already exists"))
+  assertEq(
+    create(file, envSource("pw"), editor(dir, "true"), fast()),
+    Err(s"`$file` already exists"),
+  )
   // An empty vault is a vault.
   val empty = s"$dir/empty.vault"
   assertEq(create(empty, envSource("pw"), editor(dir, "true"), fast()), Ok(()))
@@ -401,7 +496,7 @@ vaultProject(name: string, extra: string = "") -> string
     "group web",
     "  host web1 at \"10.0.0.1\"",
     "",
-    "apply web -> r()"
+    "apply web -> r()",
   ]
   fs.writeText(s"$dir/main.fettle", src(main)).getOrElse(())
   fs.writeText(s"$dir/secrets.vault", sealed("db = \"hunter2\"\napi = \"k\"\n", "pw")).getOrElse(())
@@ -420,14 +515,14 @@ vaultChecked()
   val missing = vaultProject("dbPassword")
   assertEq(
     vaultErrors(missing, envSource("pw")),
-    "main.fettle:3:15 E0251 the vault `secrets.vault` holds no secret `dbPassword`"
+    "main.fettle:3:15 E0251 the vault `secrets.vault` holds no secret `dbPassword`",
   )
   // No passphrase at hand: nothing to say yet, and no one is asked.
   assertEq(vaultErrors(missing, Sources(None, None, None, _ -> Err("asked"))), "")
   // The wrong passphrase is an error at the vault's name.
   assertEq(
     vaultErrors(good, envSource("wrong")),
-    "main.fettle:3:28 E0252 the vault `secrets.vault` cannot be opened: the passphrase is wrong, or the file was changed"
+    "main.fettle:3:28 E0252 the vault `secrets.vault` cannot be opened: the passphrase is wrong, or the file was changed",
   )
   fs.removeDirAll(good).getOrElse(())
   fs.removeDirAll(missing).getOrElse(())
@@ -436,40 +531,67 @@ vaultChecked()
 vaultCheckedShapes()
   assertEq(
     projectDiags(
-      [("roles/web.fettle", src(["role web()", "  file \"/a\"", "    content = secret.vault(\"x.vault\", \"db\")"]))]
+      [
+        (
+          "roles/web.fettle",
+          src(["role web()", "  file \"/a\"", "    content = secret.vault(\"x.vault\", \"db\")"]),
+        ),
+      ]
     ),
-    "roles/web.fettle:3:28 E0250 `secret.vault` reads `roles/x.vault`, which does not exist"
+    "roles/web.fettle:3:28 E0250 `secret.vault` reads `roles/x.vault`, which does not exist",
   )
   assertEq(
     errorsIn(["role r()", "  file \"/a\"", "    content = secret.vault(\"x.vault\")"]),
-    "main.fettle:3:15 E0253 `secret.vault` takes a vault's file and a secret's name, and this gives 1 arguments"
+    "main.fettle:3:15 E0253 `secret.vault` takes a vault's file and a secret's name, and this gives 1 arguments",
   )
   assertEq(
     errorsIn(["role r()", "  file \"/a\"", "    content = secret.vault(\"x.vault\", 3)"]),
-    "main.fettle:3:39 E0203 `secret.vault`'s name is a `string`, but this is an `int`"
+    "main.fettle:3:39 E0203 `secret.vault`'s name is a `string`, but this is an `int`",
   )
-  assertEq(errorsIn(["role r(n: string)", "  file \"/a\"", "    content = secret.vault(\"x.vault\", n)"]), "")
+  assertEq(
+    errorsIn(["role r(n: string)", "  file \"/a\"", "    content = secret.vault(\"x.vault\", n)"]),
+    "",
+  )
   assertEq(
     errorsIn(["role r()", "  file \"/a\"", "    content = secret.vaul(\"x.vault\", \"db\")"]),
-    "main.fettle:3:15 E0202 `secret` has no function `vaul`"
+    "main.fettle:3:15 E0202 `secret` has no function `vaul`",
   )
   // A secret from a vault is a secret: it cannot be interpolated or reach a command's arguments.
-  assertEq(errorsIn(["role r()", "  package \"${secret.vault(\"x.vault\", \"db\")}\""]).contains("E0210"), true)
+  assertEq(
+    errorsIn(["role r()", "  package \"${secret.vault(\"x.vault\", \"db\")}\""]).contains("E0210"),
+    true,
+  )
 
-@test("secret.vault evaluates to an opaque secret, and a name the vault lacks is an error at the call")
+@test(
+  "secret.vault evaluates to an opaque secret, and a name the vault lacks is an error at the call"
+)
 vaultEvaluated()
   val dir = vaultProject("api")
   val p = load(dir).ok.get
   val vaults = Vaults(dir, envSource("pw"), true)
-  val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates, x -> vaults.names(x))
+  val e = evaluate(
+    p.files,
+    "web1",
+    facts("debian12"),
+    x -> p.read(x),
+    p.templates,
+    x -> vaults.names(x),
+  )
   assertEq(e.diagnostics.length, 0)
   val graph = showGraph(e.graph)
   assertEq(graph, "1. file \"/etc/app/secret\"\n     content = (secret)\n     mode = 0o600\n")
   assertEq(graph.contains("k"), false)
-  val lacking = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates, _ -> Names(["db"]))
+  val lacking = evaluate(
+    p.files,
+    "web1",
+    facts("debian12"),
+    x -> p.read(x),
+    p.templates,
+    _ -> Names(["db"]),
+  )
   assertEq(
     lacking.diagnostics.map(d -> shown(d)),
-    ["main.fettle:3:15 E0322 the vault `secrets.vault` holds no secret `api`"]
+    ["main.fettle:3:15 E0322 the vault `secrets.vault` holds no secret `api`"],
   )
   val unreadable = evaluate(
     p.files,
@@ -477,17 +599,26 @@ vaultEvaluated()
     facts("debian12"),
     x -> p.read(x),
     p.templates,
-    _ -> Unreadable("cannot be opened: no terminal")
+    _ -> Unreadable("cannot be opened: no terminal"),
   )
   assertEq(
     unreadable.diagnostics.map(d -> shown(d)),
-    ["main.fettle:3:15 E0323 the vault `secrets.vault` cannot be opened: no terminal"]
+    ["main.fettle:3:15 E0323 the vault `secrets.vault` cannot be opened: no terminal"],
   )
-  val unopened = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates, _ -> Unopened)
+  val unopened = evaluate(
+    p.files,
+    "web1",
+    facts("debian12"),
+    x -> p.read(x),
+    p.templates,
+    _ -> Unopened,
+  )
   assertEq(unopened.diagnostics.length, 0)
   fs.removeDirAll(dir).getOrElse(())
 
-@test("a project's vaults are opened once each, and unattended without a passphrase they stay unopened")
+@test(
+  "a project's vaults are opened once each, and unattended without a passphrase they stay unopened"
+)
 vaultCache()
   val dir = vaultProject("db")
   val prompt = CountingPrompt("pw")
@@ -501,7 +632,7 @@ vaultCache()
   fs.writeText(s"$dir/bad.vault", sealed("a = 1\n", "pw")).getOrElse(())
   assertEq(
     vaults.names("bad.vault"),
-    Unreadable("holds secrets that do not read; `fettle vault edit bad.vault` shows where")
+    Unreadable("holds secrets that do not read; `fettle vault edit bad.vault` shows where"),
   )
   assertEq(prompt.count, 1)
   val none = vaults.names("none.vault") match
@@ -532,6 +663,12 @@ vaultNoPassphrase()
 
 @test("a vault's plaintext allows block comments where it allows `//` ones")
 vaultPlaintextBlockComments()
-  assertEq(plainOf("/* the database\n   and the cache */\ndb = \"1\" /* rotated */\n/* old = \"0\" */\n"), "db=1")
+  assertEq(
+    plainOf("/* the database\n   and the cache */\ndb = \"1\" /* rotated */\n/* old = \"0\" */\n"),
+    "db=1",
+  )
   assertEq(plainOf("/* a */ a = \"/* text */\"\n"), "a=/* text */")
-  assertEq(plainOf("a = \"1\"\n/* open\n"), "a=1\ns.vault:2:1 E0115 this block comment is never closed")
+  assertEq(
+    plainOf("a = \"1\"\n/* open\n"),
+    "a=1\ns.vault:2:1 E0115 this block comment is never closed",
+  )

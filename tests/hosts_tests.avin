@@ -7,7 +7,7 @@ import dev.avinlang.fettle.transport.{Doas, NoBecome, SshTarget, Sudo, SudoPassw
 
 // The inventory `text` as a project's files.
 inventory(text: string) -> List[
-  dev.avinlang.fettle.syntax.SourceFile
+  dev.avinlang.fettle.syntax.SourceFile,
 ] = fromTexts(".", [("inventory.fettle", text)]).files
 
 // How the inventory `text` reaches `host`, or its error.
@@ -28,19 +28,25 @@ exampleInventory()
   assertEq(web1.become, Sudo)
   val db1 = reachOf(p.files, "db1").ok.get
   assertEq(db1.target.hostKey, Some("SHA256:Xo4kJtq1…"))
-  assertEq(reachUnit(reachOf(p.files, "nowhere")), Err("no group of the inventory holds a host `nowhere`"))
+  assertEq(
+    reachUnit(reachOf(p.files, "nowhere")),
+    Err("no group of the inventory holds a host `nowhere`"),
+  )
 
 @test(
   "settings: connect all, then the group's connect, the host's connect, the group, the host, each over the one before"
 )
 settingOrder()
   val text = [
-    "connect all", "  user = \"a\"", "  port = 1", "connect g", "  user = \"b\"", "  port = 2", "connect h1",
-    "  port = 3", "group g", "  key = \"/g\"", "  host h1 at \"10.0.0.1\"", "    key = \"/h1\"",
-    "  host h2 at \"10.0.0.2\"", ""
+    "connect all", "  user = \"a\"", "  port = 1", "connect g", "  user = \"b\"", "  port = 2",
+    "connect h1", "  port = 3", "group g", "  key = \"/g\"", "  host h1 at \"10.0.0.1\"",
+    "    key = \"/h1\"", "  host h2 at \"10.0.0.2\"", ""
   ].mkString("\n")
   val h1 = reached(text, "h1").ok.get
-  assertEq(targetText(h1.target), targetText(SshTarget("10.0.0.1", port = Some(3), user = Some("b"), keys = ["/h1"])))
+  assertEq(
+    targetText(h1.target),
+    targetText(SshTarget("10.0.0.1", port = Some(3), user = Some("b"), keys = ["/h1"])),
+  )
   assertEq(h1.become, NoBecome)
   val h2 = reached(text, "h2").ok.get
   assertEq(h2.target.port, Some(2))
@@ -57,15 +63,18 @@ becomeSettings()
   _ = fs.writeText(home + "/pw", "s3cret\n")
   assertEq(
     reached(base + s"SudoPassword(secret.file(\"$home/pw\"))\n", "h").map(r -> r.become),
-    Ok(SudoPassword("s3cret"))
+    Ok(SudoPassword("s3cret")),
   )
   assertEq(
     reachUnit(
       reached(base + "SudoPassword(secret.env(\"FETTLE_TEST_UNSET_VARIABLE\"))\n", "h")
     ).mapErr(e -> e.contains("not set")),
-    Err(true)
+    Err(true),
   )
-  assertEq(reached(base + "SudoPassword(secret.literal(\"x\"))\n", "h").map(r -> r.become), Ok(SudoPassword("x")))
+  assertEq(
+    reached(base + "SudoPassword(secret.literal(\"x\"))\n", "h").map(r -> r.become),
+    Ok(SudoPassword("x")),
+  )
   _ = fs.removeDirAll(home)
 
 @test("a connection's secrets are read as a run reads them, a vault's through the vault given")
@@ -74,24 +83,43 @@ connectionSecrets()
   val pw = (text: string) -> reached(base + text + "\n", "h").map(r -> r.target.password)
   assertEq(pw("secret.literal(\"pässwörd\")"), Ok(Some("pässwörd")))
   assertEq(pw("secret.command(\"printf 'a b\\\\n'\")"), Ok(Some("a b")))
-  assertEq(pw("secret.env(\"FETTLE_TEST_UNSET_VARIABLE\")").mapErr(e -> e.startsWith("host `h`: ")), Err(true))
+  assertEq(
+    pw("secret.env(\"FETTLE_TEST_UNSET_VARIABLE\")").mapErr(e -> e.startsWith("host `h`: ")),
+    Err(true),
+  )
   assertEq(pw("secret.file(\"/nonexistent/fettle\")").isErr, true)
-  assertEq(pw("secret.vault(\"s.vault\", \"pw\")").mapErr(e -> e.contains("is not open")), Err(true))
-  val opened = reachOf(inventory(base + "secret.vault(\"s.vault\", \"pw\")\n"), "h", (f, n) -> Ok(s"$n from $f"))
-  assertEq(opened.map(r -> r.target.password.map(p -> p.endsWith("pw from s.vault"))), Ok(Some(true)))
+  assertEq(
+    pw("secret.vault(\"s.vault\", \"pw\")").mapErr(e -> e.contains("is not open")),
+    Err(true),
+  )
+  val opened = reachOf(
+    inventory(base + "secret.vault(\"s.vault\", \"pw\")\n"),
+    "h",
+    (f, n) -> Ok(s"$n from $f"),
+  )
+  assertEq(
+    opened.map(r -> r.target.password.map(p -> p.endsWith("pw from s.vault"))),
+    Ok(Some(true)),
+  )
 
 @test("a port outside 1 to 65535 and an empty address are refused")
 badSettings()
   assertEq(
     reachUnit(reached("group g\n  host h at \"x\"\n    port = 0\n", "h")),
-    Err("host `h`: there is no TCP port 0")
+    Err("host `h`: there is no TCP port 0"),
   )
   assertEq(
     reachUnit(reached("group g\n  host h at \"x\"\n    port = 65536\n", "h")),
-    Err("host `h`: there is no TCP port 65536")
+    Err("host `h`: there is no TCP port 65536"),
   )
-  assertEq(reached("group g\n  host h at \"x\"\n    port = 65535\n", "h").map(r -> r.target.port), Ok(Some(65535)))
-  assertEq(reachUnit(reached("group g\n  host h at \"\"\n", "h")), Err("the address of host `h` is not a host name"))
+  assertEq(
+    reached("group g\n  host h at \"x\"\n    port = 65535\n", "h").map(r -> r.target.port),
+    Ok(Some(65535)),
+  )
+  assertEq(
+    reachUnit(reached("group g\n  host h at \"\"\n", "h")),
+    Err("the address of host `h` is not a host name"),
+  )
 
 @test("a host named ad hoc: [user@]host[:port], [address]:port for IPv6")
 adHocTargets()
@@ -99,11 +127,17 @@ adHocTargets()
   assertEq(shownTarget(adHoc("root@web1")), Ok(targetText(SshTarget("web1", user = Some("root")))))
   assertEq(
     shownTarget(adHoc("root@web1:2222")),
-    Ok(targetText(SshTarget("web1", port = Some(2222), user = Some("root"))))
+    Ok(targetText(SshTarget("web1", port = Some(2222), user = Some("root")))),
   )
-  assertEq(shownTarget(adHoc("10.0.0.1:22")), Ok(targetText(SshTarget("10.0.0.1", port = Some(22)))))
+  assertEq(
+    shownTarget(adHoc("10.0.0.1:22")),
+    Ok(targetText(SshTarget("10.0.0.1", port = Some(22)))),
+  )
   assertEq(shownTarget(adHoc("[::1]:2200")), Ok(targetText(SshTarget("::1", port = Some(2200)))))
-  assertEq(shownTarget(adHoc("me@[fe80::1]")), Ok(targetText(SshTarget("fe80::1", user = Some("me")))))
+  assertEq(
+    shownTarget(adHoc("me@[fe80::1]")),
+    Ok(targetText(SshTarget("fe80::1", user = Some("me")))),
+  )
   assertEq(shownTarget(adHoc("a@b@host")), Ok(targetText(SshTarget("host", user = Some("a@b")))))
   assertEq(shownTarget(adHoc("ünï@hôst")), Ok(targetText(SshTarget("hôst", user = Some("ünï")))))
   assertEq(shownTarget(adHoc("h:1")), Ok(targetText(SshTarget("h", port = Some(1)))))
@@ -116,7 +150,10 @@ adHocTargets()
   assertEq(shownTarget(adHoc("me@")), Err("`me@` names no host"))
   assertEq(shownTarget(adHoc("@h")), Err("`@h` names an empty user"))
   assertEq(shownTarget(adHoc(":22")), Err("`:22` names no host"))
-  assertEq(shownTarget(adHoc("::1")), Err("`::1`: write an IPv6 address in brackets, `[address]:port`"))
+  assertEq(
+    shownTarget(adHoc("::1")),
+    Err("`::1`: write an IPv6 address in brackets, `[address]:port`"),
+  )
   assertEq(shownTarget(adHoc("[::1")), Err("`[::1` has no closing `]`"))
   assertEq(shownTarget(adHoc("[::1]x")), Err("`[::1]x` is not `[user@]host[:port]`"))
 
@@ -140,7 +177,9 @@ private selecting(words: Vector[string]) -> Result[Vector[string], string]
     _ -> None
   selectedHosts(selectionTerms(words)?, hosts, group)
 
-@test("a target selection: hosts and groups by name, several words, comma lists, in the inventory's order")
+@test(
+  "a target selection: hosts and groups by name, several words, comma lists, in the inventory's order"
+)
 selections()
   assertEq(selecting(["web1"]), Ok(["web1"]))
   assertEq(selecting(["db1", "web1"]), Ok(["web1", "db1"]))
@@ -179,24 +218,36 @@ selectionForms()
   assertEq(selecting(["!"]), Err(empty("!")))
   assertEq(
     selecting(["web:db"]),
-    Err("fettle: `web:db`: what follows `:` is an exclusion, `:!db`; a list is written with commas, `,db`")
+    Err(
+      "fettle: `web:db`: what follows `:` is an exclusion, `:!db`; a list is written with commas, `,db`"
+    ),
   )
   assertEq(selectionTerms(["web1", "a,!b:!c"]).map(ts -> ts.length), Ok(4))
 
-@test("a selection the inventory cannot satisfy is refused naming the word: unknown, empty, all excluded")
+@test(
+  "a selection the inventory cannot satisfy is refused naming the word: unknown, empty, all excluded"
+)
 selectionsRefused()
   assertEq(selecting(["web9"]), Err("fettle: the inventory has no host or group `web9`"))
   assertEq(selecting(["web1,db9"]), Err("fettle: the inventory has no host or group `db9`"))
   assertEq(selecting(["web:!db9"]), Err("fettle: the inventory has no host or group `db9`"))
   assertEq(
     selecting(["!web1"]),
-    Err("fettle: `!web1` only excludes: name the hosts or groups to take `web1` out of, `all` for every host")
+    Err(
+      "fettle: `!web1` only excludes: name the hosts or groups to take `web1` out of, `all` for every host"
+    ),
   )
   assertEq(selecting(["none"]), Err("fettle: `none` selects no host: the group is empty"))
-  assertEq(selecting(["none", "none"]), Err("fettle: `none,none` selects no host: the groups are empty"))
-  assertEq(selecting(["web:!web"]), Err("fettle: `web:!web` selects no host: `!web` excludes the last of them"))
+  assertEq(
+    selecting(["none", "none"]),
+    Err("fettle: `none,none` selects no host: the groups are empty"),
+  )
+  assertEq(
+    selecting(["web:!web"]),
+    Err("fettle: `web:!web` selects no host: `!web` excludes the last of them"),
+  )
   assertEq(
     selecting(["web", "db1", "!web1", "!db", "!web2"]),
-    Err("fettle: `!web2` selects no host: `!web2` excludes the last of them")
+    Err("fettle: `!web2` selects no host: `!web2` excludes the last of them"),
   )
   assertEq(selectedHosts([], ["web1"], _ -> None), Err("fettle: no host or group is named"))

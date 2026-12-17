@@ -13,7 +13,12 @@ member(group: string, user: string, at: int = 1, more: List[(string, Value)] = [
   node("groupMember", group, at, ("user", StrV(user)) :: more)
 
 // The same, declared absent.
-noMember(group: string, user: string, at: int = 1) -> Node = member(group, user, at, [("present", BoolV(false))])
+noMember(group: string, user: string, at: int = 1) -> Node = member(
+  group,
+  user,
+  at,
+  [("present", BoolV(false))],
+)
 
 // A probe's output: the tools, `deploy`'s entry (primary group 1001) and the group `docker` (gid 999)
 // with the members `members`.
@@ -21,7 +26,9 @@ found(tools: string, members: string) -> string =
   s"tools=$tools\npasswd=deploy:x:1001:1001::/home/deploy:/bin/bash\ngroup=docker:x:999:$members\n"
 
 // What the provider finds `n` to need from the probe output `text`.
-memberPlan(n: Node, text: string) -> string = planned(deltaOf(GroupMemberProvider(), n, [printed(text)]))
+memberPlan(n: Node, text: string) -> string = planned(
+  deltaOf(GroupMemberProvider(), n, [printed(text)])
+)
 
 // The steps the provider writes for `n` from the probe output `text`.
 memberSteps(n: Node, text: string) -> string
@@ -30,7 +37,10 @@ memberSteps(n: Node, text: string) -> string
 
 @test("the groupMember probe reads the tools, the user's entry and the group's")
 memberProbe()
-  assertGolden("group-member-probe.txt", probeText(GroupMemberProvider(), member("docker", "deploy")))
+  assertGolden(
+    "group-member-probe.txt",
+    probeText(GroupMemberProvider(), member("docker", "deploy")),
+  )
   assertEq(builtinProvider("groupMember").isDefined, true)
 
 @test("a user not in the group is added by usermod -a -G, or by busybox's addgroup")
@@ -40,11 +50,11 @@ memberAdds()
   assertEq(memberPlan(n, found("shadow", "ana,bo")), "+")
   assertEq(
     memberSteps(n, found("shadow", "ana")),
-    "## usermod -a -G docker deploy\nset -e\nusermod -a -G docker deploy\n## input\n## end\n"
+    "## usermod -a -G docker deploy\nset -e\nusermod -a -G docker deploy\n## input\n## end\n",
   )
   assertEq(
     memberSteps(n, found("busybox", "")),
-    "## addgroup deploy docker\nset -e\naddgroup deploy docker\n## input\n## end\n"
+    "## addgroup deploy docker\nset -e\naddgroup deploy docker\n## input\n## end\n",
   )
 
 @test("a member listed in the group, or whose primary group it is, needs nothing")
@@ -56,8 +66,11 @@ memberInSync()
   assertEq(memberPlan(n, found("shadow", "deployer")), "+")
   // musl's `getent` leaves out an empty member list's `:`.
   assertEq(
-    memberPlan(n, "tools=busybox\npasswd=deploy:x:1001:1001::/home/deploy:/bin/sh\ngroup=docker:x:999\n"),
-    "+"
+    memberPlan(
+      n,
+      "tools=busybox\npasswd=deploy:x:1001:1001::/home/deploy:/bin/sh\ngroup=docker:x:999\n",
+    ),
+    "+",
   )
   val primary = "tools=shadow\npasswd=deploy:x:1001:999::/home/deploy:/bin/bash\ngroup=docker:x:999:\n"
   assertEq(memberPlan(n, primary), "=")
@@ -68,16 +81,19 @@ memberRemoves()
   assertEq(memberPlan(n, found("shadow", "ana,deploy")), "-")
   assertEq(
     memberSteps(n, found("shadow", "deploy")),
-    "## gpasswd -d deploy docker\nset -e\ngpasswd -d deploy docker\n## input\n## end\n"
+    "## gpasswd -d deploy docker\nset -e\ngpasswd -d deploy docker\n## input\n## end\n",
   )
   assertEq(
     memberSteps(n, found("busybox", "deploy")),
-    "## delgroup deploy docker\nset -e\ndelgroup deploy docker\n## input\n## end\n"
+    "## delgroup deploy docker\nset -e\ndelgroup deploy docker\n## input\n## end\n",
   )
   assertEq(memberPlan(n, found("shadow", "ana")), "=")
   // A user or a group the host lacks has no membership to take away.
   assertEq(memberPlan(n, "tools=shadow\npasswd=\ngroup=docker:x:999:ana\n"), "=")
-  assertEq(memberPlan(n, "tools=shadow\npasswd=deploy:x:1001:1001::/home/deploy:/bin/bash\ngroup=\n"), "=")
+  assertEq(
+    memberPlan(n, "tools=shadow\npasswd=deploy:x:1001:1001::/home/deploy:/bin/bash\ngroup=\n"),
+    "=",
+  )
 
 @test("a primary group is never taken away by a groupMember")
 memberPrimaryKept()
@@ -87,30 +103,38 @@ memberPrimaryKept()
   assertEq(memberPlan(noMember("docker", "deploy"), primary + "\n"), why)
   assertEq(memberPlan(noMember("docker", "deploy"), primary + "deploy\n"), why)
 
-@test("a host with neither the shadow utilities nor busybox fails only a membership that must change")
+@test(
+  "a host with neither the shadow utilities nor busybox fails only a membership that must change"
+)
 memberNoTools()
   val tools = "error: the host has neither the shadow utilities (`useradd`) nor busybox's `adduser`"
   assertEq(memberPlan(member("docker", "deploy"), found("none", "")), tools)
   assertEq(memberPlan(noMember("docker", "deploy"), found("none", "deploy")), tools)
   assertEq(memberPlan(member("docker", "deploy"), found("none", "deploy")), "=")
   assertEq(
-    planned(deltaOf(GroupMemberProvider(), member("docker", "deploy"), [Output(2, "", "sh: syntax error")])),
-    "error: the probe failed with status 2: sh: syntax error"
+    planned(
+      deltaOf(
+        GroupMemberProvider(),
+        member("docker", "deploy"),
+        [Output(2, "", "sh: syntax error")],
+      )
+    ),
+    "error: the probe failed with status 2: sh: syntax error",
   )
 
 @test("names that are not user or group names are refused before anything runs")
 memberNames()
   assertEq(
     probeText(GroupMemberProvider(), member("docker", "-o")),
-    "error: `-o` is not a user or group name: a letter or `_`, then letters, digits, `_`, `.` or `-`, at most 32"
+    "error: `-o` is not a user or group name: a letter or `_`, then letters, digits, `_`, `.` or `-`, at most 32",
   )
   assertEq(
     probeText(GroupMemberProvider(), member("a:b", "deploy")),
-    "error: `a:b` is not a user or group name: a letter or `_`, then letters, digits, `_`, `.` or `-`, at most 32"
+    "error: `a:b` is not a user or group name: a letter or `_`, then letters, digits, `_`, `.` or `-`, at most 32",
   )
   assertEq(
     probeText(GroupMemberProvider(), node("groupMember", "docker", 1)),
-    "error: a `groupMember` needs the field `user`"
+    "error: a `groupMember` needs the field `user`",
   )
 
 // The plan of `n` with a probe that found neither `found` lacks, in a graph of `nodes` whose `toApply`
@@ -135,7 +159,10 @@ memberWaits()
   assertEq(waiting(n, [user, n], [user], noUser), "+ no user `deploy` yet")
   assertEq(waiting(n, [group, n], [group], noGroup), "+ no group `docker` yet")
   assertEq(waiting(n, [docker, n], [docker], noGroup), "+ no group `docker` yet")
-  assertEq(waiting(n, [user, group, n], [user, group], neither), "+ no user `deploy` or group `docker` yet")
+  assertEq(
+    waiting(n, [user, group, n], [user, group], neither),
+    "+ no user `deploy` or group `docker` yet",
+  )
   val userError =
     "error: there is no user `deploy` on the host, and a `groupMember` does not create one: declare user \"deploy\""
   val groupError =
@@ -150,7 +177,9 @@ memberWaits()
   // The user is to come but the group is not.
   assertEq(waiting(n, [user, n], [user], neither), groupError)
 
-@test("a membership is its group and its user: one group holds several, and a user's own `groups` is E0465")
+@test(
+  "a membership is its group and its user: one group holds several, and a user's own `groups` is E0465"
+)
 memberGraph()
   val b = GraphBuilder()
   b.add(member("docker", "deploy", 1))
@@ -161,9 +190,12 @@ memberGraph()
   val g = b.finish()
   assertEq(
     g.nodes.map(n -> n.id.shown).mkString("\n"),
-    "groupMember docker deploy\ngroupMember docker ana\ngroupMember adm deploy"
+    "groupMember docker deploy\ngroupMember docker ana\ngroupMember adm deploy",
   )
-  assertEq(errorsOf(b), "5 E0401 `groupMember docker deploy` is declared twice with different fields")
+  assertEq(
+    errorsOf(b),
+    "5 E0401 `groupMember docker deploy` is declared twice with different fields",
+  )
   val beside = (u: List[(string, Value)], more: List[(string, Value)]) ->
     val c = GraphBuilder()
     c.add(node("user", "deploy", 1, u))
@@ -173,7 +205,7 @@ memberGraph()
   val listed: List[(string, Value)] = [("groups", ListV([StrV("sudo")]))]
   assertEq(
     beside(listed, []),
-    "2 E0465 `groupMember docker deploy` puts `deploy` in a group, and `user deploy` declares all its groups with `groups`"
+    "2 E0465 `groupMember docker deploy` puts `deploy` in a group, and `user deploy` declares all its groups with `groups`",
   )
   // Listing the group too still declares all of them twice over; an absent membership as well.
   assertEq(beside([("groups", ListV([StrV("docker")]))], []).contains("E0465"), true)
@@ -184,9 +216,13 @@ memberGraph()
 
 @test("a membership comes after its group and its user, whatever the order declared")
 memberOrder()
-  val g = graphOf([member("docker", "deploy", 1), node("user", "deploy", 2), node("group", "docker", 3)])
+  val g = graphOf(
+    [member("docker", "deploy", 1), node("user", "deploy", 2), node("group", "docker", 3)]
+  )
   assertEq(g.nodes.map(n -> n.id.kind).mkString(" "), "user group groupMember")
-  val other = graphOf([member("docker", "deploy", 1), node("user", "ana", 2), node("group", "adm", 3)])
+  val other = graphOf(
+    [member("docker", "deploy", 1), node("user", "ana", 2), node("group", "adm", 3)]
+  )
   assertEq(other.nodes.map(n -> n.id.kind).mkString(" "), "groupMember user group")
 
 @test("what the checker refuses of a `groupMember`, and its identity in a role")
@@ -198,29 +234,33 @@ memberRejected()
       [
         "role r()", "  groupMember \"docker\"", "    user = \"deploy\"", "  groupMember \"docker\"",
         "    user = \"deploy\"", "    present = false"
-      ]
+      ],
     ].map(c -> errorsIn(c)),
     [
       "main.fettle:2:3 E0245 a `groupMember` needs the field `user`",
       "main.fettle:3:12 E0207 the field `user` of `groupMember` is a `string`, but this is an `int`",
-      "main.fettle:4:3 E0218 `groupMember docker deploy` is declared twice in this role with different fields"
-    ]
+      "main.fettle:4:3 E0218 `groupMember docker deploy` is declared twice in this role with different fields",
+    ],
   )
   assertEq(
     errorsIn(
       [
-        "role r(u: string)", "  groupMember \"docker\"", "    user = \"deploy\"", "  groupMember \"docker\"",
-        "    user = \"ana\"", "  groupMember \"docker\"", "    user = u", "    present = false"
+        "role r(u: string)", "  groupMember \"docker\"", "    user = \"deploy\"",
+        "  groupMember \"docker\"", "    user = \"ana\"", "  groupMember \"docker\"",
+        "    user = u", "    present = false"
       ]
     ),
-    ""
+    "",
   )
 
 @test("a `groupMember` in the language: its name shows its user, its edges its group and its user")
 memberInLanguage()
   assertEq(
     graphText(
-      ["role r()", "  group \"docker\"", "  user \"deploy\"", "  groupMember \"docker\"", "    user = \"deploy\""]
+      [
+        "role r()", "  group \"docker\"", "  user \"deploy\"", "  groupMember \"docker\"",
+        "    user = \"deploy\""
+      ]
     ),
-    "1. group \"docker\"\n2. user \"deploy\"\n3. groupMember \"docker\"\n     user = \"deploy\"\nedges:\n  group docker -> groupMember docker deploy: it adds a member to that group\n  user deploy -> groupMember docker deploy: its `user` names it\n"
+    "1. group \"docker\"\n2. user \"deploy\"\n3. groupMember \"docker\"\n     user = \"deploy\"\nedges:\n  group docker -> groupMember docker deploy: it adds a member to that group\n  user deploy -> groupMember docker deploy: its `user` names it\n",
   )

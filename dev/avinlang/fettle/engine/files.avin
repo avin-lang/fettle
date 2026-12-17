@@ -16,7 +16,7 @@ import dev.avinlang.fettle.graph.{
   Value,
   octalDigits,
   quote as graphQuote,
-  within
+  within,
 }
 
 import dev.avinlang.fettle.kinds.{refusedPurge}
@@ -42,7 +42,9 @@ private pathProbe(path: string, wanted: Option[string]) -> Result[Command, strin
   // `stat` writes the `attrs=` line itself, and the size is trimmed by the shell, not by `tr`.
   val stat = "  stat -c 'attrs=%a %U %G' \"$p\" 2>/dev/null || stat -f 'attrs=%Mp%Lp %Su %Sg' \"$p\" || echo attrs=\n"
   val content = wanted match
-    Some(h) -> s"  if [ \"$$h\" != $h ] && [ \"$$s\" -le $diffLimit ]; then echo --; cat \"$$p\"; fi\n"
+    Some(
+      h
+    ) -> s"  if [ \"$$h\" != $h ] && [ \"$$s\" -le $diffLimit ]; then echo --; cat \"$$p\"; fi\n"
     None -> ""
   Ok(
     Shell(
@@ -81,7 +83,7 @@ private data Found(
     size: long,
     sha256: string,
     target: string,
-    content: Option[string]
+    content: Option[string],
 )
 
 // The probe's output for a path read into what it found; a probe that failed is an error.
@@ -103,7 +105,18 @@ private foundIn(p: Probed) -> Result[Found, string]
   val target = encoding.fromHex(p.value("target")) match
     Ok(bytes) -> string.fromUtf8Lossy(bytes.toArray())
     Err(_) -> ""
-  Ok(Found(kind, mode, owner, group, p.value("size").toLongOption().getOrElse(-1), p.value("sha256"), target, p.rest))
+  Ok(
+    Found(
+      kind,
+      mode,
+      owner,
+      group,
+      p.value("size").toLongOption().getOrElse(-1),
+      p.value("sha256"),
+      target,
+      p.rest,
+    )
+  )
 
 // A field's value as the word a command takes.
 private word(v: Value) -> string = v match
@@ -152,7 +165,10 @@ private kindWords(kind: string) -> string = kind match
 
 // The owner and group of `node` as the plan writes them: `owner root:root`, `owner root`, `group
 // adm`, or nothing.
-private ownership(owner: Option[string], group: Option[string]) -> Option[string] = (owner, group) match
+private ownership(
+    owner: Option[string],
+    group: Option[string],
+) -> Option[string] = (owner, group) match
   (Some(o), Some(g)) -> Some(s"owner $o:$g")
   (Some(o), None) -> Some(s"owner $o")
   (None, Some(g)) -> Some(s"group $g")
@@ -195,11 +211,15 @@ private attributeLines(
     target: string,
     f: Option[Found],
     fallback: long,
-    root: bool
+    root: bool,
 ) -> Result[string, string]
   val out = StringWriter()
-  val owner = text(node, "owner").orElse(if root then f.map(x -> x.owner).filter(o -> o.nonEmpty) else None)
-  val group = text(node, "group").orElse(if root then f.map(x -> x.group).filter(g -> g.nonEmpty) else None)
+  val owner = text(node, "owner").orElse(
+    if root then f.map(x -> x.owner).filter(o -> o.nonEmpty) else None
+  )
+  val group = text(node, "group").orElse(
+    if root then f.map(x -> x.group).filter(g -> g.nonEmpty) else None
+  )
   (owner, group) match
     (Some(o), Some(g)) -> out.write(s"chown ${quote(s"$o:$g")?} $target\n")
     (Some(o), None) -> out.write(s"chown ${quote(o)?} $target\n")
@@ -210,7 +230,11 @@ private attributeLines(
   Ok(out.text)
 
 // The script lines that set only the attributes in `changes` on `target`.
-private changedAttributeLines(node: Node, target: string, changes: Vector[FieldChange]) -> Result[string, string]
+private changedAttributeLines(
+    node: Node,
+    target: string,
+    changes: Vector[FieldChange],
+) -> Result[string, string]
   val out = StringWriter()
   val owner = changes.exists(c -> c.field == "owner")
   val group = changes.exists(c -> c.field == "group")
@@ -220,7 +244,9 @@ private changedAttributeLines(node: Node, target: string, changes: Vector[FieldC
     if owner && g.isDefined then out.write(s"chown ${quote(s"${o.get}:${g.get}")?} $target\n")
     else if owner then out.write(s"chown ${quote(o.get)?} $target\n")
     else out.write(s"chgrp ${quote(g.get)?} $target\n")
-  if changes.exists(c -> c.field == "mode") then out.write(s"chmod ${modeText(modeOf(node).get)} $target\n")
+  if changes.exists(c -> c.field == "mode") then out.write(
+    s"chmod ${modeText(modeOf(node).get)} $target\n"
+  )
   Ok(out.text)
 
 // The directory part of an absolute path: `/etc` of `/etc/hosts`, `/` of `/hosts`.
@@ -261,7 +287,7 @@ private textOf(bytes: Array[byte]) -> Option[string] = string.fromUtf8(bytes) ma
 // The content `node` declares.
 private contentOf(node: Node, ctx: Context) -> Result[Option[Content], string] = (
   node.field("content"),
-  node.field("source")
+  node.field("source"),
 ) match
   (Some(_), Some(_)) -> Err("a file takes `content` or `source`, not both")
   (Some(StrV(t)), None) -> Ok(Some(Content(t.utf8, false, textOf(t.utf8))))
@@ -294,7 +320,9 @@ private validateLine(node: Node) -> Result[Option[string], string] = node.field(
     Ok(Some(s"/bin/sh -c ${quote(t.replace("%s", "\"$1\""))?} fettle \"$$t\" </dev/null"))
   Some(CommandV(program, args, None, false)) ->
     val words = word(StrV(program)) :: args.map(a -> word(a).replace(stagedPath, "%s"))
-    if !words.exists(w -> w.contains("%s")) then return Err("a `validate` command names the file it checks as `%s`")
+    if !words.exists(w -> w.contains("%s")) then return Err(
+      "a `validate` command names the file it checks as `%s`"
+    )
     val out = Buffer[string]()
     for w in words
       val pieces = w.split("%s")
@@ -310,7 +338,9 @@ class FileProvider(): Provider
 
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     val c = if present(node) then contentOf(node, ctx)? else None
-    val wanted = c.filter(x -> !x.secret && x.text.isDefined && x.bytes.length <= diffLimit).map(x -> x.sha256)
+    val wanted = c.filter(
+      x -> !x.secret && x.text.isDefined && x.bytes.length <= diffLimit
+    ).map(x -> x.sha256)
     Ok([pathProbe(node.id.title, wanted)?])
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
@@ -326,7 +356,15 @@ class FileProvider(): Provider
     f.kind match
       "absent" -> Ok(Delta(Create, content.map(c -> c.shown).getOrElse("empty"), [], None, probed))
       "link" ->
-        Ok(Delta(Modify, "replace the symlink with a file", [FieldChange("type", "symlink", "file")], None, probed))
+        Ok(
+          Delta(
+            Modify,
+            "replace the symlink with a file",
+            [FieldChange("type", "symlink", "file")],
+            None,
+            probed,
+          )
+        )
       "file" ->
         val changes = Buffer[FieldChange]()
         var diff: Option[(string, string)] = None
@@ -337,7 +375,7 @@ class FileProvider(): Provider
             val shownDiff = (c.text, f.content) match
               (
                 Some(after),
-                Some(before)
+                Some(before),
               ) if !c.secret && textOf(before.utf8).isDefined && !before.contains("\u{FFFD}") ->
                 Some((before, after))
               _ -> None
@@ -355,10 +393,14 @@ class FileProvider(): Provider
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
     val path = node.id.title
     val p = quote(path)?
-    if delta.op == Remove then return Ok([Step(script(s"rm -f $p\n"), Array.empty[byte](), s"rm -f $p")])
+    if delta.op == Remove then return Ok(
+      [Step(script(s"rm -f $p\n"), Array.empty[byte](), s"rm -f $p")]
+    )
     val content = contentOf(node, ctx)?
     val f = foundIn(delta.current)?
-    val rewrite = delta.op == Create || f.kind == "link" || delta.changes.exists(c -> c.field == "content")
+    val rewrite = delta.op == Create
+      || f.kind == "link"
+      || delta.changes.exists(c -> c.field == "content")
     if !rewrite
       val lines = changedAttributeLines(node, p, delta.changes)?
       return Ok([Step(script(lines), Array.empty[byte](), lines.trim)])
@@ -382,20 +424,26 @@ class FileProvider(): Provider
 class DirectoryProvider(): Provider
   override steady(node: Node) -> bool = true
 
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = Ok([pathProbe(node.id.title, None)?])
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = Ok(
+    [pathProbe(node.id.title, None)?]
+  )
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val (f, probed) = found(outputs)?
     if !present(node)
       if node.field("source").isDefined || node.field("purge") == Some(BoolV(true))
         return Err("a directory declared absent takes neither `source` nor `purge`")
-      if node.field("recurse") == Some(BoolV(true)) then return Err("a directory declared absent takes no `recurse`")
+      if node.field("recurse") == Some(BoolV(true)) then return Err(
+        "a directory declared absent takes no `recurse`"
+      )
       return f.kind match
         "absent" -> Ok(Delta(InSync, "", [], None, probed))
         "dir" -> Ok(Delta(Remove, "", [], None, probed))
         k -> Err(s"the path is ${kindWords(k)}, not a directory")
     node.field("source") match
-      Some(PathV(source)) -> _ = walkTree(source).mapErr(e -> s"the source `$source` cannot be copied: $e")?
+      Some(PathV(source)) -> _ = walkTree(source).mapErr(
+        e -> s"the source `$source` cannot be copied: $e"
+      )?
       _ -> ()
     f.kind match
       "absent" -> Ok(Delta(Create, declaredAttributes(node).mkString(", "), [], None, probed))
@@ -421,7 +469,9 @@ class DirectoryProvider(): Provider
 // The directories a `purge` empties of what no resource declares: its own directory and each
 // subdirectory the directory's `source` tree made (decision 166).
 private purgedDirs(node: Node, g: Graph) -> Vector[string] =
-  [node.id.title] ++ g.nodes.filter(n -> n.id.kind == "directory" && n.tree == node.id.title).map(n -> n.id.title)
+  [node.id.title] ++ g.nodes.filter(
+    n -> n.id.kind == "directory" && n.tree == node.id.title
+  ).map(n -> n.id.title)
 
 // The paths the resources of `g` declare, each keeping itself and what is below it from a `purge`:
 // the title of every resource that is a path on the host, a project's `node_modules`, an archive's
@@ -445,7 +495,9 @@ private declaredPaths(g: Graph) -> Vector[string]
 private data Purged(path: string, dir: bool)
 
 // A path as a plan's line shows it: quoted when it holds a control character.
-private pathShown(p: string) -> string = if p.exists(c -> int(c) < 32 || int(c) == 127) then graphQuote(p) else p
+private pathShown(p: string) -> string = if p.exists(
+  c -> int(c) < 32 || int(c) == 127
+) then graphQuote(p) else p
 
 // What a `purge` of a directory removes: every entry that `purgedDirs` holds and that no resource of
 // the graph declares, at it or below it (decisions 166 to 168). It refuses the directories
@@ -466,7 +518,9 @@ class PurgeProvider(): Provider
       body.write("  for e in \"$d\"/* \"$d\"/.[!.]* \"$d\"/..?*; do\n")
       body.write("    if [ -L \"$e\" ] || [ -e \"$e\" ]; then\n")
       body.write("      if [ -d \"$e\" ] && [ ! -L \"$e\" ]; then t=d; else t=f; fi\n")
-      body.write("      printf 'entry=%s%s\\n' \"$t\" \"$(printf '%s' \"$e\" | od -An -tx1 | tr -d ' \\n')\"\n")
+      body.write(
+        "      printf 'entry=%s%s\\n' \"$t\" \"$(printf '%s' \"$e\" | od -An -tx1 | tr -d ' \\n')\"\n"
+      )
       body.write("    fi\n")
       body.write("  done\n")
       body.write("fi\n")
@@ -505,7 +559,9 @@ private undeclared(node: Node, probed: Probed, ctx: Context) -> Result[Vector[Pu
     if n.id.kind == "archive"
       text(n, "into") match
         Some(into) if dirs.exists(d -> within(d, into)) ->
-          return Err(s"`${n.id.shown}` unpacks into `$into`, whose entries `purge` cannot tell from undeclared ones")
+          return Err(
+            s"`${n.id.shown}` unpacks into `$into`, whose entries `purge` cannot tell from undeclared ones"
+          )
         _ -> ()
   val kept = declaredPaths(g)
   val gone = Buffer[Purged]()
@@ -516,7 +572,9 @@ private undeclared(node: Node, probed: Probed, ctx: Context) -> Result[Vector[Pu
       Err(_) -> return Err("the probe printed an entry that is not hexadecimal")
     val name = path.slice(path.lastIndexOf("/") + 1, path.byteLength)
     if !dirs.contains(parentOf(path)) || name.isEmpty || name == "." || name == ".."
-      return Err(s"the probe printed `${pathShown(path)}`, which is in no directory this purge empties")
+      return Err(
+        s"the probe printed `${pathShown(path)}`, which is in no directory this purge empties"
+      )
     if !kept.exists(p -> within(p, path)) then gone += Purged(path, v.startsWith("d"))
   Ok(gone.toVector.sortBy(p -> p.path))
 
@@ -525,7 +583,9 @@ private undeclared(node: Node, probed: Probed, ctx: Context) -> Result[Vector[Pu
 class SymlinkProvider(): Provider
   override steady(node: Node) -> bool = true
 
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = Ok([pathProbe(node.id.title, None)?])
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = Ok(
+    [pathProbe(node.id.title, None)?]
+  )
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val (f, probed) = found(outputs)?
@@ -541,7 +601,13 @@ class SymlinkProvider(): Provider
       "absent" -> Ok(Delta(Create, s"-> $target", [], None, probed))
       "link" if f.target == target -> Ok(Delta(InSync, "", [], None, probed))
       "link" -> Ok(
-        Delta(Modify, s"target ${f.target} -> $target", [FieldChange("target", f.target, target)], None, probed)
+        Delta(
+          Modify,
+          s"target ${f.target} -> $target",
+          [FieldChange("target", f.target, target)],
+          None,
+          probed,
+        )
       )
       "file" -> Ok(
         Delta(
@@ -549,14 +615,16 @@ class SymlinkProvider(): Provider
           s"replace the file with a symlink to $target",
           [FieldChange("type", "file", "symlink")],
           None,
-          probed
+          probed,
         )
       )
       k -> Err(s"the path is ${kindWords(k)}, not a symlink")
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
     val p = quote(node.id.title)?
-    if delta.op == Remove then return Ok([Step(script(s"rm -f $p\n"), Array.empty[byte](), s"rm -f $p")])
+    if delta.op == Remove then return Ok(
+      [Step(script(s"rm -f $p\n"), Array.empty[byte](), s"rm -f $p")]
+    )
     val target = quote(text(node, "target").getOrElse(""))?
     val line = s"ln -sfn $target $p"
     Ok([Step(script(line + "\n"), Array.empty[byte](), line)])

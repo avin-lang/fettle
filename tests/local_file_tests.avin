@@ -29,7 +29,7 @@ private fifo(file: string) -> string = s"cannot read $file: a FIFO, not a regula
 
 @test(
     "a local read takes a regular file or a link to one, and refuses a directory, a FIFO and a device unopened",
-    timeout: 20
+    timeout: 20,
 )
 localReads()
   val dir = specials("local-reads")
@@ -39,12 +39,18 @@ localReads()
   assertEq(readText(s"$dir/pipe").mapErr(e -> e.message), Err(fifo(s"$dir/pipe")))
   assertEq(readText(s"$dir/link").mapErr(e -> e.message), Err(fifo(s"$dir/link")))
   assertEq(sourceBytes(s"$dir/pipe").map(b -> b.length), Err(fifo(s"$dir/pipe")))
-  assertEq(readText(s"$dir/dir").mapErr(e -> e.message), Err(s"cannot read $dir/dir: is a directory"))
+  assertEq(
+    readText(s"$dir/dir").mapErr(e -> e.message),
+    Err(s"cannot read $dir/dir: is a directory"),
+  )
   assertEq(
     readText("/dev/null").mapErr(e -> e.message),
-    Err("cannot read /dev/null: a character device, not a regular file")
+    Err("cannot read /dev/null: a character device, not a regular file"),
   )
-  assertEq(readText(s"$dir/none").mapErr(e -> e.message), Err(s"cannot read $dir/none: no such file or directory"))
+  assertEq(
+    readText(s"$dir/none").mapErr(e -> e.message),
+    Err(s"cannot read $dir/none: no such file or directory"),
+  )
   assertEq(whyNotFile(s"$dir/plain"), None)
   assertEq(whyNotFile(s"$dir/pipe"), Some("is a FIFO, not a regular file"))
   assertEq(whyNotFile(s"$dir/link"), Some("is a FIFO, not a regular file"))
@@ -61,39 +67,52 @@ localReadUnreadable()
   assertEq(read, Err(s"cannot read $dir/plain: permission denied"))
   _ = fs.removeDirAll(dir)
 
-@test("a file whose source is a FIFO or a directory cannot be planned, and the plan says why", timeout: 20)
+@test(
+    "a file whose source is a FIFO or a directory cannot be planned, and the plan says why",
+    timeout: 20,
+)
 localFileSource()
   val dir = specials("local-file-source")
   val target = s"$dir/target"
   val plan = (source: string) -> planText(
     planWith(engineIn(dir), graphOf([node("file", target, 1, [("source", PathV(source))])])),
-    dir
+    dir,
   ).lines(1)
   assertEq(
     plan(s"$dir/pipe"),
-    s" x file /T/target cannot be planned: the source `/T/pipe` cannot be read: ${fifo("/T/pipe")}"
+    s" x file /T/target cannot be planned: the source `/T/pipe` cannot be read: ${fifo("/T/pipe")}",
   )
   assertEq(
     plan(s"$dir/link"),
-    s" x file /T/target cannot be planned: the source `/T/link` cannot be read: ${fifo("/T/link")}"
+    s" x file /T/target cannot be planned: the source `/T/link` cannot be read: ${fifo("/T/link")}",
   )
   assertEq(
     plan(s"$dir/dir"),
-    " x file /T/target cannot be planned: the source `/T/dir` cannot be read: cannot read /T/dir: is a directory"
+    " x file /T/target cannot be planned: the source `/T/dir` cannot be read: cannot read /T/dir: is a directory",
   )
   _ = fs.removeDirAll(dir)
 
-@test("an archive whose source is a FIFO or a directory cannot be planned, and the plan says why", timeout: 20)
+@test(
+    "an archive whose source is a FIFO or a directory cannot be planned, and the plan says why",
+    timeout: 20,
+)
 localArchiveSource()
   val dir = specials("local-archive-source")
-  val outputs = [printed("type=absent\n"), printed("into=dir\nmissing=\n"), printed("fetcher=curl\n")]
+  val outputs = [
+    printed("type=absent\n"),
+    printed("into=dir\nmissing=\n"),
+    printed("fetcher=curl\n"),
+  ]
   val plan = (source: string) -> planned(
     deltaOf(ArchiveProvider(), archiveFrom("/opt/a.tar", source, sha("x"), "/opt/a"), outputs)
   )
-  assertEq(plan(s"$dir/pipe"), s"error: the source `$dir/pipe` cannot be read: ${fifo(s"$dir/pipe")}")
+  assertEq(
+    plan(s"$dir/pipe"),
+    s"error: the source `$dir/pipe` cannot be read: ${fifo(s"$dir/pipe")}",
+  )
   assertEq(
     plan(s"$dir/dir"),
-    s"error: the source `$dir/dir` cannot be read: cannot read $dir/dir: is a directory"
+    s"error: the source `$dir/dir` cannot be read: cannot read $dir/dir: is a directory",
   )
   _ = fs.removeDirAll(dir)
 
@@ -102,7 +121,7 @@ private siteWith(dir: string, content: string) -> string
   _ = fs.createDirAll(s"$dir/site/files")
   _ = fs.writeText(
     s"$dir/site/main.fettle",
-    s"role r()\n  file \"/tmp/fettle-local-x\"\n    content = $content\n\ngroup here\n  host me at \"localhost\"\n\napply here -> r()\n"
+    s"role r()\n  file \"/tmp/fettle-local-x\"\n    content = $content\n\ngroup here\n  host me at \"localhost\"\n\napply here -> r()\n",
   )
   s"$dir/site"
 
@@ -111,21 +130,36 @@ private checkedErrors(site: string) -> string = load(site) match
   Ok(p) -> checkProject(p).filter(d -> !d.warning).map(d -> shown(d)).mkString("\n")
   Err(e) -> s"not loaded: $e"
 
-@test("`local` of a FIFO, a link to one or a directory is a check error saying what it is", timeout: 20)
+@test(
+    "`local` of a FIFO, a link to one or a directory is a check error saying what it is",
+    timeout: 20,
+)
 localOfSpecial()
   val dir = specials("local-of-special")
   val site = siteWith(dir, "local(\"files/x\")")
   assertEq(process.Command("mkfifo", s"$site/files/x").run().map(s -> s.isSuccess), Ok(true))
-  assertEq(checkedErrors(site), "main.fettle:3:21 E0211 `local` reads `files/x`, which is a FIFO, not a regular file")
+  assertEq(
+    checkedErrors(site),
+    "main.fettle:3:21 E0211 `local` reads `files/x`, which is a FIFO, not a regular file",
+  )
   assertEq(load(site).map(p -> p.read("files/x")), Ok(None))
   _ = fs.remove(s"$site/files/x")
   assertEq(fs.symlink(s"$dir/pipe", s"$site/files/x"), Ok(()))
-  assertEq(checkedErrors(site), "main.fettle:3:21 E0211 `local` reads `files/x`, which is a FIFO, not a regular file")
+  assertEq(
+    checkedErrors(site),
+    "main.fettle:3:21 E0211 `local` reads `files/x`, which is a FIFO, not a regular file",
+  )
   _ = fs.remove(s"$site/files/x")
   _ = fs.createDirAll(s"$site/files/x")
-  assertEq(checkedErrors(site), "main.fettle:3:21 E0211 `local` reads `files/x`, which is a directory")
+  assertEq(
+    checkedErrors(site),
+    "main.fettle:3:21 E0211 `local` reads `files/x`, which is a directory",
+  )
   _ = fs.removeDirAll(s"$site/files/x")
-  assertEq(checkedErrors(site), "main.fettle:3:21 E0211 `local` reads `files/x`, which does not exist")
+  assertEq(
+    checkedErrors(site),
+    "main.fettle:3:21 E0211 `local` reads `files/x`, which does not exist",
+  )
   _ = fs.writeText(s"$site/files/x", "hello\n")
   assertEq(checkedErrors(site), "")
   _ = fs.removeDirAll(dir)
@@ -135,11 +169,11 @@ localSecretFile()
   val dir = specials("local-secret")
   assertEq(
     reveal(SecretV(s"file $dir/pipe", [])),
-    Err(s"the secret file `$dir/pipe` cannot be read: ${fifo(s"$dir/pipe")}")
+    Err(s"the secret file `$dir/pipe` cannot be read: ${fifo(s"$dir/pipe")}"),
   )
   assertEq(
     reveal(SecretV(s"file $dir/dir", [])),
-    Err(s"the secret file `$dir/dir` cannot be read: cannot read $dir/dir: is a directory")
+    Err(s"the secret file `$dir/dir` cannot be read: cannot read $dir/dir: is a directory"),
   )
   _ = fs.removeDirAll(dir)
 
@@ -155,7 +189,10 @@ localPassphraseFile()
   assertEq(why(s"$dir/dir"), s"the vault passphrase file: cannot read $dir/dir: is a directory")
   _ = fs.removeDirAll(dir)
 
-@test("a vault that is a FIFO is a check error, unreadable to a run, and refused by the vault commands", timeout: 20)
+@test(
+    "a vault that is a FIFO is a check error, unreadable to a run, and refused by the vault commands",
+    timeout: 20,
+)
 localVaultFifo()
   val dir = specials("local-vault")
   val typed: @sendable (string) -> Result[string, string] = _ -> Ok("typed")
@@ -164,9 +201,12 @@ localVaultFifo()
   assertEq(process.Command("mkfifo", s"$site/s.vault").run().map(s -> s.isSuccess), Ok(true))
   assertEq(
     checkedErrors(site),
-    "main.fettle:3:28 E0250 `secret.vault` reads `s.vault`, which is a FIFO, not a regular file"
+    "main.fettle:3:28 E0250 `secret.vault` reads `s.vault`, which is a FIFO, not a regular file",
   )
-  assertEq(Vaults(site, src, true).names("s.vault"), Unreadable(s"cannot be read: ${fifo(s"$site/s.vault")}"))
+  assertEq(
+    Vaults(site, src, true).names("s.vault"),
+    Unreadable(s"cannot be read: ${fifo(s"$site/s.vault")}"),
+  )
   assertEq(view(s"$dir/pipe", src), Err(fifo(s"$dir/pipe")))
   assertEq(encrypt(s"$dir/pipe", src), Err(fifo(s"$dir/pipe")))
   assertEq(encrypt(s"$dir/dir", src), Err(s"cannot read $dir/dir: is a directory"))

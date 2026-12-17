@@ -31,7 +31,9 @@ stateDir(root: bool, testState: Option[string] = process.env(testStateVariable))
 // Whether `n` names one directory and nothing else: letters, digits, `-`, `_` and `.`, not `.` or `..`.
 private plainName(n: string) -> bool =
   n.nonEmpty && n != "." && n != ".." && n.forall(c ->
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+    (
+      c >= 'a' && c <= 'z'
+    ) || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
   )
 
 // Where the pending record is kept on a host, in its state directory (`stateDir`).
@@ -126,7 +128,7 @@ lockScript(file: string, holder: string, waitSeconds: long) -> Result[string, st
       "fi",
       s"printf '%s\\n' $h >\"$f\"",
       "echo 'fettle-lock: taken'",
-      "cat >/dev/null"
+      "cat >/dev/null",
     ].mkString("\n")
   )
 
@@ -152,15 +154,21 @@ takeLock(
     file: string,
     holder: string,
     wait: Duration,
-    onWait: (string) -> unit
+    onWait: (string) -> unit,
 ) -> Result[HostLock, string] =
-  if t.thisMachine then localLock(file, holder, wait, onWait) else heldLock(t, file, holder, wait, onWait)
+  if t.thisMachine then localLock(file, holder, wait, onWait) else heldLock(
+    t,
+    file,
+    holder,
+    wait,
+    onWait,
+  )
 
 private cannotLock(why: string) -> string = s"its apply lock cannot be taken: $why"
 
 private heldLock(t: Transport, file: string, holder: string, wait: Duration, onWait: (string) -> unit) -> Result[
   HostLock,
-  string
+  string,
 ]
   val script = lockScript(file, holder, wait.toSeconds).mapErr(e -> cannotLock(e))?
   val h = t.hold(script, Array.empty[byte]()).mapErr(e -> cannotLock(e.reason))?
@@ -187,14 +195,22 @@ private heldLock(t: Transport, file: string, holder: string, wait: Duration, onW
 
 // A path on this machine, a leading `~/` standing for the home directory.
 localPath(file: string) -> string =
-  if file.startsWith("~/") then process.env("HOME").getOrElse("") + file.slice(1, file.byteLength) else file
+  if file.startsWith("~/") then process.env("HOME").getOrElse("") + file.slice(
+    1,
+    file.byteLength,
+  ) else file
 
 // The first line of what `file` holds, empty where it cannot be read.
 private firstLine(file: string) -> string = fs.readText(file).map(
   t -> t.split('\n').headOption.getOrElse("")
 ).getOrElse("")
 
-private localLock(file: string, holder: string, wait: Duration, onWait: (string) -> unit) -> Result[HostLock, string]
+private localLock(
+    file: string,
+    holder: string,
+    wait: Duration,
+    onWait: (string) -> unit,
+) -> Result[HostLock, string]
   val path = localPath(file)
   val dir = path.slice(0, path.lastIndexOf('/'))
   fs.createDirAll(dir).mapErr(e -> cannotLock(e.message))?
@@ -218,13 +234,19 @@ private localLock(file: string, holder: string, wait: Duration, onWait: (string)
 class LockedTransport(
     private val inner: Transport,
     first: HostLock,
-    private val take: () -> Result[HostLock, string]
+    private val take: () -> Result[HostLock, string],
 ): Transport
   private var lock: Option[HostLock] = Some(first)
 
-  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] = inner.run(script, input)
+  override run(
+      script: string,
+      input: Array[byte],
+  ) -> Result[Ran, TransportError] = inner.run(script, input)
 
-  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError] = inner.hold(script, input)
+  override hold(
+      script: string,
+      input: Array[byte],
+  ) -> Result[Holding, TransportError] = inner.hold(script, input)
 
   override thisMachine -> bool = inner.thisMachine
 
@@ -245,7 +267,7 @@ class LockedTransport(
 // `t` with the apply lock on `file` taken (`takeLock`) and held until it is closed, or why it was not.
 locked(t: Transport, file: string, holder: string, wait: Duration, onWait: (string) -> unit) -> Result[
   LockedTransport,
-  string
+  string,
 ]
   val first = takeLock(t, file, holder, wait, onWait)?
   Ok(LockedTransport(t, first, () -> takeLock(t, file, holder, wait, onWait)))

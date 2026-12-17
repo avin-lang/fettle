@@ -3,9 +3,10 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.transport.{
-  BecomeRefused, BecomeTransport, Broken, Doas, ExitCode, KilledBy, LocalTransport, NeedsPassword, NeedsTerminal,
-  NoBecome, NotInstalled, NotPermitted, OtherRefusal, Ran, Sudo, SudoPassword, Transport, TransportError, WrongPassword,
-  afterMarker, becomeScript, indexOfBytes, passwordLine, refusalOf, refusalText
+  BecomeRefused, BecomeTransport, Broken, Doas, ExitCode, KilledBy, LocalTransport, NeedsPassword,
+  NeedsTerminal, NoBecome, NotInstalled, NotPermitted, OtherRefusal, Ran, Sudo, SudoPassword,
+  Transport, TransportError, WrongPassword, afterMarker, becomeScript, indexOfBytes, passwordLine,
+  refusalOf, refusalText
 }
 
 // A transport that records what it was asked to run and answers `answer` for it.
@@ -50,7 +51,7 @@ fakeSudo(requiretty: bool = false) -> FakeSudo
     "  fi",
     "fi",
     "exec \"$@\"",
-    ""
+    "",
   ].mkString("\n")
   _ = fs.writeText(dir + "/sudo", fake)
   _ = fs.writeText(dir + "/doas", fake)
@@ -62,7 +63,10 @@ class FakeSudo(val dir: string, val requiretty: bool): Transport
 
   private prefix -> string = s"PATH='$dir':$$PATH\nexport PATH\n${if requiretty then "FETTLE_FAKE_REQUIRETTY=1\nexport FETTLE_FAKE_REQUIRETTY\n" else ""}"
 
-  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] = local.run(prefix + script, input)
+  override run(
+      script: string,
+      input: Array[byte],
+  ) -> Result[Ran, TransportError] = local.run(prefix + script, input)
 
   // `script` run as if on a terminal: sudo's tty check passes.
   onTerminal(script: string, input: Array[byte]) -> Result[Ran, TransportError] =
@@ -78,21 +82,33 @@ failedWith(code: int, err: string) -> Ran = Ran(ExitCode(code), Array.empty[byte
 // One MiB of every byte value, over and over, a line end and NUL among them.
 mebibyte() -> Array[byte] = Array.tabulate(1048576, i -> byte((i * 7 + i / 256) % 256))
 
-@test("become scripts: sudo -n, sudo -k -S -p '', doas -n, each with the user, the marker and the script quoted once")
+@test(
+  "become scripts: sudo -n, sudo -k -S -p '', doas -n, each with the user, the marker and the script quoted once"
+)
 becomeScripts()
   assertEq(
     becomeScript(Sudo, "root", "id -un", "M"),
-    Ok("exec sudo -n -u root -- /bin/sh -c 'printf '\\''%s\\n'\\'' M >&2\nexec /bin/sh -c \"$1\"' fettle 'id -un'")
+    Ok(
+      "exec sudo -n -u root -- /bin/sh -c 'printf '\\''%s\\n'\\'' M >&2\nexec /bin/sh -c \"$1\"' fettle 'id -un'"
+    ),
   )
   assertEq(
     becomeScript(SudoPassword("pw"), "root", "true", "M").map(
       s -> s.startsWith("exec sudo -k -S -p '' -u root -- /bin/sh -c ")
     ),
-    Ok(true)
+    Ok(true),
   )
-  assertEq(becomeScript(Doas, "postgres", "true", "M").map(s -> s.startsWith("exec doas -n -u postgres -- ")), Ok(true))
+  assertEq(
+    becomeScript(Doas, "postgres", "true", "M").map(
+      s -> s.startsWith("exec doas -n -u postgres -- ")
+    ),
+    Ok(true),
+  )
   assertEq(becomeScript(NoBecome, "root", "echo hi", "M"), Ok("echo hi"))
-  assertEq(becomeScript(Sudo, "o'brien", "true", "M").map(s -> s.contains("-u 'o'\\''brien'")), Ok(true))
+  assertEq(
+    becomeScript(Sudo, "o'brien", "true", "M").map(s -> s.contains("-u 'o'\\''brien'")),
+    Ok(true),
+  )
   assertEq(becomeScript(Sudo, "root", "a\u{0}b", "M").isErr, true)
   assertEq(becomeScript(Sudo, "", "true", "M").map(s -> s.contains("-u '' --")), Ok(true))
 
@@ -121,12 +137,18 @@ markers()
   assertEq(after.err, "sudo: lecture\nscript err\n")
   assertEq(after.out, "out")
   assertEq(after.ending, ExitCode(3))
-  assertEq(afterMarker(Ran(ExitCode(0), Array.empty[byte](), "MARK\n".utf8), "MARK").map(r -> r.stderr.length), Some(0))
+  assertEq(
+    afterMarker(
+      Ran(ExitCode(0), Array.empty[byte](), "MARK\n".utf8),
+      "MARK",
+    ).map(r -> r.stderr.length),
+    Some(0),
+  )
   assertEq(afterMarker(failedWith(1, "sudo: a password is required\n"), "MARK"), None)
   // Only the first marker line is taken: a script that prints it again keeps its own.
   assertEq(
     afterMarker(Ran(ExitCode(0), Array.empty[byte](), "MARK\nMARK\n".utf8), "MARK").map(r -> r.err),
-    Some("MARK\n")
+    Some("MARK\n"),
   )
   // A marker without its line end is not the marker.
   assertEq(afterMarker(failedWith(1, "MARK"), "MARK"), None)
@@ -135,18 +157,31 @@ markers()
 refusals()
   assertEq(refusalOf(failedWith(1, "sudo: a password is required\n")), NeedsPassword)
   assertEq(
-    refusalOf(failedWith(1, "sudo: a terminal is required to read the password; either use the -S option\n")),
-    NeedsPassword
+    refusalOf(
+      failedWith(1, "sudo: a terminal is required to read the password; either use the -S option\n")
+    ),
+    NeedsPassword,
   )
   assertEq(refusalOf(failedWith(1, "doas: Authorization required\n")), NeedsPassword)
   assertEq(refusalOf(failedWith(1, "doas: Authentication required\n")), NeedsPassword)
-  assertEq(refusalOf(failedWith(1, "Sorry, try again.\nsudo: 1 incorrect password attempt\n")), WrongPassword)
-  assertEq(refusalOf(failedWith(1, "sudo: no password was provided\n")), WrongPassword)
-  assertEq(refusalOf(failedWith(1, "sudo: sorry, you must have a tty to run sudo\n")), NeedsTerminal)
-  assertEq(refusalOf(failedWith(1, "bob is not in the sudoers file.  This incident will be reported.\n")), NotPermitted)
   assertEq(
-    refusalOf(failedWith(1, "Sorry, user bob is not allowed to execute '/bin/sh' as root on web1.\n")),
-    NotPermitted
+    refusalOf(failedWith(1, "Sorry, try again.\nsudo: 1 incorrect password attempt\n")),
+    WrongPassword,
+  )
+  assertEq(refusalOf(failedWith(1, "sudo: no password was provided\n")), WrongPassword)
+  assertEq(
+    refusalOf(failedWith(1, "sudo: sorry, you must have a tty to run sudo\n")),
+    NeedsTerminal,
+  )
+  assertEq(
+    refusalOf(failedWith(1, "bob is not in the sudoers file.  This incident will be reported.\n")),
+    NotPermitted,
+  )
+  assertEq(
+    refusalOf(
+      failedWith(1, "Sorry, user bob is not allowed to execute '/bin/sh' as root on web1.\n")
+    ),
+    NotPermitted,
   )
   assertEq(refusalOf(failedWith(1, "Sorry, user bob may not run sudo on web1.\n")), NotPermitted)
   assertEq(refusalOf(failedWith(1, "doas: Operation not permitted\n")), NotPermitted)
@@ -157,19 +192,31 @@ refusals()
 @test("why sudo-rs refused, read from what it printed (Ubuntu 26.04's sudo, as recorded there)")
 sudoRsRefusals()
   // `sudo -n` where a password is needed.
-  assertEq(refusalOf(failedWith(1, "sudo: interactive authentication is required\n")), NeedsPassword)
+  assertEq(
+    refusalOf(failedWith(1, "sudo: interactive authentication is required\n")),
+    NeedsPassword,
+  )
   // `sudo -S` given a wrong password, then the end of its input.
   assertEq(
     refusalOf(
-      failedWith(1, "sudo: Authentication failed, try again.\nsudo: Authentication required but not attempted\n")
+      failedWith(
+        1,
+        "sudo: Authentication failed, try again.\nsudo: Authentication required but not attempted\n",
+      )
     ),
-    WrongPassword
+    WrongPassword,
   )
   assertEq(refusalOf(failedWith(1, "sudo: Authentication failed, try again.\n")), WrongPassword)
   // `sudo -S` given no password at all is not a wrong one.
-  assertEq(refusalOf(failedWith(1, "sudo: Authentication required but not attempted\n")), NeedsPassword)
+  assertEq(
+    refusalOf(failedWith(1, "sudo: Authentication required but not attempted\n")),
+    NeedsPassword,
+  )
   // A user with no sudoers rule, or none for this command or target user.
-  assertEq(refusalOf(failedWith(1, "sudo: I'm sorry bob. I'm afraid I can't do that\n")), NotPermitted)
+  assertEq(
+    refusalOf(failedWith(1, "sudo: I'm sorry bob. I'm afraid I can't do that\n")),
+    NotPermitted,
+  )
   // A target user the host does not have says only that.
   assertEq(refusalOf(failedWith(1, "sudo: user 'no-such-user' not found\n")), OtherRefusal)
   // sudo-rs knows no `requiretty`: it warns about the setting and runs, so nothing here is a terminal
@@ -178,10 +225,10 @@ sudoRsRefusals()
     refusalOf(
       failedWith(
         1,
-        "/etc/sudoers.d/x:2:18: unknown setting: 'requiretty'\nsudo: I'm sorry bob. I'm afraid I can't do that\n"
+        "/etc/sudoers.d/x:2:18: unknown setting: 'requiretty'\nsudo: I'm sorry bob. I'm afraid I can't do that\n",
       )
     ),
-    NotPermitted
+    NotPermitted,
   )
 
 @test("a refusal's message says what to do about it")
@@ -189,17 +236,23 @@ refusalMessages()
   val r = failedWith(1, "sudo: a password is required\n")
   assertEq(refusalText(Sudo, "root", NeedsPassword, r).contains("use `SudoPassword(…)`"), true)
   assertEq(refusalText(Doas, "root", NeedsPassword, r).contains("nopass"), true)
-  assertEq(refusalText(SudoPassword("x"), "root", WrongPassword, r).startsWith("sudo refused the password"), true)
+  assertEq(
+    refusalText(SudoPassword("x"), "root", WrongPassword, r).startsWith("sudo refused the password"),
+    true,
+  )
   assertEq(refusalText(Sudo, "root", NeedsTerminal, r).contains("requiretty"), true)
   assertEq(
     refusalText(Doas, "pg", NotPermitted, r),
-    "the login user may not use doas to run as `pg` (sudo: a password is required)"
+    "the login user may not use doas to run as `pg` (sudo: a password is required)",
   )
   assertEq(
     refusalText(Sudo, "root", NotInstalled, failedWith(127, "")),
-    "sudo is not installed on the host (exited with status 127)"
+    "sudo is not installed on the host (exited with status 127)",
   )
-  assertEq(refusalText(SudoPassword("hunter2"), "root", WrongPassword, r).contains("hunter2"), false)
+  assertEq(
+    refusalText(SudoPassword("hunter2"), "root", WrongPassword, r).contains("hunter2"),
+    false,
+  )
 
 @test("NoBecome passes the script and its input through untouched")
 noBecome()
@@ -233,7 +286,9 @@ passwordChecked()
   assertEq(rec.inputs(1).toVector, "right\ndata".utf8.toVector)
   assertEq(rec.inputs(2).toVector, "right\n".utf8.toVector)
 
-@test("become through a fake sudo: the script runs, its output and exit code come back, the marker is gone")
+@test(
+  "become through a fake sudo: the script runs, its output and exit code come back, the marker is gone"
+)
 throughFakeSudo()
   val fake = fakeSudo()
   val t = BecomeTransport(fake, Sudo)
@@ -245,10 +300,15 @@ throughFakeSudo()
   assertEq(t.run("printf '%s' \"$0\"", Array.empty[byte]()).map(x -> x.out), Ok("/bin/sh"))
   assertEq(t.run("printf 'é 日本 🙂'", Array.empty[byte]()).map(x -> x.out), Ok("é 日本 🙂"))
   assertEq(t.run("echo 'it'\\''s'", Array.empty[byte]()).map(x -> x.out), Ok("it's\n"))
-  assertEq(BecomeTransport(fake, Doas).run("echo doas", Array.empty[byte]()).map(x -> x.out), Ok("doas\n"))
+  assertEq(
+    BecomeTransport(fake, Doas).run("echo doas", Array.empty[byte]()).map(x -> x.out),
+    Ok("doas\n"),
+  )
   _ = fake.close()
 
-@test("become through a fake sudo with a password: the script's input arrives intact after the password line")
+@test(
+  "become through a fake sudo with a password: the script's input arrives intact after the password line"
+)
 fakeSudoPassword()
   val fake = fakeSudo()
   val t = BecomeTransport(fake, SudoPassword("right"))
@@ -284,13 +344,25 @@ fakeRequiretty()
   assertEq(r.ending, ExitCode(3))
   // Once sudo has asked for a terminal, every later run goes through one.
   assertEq(t.run("printf x", Array.empty[byte]()).map(x -> x.out), Ok("x"))
-  val pw = BecomeTransport(fake, SudoPassword("right"), "root", Some((s, i) -> fake.onTerminal(s, i)))
+  val pw = BecomeTransport(
+    fake,
+    SudoPassword("right"),
+    "root",
+    Some((s, i) -> fake.onTerminal(s, i)),
+  )
   assertEq(pw.run("cat", mebibyte()).map(x -> x.stdout.length), Ok(1048576))
   assertEq(pw.run("cat", "right\n".utf8).map(x -> x.out), Ok("right\n"))
-  val wrong = BecomeTransport(fake, SudoPassword("wrong"), "root", Some((s, i) -> fake.onTerminal(s, i)))
+  val wrong = BecomeTransport(
+    fake,
+    SudoPassword("wrong"),
+    "root",
+    Some((s, i) -> fake.onTerminal(s, i)),
+  )
   assertEq(
-    wrong.run("true", Array.empty[byte]()).map(x -> x.out).mapErr(e -> e.reason.contains("refused the password")),
-    Err(true)
+    wrong.run("true", Array.empty[byte]()).map(x -> x.out).mapErr(
+      e -> e.reason.contains("refused the password")
+    ),
+    Err(true),
   )
   _ = fake.close()
 
@@ -308,5 +380,5 @@ becomeCloses()
   assertEq(t.close(), Ok(()))
   assertEq(
     inner.run("true", Array.empty[byte]()).map(r -> r.succeeded),
-    Err(TransportError("local: the transport is closed", Broken))
+    Err(TransportError("local: the transport is closed", Broken)),
   )

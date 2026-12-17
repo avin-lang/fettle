@@ -3,15 +3,15 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  Engine, HostnameProvider, MountProvider, Provider, SysctlProvider, TimezoneProvider, fstabWords, spacedValue,
-  sysctlFile, sysctlFileText, sysctlFileValue, zoneOfLink
+  Engine, HostnameProvider, MountProvider, Provider, SysctlProvider, TimezoneProvider, fstabWords,
+  spacedValue, sysctlFile, sysctlFileText, sysctlFileValue, zoneOfLink
 }
 
 import dev.avinlang.fettle.graph.{BoolV, CommandV, IntV, Node, StrV, Value}
 
 import dev.avinlang.fettle.kinds.{
-  BoolT, IntT, PathT, StringT, hostnameError, kindNamed, mountNumberError, mountPointError, mountWordError,
-  sysctlKeyError, sysctlPath, sysctlValueError, timezoneError
+  BoolT, IntT, PathT, StringT, hostnameError, kindNamed, mountNumberError, mountPointError,
+  mountWordError, sysctlKeyError, sysctlPath, sysctlValueError, timezoneError
 }
 
 // The kinds of the host's base settings (decision 236), `sysctl`, `hostname`, `timezone` and
@@ -91,7 +91,7 @@ private baseEngine(dir: string) -> Engine = Engine(
   StubTransport(dir),
   testContext(),
   pendingIn(dir),
-  baseProviders(dir)
+  baseProviders(dir),
 )
 
 // The plan's lines for `nodes` on the stub host `dir`, without its heading.
@@ -124,7 +124,13 @@ baseNeeds(p: Provider, n: Node, text: string) -> string = planned(
 
 // The checker's errors for a role holding `body`.
 baseDiags(body: Vector[string]) -> string = diagsOf(
-  ["role r()"] ++ body.map(l -> s"  $l") ++ ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+  ["role r()"] ++ body.map(l -> s"  $l") ++ [
+    "",
+    "group web",
+    "  host web1 at \"10.0.0.1\"",
+    "",
+    "apply web -> r()",
+  ]
 )
 
 // A `sysctl` setting `key` to `value`, with `more` fields.
@@ -151,15 +157,29 @@ baseSchemas()
   assertEq((t.refType, t.title == StringT, t.fields.isEmpty), ("Timezone", true, true))
   val m = kindNamed("mount").get
   assertEq((m.refType, m.title == PathT), ("Mount", true))
-  assertEq(m.fields.map(f -> f.name).mkString(" "), "src fstype options dump passno mounted present")
+  assertEq(
+    m.fields.map(f -> f.name).mkString(" "),
+    "src fstype options dump passno mounted present",
+  )
   assertEq(m.fields.map(f -> f.default).mkString(" "), "  defaults 0 0 true true")
   assertEq((m.field("dump").get.kind == IntT, m.field("mounted").get.kind == BoolT), (true, true))
   for k in [s, h, t, m]
-    assertEq((k.name, k.actions.isEmpty, k.fields.exists(f -> f.required || f.secret)), (k.name, true, false))
+    assertEq(
+      (k.name, k.actions.isEmpty, k.fields.exists(f -> f.required || f.secret)),
+      (k.name, true, false),
+    )
 
-@test("a sysctl key is words of letters, digits and `_-:@+` joined by single dots, a `/` the dot of a name")
+@test(
+  "a sysctl key is words of letters, digits and `_-:@+` joined by single dots, a `/` the dot of a name"
+)
 sysctlKeys()
-  for ok in ["net.ipv4.ip_forward", "vm.swappiness", "kernel.core_pattern", "net.ipv4.conf.eth0/100.forwarding", "a"]
+  for ok in [
+    "net.ipv4.ip_forward",
+    "vm.swappiness",
+    "kernel.core_pattern",
+    "net.ipv4.conf.eth0/100.forwarding",
+    "a",
+  ]
     assertEq((ok, sysctlKeyError(ok)), (ok, None))
   for bad in [
     "",
@@ -172,25 +192,27 @@ sysctlKeys()
     "net/ipv4/ip_forward",
     "a./.b",
     "x.a//b",
-    "a.$(x)"
+    "a.$(x)",
   ]
     assertEq((bad, sysctlKeyError(bad).isDefined), (bad, true))
   assertEq(
     sysctlKeyError("vm swappiness"),
     Some(
       "`vm swappiness` is not a kernel setting: a sysctl key is words joined by dots (`net.ipv4.ip_forward`), of letters, digits and `_-:@+`"
-    )
+    ),
   )
   assertEq(
     sysctlKeyError("net/ipv4/ip_forward"),
     Some(
       "`net/ipv4/ip_forward` is written with slashes: write a sysctl key with dots, as `sysctl -a` lists it (`net.ipv4.ip_forward`)"
-    )
+    ),
   )
   assertEq(sysctlPath("net.ipv4.ip_forward"), "net/ipv4/ip_forward")
   assertEq(sysctlPath("net.ipv4.conf.eth0/100.forwarding"), "net/ipv4/conf/eth0.100/forwarding")
 
-@test("a sysctl's value is one line, not empty; several values compare with single spaces between them")
+@test(
+  "a sysctl's value is one line, not empty; several values compare with single spaces between them"
+)
 sysctlValues()
   assertEq(sysctlValueError("1"), None)
   assertEq(sysctlValueError("4096\t87380 6291456"), None)
@@ -198,17 +220,20 @@ sysctlValues()
   assertEq(sysctlValueError("  "), Some("`value` is empty, and a kernel setting is set to a value"))
   assertEq(
     sysctlValueError("1\n2"),
-    Some("`value` is one line of text, and this holds a line end or a control character")
+    Some("`value` is one line of text, and this holds a line end or a control character"),
   )
   assertEq(spacedValue(" 4096\t87380   6291456 \n"), "4096 87380 6291456")
-  assertEq(sysctlFile("/etc/sysctl.d", "vm.swappiness"), "/etc/sysctl.d/99-fettle-vm.swappiness.conf")
+  assertEq(
+    sysctlFile("/etc/sysctl.d", "vm.swappiness"),
+    "/etc/sysctl.d/99-fettle-vm.swappiness.conf",
+  )
   assertEq(
     sysctlFile("/etc/sysctl.d", "net.ipv4.conf.eth0/100.forwarding"),
-    "/etc/sysctl.d/99-fettle-net.ipv4.conf.eth0.100.forwarding.conf"
+    "/etc/sysctl.d/99-fettle-net.ipv4.conf.eth0.100.forwarding.conf",
   )
   assertEq(
     sysctlFileText("net.ipv4.tcp_rmem", "4096  87380\t6291456"),
-    "# Managed by fettle (sysctl net.ipv4.tcp_rmem): changes made here are overwritten.\nnet.ipv4.tcp_rmem = 4096 87380 6291456\n"
+    "# Managed by fettle (sysctl net.ipv4.tcp_rmem): changes made here are overwritten.\nnet.ipv4.tcp_rmem = 4096 87380 6291456\n",
   )
   assertEq(sysctlFileValue("# c\nvm.swappiness=10\n", "vm.swappiness"), Some("10"))
   assertEq(sysctlFileValue(" vm.swappiness =  10 \n", "vm.swappiness"), Some("10"))
@@ -216,9 +241,28 @@ sysctlValues()
 
 @test("a host name is dot-joined labels of letters, digits and `-`, at most 64 characters")
 hostNames()
-  for ok in ["web1", "WEB-1", "web1.example.com", "a", "0", "a".repeat(63), s"${"a".repeat(31)}.${"b".repeat(32)}"]
+  for ok in [
+    "web1",
+    "WEB-1",
+    "web1.example.com",
+    "a",
+    "0",
+    "a".repeat(63),
+    s"${"a".repeat(31)}.${"b".repeat(32)}",
+  ]
     assertEq((ok, hostnameError(ok)), (ok, None))
-  for bad in ["", "-web", "web-", "web_1", "web 1", "web..x", ".web", "web.", s"${"a".repeat(64)}", "wéb"]
+  for bad in [
+    "",
+    "-web",
+    "web-",
+    "web_1",
+    "web 1",
+    "web..x",
+    ".web",
+    "web.",
+    s"${"a".repeat(64)}",
+    "wéb",
+  ]
     assertEq((bad, hostnameError(bad).isDefined), (bad, true))
   val wide = s"${"a".repeat(32)}.${"b".repeat(32)}"
   assertEq(hostnameError(wide), Some(s"`$wide` is longer than a host name's 64 characters"))
@@ -226,18 +270,37 @@ hostNames()
     hostnameError("web_1"),
     Some(
       "`web_1` is not a host name: labels of letters, digits and `-`, joined by dots, none beginning or ending with `-`"
-    )
+    ),
   )
 
-@test("a time zone is named as under /usr/share/zoneinfo: words of letters, digits and `_-+` joined by slashes")
+@test(
+  "a time zone is named as under /usr/share/zoneinfo: words of letters, digits and `_-+` joined by slashes"
+)
 zoneNames()
-  for ok in ["UTC", "America/Montreal", "America/Argentina/Buenos_Aires", "Etc/GMT+5", "Etc/GMT-14", "EST5EDT"]
+  for ok in [
+    "UTC",
+    "America/Montreal",
+    "America/Argentina/Buenos_Aires",
+    "Etc/GMT+5",
+    "Etc/GMT-14",
+    "EST5EDT",
+  ]
     assertEq((ok, timezoneError(ok)), (ok, None))
-  for bad in ["", "/UTC", "UTC/", "Europe//Paris", "../etc/passwd", "Europe/Pa ris", "Europe\\Paris"]
+  for bad in [
+    "",
+    "/UTC",
+    "UTC/",
+    "Europe//Paris",
+    "../etc/passwd",
+    "Europe/Pa ris",
+    "Europe\\Paris",
+  ]
     assertEq((bad, timezoneError(bad).isDefined), (bad, true))
   assertEq(
     timezoneError("../x"),
-    Some("`../x` is not a time zone: a zone is named as under /usr/share/zoneinfo (`UTC`, `Europe/Paris`)")
+    Some(
+      "`../x` is not a time zone: a zone is named as under /usr/share/zoneinfo (`UTC`, `Europe/Paris`)"
+    ),
   )
   assertEq(zoneOfLink("/usr/share/zoneinfo/Europe/Paris"), "Europe/Paris")
   assertEq(zoneOfLink("../usr/share/zoneinfo/Etc/UTC"), "Etc/UTC")
@@ -247,22 +310,35 @@ zoneNames()
 mountWords()
   assertEq(mountWordError("src", "UUID=1234-ABCD"), None)
   assertEq(mountWordError("options", "noatime,nofail"), None)
-  assertEq(mountWordError("src", ""), Some("`src` is empty, and it is a field of the mount's /etc/fstab line"))
+  assertEq(
+    mountWordError("src", ""),
+    Some("`src` is empty, and it is a field of the mount's /etc/fstab line"),
+  )
   assertEq(
     mountWordError("options", "a b"),
-    Some("`options` is one word of the mount's /etc/fstab line, and `a b` holds white space or a `#`")
+    Some(
+      "`options` is one word of the mount's /etc/fstab line, and `a b` holds white space or a `#`"
+    ),
   )
   assertEq(mountWordError("fstype", "ext4#x").isDefined, true)
   assertEq(mountPointError("/data"), None)
   assertEq(
     mountPointError("/my data"),
-    Some("`/my data` holds white space, a `#` or a `\\`, which a mount point's /etc/fstab line cannot hold as written")
+    Some(
+      "`/my data` holds white space, a `#` or a `\\`, which a mount point's /etc/fstab line cannot hold as written"
+    ),
   )
   assertEq(mountPointError("/a\\b").isDefined, true)
   assertEq(mountNumberError("passno", 2), None)
   assertEq(mountNumberError("dump", -1), Some("`dump` is 0 or more, and this is -1"))
-  assertEq(fstabWords("/dev/vdb\t/data  ext4 defaults"), ["/dev/vdb", "/data", "ext4", "defaults", "0", "0"])
-  assertEq(fstabWords("/dev/vdb /data ext4 defaults 1"), ["/dev/vdb", "/data", "ext4", "defaults", "1", "0"])
+  assertEq(
+    fstabWords("/dev/vdb\t/data  ext4 defaults"),
+    ["/dev/vdb", "/data", "ext4", "defaults", "0", "0"],
+  )
+  assertEq(
+    fstabWords("/dev/vdb /data ext4 defaults 1"),
+    ["/dev/vdb", "/data", "ext4", "defaults", "1", "0"],
+  )
 
 // --- the checker -----------------------------------------------------------------------------------
 
@@ -276,11 +352,11 @@ baseChecks()
   assertEq(
     baseDiags(
       [
-        "mount \"/data\"", "  src = \"UUID=1234\"", "  fstype = \"ext4\"", "  options = \"noatime,nofail\"",
-        "  passno = 2", "  mounted = false"
+        "mount \"/data\"", "  src = \"UUID=1234\"", "  fstype = \"ext4\"",
+        "  options = \"noatime,nofail\"", "  passno = 2", "  mounted = false"
       ]
     ),
-    ""
+    "",
   )
   assertEq(baseDiags(["mount \"/data\"", "  present = false"]), "")
   // A role's parameter may share a kind's name, as the example's `timezone` does.
@@ -294,88 +370,112 @@ baseChecks()
         "group web",
         "  host web1 at \"10.0.0.1\"",
         "",
-        "apply web -> base(\"web1\", \"UTC\")"
+        "apply web -> base(\"web1\", \"UTC\")",
       ]
     ),
-    ""
+    "",
   )
   assertEq(
-    graphText(["role r()", "  sysctl \"vm.swappiness\"", "    value = \"10\"", "  hostname \"web1\""]),
-    "1. sysctl \"vm.swappiness\"\n     value = \"10\"\n2. hostname \"web1\"\n"
+    graphText(
+      ["role r()", "  sysctl \"vm.swappiness\"", "    value = \"10\"", "  hostname \"web1\""]
+    ),
+    "1. sysctl \"vm.swappiness\"\n     value = \"10\"\n2. hostname \"web1\"\n",
   )
 
-@test("the checker refuses a key, value, host name, zone or mount it can see is wrong (E0299 to E0302)")
+@test(
+  "the checker refuses a key, value, host name, zone or mount it can see is wrong (E0299 to E0302)"
+)
 baseRefusals()
   assertEq(
     baseDiags(["sysctl \"vm swappiness\"", "  value = \"1\""]),
-    "main.fettle:2:10 E0299 `vm swappiness` is not a kernel setting: a sysctl key is words joined by dots (`net.ipv4.ip_forward`), of letters, digits and `_-:@+`"
+    "main.fettle:2:10 E0299 `vm swappiness` is not a kernel setting: a sysctl key is words joined by dots (`net.ipv4.ip_forward`), of letters, digits and `_-:@+`",
   )
   assertEq(
     baseDiags(["sysctl \"vm.swappiness\"", "  value = \"\""]),
-    "main.fettle:3:13 E0299 `value` is empty, and a kernel setting is set to a value"
+    "main.fettle:3:13 E0299 `value` is empty, and a kernel setting is set to a value",
   )
   assertEq(
     baseDiags(["sysctl \"vm.swappiness\"", "  value = \"1\\n2\""]),
-    "main.fettle:3:13 E0299 `value` is one line of text, and this holds a line end or a control character"
+    "main.fettle:3:13 E0299 `value` is one line of text, and this holds a line end or a control character",
   )
   assertEq(
     baseDiags(["sysctl \"vm.swappiness\"", "  value = 10"]),
-    "main.fettle:3:13 E0207 the field `value` of `sysctl` is a `string`, but this is an `int`"
+    "main.fettle:3:13 E0207 the field `value` of `sysctl` is a `string`, but this is an `int`",
   )
   assertEq(
     baseDiags(["hostname \"web_1\""]),
-    "main.fettle:2:12 E0300 `web_1` is not a host name: labels of letters, digits and `-`, joined by dots, none beginning or ending with `-`"
+    "main.fettle:2:12 E0300 `web_1` is not a host name: labels of letters, digits and `-`, joined by dots, none beginning or ending with `-`",
   )
   assertEq(
     baseDiags(["timezone \"Europe/Pa ris\""]),
-    "main.fettle:2:12 E0301 `Europe/Pa ris` is not a time zone: a zone is named as under /usr/share/zoneinfo (`UTC`, `Europe/Paris`)"
+    "main.fettle:2:12 E0301 `Europe/Pa ris` is not a time zone: a zone is named as under /usr/share/zoneinfo (`UTC`, `Europe/Paris`)",
   )
   assertEq(
     baseDiags(["mount \"/my data\"", "  src = \"/dev/vdb\"", "  fstype = \"ext4\""]),
-    "main.fettle:2:9 E0302 `/my data` holds white space, a `#` or a `\\`, which a mount point's /etc/fstab line cannot hold as written"
+    "main.fettle:2:9 E0302 `/my data` holds white space, a `#` or a `\\`, which a mount point's /etc/fstab line cannot hold as written",
   )
   assertEq(
-    baseDiags(["mount \"/data\"", "  src = \"/dev/vdb\"", "  fstype = \"ext4\"", "  options = \"a b\""]),
-    "main.fettle:5:15 E0302 `options` is one word of the mount's /etc/fstab line, and `a b` holds white space or a `#`"
+    baseDiags(
+      ["mount \"/data\"", "  src = \"/dev/vdb\"", "  fstype = \"ext4\"", "  options = \"a b\""]
+    ),
+    "main.fettle:5:15 E0302 `options` is one word of the mount's /etc/fstab line, and `a b` holds white space or a `#`",
   )
   assertEq(
     baseDiags(["mount \"/data\"", "  src = \"\"", "  fstype = \"ext4\""]),
-    "main.fettle:3:11 E0302 `src` is empty, and it is a field of the mount's /etc/fstab line"
+    "main.fettle:3:11 E0302 `src` is empty, and it is a field of the mount's /etc/fstab line",
   )
   assertEq(
     baseDiags(["mount \"/data\"", "  src = \"/dev/vdb\"", "  fstype = \"ext4\"", "  passno = -1"]),
-    "main.fettle:5:14 E0302 `passno` is 0 or more, and this is -1"
+    "main.fettle:5:14 E0302 `passno` is 0 or more, and this is -1",
   )
   assertEq(
     baseDiags(["mount \"/data\"", "  present = false", "  mounted = true"]),
-    "main.fettle:4:5 E0302 a mount declared `present = false` loses its /etc/fstab line and is unmounted, so it cannot be `mounted = true`"
+    "main.fettle:4:5 E0302 a mount declared `present = false` loses its /etc/fstab line and is unmounted, so it cannot be `mounted = true`",
   )
   // A title or a value the program computes is the provider's to check.
   assertEq(baseDiags(["val k = \"vm swappiness\"", "sysctl \"${k}\"", "  value = \"1\""]), "")
 
-@test("the checker asks a sysctl for its value and a mount for its src and fstype, unless declared absent")
+@test(
+  "the checker asks a sysctl for its value and a mount for its src and fstype, unless declared absent"
+)
 baseNeedsFields()
-  assertEq(baseDiags(["sysctl \"vm.swappiness\""]), "main.fettle:2:3 E0245 a `sysctl` needs the field `value`")
+  assertEq(
+    baseDiags(["sysctl \"vm.swappiness\""]),
+    "main.fettle:2:3 E0245 a `sysctl` needs the field `value`",
+  )
   assertEq(
     baseDiags(["sysctl \"vm.swappiness\"", "  present = true"]),
-    "main.fettle:2:3 E0245 a `sysctl` needs the field `value`"
+    "main.fettle:2:3 E0245 a `sysctl` needs the field `value`",
   )
   assertEq(
     baseDiags(["mount \"/data\""]),
-    "main.fettle:2:3 E0245 a `mount` needs the field `src`\nmain.fettle:2:3 E0245 a `mount` needs the field `fstype`"
+    "main.fettle:2:3 E0245 a `mount` needs the field `src`\nmain.fettle:2:3 E0245 a `mount` needs the field `fstype`",
   )
   assertEq(
     baseDiags(["mount \"/data\"", "  src = \"/dev/vdb\"", "  mounted = false"]),
-    "main.fettle:2:3 E0245 a `mount` needs the field `fstype`"
+    "main.fettle:2:3 E0245 a `mount` needs the field `fstype`",
   )
-  assertEq(baseDiags(["hostname \"web1\"", "  name = \"x\""]).contains("E0202 `hostname` has no field `name`"), true)
+  assertEq(
+    baseDiags(
+      ["hostname \"web1\"", "  name = \"x\""]
+    ).contains("E0202 `hostname` has no field `name`"),
+    true,
+  )
 
 @test("a kind of the program's own may not take a base setting's name (E0276)")
 baseNamesTaken()
   for k in ["sysctl", "hostname", "timezone", "mount", "locale"]
     assertEq(
-      errorsIn([s"kind $k(n: string)", "  probe = cmd\"true\"", "  ok = true", "  apply = cmd\"true\"", "  show = n"]),
-      s"main.fettle:1:1 E0276 `$k` is a built-in resource kind, so a `kind` cannot be named so"
+      errorsIn(
+        [
+          s"kind $k(n: string)",
+          "  probe = cmd\"true\"",
+          "  ok = true",
+          "  apply = cmd\"true\"",
+          "  show = n",
+        ]
+      ),
+      s"main.fettle:1:1 E0276 `$k` is a built-in resource kind, so a `kind` cannot be named so",
     )
 
 @test("the README's program checks clean and is in its canonical form")
@@ -384,7 +484,10 @@ readmeProgramChecks()
   val fence = "```fettle\n"
   val start = readme.indexOf(fence)
   assert(start >= 0)
-  val text = readme.slice(start + fence.byteLength, readme.indexOf("```\n", start + fence.byteLength))
+  val text = readme.slice(
+    start + fence.byteLength,
+    readme.indexOf("```\n", start + fence.byteLength),
+  )
   assert(text.contains("apply web -> nginx(\"example.com\")\n"))
   assertEq(projectDiags([("main.fettle", text)]), "")
   assertEq(reformat(text), text)
@@ -407,10 +510,10 @@ documentedKindChecks()
         "group web",
         "  host web1 at \"10.0.0.1\"",
         "",
-        "apply web -> tools()"
+        "apply web -> tools()",
       ]
     ),
-    ""
+    "",
   )
 
 // --- the order a mount puts paths in ---------------------------------------------------------------
@@ -430,7 +533,7 @@ mountOrder()
       "    src = \"/dev/vdb\"",
       "    fstype = \"ext4\"",
       "  file \"/database\"",
-      "    content = \"y\""
+      "    content = \"y\"",
     ]
   )
   // The file on /data/www after that mount, which is after /data's; /data's own directory (the
@@ -439,17 +542,17 @@ mountOrder()
     g.lines.filter(l -> l.startsWith("  ") && l.contains("->")).mkString("\n"),
     "  directory /data -> file /data/www/index.html: it is in that directory\n" + "  mount /data/www -> file /data/www/index.html: it is on the file system mounted there\n"
       + "  mount /data -> directory /data: it is on the file system mounted there\n"
-      + "  mount /data -> mount /data/www: it is on the file system mounted there"
+      + "  mount /data -> mount /data/www: it is on the file system mounted there",
   )
   assertEq(
     g.lines.filter(l -> l.nonEmpty && "0123456789".contains(l.take(1))).mkString("\n"),
-    "1. mount \"/data\"\n2. directory \"/data\"\n3. mount \"/data/www\"\n4. file \"/data/www/index.html\"\n5. file \"/database\""
+    "1. mount \"/data\"\n2. directory \"/data\"\n3. mount \"/data/www\"\n4. file \"/data/www/index.html\"\n5. file \"/database\"",
   )
   // A mount of `/` holds every path, and is not after itself.
   val root = graphText(
     [
-      "role r()", "  file \"/etc/x\"", "    content = \"x\"", "  mount \"/\"", "    src = \"/dev/vda1\"",
-      "    fstype = \"ext4\""
+      "role r()", "  file \"/etc/x\"", "    content = \"x\"", "  mount \"/\"",
+      "    src = \"/dev/vda1\"", "    fstype = \"ext4\""
     ]
   )
   assertEq(root.contains("  mount / -> file /etc/x: it is on the file system mounted there"), true)
@@ -466,46 +569,61 @@ sysctlDeltas()
   assertEq(baseNeeds(p, n, "proc=yes\nknown=yes\nrunning=60\nfile=no\n"), "+ 60 -> 10")
   assertEq(baseNeeds(p, n, s"proc=yes\nknown=yes\nrunning=60\nfile=yes\n--\n$file"), "~ 60 -> 10")
   assertEq(baseNeeds(p, n, "proc=yes\nknown=yes\nrunning=10\nfile=no\n"), "+ 10 at boot")
-  assertEq(baseNeeds(p, n, "proc=yes\nknown=yes\nrunning=10\nfile=yes\n--\nvm.swappiness = 10\n"), "~ 10 at boot")
+  assertEq(
+    baseNeeds(p, n, "proc=yes\nknown=yes\nrunning=10\nfile=yes\n--\nvm.swappiness = 10\n"),
+    "~ 10 at boot",
+  )
   // Several values compare with single spaces, however the kernel separates them.
   val rmem = setting("net.ipv4.tcp_rmem", "4096 87380 6291456")
   val rfile = sysctlFileText("net.ipv4.tcp_rmem", "4096 87380 6291456")
-  assertEq(baseNeeds(p, rmem, s"proc=yes\nknown=yes\nrunning=4096\t87380\t6291456 \nfile=yes\n--\n$rfile"), "=")
+  assertEq(
+    baseNeeds(p, rmem, s"proc=yes\nknown=yes\nrunning=4096\t87380\t6291456 \nfile=yes\n--\n$rfile"),
+    "=",
+  )
   // A setting the running kernel does not have cannot be planned, unless something before it may
   // load what makes it.
   assertEq(
-    baseNeeds(p, setting("net.bridge.bridge-nf-call-iptables", "1"), "proc=yes\nknown=no\nfile=no\n"),
-    "error: the running kernel has no setting `net.bridge.bridge-nf-call-iptables` (no /proc/sys/net/bridge/bridge-nf-call-iptables)"
+    baseNeeds(
+      p,
+      setting("net.bridge.bridge-nf-call-iptables", "1"),
+      "proc=yes\nknown=no\nfile=no\n",
+    ),
+    "error: the running kernel has no setting `net.bridge.bridge-nf-call-iptables` (no /proc/sys/net/bridge/bridge-nf-call-iptables)",
   )
   val bridge = setting("net.bridge.bridge-nf-call-iptables", "1")
-  val modprobe = node("command", "br_netfilter", 1, [("run", CommandV("modprobe br_netfilter", [], None, true))])
+  val modprobe = node(
+    "command",
+    "br_netfilter",
+    1,
+    [("run", CommandV("modprobe br_netfilter", [], None, true))],
+  )
   val ctx = contextOn("debian12", graphOf([modprobe, bridge]))
   ctx.toApply += modprobe.id
   assertEq(
     planned(deltaOf(p, bridge, stubbed("proc=yes\nknown=no\nfile=no\n"), ctx)),
-    "+ 1 (not in the running kernel yet)"
+    "+ 1 (not in the running kernel yet)",
   )
   // A host with no /proc/sys has no settings to set.
   assertEq(
     baseNeeds(p, n, "proc=no\nknown=no\nfile=no\n"),
-    "error: this host has no /proc/sys, so it has no kernel settings fettle can set"
+    "error: this host has no /proc/sys, so it has no kernel settings fettle can set",
   )
   // Declared absent: only the drop-in goes.
   val gone = setting("vm.swappiness", "10", [("present", BoolV(false))])
   assertEq(
     baseNeeds(p, gone, s"proc=yes\nknown=yes\nrunning=10\nfile=yes\n--\n$file"),
-    "- remove /etc/sysctl.d/99-fettle-vm.swappiness.conf"
+    "- remove /etc/sysctl.d/99-fettle-vm.swappiness.conf",
   )
   assertEq(baseNeeds(p, gone, "proc=yes\nknown=yes\nrunning=10\nfile=no\n"), "=")
   // A key or a value computed wrong is refused at plan in the checker's words.
   assertEq(probeText(p, setting("vm swappiness", "1")).contains("is not a kernel setting"), true)
   assertEq(
     baseNeeds(p, setting("vm.swappiness", ""), "proc=yes\nknown=yes\nrunning=60\nfile=no\n"),
-    "error: `value` is empty, and a kernel setting is set to a value"
+    "error: `value` is empty, and a kernel setting is set to a value",
   )
   assertEq(
     baseNeeds(p, node("sysctl", "vm.swappiness", 1), "proc=yes\nknown=yes\nrunning=60\nfile=no\n"),
-    "error: a `sysctl` needs the field `value`"
+    "error: a `sysctl` needs the field `value`",
   )
 
 @test("sysctl: a setting is set in the running kernel and its drop-in, then there is nothing to do")
@@ -513,16 +631,28 @@ sysctlApplies()
   val dir = baseHost("sysctl-apply", true)
   put(dir, "proc/vm/swappiness", "60")
   put(dir, "proc/net/ipv4/tcp_rmem", "4096\t131072\t6291456")
-  val nodes: Vector[Node] = [setting("vm.swappiness", "10"), setting("net.ipv4.tcp_rmem", "4096 87380 6291456")]
+  val nodes: Vector[Node] = [
+    setting("vm.swappiness", "10"),
+    setting("net.ipv4.tcp_rmem", "4096 87380 6291456"),
+  ]
   assertEq(
     basePlan(dir, true, nodes),
-    [" + sysctl vm.swappiness 60 -> 10", " + sysctl net.ipv4.tcp_rmem 4096 131072 6291456 -> 4096 87380 6291456"]
+    [
+      " + sysctl vm.swappiness 60 -> 10",
+      " + sysctl net.ipv4.tcp_rmem 4096 131072 6291456 -> 4096 87380 6291456",
+    ],
   )
   assertEq(baseApply(dir, true, nodes), "changed changed")
   assertEq(textAt(s"$dir/proc/vm/swappiness"), "10\n")
   assertEq(textAt(s"$dir/proc/net/ipv4/tcp_rmem"), "4096 87380 6291456\n")
-  assertEq(textAt(s"$dir/sysctl.d/99-fettle-vm.swappiness.conf"), sysctlFileText("vm.swappiness", "10"))
-  assertEq(shOut(s"ls -l ${sq(dir)}/sysctl.d/99-fettle-vm.swappiness.conf").startsWith("-rw-r--r--"), true)
+  assertEq(
+    textAt(s"$dir/sysctl.d/99-fettle-vm.swappiness.conf"),
+    sysctlFileText("vm.swappiness", "10"),
+  )
+  assertEq(
+    shOut(s"ls -l ${sq(dir)}/sysctl.d/99-fettle-vm.swappiness.conf").startsWith("-rw-r--r--"),
+    true,
+  )
   assertEq(baseSettled(dir, true, nodes), true)
   // A running value changed by hand is set back, the drop-in left as it is.
   put(dir, "proc/vm/swappiness", "30")
@@ -532,10 +662,16 @@ sysctlApplies()
   put(dir, "sysctl.d/99-fettle-vm.swappiness.conf", "vm.swappiness = 30")
   assertEq(basePlan(dir, true, nodes), [" ~ sysctl vm.swappiness 10 at boot"])
   assertEq(baseApply(dir, true, nodes), "changed ok")
-  assertEq(textAt(s"$dir/sysctl.d/99-fettle-vm.swappiness.conf"), sysctlFileText("vm.swappiness", "10"))
+  assertEq(
+    textAt(s"$dir/sysctl.d/99-fettle-vm.swappiness.conf"),
+    sysctlFileText("vm.swappiness", "10"),
+  )
   // Declared absent, its drop-in goes and the running value stays.
   val gone: Vector[Node] = [setting("vm.swappiness", "10", [("present", BoolV(false))])]
-  assertEq(basePlan(dir, true, gone), [" - sysctl vm.swappiness remove /T/sysctl.d/99-fettle-vm.swappiness.conf"])
+  assertEq(
+    basePlan(dir, true, gone),
+    [" - sysctl vm.swappiness remove /T/sysctl.d/99-fettle-vm.swappiness.conf"],
+  )
   assertEq(baseApply(dir, true, gone), "changed")
   assertEq(fs.exists(s"$dir/sysctl.d/99-fettle-vm.swappiness.conf"), false)
   assertEq(textAt(s"$dir/proc/vm/swappiness"), "10\n")
@@ -563,17 +699,20 @@ hostnameDeltas()
   assertEq(baseNeeds(p, n, "kernel=yes\nrunning=web1\nfile=yes\nsaved=web1\nctl=yes\n"), "=")
   assertEq(
     baseNeeds(p, n, "kernel=yes\nrunning=localhost\nfile=yes\nsaved=localhost\nctl=yes\n"),
-    "~ localhost -> web1"
+    "~ localhost -> web1",
   )
-  assertEq(baseNeeds(p, n, "kernel=yes\nrunning=web1\nfile=yes\nsaved=old\nctl=no\n"), "~ web1 at boot")
+  assertEq(
+    baseNeeds(p, n, "kernel=yes\nrunning=web1\nfile=yes\nsaved=old\nctl=no\n"),
+    "~ web1 at boot",
+  )
   assertEq(baseNeeds(p, n, "kernel=yes\nrunning=web1\nfile=no\nctl=no\n"), "~ web1 at boot")
   assertEq(
     baseNeeds(p, n, "kernel=no\nfile=no\nctl=no\n"),
-    "error: this host has no /proc/sys/kernel/hostname, and fettle sets the host name of Linux hosts"
+    "error: this host has no /proc/sys/kernel/hostname, and fettle sets the host name of Linux hosts",
   )
   assertEq(
     probeText(p, node("hostname", "web_1", 1)),
-    "error: `web_1` is not a host name: labels of letters, digits and `-`, joined by dots, none beginning or ending with `-`"
+    "error: `web_1` is not a host name: labels of letters, digits and `-`, joined by dots, none beginning or ending with `-`",
   )
 
 @test("hostname: on systemd hostnamectl sets both names; elsewhere the file and `hostname` do")
@@ -594,12 +733,14 @@ hostnameApplies()
     assertEq(baseApply(dir, systemd, nodes), "changed")
     assertEq(
       logOf(dir),
-      if systemd then "hostnamectl set-hostname web1\nhostnamectl set-hostname web1\n" else "hostname web1\n"
+      if systemd then "hostnamectl set-hostname web1\nhostnamectl set-hostname web1\n" else "hostname web1\n",
     )
     assertEq(textAt(s"$dir/hostname"), "web1\n")
     _ = fs.removeDirAll(dir)
 
-@test("hostname: on systemd with /etc/hostname a mount point (a container's), the file is written in place")
+@test(
+  "hostname: on systemd with /etc/hostname a mount point (a container's), the file is written in place"
+)
 hostnameBound()
   val dir = baseHost("hostname-bound", true)
   put(dir, "kernel-hostname", "localhost")
@@ -622,25 +763,35 @@ timezoneDeltas()
   val n = node("timezone", "Europe/Paris", 1)
   val have = "data=yes\nzone=yes\n"
   assertEq(baseNeeds(p, n, have + "link=/usr/share/zoneinfo/Europe/Paris\nfile=no\nctl=yes\n"), "=")
-  assertEq(baseNeeds(p, n, have + "link=../usr/share/zoneinfo/Europe/Paris\nfile=yes\nsaved=Europe/Paris\n"), "=")
+  assertEq(
+    baseNeeds(
+      p,
+      n,
+      have + "link=../usr/share/zoneinfo/Europe/Paris\nfile=yes\nsaved=Europe/Paris\n",
+    ),
+    "=",
+  )
   assertEq(baseNeeds(p, n, have + "copy=yes\nsame=yes\nfile=no\n"), "=")
   assertEq(
     baseNeeds(p, n, have + "link=/usr/share/zoneinfo/Etc/UTC\nfile=yes\nsaved=Etc/UTC\n"),
-    "~ Etc/UTC -> Europe/Paris"
+    "~ Etc/UTC -> Europe/Paris",
   )
-  assertEq(baseNeeds(p, n, have + "copy=yes\nsame=no\nfile=no\n"), "~ a copy of another zone -> Europe/Paris")
+  assertEq(
+    baseNeeds(p, n, have + "copy=yes\nsame=no\nfile=no\n"),
+    "~ a copy of another zone -> Europe/Paris",
+  )
   assertEq(baseNeeds(p, n, have + "none=yes\nfile=no\n"), "~ none -> Europe/Paris")
   assertEq(
     baseNeeds(p, n, have + "link=/usr/share/zoneinfo/Europe/Paris\nfile=yes\nsaved=Etc/UTC\n"),
-    "~ Etc/UTC -> Europe/Paris"
+    "~ Etc/UTC -> Europe/Paris",
   )
   assertEq(
     baseNeeds(p, node("timezone", "Europe/Pariss", 1), "data=yes\nzone=no\nnone=yes\nfile=no\n"),
-    "error: there is no time zone `Europe/Pariss` in /usr/share/zoneinfo"
+    "error: there is no time zone `Europe/Pariss` in /usr/share/zoneinfo",
   )
   assertEq(
     baseNeeds(p, n, "data=no\nzone=no\nnone=yes\nfile=no\n"),
-    "error: this host has no time zone data (/usr/share/zoneinfo): install the package `tzdata` before it"
+    "error: this host has no time zone data (/usr/share/zoneinfo): install the package `tzdata` before it",
   )
   // With a package before it still to install, the zone data may come with it (decision 229).
   val tzdata = node("package", "tzdata", 1)
@@ -648,10 +799,12 @@ timezoneDeltas()
   ctx.toApply += tzdata.id
   assertEq(
     planned(deltaOf(p, n, stubbed("data=no\nzone=no\nnone=yes\nfile=no\n"), ctx)),
-    "~ none -> Europe/Paris (tzdata is not installed yet)"
+    "~ none -> Europe/Paris (tzdata is not installed yet)",
   )
 
-@test("timezone: on systemd timedatectl links the zone; elsewhere `ln -sf` does, and /etc/timezone follows")
+@test(
+  "timezone: on systemd timedatectl links the zone; elsewhere `ln -sf` does, and /etc/timezone follows"
+)
 timezoneApplies()
   for systemd in [true, false]
     val dir = baseHost(s"timezone-$systemd", systemd)
@@ -669,7 +822,10 @@ timezoneApplies()
   val dir = baseHost("timezone-copy", false)
   _ = shOut(s"cp ${sq(dir)}/zoneinfo/UTC ${sq(dir)}/localtime")
   val nodes: Vector[Node] = [node("timezone", "Europe/Paris", 1)]
-  assertEq(basePlan(dir, false, nodes), [" ~ timezone Europe/Paris a copy of another zone -> Europe/Paris"])
+  assertEq(
+    basePlan(dir, false, nodes),
+    [" ~ timezone Europe/Paris a copy of another zone -> Europe/Paris"],
+  )
   assertEq(baseApply(dir, false, nodes), "changed")
   assertEq(fs.exists(s"$dir/timezone"), false)
   assertEq(baseSettled(dir, false, nodes), true)
@@ -678,7 +834,9 @@ timezoneApplies()
   assertEq(baseSettled(dir, false, [node("timezone", "UTC", 1)]), true)
   _ = fs.removeDirAll(dir)
 
-@test("timezone: with tzdata still to install, the zone waits for it, and fails saying so if it never comes")
+@test(
+  "timezone: with tzdata still to install, the zone waits for it, and fails saying so if it never comes"
+)
 timezoneWaitsForData()
   val dir = baseHost("timezone-nodata", false, zones = false)
   val pkg = node("package", "tzdata", 1)
@@ -696,8 +854,8 @@ timezoneWaitsForData()
   assertEq(
     basePlan(dir, false, [zone]),
     [
-      " x timezone UTC cannot be planned: this host has no time zone data (/T/zoneinfo): install the package `tzdata` before it"
-    ]
+      " x timezone UTC cannot be planned: this host has no time zone data (/T/zoneinfo): install the package `tzdata` before it",
+    ],
   )
   _ = fs.removeDirAll(dir)
 
@@ -708,24 +866,39 @@ mountDeltas()
   val p = MountProvider()
   val n = mountOf("/data", "/dev/vdb", "ext4")
   val line = "line=/dev/vdb /data ext4 defaults 0 0\nlines=1\n"
-  assertEq(baseNeeds(p, n, s"dir=yes\n${line}table=yes\nmounted=yes\nsource=/dev/vdb\ntype=ext4\n"), "=")
+  assertEq(
+    baseNeeds(p, n, s"dir=yes\n${line}table=yes\nmounted=yes\nsource=/dev/vdb\ntype=ext4\n"),
+    "=",
+  )
   assertEq(baseNeeds(p, n, "dir=no\nlines=0\ntable=yes\nmounted=no\n"), "+ /dev/vdb (ext4), mount")
   assertEq(baseNeeds(p, n, s"dir=yes\n${line}table=yes\nmounted=no\n"), "~ mount")
   assertEq(
     baseNeeds(p, n, "dir=yes\nline=/dev/vdb /data ext4 defaults\nlines=1\ntable=yes\nmounted=yes\n"),
-    "="
+    "=",
   )
   assertEq(
-    baseNeeds(p, n, "dir=yes\nline=/dev/vdb /data ext4 noatime 0 0\nlines=1\ntable=yes\nmounted=yes\n"),
-    "~ change /etc/fstab, remount"
+    baseNeeds(
+      p,
+      n,
+      "dir=yes\nline=/dev/vdb /data ext4 noatime 0 0\nlines=1\ntable=yes\nmounted=yes\n",
+    ),
+    "~ change /etc/fstab, remount",
   )
   assertEq(
-    baseNeeds(p, n, "dir=yes\nline=/dev/vdc /data ext4 defaults 0 0\nlines=1\ntable=yes\nmounted=yes\n"),
-    "~ change /etc/fstab, unmount and mount again"
+    baseNeeds(
+      p,
+      n,
+      "dir=yes\nline=/dev/vdc /data ext4 defaults 0 0\nlines=1\ntable=yes\nmounted=yes\n",
+    ),
+    "~ change /etc/fstab, unmount and mount again",
   )
   assertEq(
-    baseNeeds(p, n, s"dir=yes\nline=/dev/vdb /data ext4 defaults 0 0\nlines=2\ntable=yes\nmounted=yes\n"),
-    "~ change /etc/fstab"
+    baseNeeds(
+      p,
+      n,
+      s"dir=yes\nline=/dev/vdb /data ext4 defaults 0 0\nlines=2\ntable=yes\nmounted=yes\n",
+    ),
+    "~ change /etc/fstab",
   )
   assertEq(baseNeeds(p, n, "dir=yes\nlines=0\ntable=yes\nmounted=yes\n"), "+ /dev/vdb (ext4)")
   val down = mountOf("/data", "/dev/vdb", "ext4", [("mounted", BoolV(false))])
@@ -733,38 +906,47 @@ mountDeltas()
   assertEq(baseNeeds(p, down, s"dir=yes\n${line}table=yes\nmounted=no\n"), "=")
   assertEq(baseNeeds(p, down, "dir=no\nlines=0\ntable=yes\nmounted=no\n"), "+ /dev/vdb (ext4)")
   val gone = node("mount", "/data", 1, [("present", BoolV(false))])
-  assertEq(baseNeeds(p, gone, s"dir=yes\n${line}table=yes\nmounted=yes\n"), "- remove from /etc/fstab, unmount")
+  assertEq(
+    baseNeeds(p, gone, s"dir=yes\n${line}table=yes\nmounted=yes\n"),
+    "- remove from /etc/fstab, unmount",
+  )
   assertEq(baseNeeds(p, gone, "dir=yes\nlines=0\ntable=yes\nmounted=yes\n"), "- unmount")
   assertEq(baseNeeds(p, gone, "dir=yes\nlines=0\ntable=yes\nmounted=no\n"), "=")
   assertEq(
     baseNeeds(p, n, "dir=yes\nlines=0\ntable=no\n"),
-    "error: this host has no /proc/mounts to say what is mounted"
+    "error: this host has no /proc/mounts to say what is mounted",
   )
   // What the checker refuses written out, refused at plan when computed.
   assertEq(
     probeText(p, node("mount", "/data", 1, [("src", StrV("/dev/vdb"))])),
-    "error: a `mount` needs the field `fstype`"
+    "error: a `mount` needs the field `fstype`",
   )
   assertEq(
     probeText(p, mountOf("/data", "/dev/vdb", "ext4", [("dump", IntV(-1))])),
-    "error: `dump` is 0 or more, and this is -1"
+    "error: `dump` is 0 or more, and this is -1",
   )
   assertEq(
     probeText(p, node("mount", "/data", 1, [("present", BoolV(false)), ("mounted", BoolV(true))])),
-    "error: a mount declared `present = false` loses its /etc/fstab line and is unmounted, so it cannot be `mounted = true`"
+    "error: a mount declared `present = false` loses its /etc/fstab line and is unmounted, so it cannot be `mounted = true`",
   )
 
 @test("mount: a mount gets its fstab line and its mount point and is mounted, the other lines kept")
 mountApplies()
   val dir = baseHost("mount-apply", true)
-  put(dir, "fstab", "# static file system information\nUUID=1 / ext4 errors=remount-ro 0 1\n/swapfile none swap sw 0 0")
+  put(
+    dir,
+    "fstab",
+    "# static file system information\nUUID=1 / ext4 errors=remount-ro 0 1\n/swapfile none swap sw 0 0",
+  )
   val data = s"$dir/data"
-  val nodes: Vector[Node] = [mountOf(data, "/dev/vdb", "ext4", [("options", StrV("noatime")), ("passno", IntV(2))])]
+  val nodes: Vector[Node] = [
+    mountOf(data, "/dev/vdb", "ext4", [("options", StrV("noatime")), ("passno", IntV(2))]),
+  ]
   assertEq(basePlan(dir, true, nodes), [" + mount /T/data /dev/vdb (ext4), mount"])
   assertEq(baseApply(dir, true, nodes), "changed")
   assertEq(
     textAt(s"$dir/fstab"),
-    s"# static file system information\nUUID=1 / ext4 errors=remount-ro 0 1\n/swapfile none swap sw 0 0\n/dev/vdb $data ext4 noatime 0 2\n"
+    s"# static file system information\nUUID=1 / ext4 errors=remount-ro 0 1\n/swapfile none swap sw 0 0\n/dev/vdb $data ext4 noatime 0 2\n",
   )
   assertEq(fs.isDir(data), true)
   assertEq(logOf(dir), s"mount $data\n")
@@ -772,7 +954,7 @@ mountApplies()
   assertEq(baseSettled(dir, true, nodes), true)
   // New options: the line changes where it stands and the file system is remounted.
   val tuned: Vector[Node] = [
-    mountOf(data, "/dev/vdb", "ext4", [("options", StrV("noatime,nofail")), ("passno", IntV(2))])
+    mountOf(data, "/dev/vdb", "ext4", [("options", StrV("noatime,nofail")), ("passno", IntV(2))]),
   ]
   assertEq(basePlan(dir, true, tuned), [" ~ mount /T/data change /etc/fstab, remount"])
   assertEq(baseApply(dir, true, tuned), "changed")
@@ -780,7 +962,10 @@ mountApplies()
   assertEq(logOf(dir), s"mount $data\nmount -o remount $data\n")
   // A new source: unmounted, the line changed, mounted again.
   val moved: Vector[Node] = [mountOf(data, "/dev/vdc", "xfs")]
-  assertEq(basePlan(dir, true, moved), [" ~ mount /T/data change /etc/fstab, unmount and mount again"])
+  assertEq(
+    basePlan(dir, true, moved),
+    [" ~ mount /T/data change /etc/fstab, unmount and mount again"],
+  )
   assertEq(baseApply(dir, true, moved), "changed")
   assertEq(textAt(s"$dir/mounts"), s"/dev/vdc $data xfs defaults 0 0\n")
   assertEq(baseSettled(dir, true, moved), true)
@@ -788,7 +973,10 @@ mountApplies()
   val down: Vector[Node] = [mountOf(data, "/dev/vdc", "xfs", [("mounted", BoolV(false))])]
   assertEq(basePlan(dir, true, down), [" ~ mount /T/data unmount"])
   assertEq(baseApply(dir, true, down), "changed")
-  assertEq((textAt(s"$dir/mounts"), textAt(s"$dir/fstab").contains(s"/dev/vdc $data xfs")), ("", true))
+  assertEq(
+    (textAt(s"$dir/mounts"), textAt(s"$dir/fstab").contains(s"/dev/vdc $data xfs")),
+    ("", true),
+  )
   assertEq(baseSettled(dir, true, down), true)
   // Declared absent, it loses its line, the others kept in their order.
   val gone: Vector[Node] = [node("mount", data, 1, [("present", BoolV(false))])]
@@ -796,26 +984,28 @@ mountApplies()
   assertEq(baseApply(dir, true, gone), "changed")
   assertEq(
     textAt(s"$dir/fstab"),
-    "# static file system information\nUUID=1 / ext4 errors=remount-ro 0 1\n/swapfile none swap sw 0 0\n"
+    "# static file system information\nUUID=1 / ext4 errors=remount-ro 0 1\n/swapfile none swap sw 0 0\n",
   )
   assertEq(baseSettled(dir, true, gone), true)
   _ = fs.removeDirAll(dir)
 
-@test("mount: two lines for one mount point become one, a commented one is left, and no fstab is made")
+@test(
+  "mount: two lines for one mount point become one, a commented one is left, and no fstab is made"
+)
 mountDuplicates()
   val dir = baseHost("mount-dup", false)
   val data = s"$dir/data"
   put(
     dir,
     "fstab",
-    s"#/dev/old $data ext4 defaults 0 0\n/dev/vdb $data ext4 defaults 0 0\ntmpfs /tmp tmpfs defaults 0 0\n/dev/vdc $data ext4 defaults 0 0"
+    s"#/dev/old $data ext4 defaults 0 0\n/dev/vdb $data ext4 defaults 0 0\ntmpfs /tmp tmpfs defaults 0 0\n/dev/vdc $data ext4 defaults 0 0",
   )
   val nodes: Vector[Node] = [mountOf(data, "/dev/vdb", "ext4", [("mounted", BoolV(false))])]
   assertEq(basePlan(dir, false, nodes), [" ~ mount /T/data change /etc/fstab"])
   assertEq(baseApply(dir, false, nodes), "changed")
   assertEq(
     textAt(s"$dir/fstab"),
-    s"#/dev/old $data ext4 defaults 0 0\n/dev/vdb $data ext4 defaults 0 0\ntmpfs /tmp tmpfs defaults 0 0\n"
+    s"#/dev/old $data ext4 defaults 0 0\n/dev/vdb $data ext4 defaults 0 0\ntmpfs /tmp tmpfs defaults 0 0\n",
   )
   assertEq(fs.isDir(data), false)
   _ = fs.removeDirAll(dir)
@@ -845,7 +1035,7 @@ mountMakesItsPoint()
   val data = s"$dir/data"
   val nodes: Vector[Node] = [
     mountOf(data, "tmpfs", "tmpfs"),
-    node("file", s"$data/hello", 2, [("content", StrV("hi\n"))])
+    node("file", s"$data/hello", 2, [("content", StrV("hi\n"))]),
   ]
   val plan = basePlan(dir, true, nodes)
   assertEq(plan(0), " + mount /T/data tmpfs (tmpfs), mount")

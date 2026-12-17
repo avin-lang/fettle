@@ -6,13 +6,16 @@ import avin.time
 import avin.time.{Duration}
 
 import dev.avinlang.fettle.cli.{
-  Ended, HostRan, RunArgs, answer, argsOf, beforeCommand, commandRuns, commandScript, commandWork, ranOn, ranStatus,
-  ranSummary, ranText, runArgs, runCommand, splitCommand, unusable, usage
+  Ended, HostRan, RunArgs, answer, argsOf, beforeCommand, commandRuns, commandScript, commandWork,
+  ranOn, ranStatus, ranSummary, ranText, runArgs, runCommand, splitCommand, unusable, usage
 }
 
 import dev.avinlang.fettle.report.{NotPlanned, Unplanned, Unreached}
 import dev.avinlang.fettle.runner.{HostWork, Rollout}
-import dev.avinlang.fettle.transport.{BecomeRefused, ExitCode, KilledBy, LocalTransport, Transport, TransportError}
+
+import dev.avinlang.fettle.transport.{
+  BecomeRefused, ExitCode, KilledBy, LocalTransport, Transport, TransportError
+}
 
 // `fettle run`: one command on every selected host, its output whole and in the inventory's order.
 
@@ -26,7 +29,7 @@ class AdHocText(): Sendable
 // The work of a host `name` of this machine running `script`.
 private adHocLocal(name: string, script: string, timeout: Option[Duration] = None) -> HostWork[
   Result[unit, Unplanned],
-  HostRan
+  HostRan,
 ] = commandWork(name, () -> adHocReach(), script, timeout)
 
 private adHocReach() -> Result[Transport, Unplanned] = Ok(LocalTransport())
@@ -39,18 +42,20 @@ private adHocUnreached(name: string, why: string) -> HostWork[Result[unit, Unpla
 private adHocRun(
     works: Vector[HostWork[Result[unit, Unplanned], HostRan]],
     parallel: int,
-    rollout: Rollout = Rollout()
+    rollout: Rollout = Rollout(),
 ) -> (string, Vector[HostRan])
   val t = AdHocText()
   val ran = ranOn(
     works,
     parallel,
     rollout,
-    (err, text) -> t.printed.with(b -> b += (if err then "E " else "O ") + text)
+    (err, text) -> t.printed.with(b -> b += (if err then "E " else "O ") + text),
   )
   (t.text, ran)
 
-@test("run: the words after `--` are the command, the ones before it the options; a later `--` is the command's")
+@test(
+  "run: the words after `--` are the command, the ones before it the options; a later `--` is the command's"
+)
 adHocSplit()
   assertEq(splitCommand(["all", "--", "uptime"]), (["all"], Some(["uptime"])))
   assertEq(splitCommand(["all", "uptime"]), (["all", "uptime"], None))
@@ -59,12 +64,14 @@ adHocSplit()
   assertEq(beforeCommand(["all", "--become", "--", "x"]), ["all", "--become"])
   assertEq(beforeCommand(["all"]), ["all"])
 
-@test("run: each word of the command is quoted once for the host's shell, so nothing in it is expanded")
+@test(
+  "run: each word of the command is quoted once for the host's shell, so nothing in it is expanded"
+)
 adHocQuoting()
   assertEq(commandScript(["uptime"]), Ok("uptime"))
   assertEq(
     commandScript(["echo", "a b", "it's", "$HOME", "*", "a;b", ""]),
-    Ok("echo 'a b' 'it'\\''s' '$HOME' '*' 'a;b' ''")
+    Ok("echo 'a b' 'it'\\''s' '$HOME' '*' 'a;b' ''"),
   )
   // A first word that looks like an assignment is the program, not a variable.
   assertEq(commandScript(["A=1", "x"]), Ok("'A=1' x"))
@@ -76,7 +83,9 @@ adHocQuoting()
   val r = LocalTransport().run(script, Array.empty[byte]()).ok.get
   assertEq(r.out, words.map(w -> s"[$w]\n").mkString(""))
 
-@test("run: a host's part names it and how its command ended, its output after `  | `, its errors after `  ! `")
+@test(
+  "run: a host's part names it and how its command ended, its output after `  | `, its errors after `  ! `"
+)
 adHocHostText()
   assertEq(
     ranText("web1", Ok(Ended(ExitCode(0), "a\n\nb\n", "warn\n"))),
@@ -85,13 +94,19 @@ adHocHostText()
       (false, "  | a\n"),
       (false, "  | \n"),
       (false, "  | b\n"),
-      (true, "  ! warn\n")
-    ]
+      (true, "  ! warn\n"),
+    ],
   )
   // Output without a last line end ends its line all the same; no output is the line alone.
-  assertEq(ranText("h", Ok(Ended(ExitCode(2), "x", ""))), [(false, "h  exited with status 2\n"), (false, "  | x\n")])
+  assertEq(
+    ranText("h", Ok(Ended(ExitCode(2), "x", ""))),
+    [(false, "h  exited with status 2\n"), (false, "  | x\n")],
+  )
   assertEq(ranText("h", Ok(Ended(KilledBy(9), "", ""))), [(false, "h  killed by signal 9\n")])
-  assertEq(ranText("h", Err(Unplanned("h", Unreached, "unreachable: x"))), [(false, "h  unreachable: x\n")])
+  assertEq(
+    ranText("h", Err(Unplanned("h", Unreached, "unreachable: x"))),
+    [(false, "h  unreachable: x\n")],
+  )
 
 @test(
   "run: the summary counts the hosts that succeeded, failed and were not reached; the exit status is 0 only when all succeeded"
@@ -103,7 +118,10 @@ adHocSummary()
   val gone: HostRan = Err(Unplanned("g", Unreached, "unreachable: x"))
   val noRoot: HostRan = Err(unusable("r", TransportError("sudo wants a password", BecomeRefused)))
   assertEq(ranSummary([ok]), "\nRun: 1 host; 1 succeeded, 0 failed, 0 unreachable.\n")
-  assertEq(ranSummary([ok, bad, killed, gone, noRoot]), "\nRun: 5 hosts; 1 succeeded, 3 failed, 1 unreachable.\n")
+  assertEq(
+    ranSummary([ok, bad, killed, gone, noRoot]),
+    "\nRun: 5 hosts; 1 succeeded, 3 failed, 1 unreachable.\n",
+  )
   assertEq(ranStatus([ok, ok]), 0)
   assertEq(ranStatus([ok, bad]), 1)
   assertEq(ranStatus([killed]), 1)
@@ -118,15 +136,17 @@ private adHocFive() -> Vector[HostWork[Result[unit, Unplanned], HostRan]] = [
   adHocLocal("b", "sleep 0.3; echo out b; echo err b >&2; exit 3"),
   adHocUnreached("c", "unreachable: no route"),
   adHocLocal("d", "printf 'one\\ntwo'"),
-  adHocLocal("e", "kill -9 $$")
+  adHocLocal("e", "kill -9 $$"),
 ]
 
-@test("run: each host's part is printed whole and in the run's order, byte for byte as --parallel 1 prints it")
+@test(
+  "run: each host's part is printed whole and in the run's order, byte for byte as --parallel 1 prints it"
+)
 adHocOrder()
   val expected = [
-    "O a  exited with status 0\n", "O   | hello a\n", "O b  exited with status 3\n", "O   | out b\n", "E   ! err b\n",
-    "O c  unreachable: no route\n", "O d  exited with status 0\n", "O   | one\n", "O   | two\n",
-    "O e  killed by signal 9\n"
+    "O a  exited with status 0\n", "O   | hello a\n", "O b  exited with status 3\n",
+    "O   | out b\n", "E   ! err b\n", "O c  unreachable: no route\n", "O d  exited with status 0\n",
+    "O   | one\n", "O   | two\n", "O e  killed by signal 9\n"
   ].mkString("")
   val (one, ran) = adHocRun(adHocFive(), 1)
   assertEq(one, expected)
@@ -149,19 +169,26 @@ adHocMaxFailures()
   val (text, ran) = adHocRun(
     [adHocLocal("x", "exit 1"), adHocLocal("y", "echo y"), adHocLocal("z", "echo z")],
     1,
-    Rollout(0, Some(0))
+    Rollout(0, Some(0)),
   )
   assertEq(text, s"O x  exited with status 1\nO y  $notRun\nO z  $notRun\n")
-  assertEq(ranSummary(ran), "\nRun: 3 hosts; 0 succeeded, 1 failed, 0 unreachable. 2 hosts not run.\n")
+  assertEq(
+    ranSummary(ran),
+    "\nRun: 3 hosts; 0 succeeded, 1 failed, 0 unreachable. 2 hosts not run.\n",
+  )
   assertEq(ranStatus(ran), 1)
   // A host not reached is a failure before any command runs.
-  val (gone, _) = adHocRun([adHocUnreached("c", "unreachable: no"), adHocLocal("y", "echo y")], 4, Rollout(0, Some(0)))
+  val (gone, _) = adHocRun(
+    [adHocUnreached("c", "unreachable: no"), adHocLocal("y", "echo y")],
+    4,
+    Rollout(0, Some(0)),
+  )
   assertEq(gone, s"O c  unreachable: no\nO y  $notRun\n")
   // Within the limit, every host runs.
   val (within, all) = adHocRun(
     [adHocUnreached("c", "unreachable: no"), adHocLocal("y", "echo y")],
     4,
-    Rollout(0, Some(1))
+    Rollout(0, Some(1)),
   )
   assertEq(within, "O c  unreachable: no\nO y  exited with status 0\nO   | y\n")
   assertEq(ranSummary(all), "\nRun: 2 hosts; 1 succeeded, 0 failed, 1 unreachable.\n")
@@ -171,7 +198,9 @@ private adHocSlowReach() -> Result[Transport, Unplanned]
   _ = LocalTransport().run("sleep 2", Array.empty[byte]())
   Ok(LocalTransport())
 
-@test("run: --host-timeout bounds reaching a host and, apart, running its command; a host past it timed out")
+@test(
+  "run: --host-timeout bounds reaching a host and, apart, running its command; a host past it timed out"
+)
 adHocTimeout()
   val d = 300.millis
   val began = time.monotonic()
@@ -179,16 +208,19 @@ adHocTimeout()
     [
       adHocLocal("slow", "sleep 5", Some(d)),
       commandWork("far", () -> adHocSlowReach(), "true", Some(d)),
-      adHocLocal("quick", "echo q", Some(d))
+      adHocLocal("quick", "echo q", Some(d)),
     ],
-    4
+    4,
   )
   assertEq((time.monotonic() - began).toMillis < 4000, true)
   assertEq(
     text,
-    "O slow  timed out: it did not finish running the command in 300ms\nO far  timed out: it did not finish connecting in 300ms\nO quick  exited with status 0\nO   | q\n"
+    "O slow  timed out: it did not finish running the command in 300ms\nO far  timed out: it did not finish connecting in 300ms\nO quick  exited with status 0\nO   | q\n",
   )
-  assertEq(ranSummary(ran), "\nRun: 3 hosts; 1 succeeded, 0 failed, 0 unreachable. 2 hosts timed out.\n")
+  assertEq(
+    ranSummary(ran),
+    "\nRun: 3 hosts; 1 succeeded, 0 failed, 0 unreachable. 2 hosts timed out.\n",
+  )
   assertEq(ranStatus(ran), 1)
 
 @test(
@@ -200,30 +232,44 @@ adHocArguments()
   assertEq(argsOf(["web", "--become"], "run"), Ok(base with {become = true}))
   assertEq(
     argsOf(["web", "--max-failures", "2", "--parallel", "3"], "run"),
-    Ok(base with {maxFailures = Some(2), parallel = 3})
+    Ok(base with {maxFailures = Some(2), parallel = 3}),
   )
-  assertEq(argsOf(["web", "--yes"], "run").mapErr(e -> e.lines(0)), Err("fettle: unknown argument `--yes`"))
+  assertEq(
+    argsOf(["web", "--yes"], "run").mapErr(e -> e.lines(0)),
+    Err("fettle: unknown argument `--yes`"),
+  )
   assertEq(
     argsOf(["web", "--stop-on-failure"], "run").mapErr(e -> e.lines(0)),
-    Err("fettle: unknown argument `--stop-on-failure`")
+    Err("fettle: unknown argument `--stop-on-failure`"),
   )
   assertEq(argsOf(["web", "--become"], "run").map(a -> a.become), Ok(true))
-  assertEq(runArgs(["web", "--become"], true).mapErr(e -> e.lines(0)), Err("fettle: unknown argument `--become`"))
-  assertEq(runArgs(["web", "--become"], false).mapErr(e -> e.lines(0)), Err("fettle: unknown argument `--become`"))
+  assertEq(
+    runArgs(["web", "--become"], true).mapErr(e -> e.lines(0)),
+    Err("fettle: unknown argument `--become`"),
+  )
+  assertEq(
+    runArgs(["web", "--become"], false).mapErr(e -> e.lines(0)),
+    Err("fettle: unknown argument `--become`"),
+  )
   assertEq(
     argsOf([], "run").mapErr(e -> e.lines),
-    Err(["fettle: run needs hosts or groups, or --local", "run `fettle run --help` for its usage"])
+    Err(["fettle: run needs hosts or groups, or --local", "run `fettle run --help` for its usage"]),
   )
-  assertEq(argsOf(["--local", "--host", "me", "site"], "run"), Ok(RunArgs(true, "me", false, "site")))
+  assertEq(
+    argsOf(["--local", "--host", "me", "site"], "run"),
+    Ok(RunArgs(true, "me", false, "site")),
+  )
   assertEq(
     argsOf(["--local", "--become"], "run").mapErr(e -> e.lines(0)),
     Err(
       "fettle: --become runs the command as root the way a host's `become` says, and --local runs it as fettle's own user; run fettle as root instead"
-    )
+    ),
   )
   assertEq(
     argsOf(["--local", "--max-failures", "1"], "run").mapErr(e -> e.lines(0)),
-    Err("fettle: --max-failures is for a run over the inventory's hosts, and --local runs on this machine alone")
+    Err(
+      "fettle: --max-failures is for a run over the inventory's hosts, and --local runs on this machine alone"
+    ),
   )
 
 @test("run's --help is fettle's only before `--`; after it, it is the command's")
@@ -233,7 +279,7 @@ adHocHelp()
   assertEq(answer(["plan", "--", "--help"]), None)
   assertEq(
     answer(["run", "--help"]).map(a -> (a.code, a.out.startsWith("usage: fettle run <targets>"))),
-    Some((0, true))
+    Some((0, true)),
   )
   assertEq(answer(["run", "all", "-h", "--", "x"]).map(a -> a.code), Some(0))
   assertEq(answer(["help", "run"]).map(a -> a.out.contains("-- sh -c")), Some(true))
@@ -250,12 +296,14 @@ private adHocProject(name: string) -> string
     "group here",
     "  host me at \"localhost\"",
     "",
-    "apply here -> r()"
+    "apply here -> r()",
   ]
   _ = fs.writeText(s"$dir/main.fettle", src(program))
   dir
 
-@test("run --local runs the command on this machine and applies nothing of the program; usage errors exit 2")
+@test(
+  "run --local runs the command on this machine and applies nothing of the program; usage errors exit 2"
+)
 adHocLocalRun()
   val dir = adHocProject("adhoc-local")
   assertEq(runCommand(["--local", dir, "--", "sh", "-c", s"echo hi > $dir/out"]), 0)
@@ -271,7 +319,7 @@ adHocLocalRun()
     RunArgs(true, "", false, dir),
     commandScript(["sh", "-c", "wc -c; echo e >&2"]).ok.get,
     envSource("pw"),
-    (_, text) -> t.printed.with(b -> b += text)
+    (_, text) -> t.printed.with(b -> b += text),
   )
   assertEq(r.map(hs -> hs.length), Ok(1))
   assertEq(t.text.replace(" ", ""), "meexitedwithstatus0\n|0\n!e\n")
@@ -287,24 +335,35 @@ adHocLocalRun()
   assertEq(runCommand(["--local", s"$dir/none", "--", "true"]), 1)
   _ = fs.removeDirAll(dir)
 
-@test("run against hosts nothing answers reports each unreachable, in the inventory's order, and exits 1")
+@test(
+  "run against hosts nothing answers reports each unreachable, in the inventory's order, and exits 1"
+)
 adHocUnreachable()
   val dir = scratchDir("adhoc-remote")
   val program = [
-    "connect all", "  user = \"nobody\"", "", "group edge", "  host box at \"127.0.0.1\"", "    port = 1",
-    "  host far at \"127.0.0.1\"", "    port = 2"
+    "connect all", "  user = \"nobody\"", "", "group edge", "  host box at \"127.0.0.1\"",
+    "    port = 1", "  host far at \"127.0.0.1\"", "    port = 2"
   ]
   _ = fs.writeText(s"$dir/main.fettle", src(program))
-  val a = RunArgs(false, "", false, dir, Some("/dev/null"), Some(s"$dir/known_hosts"), false, ["far", "box"])
+  val a = RunArgs(
+    false,
+    "",
+    false,
+    dir,
+    Some("/dev/null"),
+    Some(s"$dir/known_hosts"),
+    false,
+    ["far", "box"],
+  )
   val t = AdHocText()
   val r = commandRuns(a, "true", envSource("pw"), (err, text) -> t.printed.with(b -> b += text))
   assertEq(
     r.map(hs -> hs.map(h -> h.err.map(u -> (u.host, u.trouble)))),
-    Ok([Some(("box", Unreached)), Some(("far", Unreached))])
+    Ok([Some(("box", Unreached)), Some(("far", Unreached))]),
   )
   assertEq(
     t.text.lines.map(l -> l.startsWith("box  unreachable: ") || l.startsWith("far  unreachable: ")),
-    [true, true]
+    [true, true],
   )
   assertEq(t.text.lines(0).startsWith("box"), true)
   val options = ["--dir", dir, "--ssh-config", "/dev/null", "--known-hosts", s"$dir/known_hosts"]

@@ -41,7 +41,12 @@ private iniLines(text: string) -> Vector[IniLine]
     val end = if nl < 0 then text.byteLength else nl
     val next = if nl < 0 then text.byteLength else nl + 1
     val raw = text.slice(at, end)
-    out += IniLine(at, next, if raw.endsWith("\r") then raw.slice(0, raw.byteLength - 1) else raw, nl >= 0)
+    out += IniLine(
+      at,
+      next,
+      if raw.endsWith("\r") then raw.slice(0, raw.byteLength - 1) else raw,
+      nl >= 0,
+    )
     at = next
   out.toVector
 
@@ -77,7 +82,10 @@ private separatorOf(line: string) -> Option[string]
   val eq = line.indexOf("=")
   if eq < 0 then return None
   val before = line.slice(0, eq)
-  val gap = before.slice(iniTrim(before).byteLength + indentOf(before).byteLength, before.byteLength)
+  val gap = before.slice(
+    iniTrim(before).byteLength + indentOf(before).byteLength,
+    before.byteLength,
+  )
   val after = line.slice(eq + 1, line.byteLength)
   val lead = indentOf(after)
   Some(gap + "=" + (if iniTrim(after).isEmpty then gap else lead))
@@ -93,7 +101,7 @@ private data IniWanted(
     option: string,
     value: Option[string],
     separator: Option[string],
-    present: bool
+    present: bool,
 )
 
 private iniWanted(node: Node) -> Result[IniWanted, string]
@@ -104,7 +112,15 @@ private iniWanted(node: Node) -> Result[IniWanted, string]
   val option = text(node, "option") match
     Some(o) -> o
     None -> return Err("an `iniSetting` needs the field `option`")
-  Ok(IniWanted(text(node, "section"), option, text(node, "value"), text(node, "separator"), present(node)))
+  Ok(
+    IniWanted(
+      text(node, "section"),
+      option,
+      text(node, "value"),
+      text(node, "separator"),
+      present(node),
+    )
+  )
 
 // The line `w` makes of `line`, its option's line, or of a line it adds when `line` is empty: the
 // line's indent, the option and, for a value, the separator (`w`'s, else the line's own, else ` = `)
@@ -124,7 +140,7 @@ private iniChange(w: IniWanted, text: string) -> (Vector[Swap], string)
   val lines = iniLines(text)
   val eol = if lines.nonEmpty && lines(0).ended && text.slice(
     lines(0).start,
-    lines(0).next
+    lines(0).next,
   ).endsWith("\r\n") then "\r\n" else "\n"
   // Which lines are the option's in its section, and, in the section's first stretch, its last option
   // line and the end of the lines directly below its header.
@@ -159,7 +175,11 @@ private iniChange(w: IniWanted, text: string) -> (Vector[Swap], string)
     val first = lines(found(0))
     val out = Buffer[Swap]()
     if !settingHeld(w, first.text)
-      out += Swap(first.start, first.start + first.text.byteLength, settingLine(w, first.text, indentOf(first.text)))
+      out += Swap(
+        first.start,
+        first.start + first.text.byteLength,
+        settingLine(w, first.text, indentOf(first.text)),
+      )
     for i in found.toVector.drop(1)
       out += Swap(lines(i).start, lines(i).next, "")
     val extra = found.length - 1
@@ -175,10 +195,17 @@ private iniChange(w: IniWanted, text: string) -> (Vector[Swap], string)
   if stretches == 0
     // The section is added at the end, after a blank line.
     val header = s"[${w.section.getOrElse("")}]"
-    if lines.isEmpty then return ([Swap(0, 0, header + eol + added + eol)], "section and line added")
+    if lines.isEmpty then return (
+      [Swap(0, 0, header + eol + added + eol)],
+      "section and line added",
+    )
     val last = lines(lines.length - 1)
     val gap = if blankLine(last.text) then "" else eol
-    val by = if last.ended then gap + header + eol + added + eol else eol + gap + header + eol + added
+    val by = if last.ended then gap + header + eol + added + eol else eol
+      + gap
+      + header
+      + eol
+      + added
     return ([Swap(text.byteLength, text.byteLength, by)], "section and line added")
   val after = if lastOption >= 0 then lastOption else leading
   if after < 0 then return ([Swap(0, 0, added + eol)], "1 line added")
@@ -193,7 +220,10 @@ private iniSwaps(node: Node, text: string) -> Result[Vector[Swap], string]
 class IniSettingProvider(): Provider
   override steady(node: Node) -> bool = true
 
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = controlProbe(node, ctx)
+  override probes(
+      node: Node,
+      ctx: Context,
+  ) -> Result[Vector[Command], string] = controlProbe(node, ctx)
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val w = iniWanted(node)?

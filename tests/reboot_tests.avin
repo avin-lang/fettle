@@ -7,18 +7,23 @@ import avin.time
 import dev.avinlang.fettle.cli.{appliedWithin}
 
 import dev.avinlang.fettle.engine.{
-  Applied, Boots, Context, Dnf, Engine, Failed, Failure, Pending, Plan, Provider, Reboot, RebootProvider, bootProbe,
-  readBoots, readPending, readProbed, rebootNeedLines, rebootNote, sameBoot
+  Applied, Boots, Context, Dnf, Engine, Failed, Failure, Pending, Plan, Provider, Reboot,
+  RebootProvider, bootProbe, readBoots, readPending, readProbed, rebootNeedLines, rebootNote,
+  sameBoot
 }
 
 import dev.avinlang.fettle.facts.{factsScript}
-import dev.avinlang.fettle.graph.{BoolV, DurationV, Graph, GraphBuilder, IntV, Node, ResourceId, StrV, Value}
+
+import dev.avinlang.fettle.graph.{
+  BoolV, DurationV, Graph, GraphBuilder, IntV, Node, ResourceId, StrV, Value
+}
+
 import dev.avinlang.fettle.report.{progressLine, rebootLine, showApplied, showRunApplied}
 import dev.avinlang.fettle.runner.{Go, HostWork, Rollout, fanOut}
 
 import dev.avinlang.fettle.transport.{
-  ExitCode, HostKeyRefused, LocalTransport, LoginRefused, Passphrases, Ran, RenewableTransport, Transport,
-  TransportError, Unreachable
+  ExitCode, HostKeyRefused, LocalTransport, LoginRefused, Passphrases, Ran, RenewableTransport,
+  Transport, TransportError, Unreachable
 }
 
 // The `reboot` kind (decision 255): its titles, what makes the system ask for a restart on each
@@ -27,7 +32,10 @@ import dev.avinlang.fettle.transport.{
 // a new boot id, written as a connection to it is made again.
 
 // A `reboot` titled `title`.
-reboot(title: string, fields: List[(string, Value)] = []) -> Node = resourceOf("reboot", title, fields)
+reboot(
+    title: string,
+    fields: List[(string, Value)] = [],
+) -> Node = resourceOf("reboot", title, fields)
 
 // `systemctl` of a host that restarts: `reboot` is logged and fails where `refuse` exists;
 // `is-system-running` prints `running`, or what the file `state` holds.
@@ -67,13 +75,20 @@ private cameBack(dir: string, boot: string = "two")
 
 // A connection to the stub host `dir` that can be made again: `onTry(n)` is what the `n`th try to make
 // it gives, changing the host first as it likes. The facts are Debian 12's.
-private class Restarting(val dir: string, val onTry: (int) -> Result[unit, TransportError]): Transport
+private class Restarting(
+    val dir: string,
+    val onTry: (int) -> Result[unit, TransportError],
+): Transport
   private val inner = StubTransport(dir)
   var tries = 0
 
   override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] =
     if script == factsScript then Ok(
-      Ran(ExitCode(0), fs.readBytes("tests/fixtures/facts/debian12.txt").getOrElse([].toArray()), [].toArray())
+      Ran(
+        ExitCode(0),
+        fs.readBytes("tests/fixtures/facts/debian12.txt").getOrElse([].toArray()),
+        [].toArray(),
+      )
     )
     else inner.run(script, input)
 
@@ -114,7 +129,7 @@ private rebootEngine(
     t: Restarting,
     clock: FakeClock = FakeClock(),
     heard: Buffer[string] = Buffer[string](),
-    ownBoot: string = ""
+    ownBoot: string = "",
 ) -> Engine = Engine(
   t,
   rootContext(),
@@ -123,15 +138,23 @@ private rebootEngine(
   (n, a, o) -> heard += progressLine("web1", n, a, o).replace(t.dir, "/T"),
   clock = clock,
   onReboot = (n, limit) -> heard += rebootLine("web1", n, limit),
-  ownBoot = () -> ownBoot
+  ownBoot = () -> ownBoot,
 )
 
 private planOf(e: Engine, g: Graph) -> Plan = stubPlan(e, g, "debian12")
 
 // The plan of `g` on the host `dir` by its lines, the heading and the empty line left out.
-private planLines(dir: string, g: Graph, fixture: string = "debian12", ownBoot: string = "") -> string
+private planLines(
+    dir: string,
+    g: Graph,
+    fixture: string = "debian12",
+    ownBoot: string = "",
+) -> string
   val e = rebootEngine(backAtOnce(dir), ownBoot = ownBoot)
-  planText(stubPlan(e, g, fixture), dir).lines.drop(1).filter(l -> l.nonEmpty).map(l -> l.trim).mkString("\n")
+  planText(
+    stubPlan(e, g, fixture),
+    dir,
+  ).lines.drop(1).filter(l -> l.nonEmpty).map(l -> l.trim).mkString("\n")
 
 // How many times the host was told to restart.
 private restarts(dir: string) -> int = logOf(dir).lines.count(l -> l == "systemctl reboot")
@@ -160,23 +183,32 @@ private counts(creates: int, changes: int, actions: string, rest: string) -> str
 @test("a reboot is titled `if needed` or `on change`; another title is E0540")
 rebootTitles()
   assertEq(errorsIn(["role r()", "  reboot \"if needed\""]), "")
-  assertEq(errorsIn(["role r()", "  reboot \"if needed\"", "    timeout = 20m", "    delay = 10s"]), "")
+  assertEq(
+    errorsIn(["role r()", "  reboot \"if needed\"", "    timeout = 20m", "    delay = 10s"]),
+    "",
+  )
   val why = "a `reboot` is titled by when it is made, `if needed` (the system asks for one) or `on change` (an `on … -> restart` asks for one), and `now` is neither"
   assertEq(errorsIn(["role r()", "  reboot \"now\""]), s"main.fettle:2:10 E0540 $why")
   // A computed title is checked when the host is planned, in the same words.
   assertEq(errorsIn(["role r(when: string)", "  reboot \"$when\""]), "")
   val g = graphOf([reboot("now")])
-  assertEq(RebootProvider().delta(g.nodes(0), stubbed("boot=one"), contextOn("debian12", g)).err, Some(why))
+  assertEq(
+    RebootProvider().delta(g.nodes(0), stubbed("boot=one"), contextOn("debian12", g)).err,
+    Some(why),
+  )
 
 @test("a reboot takes no `retries`, E0541")
 rebootRetries()
   val why = "a `reboot` tries to reach the host again every `delay` until its `timeout`, so it takes no `retries`: give it a longer `timeout`"
   assertEq(
     errorsIn(["role r()", "  reboot \"if needed\"", "    retries = 2"]),
-    s"main.fettle:3:5 E0541 $why"
+    s"main.fettle:3:5 E0541 $why",
   )
   val g = graphOf([reboot("if needed", [("retries", IntV(2))])])
-  assertEq(RebootProvider().delta(g.nodes(0), stubbed("boot=one"), contextOn("debian12", g)).err, Some(why))
+  assertEq(
+    RebootProvider().delta(g.nodes(0), stubbed("boot=one"), contextOn("debian12", g)).err,
+    Some(why),
+  )
 
 @test("a reboot on change with no `on` is E0542, and its one action is `restart`")
 rebootTriggers()
@@ -185,20 +217,20 @@ rebootTriggers()
   assertEq(errorsIn(file ++ ["  reboot \"if needed\"", "    on conf -> restart"]), "")
   assertEq(
     errorsIn(["role r()", "  reboot \"on change\""]),
-    "main.fettle:2:3 E0542 a `reboot \"on change\"` with no `on` never restarts the host"
+    "main.fettle:2:3 E0542 a `reboot \"on change\"` with no `on` never restarts the host",
   )
   assertEq(
     errorsIn(file ++ ["  reboot \"on change\"", "    on conf -> reload"]),
-    "main.fettle:5:5 E0214 `reboot` has no action `reload`"
+    "main.fettle:5:5 E0214 `reboot` has no action `reload`",
   )
 
 @test("two roles may each ask for a reboot on change, which is one reboot after both")
 rebootMerges()
   val text = graphText(
     [
-      "role a()", "  val x = file \"/x\"", "    content = \"1\\n\"", "  reboot \"on change\"", "    on x -> restart",
-      "role r()", "  a()", "  val y = file \"/y\"", "    content = \"2\\n\"", "  reboot \"on change\"",
-      "    on y -> restart"
+      "role a()", "  val x = file \"/x\"", "    content = \"1\\n\"", "  reboot \"on change\"",
+      "    on x -> restart", "role r()", "  a()", "  val y = file \"/y\"", "    content = \"2\\n\"",
+      "  reboot \"on change\"", "    on y -> restart"
     ]
   )
   assertEq(text.lines.count(l -> l.contains("-> reboot on change restart")), 2)
@@ -229,7 +261,9 @@ bootProbed()
   assertEq(outOf(LocalTransport(), bootProbe()).contains("boot="), true)
   _ = fs.removeDirAll(dir)
 
-@test("a host asks for a reboot as an upgrade notes it: Debian's file, needs-restarting, Alpine's modules")
+@test(
+  "a host asks for a reboot as an upgrade notes it: Debian's file, needs-restarting, Alpine's modules"
+)
 needEachFamily()
   val dir = restartable("rb-need")
   val g = graphOf([reboot("if needed")])
@@ -245,12 +279,16 @@ needEachFamily()
   assertEq(planLines(dir, g, "alpine320").lines(0), "no changes")
   _ = fs.createDirAll(s"$dir/root/lib/modules/0.0.0-no-such-kernel")
   assertEq(
-    planLines(dir, g, "alpine320").lines(0).contains("will reboot: a reboot is required (the running kernel"),
-    true
+    planLines(dir, g, "alpine320").lines(0).contains(
+      "will reboot: a reboot is required (the running kernel"
+    ),
+    true,
   )
   _ = fs.removeDirAll(dir)
 
-@test("without the program `needs-restarting`, dnf's own subcommand tells; without either, nothing does")
+@test(
+  "without the program `needs-restarting`, dnf's own subcommand tells; without either, nothing does"
+)
 needByDnf()
   val dir = restartable("rb-dnf5")
   _ = fs.remove(s"$dir/bin/needs-restarting")
@@ -259,7 +297,7 @@ needByDnf()
     s"$dir/bin/dnf",
     "#!/bin/sh\n[ -f \"$STUB/plugin\" ] || { echo 'No such command: needs-restarting.'; exit 1; }\n" + "[ \"$1\" = -q ] || exit 0\n"
       + "if [ -f \"$STUB/reboot\" ]; then echo 'Reboot is required to fully utilize these updates.'; exit 1; fi\n"
-      + "echo 'Reboot should not be necessary.'\n"
+      + "echo 'Reboot should not be necessary.'\n",
   )
   val asked = () -> outOf(StubTransport(dir), rebootNeedLines(Dnf, "")).trim
   assertEq(asked(), "reboot-unknown=")
@@ -269,7 +307,9 @@ needByDnf()
   assertEq(asked(), "reboot=")
   _ = fs.removeDirAll(dir)
 
-@test("a dnf host with nothing to tell by cannot be planned, unless a package before it brings the program")
+@test(
+  "a dnf host with nothing to tell by cannot be planned, unless a package before it brings the program"
+)
 needsRestartingMissing()
   val g = graphOf([reboot("if needed")])
   val unknown = stubbed("boot=one/1\nfirst=systemd\nreboot-unknown=")
@@ -277,14 +317,14 @@ needsRestartingMissing()
     RebootProvider().delta(g.nodes(0), unknown, reachableContext("rocky93", g)).err,
     Some(
       "the host has no `needs-restarting` to tell whether it needs a reboot: declare `package \"dnf-utils\"` (`dnf5-plugins` where dnf is version 5) before this"
-    )
+    ),
   )
   val both = graphOf([pkg("dnf-utils", 1), reboot("if needed")])
   val c = reachableContext("rocky93", both)
   c.toApply += both.nodes(0).id
   assertEq(
     RebootProvider().delta(both.nodes(1), unknown, c).map(d -> (d.op, d.summary)),
-    Ok((Reboot(true), "the host may reboot; `needs-restarting`, which tells, is not installed yet"))
+    Ok((Reboot(true), "the host may reboot; `needs-restarting`, which tells, is not installed yet")),
   )
 
 // --- The refusals ----------------------------------------------------------------------------------
@@ -299,18 +339,18 @@ rebootRefusals()
     val local = Engine(StubTransport(dir), rootContext(), pendingIn(dir), rebootKinds(dir))
     assertEq(
       planOf(local, g).entries(0).delta.err,
-      Some(s"fettle runs on this host (`--local`), and a reboot would end the run: $left")
+      Some(s"fettle runs on this host (`--local`), and a reboot would end the run: $left"),
     )
     // The same machine, over SSH.
     assertEq(
       planLines(dir, g, ownBoot = "one/42").lines(0),
-      s"x reboot $title cannot be planned: this host is the machine fettle runs on, and a reboot would end the run: $left"
+      s"x reboot $title cannot be planned: this host is the machine fettle runs on, and a reboot would end the run: $left",
     )
     assertEq(planLines(dir, g, ownBoot = "other/42").lines(0), "no changes")
     val login = Engine(backAtOnce(dir), testContext(), pendingIn(dir), rebootKinds(dir))
     assertEq(
       planOf(login, g).entries(0).delta.err,
-      Some("a reboot needs root, and the login is not root's: set `become` in the host's `connect`")
+      Some("a reboot needs root, and the login is not root's: set `become` in the host's `connect`"),
     )
   // A container is restarted from inside only where an init runs it.
   val g = graphOf([reboot("on change")])
@@ -322,14 +362,14 @@ rebootRefusals()
     planned("sshd"),
     Some(
       "the host is a container (docker) with no init (its first process is `sshd`), which only its manager can restart"
-    )
+    ),
   )
   assertEq(planned("systemd"), None)
   assertEq(planned("init"), None)
   // A host whose boots cannot be told apart.
   assertEq(
     RebootProvider().delta(g.nodes(0), stubbed("first=init"), reachableContext("debian12", g)).err,
-    Some("the host does not tell one boot from another, so a reboot could not be confirmed")
+    Some("the host does not tell one boot from another, so a reboot could not be confirmed"),
   )
   assertEq(restarts(dir), 0)
   _ = fs.removeDirAll(dir)
@@ -344,23 +384,25 @@ planMay()
   val g = graphOf([upgrade("safe", 1), reboot("if needed")])
   assertEq(
     planLines(dir, g),
-    "~ upgrade safe 1 to upgrade\n~ caddy 2.8.4 -> 2.9.1\n> reboot if needed the host may reboot, if `upgrade safe` makes it necessary\n" + counts(0, 1, "0 actions", " 1 host may reboot.")
+    "~ upgrade safe 1 to upgrade\n~ caddy 2.8.4 -> 2.9.1\n> reboot if needed the host may reboot, if `upgrade safe` makes it necessary\n" + counts(0, 1, "0 actions", " 1 host may reboot."),
   )
   // Nor a file, nor what comes after it, makes the system ask.
-  val others = graphOf([node("file", s"$dir/f", 1, [("content", StrV("a"))]), reboot("if needed"), upgrade("safe", 3)])
+  val others = graphOf(
+    [node("file", s"$dir/f", 1, [("content", StrV("a"))]), reboot("if needed"), upgrade("safe", 3)]
+  )
   assertEq(planLines(dir, others).contains("may reboot"), false)
   val run = (n: string) -> command(n, [("run", shc("true")), ("always", BoolV(true))])
   assertEq(
     planLines(dir, graphOf([run("a"), run("b"), reboot("if needed")])).contains(
       "if `command a` or `command b` makes it necessary"
     ),
-    true
+    true,
   )
   assertEq(
     planLines(dir, graphOf([run("a"), run("b"), run("c"), reboot("if needed")])).contains(
       "if `command a` or one of 2 others makes it necessary"
     ),
-    true
+    true,
   )
   _ = fs.removeDirAll(dir)
 
@@ -370,7 +412,13 @@ planMay()
 rebootsIfNeeded()
   val dir = restartable("rb-go")
   asksForReboot(dir)
-  val g = graphOf([upgrade("safe", 1), reboot("if needed"), node("file", s"$dir/after", 3, [("content", StrV("a"))])])
+  val g = graphOf(
+    [
+      upgrade("safe", 1),
+      reboot("if needed"),
+      node("file", s"$dir/after", 3, [("content", StrV("a"))]),
+    ]
+  )
   // The first try meets nobody, the second the host still going down, the third the new boot.
   val t = Restarting(
     dir,
@@ -387,7 +435,7 @@ rebootsIfNeeded()
   assertEq(outcomesOf(a), "ok changed changed")
   assertEq(
     heard.mkString(""),
-    "web1  reboot  reboot if needed: waiting up to 10m for the host to come back\nweb1  changed reboot if needed\nweb1  changed file /T/after\n"
+    "web1  reboot  reboot if needed: waiting up to 10m for the host to come back\nweb1  changed reboot if needed\nweb1  changed file /T/after\n",
   )
   assertEq(restarts(dir), 1)
   assertEq(t.tries, 3)
@@ -411,7 +459,9 @@ rebootsAfterUpgrade()
     val run =
       if asks then s"echo libc6 >${sq(dir)}/root/var/run/reboot-required.pkgs; touch ${sq(dir)}/root/var/run/reboot-required"
       else "true"
-    val g = graphOf([command("kernel", [("run", shc(run)), ("always", BoolV(true))]), reboot("if needed")])
+    val g = graphOf(
+      [command("kernel", [("run", shc(run)), ("always", BoolV(true))]), reboot("if needed")]
+    )
     val e = rebootEngine(backAtOnce(dir))
     val p = planOf(e, g)
     assertEq((p.willReboot, p.mayReboot), (false, true))
@@ -427,7 +477,7 @@ rebootsOnChange()
     planLines(dir, g),
     "+ file /T/grub 1 line\n> reboot on change restart (file /T/grub): the host will reboot\n" + counts(
       1, 0, "1 action", " 1 host will reboot."
-    )
+    ),
   )
   val heard = Buffer[string]()
   val e = rebootEngine(backAtOnce(dir), FakeClock(), heard)
@@ -435,7 +485,7 @@ rebootsOnChange()
   assertEq(outcomesOf(a), "changed ok")
   assertEq(
     heard.mkString(""),
-    "web1  changed file /T/grub\nweb1  reboot  reboot on change: waiting up to 10m for the host to come back\nweb1  changed reboot on change: restart\n"
+    "web1  changed file /T/grub\nweb1  reboot  reboot on change: waiting up to 10m for the host to come back\nweb1  changed reboot on change: restart\n",
   )
   assertEq(fs.exists(pendingIn(dir)), false)
   assertEq(planLines(dir, g), "no changes\n" + counts(0, 0, "0 actions", ""))
@@ -506,7 +556,10 @@ neverBack()
   val dir = restartable("rb-gone")
   asksForReboot(dir)
   val g = graphOf(
-    [reboot("if needed", [("timeout", DurationV(12000))]), node("file", s"$dir/after", 2, [("content", StrV("a"))])]
+    [
+      reboot("if needed", [("timeout", DurationV(12000))]),
+      node("file", s"$dir/after", 2, [("content", StrV("a"))]),
+    ]
   )
   val clock = FakeClock()
   val e = rebootEngine(Restarting(dir, _ -> noAnswer()), clock)
@@ -514,7 +567,7 @@ neverBack()
   assertEq(outcomesOf(a), "timed out skipped")
   assertEq(
     failureAt(a, 0).reason,
-    "web1 did not come back from its reboot within 12s: ssh web1: connection refused"
+    "web1 did not come back from its reboot within 12s: ssh web1: connection refused",
   )
   assertEq(clock.pauses.toVector, [5000, 5000, 2000])
   assertEq(e.restarting, true)
@@ -529,7 +582,7 @@ neverLeft()
   assertEq(outcomesOf(a), "timed out")
   assertEq(
     failureAt(a, 0).reason,
-    "web1 did not come back from its reboot within 30s: it answers, and has not restarted"
+    "web1 did not come back from its reboot within 30s: it answers, and has not restarted",
   )
   _ = fs.removeDirAll(dir)
 
@@ -553,10 +606,16 @@ refusedWhileStarting()
   val t = Restarting(dir, _ -> Err(TransportError("ssh web1: the key changed", HostKeyRefused)))
   val key = rebootEngine(t)
   val a = key.apply(
-    planOf(key, graphOf([reboot("if needed"), command("c", [("run", shc("true")), ("always", BoolV(true))])]))
+    planOf(
+      key,
+      graphOf([reboot("if needed"), command("c", [("run", shc("true")), ("always", BoolV(true))])]),
+    )
   )
   assertEq(outcomesOf(a), "failed skipped")
-  assertEq(failureAt(a, 0).reason, "web1 came back with a host key that is refused: ssh web1: the key changed")
+  assertEq(
+    failureAt(a, 0).reason,
+    "web1 came back with a host key that is refused: ssh web1: the key changed",
+  )
   assertEq(t.tries, 1)
   _ = fs.removeDirAll(dir)
 
@@ -567,10 +626,15 @@ refusedRestart()
   put(dir, "refuse", "")
   val t = backAtOnce(dir)
   val e = rebootEngine(t)
-  val a = e.apply(planOf(e, graphOf([reboot("if needed"), node("file", s"$dir/f", 2, [("content", StrV("a"))])])))
+  val a = e.apply(
+    planOf(e, graphOf([reboot("if needed"), node("file", s"$dir/f", 2, [("content", StrV("a"))])]))
+  )
   assertEq(outcomesOf(a), "failed changed")
   val f = failureAt(a, 0)
-  assertEq((f.reason, f.command, f.ending), ("the host refused to restart", "reboot", "exited with status 1"))
+  assertEq(
+    (f.reason, f.command, f.ending),
+    ("the host refused to restart", "reboot", "exited with status 1"),
+  )
   assertEq(f.stderr, ["Operation inhibited by \"apt\""])
   assertEq(t.tries, 0)
   assertEq(e.restarting, false)
@@ -592,16 +656,24 @@ notAfterFailure()
   assertEq(outcomesOf(a), "changed failed skipped ok")
   assertEq(restarts(dir), 0)
   val text = showApplied([a], 3)
-  assertEq(text.contains("\nskipped: web1 reboot if needed: `command broken` did not apply\n"), true)
   assertEq(
-    text.contains("\nskipped: web1 reboot on change: restart: `command broken` did not apply; it stays pending\n"),
-    true
+    text.contains("\nskipped: web1 reboot if needed: `command broken` did not apply\n"),
+    true,
   )
-  assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("reboot", "on change"), "restart")])
+  assertEq(
+    text.contains(
+      "\nskipped: web1 reboot on change: restart: `command broken` did not apply; it stays pending\n"
+    ),
+    true,
+  )
+  assertEq(
+    readPending(textAt(pendingIn(dir))),
+    [Pending(ResourceId("reboot", "on change"), "restart")],
+  )
   // The next run owes it.
   assertEq(
     planLines(dir, grubGraph(dir, "a")).lines(0),
-    "> reboot on change restart (pending from an earlier run): the host will reboot"
+    "> reboot on change restart (pending from an earlier run): the host will reboot",
   )
   _ = fs.removeDirAll(dir)
 
@@ -619,7 +691,10 @@ interrupted()
   assertEq(seen, "[\"reboot\",\"on change\",\"restart\"]\n{\"boot\":\"one/42\"}\n")
   assertEq(textAt(pendingIn(dir)), seen)
   // While it runs the same boot the restart is still owed; once it runs another, by whoever's hand, not.
-  assertEq(planLines(dir, g).lines(0), "> reboot on change restart (pending from an earlier run): the host will reboot")
+  assertEq(
+    planLines(dir, g).lines(0),
+    "> reboot on change restart (pending from an earlier run): the host will reboot",
+  )
   cameBack(dir)
   assertEq(planLines(dir, g).lines(0), "no changes")
   assertEq(restarts(dir), 1)
@@ -642,7 +717,7 @@ recordOfAnother()
   assertEq(outcomesOf(e.apply(planOf(e, b.finish()))), "changed failed")
   assertEq(
     textAt(pendingIn(dir)),
-    "[\"reboot\",\"on change\",\"restart\"]\n[\"command\",\"c\",\"run\"]\n{\"boot\":\"one/42\"}\n"
+    "[\"reboot\",\"on change\",\"restart\"]\n[\"command\",\"c\",\"run\"]\n{\"boot\":\"one/42\"}\n",
   )
   _ = fs.removeDirAll(dir)
 
@@ -672,7 +747,9 @@ stillAsks()
   assertEq(planLines(dir, g).lines(0), needed)
   _ = fs.removeDirAll(dir)
 
-@test("--host-timeout ends the wait, and the ending names the limit, the reboot and the wait for the host")
+@test(
+  "--host-timeout ends the wait, and the ending names the limit, the reboot and the wait for the host"
+)
 hostTimeoutEndsWait()
   val dir = restartable("rb-host-timeout")
   asksForReboot(dir)
@@ -686,9 +763,9 @@ hostTimeoutEndsWait()
         "web1  timed out",
         "web1: done in 2 s. 0 changed, 0 failed, 0 unreachable. 1 host timed out.",
         "",
-        "timed out: web1: it ran longer than --host-timeout, 2s, while applying reboot if needed (g.fettle:1:1), waiting for the host to come back"
+        "timed out: web1: it ran longer than --host-timeout, 2s, while applying reboot if needed (g.fettle:1:1), waiting for the host to come back",
       ]
-    )
+    ),
   )
   assertEq(restarts(dir), 1)
   _ = fs.removeDirAll(dir)
@@ -702,7 +779,7 @@ hostTimeoutEndsTriggeredWait()
     ended.err.map(u -> u.why),
     Some(
       "it ran longer than --host-timeout, 4s, while applying reboot on change: restart (g.fettle:1:1), waiting for the host to come back"
-    )
+    ),
   )
   assertEq(restarts(dir), 1)
   _ = fs.removeDirAll(dir)
@@ -730,7 +807,7 @@ rollingReboots()
       pendingIn(dir),
       rebootKinds(dir),
       clock = FakeClock(),
-      onReboot = (_, _) -> say(s"${k + 1} down")
+      onReboot = (_, _) -> say(s"${k + 1} down"),
     )
     val p = planOf(e, graphOf([reboot("if needed")]))
     (true, (_, turn) -> turn == Go && e.apply(p).failed == 0)

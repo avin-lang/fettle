@@ -28,19 +28,30 @@ commandLine(c: Value, user: string) -> Result[string, string]
     CommandV(t, _, _, true) -> s"/bin/sh -c ${quote(t)?}"
     CommandV(program, args, _, false) -> Program(program, args.map(a -> word(a)).toVector).render?
     other -> return Err(s"`${other.shown}` is not a command")
-  if user.isEmpty then Ok(line) else Ok(s"su -s /bin/sh ${quote(accountName(user)?)?} -c ${quote(line)?}")
+  if user.isEmpty then Ok(line) else Ok(
+    s"su -s /bin/sh ${quote(accountName(user)?)?} -c ${quote(line)?}"
+  )
 
 // The bytes the command `c` takes on its standard input, and whether they are a secret.
 stdinOf(c: Value, ctx: Context) -> Result[(Array[byte], bool), string] = c match
   CommandV(_, _, None, _) -> Ok((Array.empty[byte](), false))
   CommandV(_, _, Some(StrV(t)), _) -> Ok((t.utf8, false))
-  CommandV(_, _, Some(SecretV(source, parts)), _) -> Ok((ctx.secretOf(SecretV(source, parts))?.utf8, true))
-  CommandV(_, _, Some(other), _) -> Err(s"a command's standard input is a string or a secret, not `${other.shown}`")
+  CommandV(_, _, Some(SecretV(source, parts)), _) -> Ok(
+    (ctx.secretOf(SecretV(source, parts))?.utf8, true)
+  )
+  CommandV(_, _, Some(other), _) -> Err(
+    s"a command's standard input is a string or a secret, not `${other.shown}`"
+  )
   other -> Err(s"`${other.shown}` is not a command")
 
 // A command's guards, each as a line of shell: the `creates` and `removes` paths as shell words,
 // and the `unless` and `onlyIf` commands.
-private data Guards(creates: Option[string], removes: Option[string], unless: Option[string], onlyIf: Option[string])
+private data Guards(
+    creates: Option[string],
+    removes: Option[string],
+    unless: Option[string],
+    onlyIf: Option[string],
+)
 
 // The shell test that a path, a shell word, exists: anything at it, a dangling link included.
 private exists(p: string) -> string = s"[ -e $p ] || [ -L $p ]"
@@ -53,7 +64,9 @@ impl Guards
   probes -> Vector[Command]
     val out = Buffer[Command]()
     for (name, path) in [("creates", creates), ("removes", removes)]
-      path.foreach(p -> out += Shell(s"if ${exists(p)}; then echo $name=yes; else echo $name=no; fi"))
+      path.foreach(
+        p -> out += Shell(s"if ${exists(p)}; then echo $name=yes; else echo $name=no; fi")
+      )
     unless.foreach(l -> out += Shell(l))
     onlyIf.foreach(l -> out += Shell(l))
     out.toVector
@@ -70,18 +83,23 @@ impl Guards
 
 // The guards of the command `node`, checked.
 private guardsOf(node: Node, ctx: Context) -> Result[Guards, string]
-  if node.user.nonEmpty && !ctx.root then return Err(s"running as `${node.user}` needs a root login")
+  if node.user.nonEmpty && !ctx.root then return Err(
+    s"running as `${node.user}` needs a root login"
+  )
   Ok(
     Guards(
       guardPath(node, "creates")?,
       guardPath(node, "removes")?,
       guardLine(node, "unless")?,
-      guardLine(node, "onlyIf")?
+      guardLine(node, "onlyIf")?,
     )
   )
 
 // The path guard `name` of `node` as a shell word, if set.
-private guardPath(node: Node, name: string) -> Result[Option[string], string] = text(node, name) match
+private guardPath(
+    node: Node,
+    name: string,
+) -> Result[Option[string], string] = text(node, name) match
   Some(p) -> Ok(Some(quote(p)?))
   None -> Ok(None)
 
@@ -108,7 +126,10 @@ failTextOf(node: Node) -> Result[string, string] = node.field("failIfOutputHas")
   Some(other) -> Err(s"`failIfOutputHas` is a string, not `${other.shown}`")
 
 // The guard `name` of `node` as a line of shell, if set; a guard takes no standard input.
-private guardLine(node: Node, name: string) -> Result[Option[string], string] = node.field(name) match
+private guardLine(
+    node: Node,
+    name: string,
+) -> Result[Option[string], string] = node.field(name) match
   None -> Ok(None)
   Some(CommandV(_, _, Some(_), _)) -> Err(s"an `$name` command takes no standard input")
   Some(c) -> Ok(Some(commandLine(c, node.user)?))
@@ -153,7 +174,9 @@ class CommandProvider(): Provider
       if path.isDefined
         val o = outputs(at)
         at += 1
-        if !o.succeeded then return Err(s"the `$name` probe failed with status ${o.code}: ${o.stderr.trim}")
+        if !o.succeeded then return Err(
+          s"the `$name` probe failed with status ${o.code}: ${o.stderr.trim}"
+        )
         val there = readProbed(o.stdout).value(name) == "yes"
         val shown = text(node, name).getOrElse("")
         if name == "creates"
@@ -169,17 +192,27 @@ class CommandProvider(): Provider
           // A program an earlier resource may still install defers the guard to the apply (decision 229).
           val program = missingProgram(o.stderr, node.field(name))
           leftToEarlier(node, ctx, programLack(program, o.code), why)?
-          return Ok(Delta(Run(false), notInstalledNote(program), [], None, Probed([("unrunnable", why)], None)))
+          return Ok(
+            Delta(
+              Run(false),
+              notInstalledNote(program),
+              [],
+              None,
+              Probed([("unrunnable", why)], None),
+            )
+          )
         if name == "unless"
           if o.succeeded then runs = false else why += s"`unless` failed with status ${o.code}"
         else if o.succeeded then why += "`onlyIf` succeeded"
         else runs = false
-    if runs then Ok(Delta(Run(false), why.mkString(", "), [], None, none)) else Ok(Delta(InSync, "", [], None, none))
+    if runs then Ok(
+      Delta(Run(false), why.mkString(", "), [], None, none)
+    ) else Ok(Delta(InSync, "", [], None, none))
 
   override steps(
       node: Node,
       delta: Delta,
-      ctx: Context
+      ctx: Context,
   ) -> Result[Vector[Step], string]
     // A deferred guard is run again before anything is applied; one that still cannot run stops here.
     val unrunnable = delta.current.value("unrunnable")
@@ -204,7 +237,9 @@ private urlOf(node: Node) -> Result[string, string]
     Some(u) -> u
     None -> return Err("a download needs a `url`")
   val schemes = ["https://", "http://", "ftp://", "file://"]
-  if !schemes.exists(s -> url.startsWith(s)) then return Err(s"`$url` is not an https, http, ftp or file URL")
+  if !schemes.exists(s -> url.startsWith(s)) then return Err(
+    s"`$url` is not an https, http, ftp or file URL"
+  )
   if url.exists(c -> int(c) <= 32 || int(c) == 127) then return Err(
     s"the URL `$url` holds a space or a control character"
   )
@@ -246,7 +281,15 @@ class DownloadProvider(): Provider
         Ok(Delta(Create, ([s"from $url"] ++ declaredAttributes(node)).mkString(", "), [], None, p))
       "link" ->
         _ = fetchable(fetcher)?
-        Ok(Delta(Modify, "replace the symlink with a download", [FieldChange("type", "symlink", "file")], None, p))
+        Ok(
+          Delta(
+            Modify,
+            "replace the symlink with a download",
+            [FieldChange("type", "symlink", "file")],
+            None,
+            p,
+          )
+        )
       "file" ->
         val changes = Buffer[FieldChange]()
         val words = Buffer[string]()
@@ -265,7 +308,9 @@ class DownloadProvider(): Provider
     val path = node.id.title
     val p = quote(path)?
     val f = foundIn(delta.current)?
-    val fetch = delta.op == Create || f.kind == "link" || delta.changes.exists(c -> c.field == "sha256")
+    val fetch = delta.op == Create
+      || f.kind == "link"
+      || delta.changes.exists(c -> c.field == "sha256")
     if !fetch
       val lines = changedAttributeLines(node, p, delta.changes)?
       return Ok([Step(script(lines), Array.empty[byte](), lines.trim)])
@@ -280,7 +325,9 @@ class DownloadProvider(): Provider
     body.write(get + "\n")
     body.write(hashLines("cat \"$t\""))
     body.write(s"if [ \"$$h\" != $sha ]; then\n")
-    body.write(s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $url \"$$h\" $sha >&2\n")
+    body.write(
+      s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $url \"$$h\" $sha >&2\n"
+    )
     body.write("  exit 1\nfi\n")
     val existing = if f.kind == "file" then Some(f) else None
     body.write(attributeLines(node, "\"$t\"", existing, 420, ctx.root)?)

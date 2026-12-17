@@ -17,7 +17,10 @@ class OrderProvider(val log: string, val failing: Vector[string]): Provider
   private val changes = RecordingProvider(log, failing)
   private val actions = LoggingProvider(log, s"$log.flag")
 
-  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = changes.probes(node, ctx)
+  override probes(
+      node: Node,
+      ctx: Context,
+  ) -> Result[Vector[Command], string] = changes.probes(node, ctx)
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string] =
     changes.delta(node, outputs, ctx)
@@ -28,11 +31,18 @@ class OrderProvider(val log: string, val failing: Vector[string]): Provider
   override action(node: Node, action: string, ctx: Context) -> Result[Vector[Step], string] =
     actions.action(node, action, ctx)
 
-  override subsumes(action: string, other: string) -> bool = action == "restart" && other == "reload"
+  override subsumes(
+      action: string,
+      other: string,
+  ) -> bool = action == "restart" && other == "reload"
 
 // Every kind an `OrderProvider` into `log`, or with `commands`, a `command` a `LoggingProvider`:
 // as declared, run only by a trigger.
-private orderKinds(log: string, failing: Vector[string] = [], commands: bool = false) -> (string) -> Option[Provider] =
+private orderKinds(
+    log: string,
+    failing: Vector[string] = [],
+    commands: bool = false,
+) -> (string) -> Option[Provider] =
   k -> if commands && k == "command" then Some(
     LoggingProvider(log, s"$log.flag")
   ) else Some(OrderProvider(log, failing))
@@ -43,7 +53,7 @@ private applied(
     dir: string,
     b: GraphBuilder,
     failing: Vector[string] = [],
-    commands: bool = false
+    commands: bool = false,
 ) -> (string, string, string, Applied)
   val log = s"$dir/log"
   val heard = Buffer[string]()
@@ -51,7 +61,7 @@ private applied(
   val a = engineIn(
     dir,
     providers = orderKinds(log, failing, commands),
-    listener = (n, act, o) -> heard += progressLine("web1", n, act, o)
+    listener = (n, act, o) -> heard += progressLine("web1", n, act, o),
   ).apply(p)
   (planText(p, dir), textAt(log).trim.replace("\n", "; "), heard.mkString(""), a)
 
@@ -72,12 +82,12 @@ stateWhereDeclared()
   val (plan, ran, heard, a) = applied(dir, certbotGraph())
   assertEq(
     plan,
-    "web1 (debian 12, amd64)\n ~ service nginx\n + command cert\n + file /a.conf\n > service nginx reload (file /a.conf)\n\nPlan: 1 host; 2 to create, 1 to change, 0 to remove, 1 action.\n"
+    "web1 (debian 12, amd64)\n ~ service nginx\n + command cert\n + file /a.conf\n > service nginx reload (file /a.conf)\n\nPlan: 1 host; 2 to create, 1 to change, 0 to remove, 1 action.\n",
   )
   assertEq(ran, "service nginx change; command cert create; file /a.conf create; nginx reload")
   assertEq(
     heard,
-    "web1  changed service nginx\nweb1  changed command cert\nweb1  changed file /a.conf\nweb1  changed service nginx: reload\n"
+    "web1  changed service nginx\nweb1  changed command cert\nweb1  changed file /a.conf\nweb1  changed service nginx: reload\n",
   )
   assertEq(outcomesOf(a), "changed changed changed")
   assertEq(a.changed, 4)
@@ -86,7 +96,7 @@ stateWhereDeclared()
   val (again, ranAgain, _, _) = applied(dir, certbotGraph())
   assertEq(
     again,
-    "web1 (debian 12, amd64)\n no changes\n\nPlan: 1 host; 0 to create, 0 to change, 0 to remove, 0 actions.\n"
+    "web1 (debian 12, amd64)\n no changes\n\nPlan: 1 host; 0 to create, 0 to change, 0 to remove, 0 actions.\n",
   )
   assertEq(ranAgain, ran)
   _ = fs.removeDirAll(dir)
@@ -98,7 +108,7 @@ noActionWithoutSource()
   val (plan, ran, _, a) = applied(dir, certbotGraph())
   assertEq(
     plan,
-    "web1 (debian 12, amd64)\n ~ service nginx\n + command cert\n\nPlan: 1 host; 1 to create, 1 to change, 0 to remove, 0 actions.\n"
+    "web1 (debian 12, amd64)\n ~ service nginx\n + command cert\n\nPlan: 1 host; 1 to create, 1 to change, 0 to remove, 0 actions.\n",
   )
   assertEq(ran, "file /a.conf create; service nginx change; command cert create")
   assertEq(a.actions.length, 0)
@@ -122,10 +132,13 @@ severalSources()
       " ~ service nginx",
       " + file /y",
       " + file /z",
-      " > service nginx reload (file /x, file /z, file /y)"
-    ]
+      " > service nginx reload (file /x, file /z, file /y)",
+    ],
   )
-  assertEq(ran, "file /x create; service nginx change; file /y create; file /z create; nginx reload")
+  assertEq(
+    ran,
+    "file /x create; service nginx change; file /y create; file /z create; nginx reload",
+  )
   assertEq(a.actions.map(r -> s"${r.action} ${outcomeWord(r.outcome)}"), ["reload changed"])
   _ = fs.removeDirAll(dir)
 
@@ -141,7 +154,7 @@ foldedAfterBoth()
   val (plan, ran, _, _) = applied(dir, b)
   assertEq(
     plan.lines.slice(1, 5),
-    [" + file /x", " ~ service nginx", " + file /z", " > service nginx restart (file /z, file /x)"]
+    [" + file /x", " ~ service nginx", " + file /z", " > service nginx restart (file /z, file /x)"],
   )
   assertEq(ran, "file /x create; service nginx change; file /z create; nginx restart")
   _ = fs.removeDirAll(dir)
@@ -157,7 +170,7 @@ actionBeforeWhatFollows()
   val (plan, ran, _, _) = applied(dir, b)
   assertEq(
     plan.lines.slice(1, 5),
-    [" ~ service nginx", " + file /conf", " > service nginx reload (file /conf)", " + file /after"]
+    [" ~ service nginx", " + file /conf", " > service nginx reload (file /conf)", " + file /after"],
   )
   assertEq(ran, "service nginx change; file /conf create; nginx reload; file /after create")
   _ = fs.removeDirAll(dir)
@@ -172,7 +185,7 @@ commandRunAfterSource()
   val (plan, ran, _, a) = applied(dir, b, commands = true)
   assertEq(
     plan,
-    "web1 (debian 12, amd64)\n + file /schema.sql\n > command migrate run (file /schema.sql)\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 1 action.\n"
+    "web1 (debian 12, amd64)\n + file /schema.sql\n > command migrate run (file /schema.sql)\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 1 action.\n",
   )
   assertEq(ran, "file /schema.sql create; migrate run")
   assertEq(outcomesOf(a), "ok changed")
@@ -190,13 +203,13 @@ sourceFailsActionPending()
     showApplied([a], 0).contains(
       "\nskipped: web1 service nginx: reload: `file /a.conf` did not apply; it stays pending\n"
     ),
-    true
+    true,
   )
   assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("service", "nginx"), "reload")])
   val (plan, again, _, _) = applied(dir, certbotGraph())
   assertEq(
     plan.lines.slice(1, 3),
-    [" + file /a.conf", " > service nginx reload (file /a.conf; pending from an earlier run)"]
+    [" + file /a.conf", " > service nginx reload (file /a.conf; pending from an earlier run)"],
   )
   assertEq(again, "service nginx change; command cert create; file /a.conf create; nginx reload")
   assertEq(fs.exists(pendingIn(dir)), false)
@@ -205,14 +218,16 @@ sourceFailsActionPending()
 @test("a pending action with no trigger left runs right after its resource")
 pendingWithoutTrigger()
   val dir = scratchDir("trigger-pending-alone")
-  _ = shOut(s"mkdir -p ${sq(dir)}/state && printf '%s\\n' '[\"service\",\"nginx\",\"reload\"]' >${sq(pendingIn(dir))}")
+  _ = shOut(
+    s"mkdir -p ${sq(dir)}/state && printf '%s\\n' '[\"service\",\"nginx\",\"reload\"]' >${sq(pendingIn(dir))}"
+  )
   val b = GraphBuilder()
   b.add(node("service", "nginx", 1))
   b.add(node("file", "/conf", 2))
   val (plan, ran, _, _) = applied(dir, b)
   assertEq(
     plan.lines.slice(1, 4),
-    [" ~ service nginx", " > service nginx reload (pending from an earlier run)", " + file /conf"]
+    [" ~ service nginx", " > service nginx reload (pending from an earlier run)", " + file /conf"],
   )
   assertEq(ran, "service nginx change; nginx reload; file /conf create")
   _ = fs.removeDirAll(dir)
@@ -223,7 +238,7 @@ graphShowsWhereActionRuns()
   val shown = showGraph(b.finish())
   assertEq(
     shown,
-    "1. service \"nginx\"\n2. command \"cert\"\n3. file \"/a.conf\"\ntriggers:\n  file /a.conf -> service nginx reload; runs after `file /a.conf`\n"
+    "1. service \"nginx\"\n2. command \"cert\"\n3. file \"/a.conf\"\ntriggers:\n  file /a.conf -> service nginx reload; runs after `file /a.conf`\n",
   )
   // A trigger whose resource stands after its sources runs right after that resource.
   val c = GraphBuilder()
@@ -232,10 +247,12 @@ graphShowsWhereActionRuns()
   c.trigger([conf], web, "reload", at(2))
   assertEq(
     showGraph(c.finish()),
-    "1. file \"/conf\"\n2. service \"nginx\"\ntriggers:\n  file /conf -> service nginx reload\n"
+    "1. file \"/conf\"\n2. service \"nginx\"\ntriggers:\n  file /conf -> service nginx reload\n",
   )
 
-@test("an ordering cycle is still a cycle with a trigger beside it, and the trigger is no part of it")
+@test(
+  "an ordering cycle is still a cycle with a trigger beside it, and the trigger is no part of it"
+)
 cycleStillACycle()
   val b = GraphBuilder()
   val x = b.add(node("file", "/x", 1))
@@ -245,7 +262,10 @@ cycleStillACycle()
   b.order(y, x, After, at(1))
   b.trigger([y], web, "reload", at(3))
   _ = b.finish()
-  assertEq(errorsOf(b), "2 E0402 the resources form an ordering cycle: file /x -> file /y -> file /x")
+  assertEq(
+    errorsOf(b),
+    "2 E0402 the resources form an ordering cycle: file /x -> file /y -> file /x",
+  )
 
 @test("a resource that triggers an action on itself is an error")
 triggersItself()
@@ -257,12 +277,16 @@ triggersItself()
   assertEq(b.finish().triggers.length, 0)
 
 // The inventory that applies the role `r` to `web1`.
-private val applyR: Vector[string] = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+private val applyR: Vector[string] = [
+  "", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"
+]
 
 // A graph as `fettle graph` prints it without the fields' lines.
 private shape(text: string) -> Vector[string] = text.lines.filter(l -> !l.startsWith("     "))
 
-@test("the shortest input of decision 233 checks, and its reload comes after the site's configuration")
+@test(
+  "the shortest input of decision 233 checks, and its reload comes after the site's configuration"
+)
 certbotProgram()
   val lines = [
     "role server()",
@@ -281,7 +305,7 @@ certbotProgram()
     "    after cert",
     "  service \"nginx\"",
     "    running = true",
-    "    on conf -> reload"
+    "    on conf -> reload",
   ]
   assertEq(diagsOf(lines ++ applyR), "")
   assertEq(
@@ -294,8 +318,8 @@ certbotProgram()
       "edges:",
       "  command cert -> file /etc/nginx/conf.d/a.conf: `after` says so",
       "triggers:",
-      "  file /etc/nginx/conf.d/a.conf -> service nginx reload; runs after `file /etc/nginx/conf.d/a.conf`"
-    ]
+      "  file /etc/nginx/conf.d/a.conf -> service nginx reload; runs after `file /etc/nginx/conf.d/a.conf`",
+    ],
   )
 
 @test("`after` on the certificate naming the running service is no longer an ordering cycle")
@@ -312,7 +336,7 @@ noLongerACycle()
     "    after nginx",
     "  val conf = file \"/etc/nginx/conf.d/a.conf\"",
     "    content = \"server {}\\n\"",
-    "    after cert"
+    "    after cert",
   ]
   assertEq(diagsOf(lines ++ applyR), "")
   assertEq(
@@ -326,8 +350,8 @@ noLongerACycle()
       "  service nginx -> command cert: `after` says so",
       "  command cert -> file /etc/nginx/conf.d/a.conf: `after` says so",
       "triggers:",
-      "  file /etc/nginx/conf.d/a.conf -> service nginx reload; runs after `file /etc/nginx/conf.d/a.conf`"
-    ]
+      "  file /etc/nginx/conf.d/a.conf -> service nginx reload; runs after `file /etc/nginx/conf.d/a.conf`",
+    ],
   )
 
 @test("a trigger names a value its role binds later, in its block or one around it")
@@ -340,7 +364,7 @@ laterValues()
     "  val conf = file \"/etc/nginx/conf.d/a.conf\"",
     "    content = \"server {}\\n\"",
     "  val key = file \"/etc/nginx/a.key\"",
-    "    content = \"k\""
+    "    content = \"k\"",
   ]
   // Neither value is reported unused: the trigger uses both.
   assertEq(diagsOf(lines ++ applyR), "")
@@ -351,8 +375,8 @@ laterValues()
       "2. file \"/etc/nginx/conf.d/a.conf\"",
       "3. file \"/etc/nginx/a.key\"",
       "triggers:",
-      "  file /etc/nginx/conf.d/a.conf, file /etc/nginx/a.key -> service nginx reload; runs after `file /etc/nginx/a.key`"
-    ]
+      "  file /etc/nginx/conf.d/a.conf, file /etc/nginx/a.key -> service nginx reload; runs after `file /etc/nginx/a.key`",
+    ],
   )
 
 @test("a trigger mixes a value bound before it with one bound after it")
@@ -364,7 +388,7 @@ earlierAndLater()
     "  service \"nginx\"",
     "    on crt, conf -> reload",
     "  val conf = file \"/etc/nginx/conf.d/a.conf\"",
-    "    content = \"server {}\\n\""
+    "    content = \"server {}\\n\"",
   ]
   assertEq(
     shape(graphText(lines)),
@@ -373,8 +397,8 @@ earlierAndLater()
       "2. service \"nginx\"",
       "3. file \"/etc/nginx/conf.d/a.conf\"",
       "triggers:",
-      "  file /etc/nginx/a.crt, file /etc/nginx/conf.d/a.conf -> service nginx reload; runs after `file /etc/nginx/conf.d/a.conf`"
-    ]
+      "  file /etc/nginx/a.crt, file /etc/nginx/conf.d/a.conf -> service nginx reload; runs after `file /etc/nginx/conf.d/a.conf`",
+    ],
   )
 
 @test("a command's `on x -> run` names a value bound after it")
@@ -385,7 +409,7 @@ laterCommandSource()
     "    run = cmd\"app migrate\"",
     "    on schema -> run",
     "  val schema = file \"/srv/app/schema.sql\"",
-    "    content = \"create table t (id int);\\n\""
+    "    content = \"create table t (id int);\\n\"",
   ]
   assertEq(diagsOf(lines ++ applyR), "")
   assertEq(
@@ -394,15 +418,17 @@ laterCommandSource()
       "1. command \"migrate\"",
       "2. file \"/srv/app/schema.sql\"",
       "triggers:",
-      "  file /srv/app/schema.sql -> command migrate run; runs after `file /srv/app/schema.sql`"
-    ]
+      "  file /srv/app/schema.sql -> command migrate run; runs after `file /srv/app/schema.sql`",
+    ],
   )
 
-@test("a trigger naming no value anywhere, or one bound only inside a later block, is an unknown name")
+@test(
+  "a trigger naming no value anywhere, or one bound only inside a later block, is an unknown name"
+)
 unknownSources()
   assertEq(
     errorsIn(["role r()", "  service \"nginx\"", "    on nope -> reload"] ++ applyR),
-    "main.fettle:3:8 E0201 there is no value `nope`"
+    "main.fettle:3:8 E0201 there is no value `nope`",
   )
   assertEq(
     errorsIn(
@@ -412,10 +438,10 @@ unknownSources()
         "    on conf -> reload",
         "  if true",
         "    val conf = file \"/etc/a.conf\"",
-        "      content = \"\""
+        "      content = \"\"",
       ] ++ applyR
     ),
-    "main.fettle:3:8 E0201 there is no value `conf`"
+    "main.fettle:3:8 E0201 there is no value `conf`",
   )
 
 @test("a trigger cannot name a value another role binds")
@@ -427,14 +453,17 @@ otherRolesValue()
     "role r()",
     "  server()",
     "  val conf = file \"/etc/nginx/conf.d/a.conf\"",
-    "    content = \"server {}\\n\""
+    "    content = \"server {}\\n\"",
   ]
   assertEq(errorsIn(lines ++ applyR), "main.fettle:3:8 E0201 there is no value `conf`")
 
 @test("a later value that is not a resource is refused as `on`'s source")
 laterNotAResource()
   val lines = ["role r()", "  service \"nginx\"", "    on port -> reload", "  val port = 80"]
-  assertEq(errorsIn(lines ++ applyR), "main.fettle:3:8 E0213 `on` names resources, and this is an `int`")
+  assertEq(
+    errorsIn(lines ++ applyR),
+    "main.fettle:3:8 E0213 `on` names resources, and this is an `int`",
+  )
 
 @test("a resource that names itself in its own trigger is an error")
 namesItself()

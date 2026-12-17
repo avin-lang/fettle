@@ -11,13 +11,21 @@ private optionalRole(arms: Vector[string], value: string = "none") -> Vector[str
     "role r()",
     s"  val s = S($value)",
     "  command \"c\"",
-    "    run = match s.e"
+    "    run = match s.e",
   ] ++ arms.map(a -> s"      $a") ++ ["    always = true"]
 
 // The same `match` in statement position, each arm `(pattern, run)` declaring the command.
-private optionalStatement(arms: Vector[(string, string)], value: string = "none") -> Vector[string] =
+private optionalStatement(
+    arms: Vector[(string, string)],
+    value: string = "none",
+) -> Vector[string] =
   ["data S(e: string? = none)", "", "role r()", s"  val s = S($value)", "  match s.e"] ++ arms.flatMap(
-    (p, run) -> [s"    $p ->", "      command \"c\"", s"        run = $run", "        always = true"]
+    (p, run) -> [
+      s"    $p ->",
+      "      command \"c\"",
+      s"        run = $run",
+      "        always = true",
+    ]
   )
 
 // The graph of a single command `c` whose `run` is `run`.
@@ -43,12 +51,12 @@ narrowedAfterNone()
 notNarrowedBeforeNone()
   assertEq(
     errorsIn(optionalRole([emailArm, noneArm])),
-    "main.fettle:8:7 E0205 this arm is never reached: the arms before it cover every value\n" + "main.fettle:7:25 E0203 a command's arguments are strings or paths, or lists of them, not `string?`"
+    "main.fettle:8:7 E0205 this arm is never reached: the arms before it cover every value\n" + "main.fettle:7:25 E0203 a command's arguments are strings or paths, or lists of them, not `string?`",
   )
   // A literal arm before `none` narrows nothing: `email` after it is still optional.
   assertEq(
     errorsIn(optionalRole(["\"a\" -> cmd(\"a\")", emailArm])),
-    "main.fettle:8:25 E0203 a command's arguments are strings or paths, or lists of them, not `string?`"
+    "main.fettle:8:25 E0203 a command's arguments are strings or paths, or lists of them, not `string?`",
   )
 
 @test("`Some(x)` binds the present value as the first arm or the second")
@@ -72,31 +80,31 @@ statementMatch()
     assertEq(graphText(optionalStatement(arms, present)), ran("cmd(\"b\", \"x@e.com\")"))
   assertEq(
     errorsIn(optionalStatement([("email", "cmd(\"b\", email)"), ("none", "cmd(\"a\")")])),
-    "main.fettle:10:5 E0205 this arm is never reached: the arms before it cover every value\n" + "main.fettle:8:24 E0203 a command's arguments are strings or paths, or lists of them, not `string?`"
+    "main.fettle:10:5 E0205 this arm is never reached: the arms before it cover every value\n" + "main.fettle:8:24 E0203 a command's arguments are strings or paths, or lists of them, not `string?`",
   )
   assertEq(
     errorsIn(optionalStatement([("Some(email)", "cmd(\"b\", email)")])),
-    "main.fettle:5:3 E0204 this `match` on a `string?` does not cover `none`"
+    "main.fettle:5:3 E0204 this `match` on a `string?` does not cover `none`",
   )
 
 @test("a `match` on a `T?` must cover `none` and the present values")
 optionalExhaustiveness()
   assertEq(
     errorsIn(optionalRole([someArm])),
-    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `none`"
+    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `none`",
   )
   assertEq(
     errorsIn(optionalRole([noneArm])),
-    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `Some(_)`"
+    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `Some(_)`",
   )
   // A refutable pattern inside `Some` covers only some present values.
   assertEq(
     errorsIn(optionalRole([noneArm, "Some(\"x\") -> cmd(\"x\")"])),
-    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `Some(_)`"
+    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `Some(_)`",
   )
   assertEq(
     errorsIn(optionalRole(["\"x\" -> cmd(\"x\")"])),
-    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `none`, `Some(_)`"
+    "main.fettle:6:11 E0204 this `match` on a `string?` does not cover `none`, `Some(_)`",
   )
   // A catch-all covers both.
   assertEq(errorsIn(optionalRole([someArm, "_ -> cmd(\"a\")"])), "")
@@ -106,28 +114,34 @@ optionalExhaustiveness()
 optionalUnreachable()
   assertEq(
     errorsIn(optionalRole([noneArm, someArm, "_ -> cmd(\"c\")"])),
-    "main.fettle:9:7 E0205 this arm is never reached: the arms before it cover every value"
+    "main.fettle:9:7 E0205 this arm is never reached: the arms before it cover every value",
   )
   assertEq(
     errorsIn(optionalRole([noneArm, noneArm, someArm])),
-    "main.fettle:8:7 E0205 this arm is never reached: the arms before it cover its variants"
+    "main.fettle:8:7 E0205 this arm is never reached: the arms before it cover its variants",
   )
   assertEq(
     errorsIn(optionalRole([someArm, "Some(x) -> cmd(x)", noneArm])),
-    "main.fettle:8:7 E0205 this arm is never reached: the arms before it cover its variants"
+    "main.fettle:8:7 E0205 this arm is never reached: the arms before it cover its variants",
   )
 
-@test("after `none`, an optional enum's variants are matched as the enum's, and covering them all is exhaustive")
+@test(
+  "after `none`, an optional enum's variants are matched as the enum's, and covering them all is exhaustive"
+)
 narrowedEnum()
   val lines: Vector[string] = [
-    "data Tier", "  Small", "  Large", "", "data S(t: Tier? = none)", "", "role r()", "  val s = S(Large)",
-    "  command \"c\"", "    run = match s.t", "      none -> cmd(\"none\")", "      Small -> cmd(\"small\")"
+    "data Tier", "  Small", "  Large", "", "data S(t: Tier? = none)", "", "role r()",
+    "  val s = S(Large)", "  command \"c\"", "    run = match s.t", "      none -> cmd(\"none\")",
+    "      Small -> cmd(\"small\")"
   ]
   assertEq(errorsIn(lines ++ ["      Large -> cmd(\"large\")", "    always = true"]), "")
-  assertEq(graphText(lines ++ ["      Large -> cmd(\"large\")", "    always = true"]), ran("cmd(\"large\")"))
+  assertEq(
+    graphText(lines ++ ["      Large -> cmd(\"large\")", "    always = true"]),
+    ran("cmd(\"large\")"),
+  )
   assertEq(
     errorsIn(lines ++ ["    always = true"]),
-    "main.fettle:10:11 E0204 this `match` on a `Tier?` does not cover `Some(_)`"
+    "main.fettle:10:11 E0204 this `match` on a `Tier?` does not cover `Some(_)`",
   )
   // `Some(…)` holds a pattern of the enum.
   assertEq(
@@ -136,10 +150,10 @@ narrowedEnum()
         "      Some(Small) -> cmd(\"small\")",
         "      Some(t) -> cmd(\"other\")",
         "      none -> cmd(\"none\")",
-        "    always = true"
+        "    always = true",
       ]
     ),
-    ran("cmd(\"other\")")
+    ran("cmd(\"other\")"),
   )
 
 @test("`Some(x)` on a value that is never `none` is an error (E0290), and it has one field (E0237)")
@@ -147,19 +161,19 @@ someOnNonOptional()
   assertEq(
     errorsIn(
       [
-        "role r()", "  val e = \"x\"", "  command \"c\"", "    run = match e", "      Some(x) -> cmd(x)",
-        "      _ -> cmd(\"a\")", "    always = true"
+        "role r()", "  val e = \"x\"", "  command \"c\"", "    run = match e",
+        "      Some(x) -> cmd(x)", "      _ -> cmd(\"a\")", "    always = true"
       ]
     ),
-    "main.fettle:5:7 E0290 `Some(…)` matches a present optional value, and this matches a `string`"
+    "main.fettle:5:7 E0290 `Some(…)` matches a present optional value, and this matches a `string`",
   )
   assertEq(
     errorsIn(optionalRole(["Some(a, b) -> cmd(\"b\")", noneArm])),
-    "main.fettle:7:7 E0237 `Some` has 1 field, and this pattern gives 2"
+    "main.fettle:7:7 E0237 `Some` has 1 field, and this pattern gives 2",
   )
   assertEq(
     errorsIn(optionalRole(["Some() -> cmd(\"b\")", noneArm])),
-    "main.fettle:7:7 E0237 `Some` has 1 field, and this pattern gives 0"
+    "main.fettle:7:7 E0237 `Some` has 1 field, and this pattern gives 0",
   )
 
 @test("`Some(x)` inside a tuple pattern matches an optional element")
@@ -173,7 +187,7 @@ someInTuple()
     "    run = match (s.e, \"t\")",
     "      (Some(email), t) -> cmd(email, t)",
     "      _ -> cmd(\"a\")",
-    "    always = true"
+    "    always = true",
   ]
   assertEq(graphText(lines), ran("cmd(\"x@e.com\", \"t\")"))
 
@@ -181,5 +195,5 @@ someInTuple()
 someVariantRefused()
   assertEq(
     errorsIn(["data Maybe", "  Some(x: int)", "  Nothing"]),
-    "main.fettle:2:3 E0291 a variant cannot be named `Some`: `Some(x)` is the pattern of a present optional value"
+    "main.fettle:2:3 E0291 a variant cannot be named `Some`: `Some(x)` is the pattern of a present optional value",
   )

@@ -22,13 +22,17 @@ private initOf(ctx: Context) -> Result[string, string] = ctx.facts match
   Some(f) -> f.init match
     "Systemd" -> Ok("Systemd")
     "OpenRc" -> Ok("OpenRc")
-    "NoInit" -> Err("the host runs no init system (its `init` is `NoInit`), so it has no services to manage")
+    "NoInit" -> Err(
+      "the host runs no init system (its `init` is `NoInit`), so it has no services to manage"
+    )
     other -> Err(s"services under $other are not supported yet (systemd and OpenRC are)")
 
 // Whether `name` may be a service's name: not empty, not starting with `-`, and no white space or
 // control character or `/`.
 validServiceName(name: string) -> bool =
-  name.nonEmpty && !name.startsWith("-") && !name.exists(c -> int(c) <= 32 || int(c) == 127 || c == '/')
+  name.nonEmpty && !name.startsWith("-") && !name.exists(
+    c -> int(c) <= 32 || int(c) == 127 || c == '/'
+  )
 
 // The user whose own manager runs the service `node`, or `None` for the system's manager.
 serviceUser(node: Node) -> Result[Option[string], string] = node.field("user") match
@@ -37,28 +41,30 @@ serviceUser(node: Node) -> Result[Option[string], string] = node.field("user") m
 
 // The directories the system's manager reads units from.
 val systemUnitDirs: Vector[string] = [
-  "/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/", "/usr/lib/systemd/system/",
-  "/lib/systemd/system/"
+  "/etc/systemd/system/", "/run/systemd/system/", "/usr/local/lib/systemd/system/",
+  "/usr/lib/systemd/system/", "/lib/systemd/system/"
 ]
 
 // The directories every user's manager reads units from; a user's own are under its home's
 // `.config/systemd/user`.
 val userUnitDirs: Vector[string] = [
-  "/etc/systemd/user/", "/etc/xdg/systemd/user/", "/run/systemd/user/", "/usr/local/lib/systemd/user/",
-  "/usr/lib/systemd/user/", "/lib/systemd/user/"
+  "/etc/systemd/user/", "/etc/xdg/systemd/user/", "/run/systemd/user/",
+  "/usr/local/lib/systemd/user/", "/usr/lib/systemd/user/", "/lib/systemd/user/"
 ]
 
 // Whether the path `file` is a unit file, a drop-in or anything else a manager reads its units from:
 // the system's when `user` is false, the users' when it is true.
 unitFile(file: string, user: bool) -> bool =
-  if user then userUnitDirs.exists(d -> file.startsWith(d)) || file.contains("/.config/systemd/user/")
+  if user then userUnitDirs.exists(d -> file.startsWith(d)) || file.contains(
+    "/.config/systemd/user/"
+  )
   else systemUnitDirs.exists(d -> file.startsWith(d))
 
 // Whether the resource `id` writes, links or removes a path a manager reads units from.
 private writesUnits(id: ResourceId, user: bool) -> bool = id.kind match
   "file" | "directory" | "symlink" | "download" | "lineInFile" | "blockInFile" | "replaceInFile" -> unitFile(
     id.title,
-    user
+    user,
   )
   _ -> false
 
@@ -131,7 +137,14 @@ openrcProbe(s: string) -> string =
 // whether only until the next boot (`runtime`, a mask under `/run`), whether it is enabled (`None`
 // where the init system decides: a static, indirect, generated or transient unit), whether it runs,
 // and whether systemd must reload its units first.
-data ServiceState(known: bool, masked: bool, runtime: bool, enabled: Option[bool], running: bool, reload: bool)
+data ServiceState(
+    known: bool,
+    masked: bool,
+    runtime: bool,
+    enabled: Option[bool],
+    running: bool,
+    reload: bool,
+)
 
 // The state of a service in what its probe printed.
 serviceState(p: Probed) -> ServiceState
@@ -144,8 +157,18 @@ serviceState(p: Probed) -> ServiceState
     "static" | "indirect" | "generated" | "transient" -> None
     _ -> Some(false)
   val active = p.value("active")
-  val running = active == "active" || active == "reloading" || active == "activating" || active == "refreshing"
-  ServiceState(known, masked, word == "masked-runtime", enabled, running, p.value("reload") == "yes")
+  val running = active == "active"
+    || active == "reloading"
+    || active == "activating"
+    || active == "refreshing"
+  ServiceState(
+    known,
+    masked,
+    word == "masked-runtime",
+    enabled,
+    running,
+    p.value("reload") == "yes",
+  )
 
 // The boolean field `field` of `node`, if set.
 private flag(node: Node, field: string) -> Option[bool] = node.field(field) match
@@ -194,7 +217,7 @@ private class Lines(val runs: string, val shownAs: string)
   step(prelude: string) -> Step = Step(
     s"set -e\n$prelude${script.mkString("\n")}\n",
     Array.empty[byte](),
-    shown.mkString("; ")
+    shown.mkString("; "),
   )
 
 // The lines of a service of `user` (`who` quoted), and what precedes them in a script.
@@ -232,7 +255,9 @@ class ServiceProvider(val lingerDir: string = "/var/lib/systemd/linger"): Provid
     val name = node.id.title
     if init != "Systemd"
       if user.isDefined
-        return Err(s"`user` runs the service in the user's own systemd manager, and this host's init is $init")
+        return Err(
+          s"`user` runs the service in the user's own systemd manager, and this host's init is $init"
+        )
       if masked == Some(true)
         return Err(s"`masked` is systemd's, and this host's init is $init, which has no masking")
     val changes = Buffer[FieldChange]()
@@ -274,11 +299,14 @@ class ServiceProvider(val lingerDir: string = "/var/lib/systemd/linger"): Provid
       return Ok(Delta(Modify, words.mkString(", ") + note, changes.toVector, None, p))
     val state = serviceState(p)
     if masked.isEmpty && state.masked && (running == Some(true) || enabled == Some(true))
-      return Err(s"`$name` is masked, so it cannot be started or enabled; declare `masked = false` to unmask it")
+      return Err(
+        s"`$name` is masked, so it cannot be started or enabled; declare `masked = false` to unmask it"
+      )
     // A masked unit is read from no file, so what systemd says of its files is not a reason to
     // reload (systemd 252 says `NeedDaemonReload=yes` of a masked unit with a drop-in directory,
     // after a reload too).
-    if init == "Systemd" && ((state.known && !state.masked && state.reload) || unitsChanged(ctx, user))
+    if (init == "Systemd"
+        && ((state.known && !state.masked && state.reload) || unitsChanged(ctx, user)))
       changes += FieldChange("units", "changed on disk", "reloaded")
       words += "daemon-reload"
     val unmask = masked == Some(false) && state.masked

@@ -8,7 +8,9 @@ import dev.avinlang.fettle.graph.{showGraph}
 // is a top-level value of its module. `errorsIn`, `graphText`, `projectDiags` and `reformat` are in
 // `text_support.avin`; `valueOf` is in `function_tests.avin`.
 
-private val apartInventory: Vector[string] = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
+private val apartInventory: Vector[string] = [
+  "", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"
+]
 
 // A module `lib` of two files: one takes two values apart, one public pair and one private, and its
 // role reads them; the other file's role reads them too.
@@ -22,7 +24,7 @@ private val libMain: string = src(
     "",
     "role site()",
     "  file \"/etc/site\"",
-    "    content = \"$user@$dbHost:$dbPort\""
+    "    content = \"$user@$dbHost:$dbPort\"",
   ]
 )
 
@@ -41,7 +43,13 @@ private graphOfTexts(texts: List[(string, string)]) -> string
 
 @test("a name a top-level `val` takes apart is read in a role, where it was once E0201")
 readInRole()
-  val lines = ["val (db, port) = (\"db\", 5432)", "", "role r()", "  file \"/a\"", "    content = \"$db:$port\""]
+  val lines = [
+    "val (db, port) = (\"db\", 5432)",
+    "",
+    "role r()",
+    "  file \"/a\"",
+    "    content = \"$db:$port\"",
+  ]
   assertEq(graphText(lines), "1. file \"/a\"\n     content = \"db:5432\"\n")
 
 @test("a top-level `val` cannot be named for a built-in value, which every read would mean (E0394)")
@@ -51,10 +59,15 @@ builtinValueName()
   assertEq(errorsIn(["val host = \"db\""]), s"main.fettle:1:5 $e")
   assertEq(
     errorsIn(["val (staged, b) = (1, 2)"]),
-    "main.fettle:1:6 E0394 a top-level `val` cannot be named `staged`, which names a built-in value"
+    "main.fettle:1:6 E0394 a top-level `val` cannot be named `staged`, which names a built-in value",
   )
   // A block's binding of the name is read where it is bound, before the built-in value.
-  val lines = ["role r()", "  val (host, port) = (\"db\", 5432)", "  file \"/a\"", "    content = \"$host:$port\""]
+  val lines = [
+    "role r()",
+    "  val (host, port) = (\"db\", 5432)",
+    "  file \"/a\"",
+    "    content = \"$host:$port\"",
+  ]
   assertEq(graphText(lines), "1. file \"/a\"\n     content = \"db:5432\"\n")
 
 @test("a name a top-level `val` takes apart is read in a function and in another top-level `val`")
@@ -62,10 +75,16 @@ readInFunctionAndVal()
   val decls = "val (a, b) = (\"x\", 2)\n\nval c = a + b.toString()\n\ntwice() -> string = c + c\n\n"
   assertEq(valueOf("twice()", decls), "x2x2")
 
-@test("each name a top-level `val` takes apart is seen from every file of its module, private ones too")
+@test(
+  "each name a top-level `val` takes apart is seen from every file of its module, private ones too"
+)
 seenFromAnotherFile()
-  val main = src(["import lib.{site, other}", "", "role r()", "  site()", "  other()"] ++ apartInventory)
-  val g = graphOfTexts([("lib/lib.fettle", libMain), ("lib/other.fettle", libOther), ("main.fettle", main)])
+  val main = src(
+    ["import lib.{site, other}", "", "role r()", "  site()", "  other()"] ++ apartInventory
+  )
+  val g = graphOfTexts(
+    [("lib/lib.fettle", libMain), ("lib/other.fettle", libOther), ("main.fettle", main)]
+  )
   assertEq(g.contains("content = \"app@db.example.com:5432\""), true)
   assertEq(g.contains("content = \"app db.example.com\""), true)
 
@@ -77,25 +96,34 @@ importedByAnotherModule()
       "",
       "role r()",
       "  file \"/a\"",
-      "    content = \"$dbHost:$dbPort\""
+      "    content = \"$dbHost:$dbPort\"",
     ] ++ apartInventory
   )
   assertEq(
     graphOfTexts([("lib/lib.fettle", libMain), ("main.fettle", main)]),
-    "1. file \"/a\"\n     content = \"db.example.com:5432\"\n"
+    "1. file \"/a\"\n     content = \"db.example.com:5432\"\n",
   )
   // Only the names it imports: `dbPort` is not imported here.
-  val one = src(["import lib.{dbHost}", "", "role r()", "  file \"/a\"", "    content = \"$dbPort\""] ++ apartInventory)
-  assertEq(projectDiags([("lib/lib.fettle", libMain), ("main.fettle", one)]).contains("E0201"), true)
+  val one = src(
+    [
+      "import lib.{dbHost}", "", "role r()", "  file \"/a\"", "    content = \"$dbPort\""
+    ] ++ apartInventory
+  )
+  assertEq(
+    projectDiags([("lib/lib.fettle", libMain), ("main.fettle", one)]).contains("E0201"),
+    true,
+  )
 
 @test("`private val (a, b)` makes every name private: importing one is E0232")
 privateNames()
-  val main = src(["import lib.{user}", "", "role r()", "  file \"/a\"", "    content = user"] ++ apartInventory)
+  val main = src(
+    ["import lib.{user}", "", "role r()", "  file \"/a\"", "    content = user"] ++ apartInventory
+  )
   assertEq(
     projectDiags([("lib/lib.fettle", libMain), ("main.fettle", main)]).startsWith(
       "main.fettle:1:13 E0232 `user` is private to module `lib`"
     ),
-    true
+    true,
   )
 
 @test("a top-level `val` takes nested tuples apart and skips what `_` stands for")
@@ -108,37 +136,56 @@ nestedAndWildcard()
 
 @test("a top-level `val` taking a value apart may have its type, which must accept its value")
 writtenType()
-  assertEq(valueOf("\"$a$b\"", "val (a, (b, c)): (string, (int, bool)) = (\"x\", (1, true))\n\n"), "x1")
+  assertEq(
+    valueOf("\"$a$b\"", "val (a, (b, c)): (string, (int, bool)) = (\"x\", (1, true))\n\n"),
+    "x1",
+  )
   assertEq(
     errorsIn(["val (a, b): (string, int) = (1, 2)"]),
-    "main.fettle:1:29 E0203 this `val`'s value is a `(string, int)`, but this is a `(int, int)`"
+    "main.fettle:1:29 E0203 this `val`'s value is a `(string, int)`, but this is a `(int, int)`",
   )
   assertEq(
     errorsIn(["val (a, b, c): (string, int) = (\"x\", 1)"]),
-    "main.fettle:1:5 E0203 a pattern of 3 values cannot match a `(string, int)`"
+    "main.fettle:1:5 E0203 a pattern of 3 values cannot match a `(string, int)`",
   )
   // A name read where its type does not fit is reported there, with the type the pattern gave it.
   assertEq(
     errorsIn(["val (a, b) = (\"x\", 1)", "", "val n: int = a"]),
-    "main.fettle:3:14 E0203 `n` is an `int`, but this is a `string`"
+    "main.fettle:3:14 E0203 `n` is an `int`, but this is a `string`",
   )
 
 @test("a name a top-level `val` takes apart is declared once in its module (E0230)")
 duplicateName()
-  assertEq(errorsIn(["val a = 1", "", "val (a, b) = (2, 3)"]).contains("E0230 `a` is already a value"), true)
-  assertEq(errorsIn(["val (a, b) = (2, 3)", "", "val b = 1"]).contains("E0230 `b` is already a value"), true)
+  assertEq(
+    errorsIn(["val a = 1", "", "val (a, b) = (2, 3)"]).contains("E0230 `a` is already a value"),
+    true,
+  )
+  assertEq(
+    errorsIn(["val (a, b) = (2, 3)", "", "val b = 1"]).contains("E0230 `b` is already a value"),
+    true,
+  )
   assertEq(errorsIn(["val (a, a) = (2, 3)"]).contains("E0230 `a` is already a value"), true)
-  assertEq(errorsIn(["val (a, b) = (2, 3)", "", "a() -> int = 1"]).contains("E0230 `a` is already a value"), true)
+  assertEq(
+    errorsIn(["val (a, b) = (2, 3)", "", "a() -> int = 1"]).contains("E0230 `a` is already a value"),
+    true,
+  )
   // Across the files of a module, as for any top-level name.
   val other = src(["module lib", "", "val dbPort = 1"])
-  assertEq(projectDiags([("lib/lib.fettle", libMain), ("lib/b.fettle", other)]).contains("E0230 `dbPort`"), true)
+  assertEq(
+    projectDiags([("lib/lib.fettle", libMain), ("lib/b.fettle", other)]).contains("E0230 `dbPort`"),
+    true,
+  )
 
 @test("a block's binding may not shadow a name a top-level `val` takes apart (E0246)")
 noShadowing()
-  val lines = ["val (a, b) = (1, 2)", "", "role r()", "  val a = 3", "  file \"/a\"", "    content = \"$a$b\""]
+  val lines = [
+    "val (a, b) = (1, 2)", "", "role r()", "  val a = 3", "  file \"/a\"", "    content = \"$a$b\""
+  ]
   assertEq(errorsIn(lines).contains("E0246 `a` is already a value"), true)
 
-@test("an unread name a top-level `val` takes apart is not warned about, as an unread top-level `val` is not")
+@test(
+  "an unread name a top-level `val` takes apart is not warned about, as an unread top-level `val` is not"
+)
 unusedName()
   assertEq(diagsOf(["val (a, b) = (1, 2)", "", "val c = a"]), "")
   assertEq(diagsOf(["private val (a, b) = (1, 2)"]), "")
@@ -157,7 +204,7 @@ languagePageExample()
     "",
     "role r()",
     "  file \"/etc/app/database\"",
-    "    content = \"$appUser@$dbHost:$dbPort\\n\""
+    "    content = \"$appUser@$dbHost:$dbPort\\n\"",
   ]
   assertEq(graphText(lines).contains("content = \"app@db.example.com:5432\\n\""), true)
 
@@ -165,7 +212,7 @@ languagePageExample()
 fmtRoundTrip()
   val texts = [
     "val (host, port) = (\"db\", 5432)\n",
-    "private val (a, (b, _)): (string, (int, bool)) = (\"x\", (1, true))\n"
+    "private val (a, (b, _)): (string, (int, bool)) = (\"x\", (1, true))\n",
   ]
   for t in texts
     assertEq(reformat(t), t)

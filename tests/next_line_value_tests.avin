@@ -8,8 +8,10 @@ import dev.avinlang.fettle.syntax.{FnD, IfE, MatchE, ValD, parseSource}
 // A role holding a resource, a file whose fields take their values as `assign` writes them.
 private nextLineRole(assign: (string, string) -> Vector[string]) -> Vector[string] =
   ["role r(owner: string = \"root\")"] ++ assign("val dir", "\"/srv\"").map(l -> "  " + l) ++ [
-    "  file \"$dir/a\""
-  ] ++ assign("content", "\"x\" + owner").map(l -> "    " + l) ++ assign("mode", "0o644").map(l -> "    " + l)
+    "  file \"$dir/a\"",
+  ] ++ assign(
+    "content", "\"x\" + owner"
+  ).map(l -> "    " + l) ++ assign("mode", "0o644").map(l -> "    " + l)
 
 private sameLine(head: string, value: string) -> Vector[string] = [s"$head = $value"]
 
@@ -20,8 +22,13 @@ nextLineFields()
   assertEq(syntaxOf(src(nextLineRole(nextLine))), "")
   assertEq(graphText(nextLineRole(sameLine)).contains("content = \"xroot\""), true)
   assertEq(graphText(nextLineRole(nextLine)), graphText(nextLineRole(sameLine)))
-  val top = ["val greeting =", "  \"hello\"", ""] ++ nextLineRole(sameLine).map(l -> l.replace("\"x\"", "greeting"))
-  assertEq(graphText(top), graphText(nextLineRole(sameLine).map(l -> l.replace("\"x\"", "\"hello\""))))
+  val top = [
+    "val greeting =", "  \"hello\"", ""
+  ] ++ nextLineRole(sameLine).map(l -> l.replace("\"x\"", "greeting"))
+  assertEq(
+    graphText(top),
+    graphText(nextLineRole(sameLine).map(l -> l.replace("\"x\"", "\"hello\""))),
+  )
   parseSource("t.fettle", src(["val greeting =", "  \"hello\""])).file.decls match
     [ValD(v)] ->
       assertEq(v.span.start.line, 1)
@@ -39,7 +46,7 @@ nextLineFnBody()
   assertEq(graphText(["twice(s: string) -> string = s + s", ""] ++ uses).contains("\"abab\""), true)
   assertEq(
     graphText(["twice(s: string) -> string =", "  s + s", ""] ++ uses),
-    graphText(["twice(s: string) -> string = s + s", ""] ++ uses)
+    graphText(["twice(s: string) -> string = s + s", ""] ++ uses),
   )
   // A header broken over lines ends at its `=` too.
   assertEq(syntaxOf(src(["twice(", "  s: string,", ") -> string =", "  s + s"])), "")
@@ -47,83 +54,109 @@ nextLineFnBody()
 @test("a kind's parts, `val`s and actions take their value from the line after `=`")
 nextLineKind()
   val k = [
-    "kind k(name: string)", "  val word =", "    name.trim()", "  probe =", "    cmd(\"x\", word)", "  ok =",
-    "    probe.exit == 0", "  apply =", "    cmd(\"y\", word)", "  show =", "    \"make $word\"", "  action again =",
-    "    cmd(\"z\", word)"
+    "kind k(name: string)", "  val word =", "    name.trim()", "  probe =", "    cmd(\"x\", word)",
+    "  ok =", "    probe.exit == 0", "  apply =", "    cmd(\"y\", word)", "  show =",
+    "    \"make $word\"", "  action again =", "    cmd(\"z\", word)"
   ]
   assertEq(syntaxOf(src(k)), "")
   assertEq(kindErrors(k), "")
 
-@test("a group's and a host's settings, and a `connect`'s, take their value from the line after `=`")
+@test(
+  "a group's and a host's settings, and a `connect`'s, take their value from the line after `=`"
+)
 nextLineInventory()
   val text = src(
     [
-      "connect all", "  user =", "    \"deploy\"", "", "group web", "  port =", "    22", "  host web1 at \"10.0.0.1\"",
-      "    user =", "      \"admin\""
+      "connect all", "  user =", "    \"deploy\"", "", "group web", "  port =", "    22",
+      "  host web1 at \"10.0.0.1\"", "    user =", "      \"admin\""
     ]
   )
   assertEq(syntaxOf(text), "")
 
 @test("a parameter's default, inside its brackets, may be on the line after `=`")
 nextLineDefault()
-  assertEq(syntaxOf(src(["role r(", "  names: [string] =", "    [\"a\"],", ")", "  package \"x\""])), "")
+  assertEq(
+    syntaxOf(src(["role r(", "  names: [string] =", "    [\"a\"],", ")", "  package \"x\""])),
+    "",
+  )
 
 @test("a role's `val` bound to a role call with `after` takes it from the line after `=`")
 nextLineValCall()
   assertEq(
     syntaxOf(
-      src(["role a()", "  package \"x\"", "", "role r()", "  val p = package \"y\"", "  val g =", "    a() after p"])
+      src(
+        [
+          "role a()", "  package \"x\"", "", "role r()", "  val p = package \"y\"", "  val g =",
+          "    a() after p"
+        ]
+      )
     ),
-    ""
+    "",
   )
 
-@test("a line ending at `=` with nothing indented under it is an error, and the lines after it still read")
+@test(
+  "a line ending at `=` with nothing indented under it is an error, and the lines after it still read"
+)
 nextLineMissing()
   assertEq(
     syntaxOf(src(["val x =", "val y = 1"])),
-    "t.fettle:2:1 E0150 expected an indented block, found `val`"
+    "t.fettle:2:1 E0150 expected an indented block, found `val`",
   )
-  assertEq(syntaxOf("val x =\n"), "t.fettle:2:1 E0150 expected an indented block, found the end of the file")
+  assertEq(
+    syntaxOf("val x =\n"),
+    "t.fettle:2:1 E0150 expected an indented block, found the end of the file",
+  )
   assertEq(
     syntaxOf(src(["role r()", "  file \"/a\"", "    content =", "  package \"x\""])),
-    "t.fettle:4:1 E0150 expected an indented block, found the end of the block"
+    "t.fettle:4:1 E0150 expected an indented block, found the end of the block",
   )
   // Two values in the block are one too many.
   assertEq(syntaxOf(src(["val x =", "  1", "  2"])).contains("E0150"), true)
 
 // The value `if` expressions written over lines evaluate to, against the same on one line.
 private ifValue(lines: Vector[string]) -> string =
-  graphText(lines ++ ["", "role r()", "  file \"/srv/a\"", "    content = pick(2) + pick(1) + pick(0)"])
+  graphText(
+    lines ++ ["", "role r()", "  file \"/srv/a\"", "    content = pick(2) + pick(1) + pick(0)"]
+  )
 
 @test("an `if` written over lines: `else` on the line under it, or each branch in a block")
 nextLineIf()
-  val oneLine = ifValue(["pick(n: int) -> string = if n > 1 then \"many\" else if n == 1 then \"one\" else \"none\""])
+  val oneLine = ifValue(
+    ["pick(n: int) -> string = if n > 1 then \"many\" else if n == 1 then \"one\" else \"none\""]
+  )
   assertEq(oneLine.contains("\"manyonenone\""), true)
   assertEq(
     ifValue(
-      ["pick(n: int) -> string =", "  if n > 1 then \"many\"", "  else if n == 1 then \"one\"", "  else \"none\""]
+      [
+        "pick(n: int) -> string =", "  if n > 1 then \"many\"", "  else if n == 1 then \"one\"",
+        "  else \"none\""
+      ]
     ),
-    oneLine
+    oneLine,
   )
   assertEq(
     ifValue(
       [
-        "pick(n: int) -> string =", "  if n > 1", "    \"many\"", "  else if n == 1", "    \"one\"", "  else",
-        "    \"none\""
+        "pick(n: int) -> string =", "  if n > 1", "    \"many\"", "  else if n == 1", "    \"one\"",
+        "  else", "    \"none\""
       ]
     ),
-    oneLine
+    oneLine,
   )
   // Forms mix, and an `if` nests in a branch's block.
   assertEq(
     ifValue(
       [
-        "pick(n: int) -> string =", "  if n >= 1", "    if n > 1 then \"many\"", "    else \"one\"", "  else \"none\""
+        "pick(n: int) -> string =", "  if n >= 1", "    if n > 1 then \"many\"", "    else \"one\"",
+        "  else \"none\""
       ]
     ),
-    oneLine
+    oneLine,
   )
-  parseSource("t.fettle", src(["val v =", "  if true", "    1", "  else", "    2"])).file.decls match
+  parseSource(
+    "t.fettle",
+    src(["val v =", "  if true", "    1", "  else", "    2"]),
+  ).file.decls match
     [ValD(v)] -> v.value match
       IfE(_, _, _, s) ->
         assertEq(s.start.line, 2)
@@ -138,16 +171,27 @@ nextLineIfErrors()
 
 @test("a `match` arm's value may start on the line after its `->`, as a value after `=` may")
 nextLineArm()
-  val oneLine = ifValue(["pick(n: int) -> string = match n", "  2 -> \"many\"", "  1 -> \"one\"", "  _ -> \"none\""])
+  val oneLine = ifValue(
+    ["pick(n: int) -> string = match n", "  2 -> \"many\"", "  1 -> \"one\"", "  _ -> \"none\""]
+  )
   assertEq(oneLine.contains("\"manyonenone\""), true)
   assertEq(
-    ifValue(["pick(n: int) -> string = match n", "  2 ->", "    \"many\"", "  1 -> \"one\"", "  _ ->", "    \"none\""]),
-    oneLine
+    ifValue(
+      [
+        "pick(n: int) -> string = match n",
+        "  2 ->",
+        "    \"many\"",
+        "  1 -> \"one\"",
+        "  _ ->",
+        "    \"none\"",
+      ]
+    ),
+    oneLine,
   )
   // In a role's `val`, in a kind's part, and as the last arm before the block ends.
   val inRole = [
-    "role r()", "  val v = match 1", "    1 ->", "      \"x\" + \"y\"", "    _ ->", "      \"z\"", "  file \"/srv/a\"",
-    "    content = v"
+    "role r()", "  val v = match 1", "    1 ->", "      \"x\" + \"y\"", "    _ ->", "      \"z\"",
+    "  file \"/srv/a\"", "    content = v"
   ]
   assertEq(graphText(inRole).contains("\"xy\""), true)
   parseSource("t.fettle", src(["val v = match 1", "  1 ->", "    2", "  _ -> 3"])).file.decls match
@@ -159,7 +203,9 @@ nextLineArm()
       _ -> fail("not a `match`")
     other -> fail(s"parsed to ${other.length} declarations")
 
-@test("an arm's value under its `->` may be an `if` over lines, a call chain over lines or a `match`")
+@test(
+  "an arm's value under its `->` may be an `if` over lines, a call chain over lines or a `match`"
+)
 nextLineArmForms()
   val forms = [
     "pick(n: int) -> string = match n",
@@ -172,7 +218,7 @@ nextLineArmForms()
     "  _ ->",
     "    match n",
     "      0 -> \"none\"",
-    "      _ -> \"neg\""
+    "      _ -> \"neg\"",
   ]
   assertEq(ifValue(forms).contains("\"manyonenone\""), true)
 
@@ -180,6 +226,9 @@ nextLineArmForms()
 nextLineArmErrors()
   assertEq(
     syntaxOf(src(["val v = match 1", "  1 ->", "  _ -> 3"])).split("\n").head,
-    "t.fettle:3:3 E0150 expected an indented block, found `_`"
+    "t.fettle:3:3 E0150 expected an indented block, found `_`",
   )
-  assertEq(syntaxOf(src(["val v = match 1", "  1 ->", "    2", "    3", "  _ -> 4"])).contains("E0150"), true)
+  assertEq(
+    syntaxOf(src(["val v = match 1", "  1 ->", "    2", "    3", "  _ -> 4"])).contains("E0150"),
+    true,
+  )

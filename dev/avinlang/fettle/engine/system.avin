@@ -3,8 +3,9 @@ module dev.avinlang.fettle.engine
 import dev.avinlang.fettle.graph.{IntV, Node}
 
 import dev.avinlang.fettle.kinds.{
-  hostnameError, localeBuiltin, localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError,
-  mountPointError, mountWordError, mountedAbsent, sysctlKeyError, sysctlPath, sysctlValueError, timezoneError
+  hostnameError, localeBuiltin, localeBuiltinAbsent, localeDefaultAbsent, localeError,
+  mountNumberError, mountPointError, mountWordError, mountedAbsent, sysctlKeyError, sysctlPath,
+  sysctlValueError, timezoneError
 }
 
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
@@ -23,7 +24,9 @@ private probedOnce(outputs: Vector[Output]) -> Result[Probed, string]
 // `text` with every run of white space one space and none at its ends: a setting of several values
 // as the kernel prints it (tabs between them) and as a program declares it compare alike.
 spacedValue(text: string) -> string =
-  text.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ").filter(w -> w.nonEmpty).mkString(" ")
+  text.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ").filter(
+    w -> w.nonEmpty
+  ).mkString(" ")
 
 // Whether the host whose facts `ctx` holds runs systemd.
 private onSystemd(ctx: Context) -> bool = ctx.facts.exists(f -> f.init == "Systemd")
@@ -53,7 +56,9 @@ sysctlFileText(key: string, value: string) -> string =
 sysctlFileValue(content: string, key: string) -> Option[string]
   for l in content.lines
     val eq = l.indexOf("=")
-    if eq > 0 && l.slice(0, eq).trim == key then return Some(spacedValue(l.slice(eq + 1, l.byteLength)))
+    if eq > 0 && l.slice(0, eq).trim == key then return Some(
+      spacedValue(l.slice(eq + 1, l.byteLength))
+    )
   None
 
 // The probe of a setting whose file under `/proc/sys` is `p` and whose drop-in is `f`, with `proc`
@@ -96,7 +101,9 @@ class SysctlProvider(val dir: string = "/etc/sysctl.d", val proc: string = "/pro
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val p = probedOnce(outputs)?
     val key = sysctlKeyOf(node)?
-    if p.value("proc") != "yes" then return Err(s"this host has no $proc, so it has no kernel settings fettle can set")
+    if p.value("proc") != "yes" then return Err(
+      s"this host has no $proc, so it has no kernel settings fettle can set"
+    )
     val file = sysctlFile(dir, key)
     val hasFile = p.value("file") == "yes"
     val content = p.rest.getOrElse("")
@@ -113,7 +120,11 @@ class SysctlProvider(val dir: string = "/etc/sysctl.d", val proc: string = "/pro
     if !known then leftToEarlier(node, ctx, Lack(absent, n -> mayInstall(n)), absent)?
     val changes = Buffer[FieldChange]()
     if !runningOk then changes += FieldChange("value", if known then running else "none", value)
-    if !fileOk then changes += FieldChange("file", sysctlFileValue(content, key).getOrElse("none"), value)
+    if !fileOk then changes += FieldChange(
+      "file",
+      sysctlFileValue(content, key).getOrElse("none"),
+      value,
+    )
     val summary =
       if runningOk then s"$value at boot"
       else if known then s"$running -> $value"
@@ -174,7 +185,7 @@ private hostnameOf(node: Node) -> Result[string, string]
 class HostnameProvider(
     val file: string = "/etc/hostname",
     val kernel: string = "/proc/sys/kernel/hostname",
-    val mounts: string = "/proc/mounts"
+    val mounts: string = "/proc/mounts",
 ): Provider
   override steady(node: Node) -> bool = true
 
@@ -192,7 +203,11 @@ class HostnameProvider(
     if running == name && saved == name then return Ok(Delta(InSync, "", [], None, p))
     val changes = Buffer[FieldChange]()
     if running != name then changes += FieldChange("running", running, name)
-    if saved != name then changes += FieldChange("file", if saved.isEmpty then "none" else saved, name)
+    if saved != name then changes += FieldChange(
+      "file",
+      if saved.isEmpty then "none" else saved,
+      name,
+    )
     val summary = if running != name then s"$running -> $name" else s"$name at boot"
     Ok(Delta(Modify, summary, changes.toVector, None, p))
 
@@ -201,9 +216,13 @@ class HostnameProvider(
     val n = quote(name)?
     val lines = Buffer[string]()
     val bound = delta.current.value("bound") == "yes"
-    if onSystemd(ctx) && delta.current.value("ctl") == "yes" && !bound then lines += s"hostnamectl set-hostname $n"
+    if onSystemd(ctx) && delta.current.value(
+      "ctl"
+    ) == "yes" && !bound then lines += s"hostnamectl set-hostname $n"
     else
-      if delta.changes.exists(c -> c.field == "file") then lines += s"printf '%s\\n' $n >${quote(file)?}"
+      if delta.changes.exists(
+        c -> c.field == "file"
+      ) then lines += s"printf '%s\\n' $n >${quote(file)?}"
       if delta.changes.exists(c -> c.field == "running") then lines += s"hostname $n"
     Ok([Step(s"set -e\n${lines.mkString("\n")}\n", Array.empty[byte](), lines.mkString("; "))])
 
@@ -244,13 +263,19 @@ private zoneOf(node: Node) -> Result[string, string]
 class TimezoneProvider(
     val zoneinfo: string = "/usr/share/zoneinfo",
     val localtime: string = "/etc/localtime",
-    val timezoneFile: string = "/etc/timezone"
+    val timezoneFile: string = "/etc/timezone",
 ): Provider
   override steady(node: Node) -> bool = true
 
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     val zone = zoneOf(node)?
-    Ok([Shell(timezoneProbe(quote(zone)?, quote(zoneinfo)?, quote(localtime)?, quote(timezoneFile)?))])
+    Ok(
+      [
+        Shell(
+          timezoneProbe(quote(zone)?, quote(zoneinfo)?, quote(localtime)?, quote(timezoneFile)?)
+        ),
+      ]
+    )
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     val p = probedOnce(outputs)?
@@ -271,7 +296,7 @@ class TimezoneProvider(
         node,
         ctx,
         programLack(Some("tzdata")),
-        s"this host has no time zone data ($zoneinfo): install the package `tzdata` before it"
+        s"this host has no time zone data ($zoneinfo): install the package `tzdata` before it",
       )?
       note = " (tzdata is not installed yet)"
     else if p.value("zone") != "yes" then return Err(s"there is no time zone `$zone` in $zoneinfo")
@@ -288,9 +313,13 @@ class TimezoneProvider(
     val lines = Buffer[string]()
     if delta.changes.exists(c -> c.field == "zone")
       lines += s"[ -f $data ] || { echo ${quote(s"there is no time zone $zone in $zoneinfo: install the package tzdata")?} >&2; exit 1; }"
-      if onSystemd(ctx) && delta.current.value("ctl") == "yes" then lines += s"timedatectl set-timezone $z"
+      if onSystemd(ctx) && delta.current.value(
+        "ctl"
+      ) == "yes" then lines += s"timedatectl set-timezone $z"
       else lines += s"ln -sf $data ${quote(localtime)?}"
-    if delta.changes.exists(c -> c.field == "file") then lines += s"printf '%s\\n' $z >${quote(timezoneFile)?}"
+    if delta.changes.exists(
+      c -> c.field == "file"
+    ) then lines += s"printf '%s\\n' $z >${quote(timezoneFile)?}"
     val shown = lines.filter(l -> !l.startsWith("[ "))
     Ok([Step(s"set -e\n${lines.mkString("\n")}\n", Array.empty[byte](), shown.mkString("; "))])
 
@@ -309,7 +338,10 @@ mountProbe(p: string, f: string, m: string) -> string =
 // The words of an `/etc/fstab` line, with the `dump` and `passno` it leaves out as 0.
 fstabWords(line: string) -> Vector[string]
   val words = line.replace("\t", " ").split(" ").filter(w -> w.nonEmpty).toVector
-  if words.length == 4 then words ++ ["0", "0"] else if words.length == 5 then words ++ ["0"] else words
+  if words.length == 4 then words ++ [
+    "0",
+    "0",
+  ] else if words.length == 5 then words ++ ["0"] else words
 
 // What a `mount` declares, checked: its mount point, and for a mount that is present its line in
 // `/etc/fstab` and whether it is mounted.
@@ -348,7 +380,7 @@ mountSpecOf(node: Node) -> Result[MountSpec, string]
     mountWord(node, "fstype", None)?,
     mountWord(node, "options", Some("defaults"))?,
     mountNumber(node, "dump")?,
-    mountNumber(node, "passno")?
+    mountNumber(node, "passno")?,
   ]
   Ok(MountSpec(path, true, line, mounted.getOrElse(true)))
 
@@ -392,7 +424,11 @@ class MountProvider(val fstab: string = "/etc/fstab", val mounts: string = "/pro
       words += "mount"
     else if spec.mounted && mounted && !lineOk && current.length >= 4
       if current(0) != spec.line(0) || current(2) != spec.line(2)
-        changes += FieldChange("mounted", s"${current(0)} (${current(2)})", s"${spec.line(0)} (${spec.line(2)})")
+        changes += FieldChange(
+          "mounted",
+          s"${current(0)} (${current(2)})",
+          s"${spec.line(0)} (${spec.line(2)})",
+        )
         words += "unmount and mount again"
       else if current(3) != spec.line(3)
         changes += FieldChange("options", current(3), spec.line(3))
@@ -439,7 +475,9 @@ class MountProvider(val fstab: string = "/etc/fstab", val mounts: string = "/pro
 
   // Mounting makes the mount point and the directories above it (`mkdir -p`).
   override mayMakeDirectory(node: Node, dir: string) -> bool =
-    flag(node, "mounted").getOrElse(true) && (node.id.title == dir || node.id.title.startsWith(dir + "/"))
+    flag(node, "mounted").getOrElse(true) && (
+      node.id.title == dir || node.id.title.startsWith(dir + "/")
+    )
 
 // --- locale ----------------------------------------------------------------------------------------
 
@@ -472,7 +510,9 @@ localeListed(name: string) -> string
   val modifier = if at < 0 then "" else name.slice(at, name.byteLength)
   val dot = main.indexOf(".")
   if dot < 0 then return name
-  val charset = main.slice(dot + 1, main.byteLength).toLower.filter(c -> 'a' <= c <= 'z' || '0' <= c <= '9')
+  val charset = main.slice(dot + 1, main.byteLength).toLower.filter(
+    c -> 'a' <= c <= 'z' || '0' <= c <= '9'
+  )
   val digits = charset.nonEmpty && charset.forall(c -> '0' <= c <= '9')
   s"${main.slice(0, dot)}.${if digits then "iso" + charset else charset}$modifier"
 
@@ -493,7 +533,9 @@ localeLanguage(name: string) -> string
 // `/etc/locale.conf` or a shell profile holds it: its quotes and an `export` left out.
 langValue(text: string) -> string
   val v = text.trim
-  if v.byteLength >= 2 && (v.startsWith("\"") && v.endsWith("\"") || v.startsWith("'") && v.endsWith("'")) then
+  if v.byteLength >= 2 && (
+    v.startsWith("\"") && v.endsWith("\"") || v.startsWith("'") && v.endsWith("'")
+  ) then
     v.slice(1, v.byteLength - 1)
   else v
 
@@ -503,7 +545,15 @@ langValue(text: string) -> string
 // Debian and Ubuntu `data=` (whether `s` is there), `charset=` (the character set it gives the
 // locale) or `alike=` (a name of it alike with `n`), and `listed=` (whether `g` lists it); and
 // `default=` and `lang=` for `d`.
-localeProbe(family: LocaleFamily, n: string, a: string, l: string, g: string, s: string, d: string) -> string
+localeProbe(
+    family: LocaleFamily,
+    n: string,
+    a: string,
+    l: string,
+    g: string,
+    s: string,
+    d: string,
+) -> string
   val out = StringWriter()
   out.write(s"export LC_ALL=C\nN=$n\nexport N\nL=$l\nexport L\na=$a\ng=$g\ns=$s\nd=$d\n")
   if family != Musl
@@ -520,7 +570,9 @@ localeProbe(family: LocaleFamily, n: string, a: string, l: string, g: string, s:
   out.text
 
 // The shell words that print `why` on standard error and fail the script.
-private failWith(why: string) -> Result[string, string] = Ok(s"{ echo ${quote(why)?} >&2; exit 1; }")
+private failWith(why: string) -> Result[string, string] = Ok(
+  s"{ echo ${quote(why)?} >&2; exit 1; }"
+)
 
 // The locale a `locale` declares, checked.
 private localeOf(node: Node) -> Result[string, string]
@@ -555,7 +607,7 @@ class LocaleProvider(
     val supported: string = "/usr/share/i18n/SUPPORTED",
     val debianDefault: string = "/etc/default/locale",
     val rhelDefault: string = "/etc/locale.conf",
-    val muslDefault: string = "/etc/profile.d/10-fettle-locale.sh"
+    val muslDefault: string = "/etc/profile.d/10-fettle-locale.sh",
 ): Provider
   // The file holding the default locale of a host of `family`.
   private defaultFile(family: LocaleFamily) -> string = family match
@@ -578,9 +630,9 @@ class LocaleProvider(
             quote(localeLoose(name))?,
             quote(gen)?,
             quote(supported)?,
-            quote(defaultFile(family))?
+            quote(defaultFile(family))?,
           )
-        )
+        ),
       ]
     )
 
@@ -594,7 +646,9 @@ class LocaleProvider(
     if !present && localeBuiltin(name) then return Err(localeBuiltinAbsent(name))
     if preferred
       otherDefault(node, ctx) match
-        Some(o) -> return Err(s"`$o` is declared the default locale as well, and a host has one default (`LANG`)")
+        Some(o) -> return Err(
+          s"`$o` is declared the default locale as well, and a host has one default (`LANG`)"
+        )
         None -> ()
     val available = p.value("available") == "yes"
     val listed = p.value("listed") == "yes"
@@ -623,7 +677,7 @@ class LocaleProvider(
           node,
           ctx,
           programLack(Some(s"glibc-langpack-$language")),
-          s"there is no locale `$name` on this host: install the package `glibc-langpack-$language` before it"
+          s"there is no locale `$name` on this host: install the package `glibc-langpack-$language` before it",
         )?
         note = s" (glibc-langpack-$language is not installed yet)"
         changes += FieldChange("generated", "no", "yes")
@@ -633,7 +687,7 @@ class LocaleProvider(
             node,
             ctx,
             programLack(Some("locales")),
-            s"this host has no locale data to make `$name` from ($supported): install the package `locales` before it"
+            s"this host has no locale data to make `$name` from ($supported): install the package `locales` before it",
           )?
           note = " (locales is not installed yet)"
         else if p.get("charset").isEmpty

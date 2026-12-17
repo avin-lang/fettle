@@ -23,7 +23,7 @@ val cubbyKind: Vector[string] = [
   "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/box\\\" && echo made >\\\"$$STUB/box/$$1\\\"\", \"sh\", name)",
   "  remove = cmd(\"sh\", \"-c\", \"rm \\\"$$STUB/box/$$1\\\"\", \"sh\", name)",
   "  show = \"make\"",
-  ""
+  "",
 ]
 
 // The role `r`: `lines`, each under it, after the box kind `kind`.
@@ -49,52 +49,88 @@ val boxdRunning: Vector[string] = ["service \"boxd\"", "  running = true"]
 
 @test("`needs` parses to the services it names, one or several, and is a name elsewhere")
 needsParses()
-  val f = parseSource("t.fettle", src(["kind k(name: string)", "  needs = service \"a\", service name"]))
+  val f = parseSource(
+    "t.fettle",
+    src(["kind k(name: string)", "  needs = service \"a\", service name"]),
+  )
   assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
   f.file.decls match
     [KindD(k)] -> k.body match
       [NeedsS(needs, _)] -> assertEq(needs.map(n -> n.kind).mkString(" "), "service service")
       _ -> fail("no `needs`")
     other -> fail(s"parsed to ${other.length} declarations")
-  assertEq(syntaxOf(src(["val needs = 1", "role r()", "  file \"/a\"", "    content = \"$needs\""])), "")
+  assertEq(
+    syntaxOf(src(["val needs = 1", "role r()", "  file \"/a\"", "    content = \"$needs\""])),
+    "",
+  )
 
 @test("fmt writes `needs` as declared")
 needsFormats()
   assertEq(
     reformat("kind k(name: string)\n  needs   =  service  \"a\" ,service name\n"),
-    "kind k(name: string)\n  needs = service \"a\", service name\n"
+    "kind k(name: string)\n  needs = service \"a\", service name\n",
   )
 
 @test("a kind with `needs` checks clean, and its title may read a parameter")
 needsChecks()
   assertEq(errorsIn(cubbyKind ++ ["role r()", "  box \"a\""]), "")
-  val k = ["kind k(name: string, unit: string = \"x\")", "  needs = service unit", "  probe = cmd(\"true\")"]
+  val k = [
+    "kind k(name: string, unit: string = \"x\")",
+    "  needs = service unit",
+    "  probe = cmd(\"true\")",
+  ]
   assertEq(errorsIn(k ++ ["  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]), "")
 
 @test("`needs` naming another kind than `service` is E0395, its help naming `service`")
 needsOnlyService()
-  val k = ["kind k(name: string)", "  needs = servce \"a\"", "  probe = cmd(\"true\")", "  ok = true"]
+  val k = [
+    "kind k(name: string)", "  needs = servce \"a\"", "  probe = cmd(\"true\")", "  ok = true"
+  ]
   val all = k ++ ["  apply = cmd(\"true\")", "  show = \"\""]
-  assertEq(errorsIn(all), "main.fettle:2:11 E0395 a kind's `needs` names a service, and `servce` is not `service`")
-  assertEq(kindAdvice(all, ["role r()", "  package \"x\""]).contains("E0395 | did you mean `service`?"), true)
+  assertEq(
+    errorsIn(all),
+    "main.fettle:2:11 E0395 a kind's `needs` names a service, and `servce` is not `service`",
+  )
+  assertEq(
+    kindAdvice(all, ["role r()", "  package \"x\""]).contains("E0395 | did you mean `service`?"),
+    true,
+  )
   val pkg = ["kind k(name: string)", "  needs = package \"a\""] ++ all.drop(2)
-  assertEq(kindAdvice(pkg, ["role r()", "  package \"x\""]).contains("E0395 | name a service the probe needs"), true)
+  assertEq(
+    kindAdvice(pkg, ["role r()", "  package \"x\""]).contains(
+      "E0395 | name a service the probe needs"
+    ),
+    true,
+  )
 
 @test("`needs` set twice is E0235; a service's name that is not a string is E0203")
 needsOnceAndString()
   val tail = ["  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]
-  val twice = errorsIn(["kind k(name: string)", "  needs = service \"a\"", "  needs = service \"b\""] ++ tail)
+  val twice = errorsIn(
+    ["kind k(name: string)", "  needs = service \"a\"", "  needs = service \"b\""] ++ tail
+  )
   assertEq(twice.contains("E0235 `needs` is set twice"), true)
-  assertEq(errorsIn(["kind k(name: string)", "  needs = service 3"] ++ tail).contains("E0203"), true)
+  assertEq(
+    errorsIn(["kind k(name: string)", "  needs = service 3"] ++ tail).contains("E0203"),
+    true,
+  )
 
 @test("`needs` cannot read the probe's result, which it comes before")
 needsWithoutProbe()
-  val k = ["kind k(name: string)", "  probe = cmd(\"true\")", "  val unit = probe.stdout", "  needs = service unit"]
-  assertEq(errorsIn(k ++ ["  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]).contains("E0304"), true)
+  val k = [
+    "kind k(name: string)", "  probe = cmd(\"true\")", "  val unit = probe.stdout",
+    "  needs = service unit"
+  ]
+  assertEq(
+    errorsIn(k ++ ["  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]).contains("E0304"),
+    true,
+  )
 
 @test("a kind's `val` may not be named `needs`")
 needsNotAVal()
-  val k = ["kind k(name: string)", "  val needs = 1", "  probe = cmd(\"true\")", "  ok = needs == 1"]
+  val k = [
+    "kind k(name: string)", "  val needs = 1", "  probe = cmd(\"true\")", "  ok = needs == 1"
+  ]
   assertEq(errorsIn(k ++ ["  apply = cmd(\"true\")", "  show = \"\""]).contains("E0303"), true)
 
 @test("the plan's note names the services waited for")
@@ -112,18 +148,26 @@ needsOrders()
   assertEq(g.indexOf("service boxd") < g.indexOf("box a"), true)
   assertEq(g.contains("its probe needs that service running"), true)
 
-@test("a service declared stopped orders nothing, and one the program orders after the resource stays after it")
+@test(
+  "a service declared stopped orders nothing, and one the program orders after the resource stays after it"
+)
 needsStoppedNoOrder()
-  val stopped = showGraph(cubbyProgram(cubbyLines("a") ++ ["service \"boxd\"", "  running = false"]).graph)
+  val stopped = showGraph(
+    cubbyProgram(cubbyLines("a") ++ ["service \"boxd\"", "  running = false"]).graph
+  )
   assertEq(stopped.contains("its probe needs that service running"), false)
-  val later = cubbyProgram(["val a = box \"a\""] ++ ["service \"boxd\"", "  running = true", "  after a"])
+  val later = cubbyProgram(
+    ["val a = box \"a\""] ++ ["service \"boxd\"", "  running = true", "  after a"]
+  )
   val shown = showGraph(later.graph)
   assertEq(shown.indexOf("box a") < shown.indexOf("service boxd"), true)
   assertEq(shown.contains("its probe needs that service running"), false)
 
 // --- Planning and applying ----------------------------------------------------------------------
 
-@test("the service stopped and started by the plan: the resource waits, one apply converges, the replan is empty")
+@test(
+  "the service stopped and started by the plan: the resource waits, one apply converges, the replan is empty"
+)
 waitsForStart()
   val dir = cubbyHost("kn-wait", false)
   val e = cubbyProgram(cubbyLines("a") ++ boxdRunning)
@@ -145,7 +189,11 @@ runningPlansNow()
 
 @test("the service not declared, or declared without starting it: the probe's own failure stands")
 undeclaredFails()
-  for svc in [[], ["service \"boxd\"", "  enabled = true"], ["service \"other\"", "  running = true"]]
+  for svc in [
+    [],
+    ["service \"boxd\"", "  enabled = true"],
+    ["service \"other\"", "  running = true"],
+  ]
     val dir = cubbyHost("kn-none", false)
     val text = planText(kindPlan(dir, cubbyProgram(cubbyLines("a") ++ svc)), dir)
     assertEq(text.contains("the box daemon is not answering"), true)
@@ -157,7 +205,10 @@ removalWaits()
   val dir = cubbyHost("kn-remove", false)
   put(dir, "box/a", "made")
   val e = cubbyProgram(cubbyLines("a", ["present = false"]) ++ boxdRunning)
-  assertEq(planText(kindPlan(dir, e), dir).contains("~ box a (waits for service boxd to start)\n"), true)
+  assertEq(
+    planText(kindPlan(dir, e), dir).contains("~ box a (waits for service boxd to start)\n"),
+    true,
+  )
   assertEq(kindOutcomes(kindApply(dir, e)), "changed changed")
   assertEq(fs.exists(s"$dir/box/a"), false)
   assertEq(kindPlan(dir, e).hasWork, false)
@@ -172,10 +223,13 @@ refWaits()
     "  ok = probe.stdout.trim() == box",
     "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/shelf\\\" && echo \\\"$$2\\\" >\\\"$$STUB/shelf/$$1\\\"\", \"sh\", name, box)",
     "  show = \"put $box\"",
-    ""
+    "",
   ]
   val dir = cubbyHost("kn-ref", false)
-  val e = cubbyProgram(["shelf \"s\"", "  box = \"a\""] ++ cubbyLines("a") ++ boxdRunning, cubbyKind ++ shelf)
+  val e = cubbyProgram(
+    ["shelf \"s\"", "  box = \"a\""] ++ cubbyLines("a") ++ boxdRunning,
+    cubbyKind ++ shelf,
+  )
   val text = planText(kindPlan(dir, e), dir)
   assertEq(text.contains("~ box a (waits for service boxd to start)\n"), true)
   assertEq(text.contains("~ shelf s (waits for service boxd to start)\n"), true)
@@ -200,7 +254,7 @@ restartNoWait()
   val lines = ["val conf = file \"$$STUB/boxd.conf\"", "  content = \"x\""] ++ cubbyLines("a") ++ [
     "service \"boxd\"",
     "  running = true",
-    "  on conf -> restart"
+    "  on conf -> restart",
   ]
   val e = cubbyProgram(lines.map(l -> l.replace("$$STUB", dir)))
   val text = planText(kindPlan(dir, e), dir)

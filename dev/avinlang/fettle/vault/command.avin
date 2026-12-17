@@ -22,7 +22,7 @@ data Sources(
     file: Option[string],
     command: Option[string],
     env: Option[string],
-    prompt: @sendable (string) -> Result[string, string]
+    prompt: @sendable (string) -> Result[string, string],
 )
 
 impl Sources
@@ -68,8 +68,10 @@ private plainName(file: string) -> string
 // The errors of the plaintext `text` of `file`, rendered with their excerpts; empty where it reads.
 plainErrors(
     file: string,
-    text: string
-) -> string = readPlain(file, text).diagnostics.filter(d -> !d.warning).map(d -> render(d, text)).mkString("")
+    text: string,
+) -> string = readPlain(file, text).diagnostics.filter(d -> !d.warning).map(
+  d -> render(d, text)
+).mkString("")
 
 // Writes `text` to `file` through a file beside it renamed over it, so `file` is never half written.
 private replace(file: string, text: string) -> Result[unit, string]
@@ -106,7 +108,12 @@ private editText(name: string, plain: string, editing: Editing) -> Result[Option
     Ok(_) -> result
     Err(e) -> Err(s"the plaintext could not be removed: $e")
 
-private editIn(dir: string, name: string, plain: string, editing: Editing) -> Result[Option[string], string]
+private editIn(
+    dir: string,
+    name: string,
+    plain: string,
+    editing: Editing,
+) -> Result[Option[string], string]
   if chmodRaw(dir, 448) != 0 then return Err(s"`$dir` could not be made private")
   val file = s"$dir/$name"
   fs.writeText(file, plain).mapErr(e -> s"$e")?
@@ -116,9 +123,11 @@ private editIn(dir: string, name: string, plain: string, editing: Editing) -> Re
       "-c",
       s"${editing.editor} \"$$1\"",
       "sh",
-      file
+      file,
     ).run().mapErr(e -> s"the editor `${editing.editor}`: $e")?
-    if !ran.isSuccess then return Err(s"the editor `${editing.editor}` failed, so nothing was saved")
+    if !ran.isSuccess then return Err(
+      s"the editor `${editing.editor}` failed, so nothing was saved"
+    )
     val text = fs.readText(file).mapErr(e -> s"$e")?
     val errors = plainErrors(name, text)
     if errors.isEmpty then return Ok(Some(text))
@@ -128,7 +137,12 @@ private editIn(dir: string, name: string, plain: string, editing: Editing) -> Re
 
 // `fettle vault create <file>`: a new vault, its secrets written in the editor, sealed under a
 // passphrase asked twice where it is typed. An existing file is refused.
-create(file: string, src: Sources, editing: Editing, limits: Limits = moderate()) -> Result[unit, string]
+create(
+    file: string,
+    src: Sources,
+    editing: Editing,
+    limits: Limits = moderate(),
+) -> Result[unit, string]
   if fs.exists(file) then return Err(s"`$file` already exists")
   val pass = passphrase(src, true)?
   val text = editText(plainName(file), "", editing)
@@ -141,7 +155,12 @@ create(file: string, src: Sources, editing: Editing, limits: Limits = moderate()
 // `fettle vault edit <file>`: the secrets opened in the editor and sealed again with a new salt and
 // nonce. Text that does not read is offered for editing again, never saved; text left as it was
 // leaves the file as it was.
-edit(file: string, src: Sources, editing: Editing, limits: Limits = moderate()) -> Result[unit, string]
+edit(
+    file: string,
+    src: Sources,
+    editing: Editing,
+    limits: Limits = moderate(),
+) -> Result[unit, string]
   val pass = passphrase(src)?
   val result = opened(file, pass).flatMap(plain -> editText(plainName(file), plain, editing).flatMap(t -> t match
     Some(edited) if edited == plain -> Ok(())
@@ -163,7 +182,9 @@ encrypt(file: string, src: Sources, limits: Limits = moderate()) -> Result[unit,
   val plain = localfile.readText(file).mapErr(e -> s"$e")?
   if plain.startsWith("$FETTLE_VAULT;") then return Err(s"`$file` is already a vault")
   val errors = plainErrors(file, plain)
-  if !errors.isEmpty then return Err(s"`$file` was not sealed, since its secrets do not read:\n$errors")
+  if !errors.isEmpty then return Err(
+    s"`$file` was not sealed, since its secrets do not read:\n$errors"
+  )
   val pass = passphrase(src, true)?
   val result = store(file, plain, pass, limits)
   wipe(pass)
@@ -176,7 +197,12 @@ decrypt(file: string, src: Sources) -> Result[unit, string]
 
 // `fettle vault rekey <file>`: the vault opened with the passphrase `src` gives and sealed again under
 // the one `next` gives, asked twice where it is typed.
-rekey(file: string, src: Sources, next: Sources, limits: Limits = moderate()) -> Result[unit, string]
+rekey(
+    file: string,
+    src: Sources,
+    next: Sources,
+    limits: Limits = moderate(),
+) -> Result[unit, string]
   val plain = view(file, src)?
   val pass = passphrase(next, true)?
   val result = store(file, plain, pass, limits)
@@ -201,7 +227,10 @@ class Vaults(val root: string, val src: Sources, val interactive: bool): Sendabl
 
   // The text of the secret `name` in the vault at `file`, relative to the root, for a run that
   // needs it. An error says why it cannot be had, never what it holds.
-  secret(file: string, name: string) -> Result[string, string] = opening.with(o -> o.secret(file, name))
+  secret(
+      file: string,
+      name: string,
+  ) -> Result[string, string] = opening.with(o -> o.secret(file, name))
 
 // The vaults of `Vaults` opened so far, and the passphrase once it was asked for.
 private class Opened(val root: string, val src: Sources, val interactive: bool)

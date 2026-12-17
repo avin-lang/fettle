@@ -8,7 +8,11 @@ import dev.avinlang.fettle.eval.{Evaluator}
 import dev.avinlang.fettle.graph.{IntV, SecretV, StrV, Value, VariantV}
 import dev.avinlang.fettle.runner.{Rollout}
 import dev.avinlang.fettle.syntax.{GroupD, SourceFile}
-import dev.avinlang.fettle.transport.{Become, Doas, NoBecome, SshTarget, Sudo, SudoPassword, loginUser}
+
+import dev.avinlang.fettle.transport.{
+  Become, Doas, NoBecome, SshTarget, Sudo, SudoPassword, loginUser
+}
+
 import dev.avinlang.ssh
 
 // A host as fettle reaches it: where and how it logs in, how its scripts become root, and how a run
@@ -30,7 +34,7 @@ reachOf(
     files: List[SourceFile],
     name: string,
     vault: (string, string) -> Result[string, string] = (f, _) -> Err(s"the vault `$f` is not open"),
-    inProject: (string) -> string = f -> f
+    inProject: (string) -> string = f -> f,
 ) -> Result[Reach, string]
   val (address, settings) = Evaluator(files, _ -> None, [], _ -> Unopened).connectionOf(name)?
   val secretText = (v: Value) -> reveal(v, vault, inProject).map(
@@ -50,7 +54,9 @@ reachOf(
       ("key", StrV(k)) ->
         val at = if k.startsWith("/") || k == "~" || k.startsWith("~/") then k else inProject(k)
         target = target with {keys = [at]}
-      ("password", SecretV(s, parts)) -> target = target with {password = Some(secretText(SecretV(s, parts))?)}
+      ("password", SecretV(s, parts)) -> target = target with {
+        password = Some(secretText(SecretV(s, parts))?),
+      }
       ("hostKey", StrV(fp)) -> target = target with {hostKey = Some(fp)}
       ("rollout", VariantV(_, "Batches", fields)) ->
         val number = (field: string) -> fields.find((f, _) -> f == field) match
@@ -58,8 +64,12 @@ reachOf(
           _ -> -1
         val size = number("size")
         val most = number("maxFailures")
-        if size < 1 then return Err(s"host `$name`: a rollout's batches hold at least 1 host, not $size")
-        if most < 0 then return Err(s"host `$name`: a rollout's `maxFailures` is a number of hosts from 0, not $most")
+        if size < 1 then return Err(
+          s"host `$name`: a rollout's batches hold at least 1 host, not $size"
+        )
+        if most < 0 then return Err(
+          s"host `$name`: a rollout's `maxFailures` is a number of hosts from 0, not $most"
+        )
         rollout = Rollout(int(size), Some(int(most)))
       ("rollout", VariantV(_, "AllAtOnce", _)) -> rollout = Rollout()
       ("become", VariantV(_, variant, fields)) ->
@@ -108,7 +118,9 @@ adHoc(spec: string) -> Result[SshTarget, string]
   else
     val colon = rest.indexOf(':')
     if colon >= 0
-      if rest.lastIndexOf(':') != colon then return Err(s"`$spec`: write an IPv6 address in brackets, `[address]:port`")
+      if rest.lastIndexOf(':') != colon then return Err(
+        s"`$spec`: write an IPv6 address in brackets, `[address]:port`"
+      )
       host = rest.slice(0, colon)
       portText = Some(rest.slice(colon + 1, rest.byteLength))
   if host.isEmpty then return Err(s"`$spec` names no host")
@@ -154,7 +166,7 @@ selectionTerms(words: Vector[string]) -> Result[Vector[Term], string]
 selectedHosts(
     terms: Vector[Term],
     hosts: Vector[string],
-    group: string -> Option[Vector[string]]
+    group: string -> Option[Vector[string]],
 ) -> Result[Vector[string], string]
   val membersOf = (t: Term) -> if hosts.contains(t.name) then Some([t.name]) else group(t.name)
   val chosen = Buffer[string]()
@@ -171,7 +183,9 @@ selectedHosts(
     s"fettle: `${terms(0).word}` only excludes: name the hosts or groups to take `${terms(0).name}` out of, `all` for every host"
   )
   val empty = if includes.length == 1 then "the group is empty" else "the groups are empty"
-  if chosen.isEmpty then return Err(s"fettle: `${includes.map(t -> t.name).mkString(",")}` selects no host: $empty")
+  if chosen.isEmpty then return Err(
+    s"fettle: `${includes.map(t -> t.name).mkString(",")}` selects no host: $empty"
+  )
   val excluded = Buffer[string]()
   for t in terms
     if t.exclude

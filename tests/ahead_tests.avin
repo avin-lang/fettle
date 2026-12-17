@@ -5,15 +5,18 @@ import avin.threads.{spawn}
 import avin.time
 
 import dev.avinlang.fettle.engine.{
-  Applied, Clock, Context, Create, Delta, Engine, InSync, Modify, Outcome, Plan, Probed, Provider, Step, SystemClock,
-  builtinProvider
+  Applied, Clock, Context, Create, Delta, Engine, InSync, Modify, Outcome, Plan, Probed, Provider,
+  Step, SystemClock, builtinProvider
 }
 
 import dev.avinlang.fettle.graph.{BoolV, Graph, GraphBuilder, IntV, Node, PathV, StrV, Value}
 import dev.avinlang.fettle.report.{progressLine}
 import dev.avinlang.fettle.select.{RoleT, Selection}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, parseProbeAhead, probeScript}
-import dev.avinlang.fettle.transport.{BecomeTransport, LocalTransport, Ran, Sudo, Transport, TransportError}
+
+import dev.avinlang.fettle.transport.{
+  BecomeTransport, LocalTransport, Ran, Sudo, Transport, TransportError
+}
 
 // Probes run ahead of their resources' turns once a run has changed the host (decision 253): how
 // many round trips an apply takes, and that no answer outlives what may have made it untrue.
@@ -26,7 +29,13 @@ class MarkProvider(val dir: string, val isSteady: bool): Provider
 
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     val t = sq(node.id.title)
-    Ok([Shell(s"cd ${sq(dir)}; echo $t >>probed; ${shellOf(node, "asks")}\ncat $t 2>/dev/null || echo none")])
+    Ok(
+      [
+        Shell(
+          s"cd ${sq(dir)}; echo $t >>probed; ${shellOf(node, "asks")}\ncat $t 2>/dev/null || echo none"
+        ),
+      ]
+    )
 
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     if outputs(0).stdout.contains("refused") then return Err("the probe was refused")
@@ -77,7 +86,7 @@ private runOf(
     clock: Clock = SystemClock(),
     seconds: int = 50,
     part: Selection = Selection(),
-    t: Transport = LocalTransport()
+    t: Transport = LocalTransport(),
 ) -> AheadRun
   val heard = Buffer[string]()
   val rec = Counting(t)
@@ -88,7 +97,7 @@ private runOf(
     marks(dir, alone),
     (n, a, o) -> heard += progressLine("web1", n, a, o),
     clock = clock,
-    aheadSeconds = seconds
+    aheadSeconds = seconds,
   )
   val p = e.plan("web1", facts("debian12"), g, part) match
     Ok(p) -> p
@@ -96,7 +105,12 @@ private runOf(
   _ = fs.writeText(s"$dir/probed", "")
   rec.scripts.clear()
   val a = e.apply(p)
-  AheadRun(a, heard.mkString(""), textAt(s"$dir/probed").trim.replace("\n", " "), rec.scripts.toVector)
+  AheadRun(
+    a,
+    heard.mkString(""),
+    textAt(s"$dir/probed").trim.replace("\n", " "),
+    rec.scripts.toVector,
+  )
 
 // A transport that hands each script to `inner`, keeping it.
 private class Counting(val inner: Transport): Transport
@@ -113,7 +127,10 @@ private many(n: int, fields: (int) -> List[(string, Value)] = _ -> []) -> Graph 
   graphOf(Vector.tabulate(n, k -> mark(s"m$k", fields(k))))
 
 // The field `also` holding `script`, or no field where `when` does not hold.
-private alsoWhen(when: bool, script: string) -> List[(string, Value)] = if when then [("also", StrV(script))] else []
+private alsoWhen(
+    when: bool,
+    script: string,
+) -> List[(string, Value)] = if when then [("also", StrV(script))] else []
 
 // The titles `m0` to `m<n - 1>` that `keep` accepts.
 private titles(n: int, keep: (int) -> bool) -> Vector[string] =
@@ -193,7 +210,7 @@ stepDrops()
       mark("a", [("also", StrV("echo bad >c"))]),
       mark("b"),
       mark("c", [("also", StrV("echo bad >d"))]),
-      mark("d")
+      mark("d"),
     ]
   )
   val r = runOf(dir, g)
@@ -217,7 +234,7 @@ actionDrops()
   assertEq(r.outcomes, "changed changed ok changed")
   assertEq(
     r.heard,
-    "web1  changed mark a\nweb1  changed mark b\nweb1  changed mark c: restart\nweb1  changed mark d\n"
+    "web1  changed mark a\nweb1  changed mark b\nweb1  changed mark c: restart\nweb1  changed mark d\n",
   )
   assertEq(textAt(s"$dir/d"), "ok\n")
   _ = fs.removeDirAll(dir)
@@ -244,7 +261,7 @@ failureDrops()
       mark("a", [("also", StrV("echo bad >b"))]),
       mark("b", [("also", StrV("echo bad >c; exit 3"))]),
       mark("c"),
-      mark("d")
+      mark("d"),
     ]
   )
   val r = runOf(dir, g)
@@ -254,7 +271,11 @@ failureDrops()
   // `b`'s probe is refused once `a` has changed, so `b` fails with no step run.
   val dir2 = marked("ahead-refused", ["b", "c"])
   val g2 = graphOf(
-    [mark("a", [("also", StrV("touch no"))]), mark("b", [("asks", StrV("[ ! -e no ] || echo refused"))]), mark("c")]
+    [
+      mark("a", [("also", StrV("touch no"))]),
+      mark("b", [("asks", StrV("[ ! -e no ] || echo refused"))]),
+      mark("c"),
+    ]
   )
   val r2 = runOf(dir2, g2)
   assertEq(r2.outcomes, "changed failed ok")
@@ -270,9 +291,14 @@ commandDrops()
   val g = graphOf(
     [
       mark("a", [("also", StrV("rm made"))]),
-      node("command", "make", 2, [("run", shc(s"cd $d; touch made; echo bad >b")), ("creates", PathV(s"$dir/made"))]),
+      node(
+        "command",
+        "make",
+        2,
+        [("run", shc(s"cd $d; touch made; echo bad >b")), ("creates", PathV(s"$dir/made"))],
+      ),
       mark("b"),
-      mark("c")
+      mark("c"),
     ]
   )
   val r = runOf(dir, g)
@@ -290,7 +316,10 @@ unguarded()
 
 @test("a kind that is not steady, and a resource with retries, are probed at their turns only")
 liveAtTurn()
-  val cases: List[(string, List[(string, Value)])] = [("live", []), ("mark", [("retries", IntV(1))])]
+  val cases: List[(string, List[(string, Value)])] = [
+    ("live", []),
+    ("mark", [("retries", IntV(1))]),
+  ]
   for (kind, fields) in cases
     val dir = marked("ahead-live", ["b", "l", "c", "d"])
     val l: Node = node(kind, "l", 2, fields)
@@ -328,12 +357,21 @@ steadyKinds()
     "locale",
     "nodeModules",
     "npmPackage",
-    "command"
+    "command",
   ]
     assertEq((kind, steady(kind, [])), (kind, true))
   // A `recurse` reads a whole tree, whose files the programs it belongs to change; its `directory`
   // reads one path.
-  for kind in ["package", "upgrade", "service", "gitCheckout", "waitFor", "mount", "recurse", "venv"]
+  for kind in [
+    "package",
+    "upgrade",
+    "service",
+    "gitCheckout",
+    "waitFor",
+    "mount",
+    "recurse",
+    "venv",
+  ]
     assertEq((kind, steady(kind, [])), (kind, false))
   assertEq(steady("command", [("creates", PathV("/x"))]), true)
   assertEq(steady("command", [("unless", shc("true"))]), false)
@@ -354,7 +392,7 @@ waitEnds()
   val r2 = runOf(
     late,
     graphOf([mark("a"), mark("b"), node("waitFor", s"$late/up", 2), mark("c")]),
-    clock = clock
+    clock = clock,
   )
   assertEq(r2.outcomes, "changed ok waited changed")
   _ = fs.removeDirAll(late)
@@ -371,7 +409,7 @@ hangs()
       mark("b"),
       mark("c", [("asks", StrV("if [ -e stuck ]; then rm stuck; sleep 40; fi"))]),
       mark("d"),
-      mark("e")
+      mark("e"),
     ]
   )
   val began = time.monotonic()
@@ -390,7 +428,7 @@ hangsOnce()
       mark("b"),
       mark("x"),
       mark("c"),
-      mark("d", [("asks", StrV("if [ -e stuck ]; then rm stuck; sleep 40; fi"))])
+      mark("d", [("asks", StrV("if [ -e stuck ]; then rm stuck; sleep 40; fi"))]),
     ]
   )
   put(dir, "x", "ok")
@@ -409,14 +447,14 @@ failsAhead()
       mark("a", [("also", StrV("touch no"))]),
       mark("b"),
       mark("c", [("asks", StrV("[ ! -e no ] || echo refused"))]),
-      mark("d")
+      mark("d"),
     ]
   )
   val r = runOf(dir, g)
   assertEq(r.outcomes, "changed ok failed ok")
   assertEq(
     r.heard,
-    "web1  changed mark a\nweb1  failed  mark c\n"
+    "web1  changed mark a\nweb1  failed  mark c\n",
   )
   _ = fs.removeDirAll(dir)
 
@@ -433,7 +471,9 @@ private class NoAhead(): Transport
 
   override close() -> Result[unit, TransportError] = inner.close()
 
-@test("a script of probes run ahead that gives no answer is not any resource's failure, and is not tried again")
+@test(
+  "a script of probes run ahead that gives no answer is not any resource's failure, and is not tried again"
+)
 brokenAhead()
   val dir = marked("ahead-broken", titles(8, k -> k != 0))
   val t = NoAhead()
@@ -463,7 +503,13 @@ parallelHosts()
   val hosts = Vector.tabulate(4, h ->
     spawn(() ->
       val dir = marked(s"ahead-host$h", titles(12, k -> k != 0))
-      val g = many(12, k -> alsoWhen(k == h + 1, s"echo bad >m${k + 1}") ++ alsoWhen(k == 0, s"echo bad >m${h + 1}"))
+      val g = many(
+        12,
+        k -> alsoWhen(
+          k == h + 1,
+          s"echo bad >m${k + 1}",
+        ) ++ alsoWhen(k == 0, s"echo bad >m${h + 1}"),
+      )
       val r = runOf(dir, g)
       val whole = titles(12, k -> textAt(s"$dir/m$k") != "ok\n").isEmpty
       _ = fs.removeDirAll(dir)
@@ -483,26 +529,34 @@ aheadOverSsh()
     "fettle-ubuntu2604",
     "fettle-alpine3",
     "fettle-fedora44",
-    "fettle-rocky9"
+    "fettle-rocky9",
   ]
     val ssh = onTarget(alias) match
       Some(t) -> t
       None -> return
     val ways: List[Transport] = [ssh, BecomeTransport(ssh, Sudo)]
     for t in ways
-      val hung = probeScript([Shell("printf x")], m, [Shell("printf a; exit 4"), Shell("sleep 20"), Shell("echo b")], 1)
+      val hung = probeScript(
+        [Shell("printf x")],
+        m,
+        [Shell("printf a; exit 4"), Shell("sleep 20"), Shell("echo b")],
+        1,
+      )
       val began = time.monotonic()
       val ran = t.run(hung.getOrElse("exit 9"), Array.empty[byte]()).ok.get
       assertEq((time.monotonic() - began).toMillis < 10000, true)
       assertEq(
         parseProbeAhead(ran.stdout, m, 1, 3),
-        Ok(([Output(0, "x", "")], [Some(Output(4, "a", "")), None, None]))
+        Ok(([Output(0, "x", "")], [Some(Output(4, "a", "")), None, None])),
       )
       val quick = probeScript([Shell("printf x")], m, [Shell("printf a >&2")], 15)
       val from = time.monotonic()
       val done = t.run(quick.getOrElse("exit 9"), Array.empty[byte]()).ok.get
       assertEq((time.monotonic() - from).toMillis < 10000, true)
-      assertEq(parseProbeAhead(done.stdout, m, 1, 1), Ok(([Output(0, "x", "")], [Some(Output(0, "", "a"))])))
+      assertEq(
+        parseProbeAhead(done.stdout, m, 1, 1),
+        Ok(([Output(0, "x", "")], [Some(Output(0, "", "a"))])),
+      )
       assertEq(done.err, "")
     _ = ssh.close()
 
@@ -516,7 +570,11 @@ packagesAhead()
   val t = StubTransport(dir)
   val e = stubEngine(dir, t)
   val file = (n: string) -> node("file", s"$dir/$n", 1, [("content", StrV("v\n"))])
-  val p = stubPlan(e, graphOf([file("x"), pkg("curl", 2), file("y"), pkg("git", 3), file("z")]), "debian12")
+  val p = stubPlan(
+    e,
+    graphOf([file("x"), pkg("curl", 2), file("y"), pkg("git", 3), file("z")]),
+    "debian12",
+  )
   t.scripts.clear()
   assertEq(outcomesOf(e.apply(p)), "changed ok ok ok ok")
   // The step, its verifying probe, and one script for the packages' probe and the two files'.

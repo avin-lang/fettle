@@ -101,7 +101,9 @@ expandHome(p: string) -> string =
 
 // The plan for `target` under the SSH configuration `config`.
 planFor(target: SshTarget, config: ssh.SshConfig) -> Result[SshPlan, TransportError]
-  val h = config.host(target.host).mapErr(e -> TransportError(s"ssh ${target.host}: ${e.message}", Unreachable))?
+  val h = config.host(target.host).mapErr(
+    e -> TransportError(s"ssh ${target.host}: ${e.message}", Unreachable)
+  )?
   val named = target.keys.map(k -> expandHome(k))
   val fromConfig = if h.identityFiles.nonEmpty then h.identityFiles else defaultKeys()
   val hostKeys: ssh.HostKeys = target.hostKey match
@@ -118,9 +120,11 @@ planFor(target: SshTarget, config: ssh.SshConfig) -> Result[SshPlan, TransportEr
       useAgent = !h.identitiesOnly,
       proxyJump = h.proxyJump,
       hostKeys = hostKeys,
-      knownHosts = target.knownHosts.map(k -> expandHome(k)).orElse(h.knownHosts).getOrElse(ssh.defaultKnownHosts()),
+      knownHosts = target.knownHosts.map(k -> expandHome(k)).orElse(h.knownHosts).getOrElse(
+        ssh.defaultKnownHosts()
+      ),
       connectTimeout = target.connectTimeout.orElse(h.connectTimeout).getOrElse(10.seconds),
-      keepalive = h.keepalive.orElse(Some(30.seconds))
+      keepalive = h.keepalive.orElse(Some(30.seconds)),
     )
   )
 
@@ -141,7 +145,7 @@ private optionsOf(plan: SshPlan, timeout: Option[Duration]) -> ssh.Options =
     timeout = timeout,
     hostKeys = plan.hostKeys,
     knownHosts = Some(plan.knownHosts),
-    keepalive = plan.keepalive
+    keepalive = plan.keepalive,
   )
 
 // `e`, from reaching or using the host `where`, as a transport error of the kind it is. Before the
@@ -153,9 +157,15 @@ sshFailure(e: ssh.SshError, where: string, connecting: bool) -> TransportError
       TransportError(s"$text; if that is its key, record it with `fettle trust`", HostKeyRefused)
     ssh.ChangedHostKey(_, _, _) | ssh.UnexpectedHostKey(_, _) | ssh.KnownHosts(_, _) -> TransportError(
       text,
-      HostKeyRefused
+      HostKeyRefused,
     )
-    ssh.AuthFailed(_, _) | ssh.KeyFile(_, _) | ssh.Agent(_) | ssh.NotAuthenticated -> TransportError(text, LoginRefused)
+    ssh.AuthFailed(
+      _,
+      _,
+    ) | ssh.KeyFile(_, _) | ssh.Agent(_) | ssh.NotAuthenticated -> TransportError(
+      text,
+      LoginRefused,
+    )
     _ -> TransportError(text, if connecting then Unreachable else Broken)
 
 // A session with the host `plan` names, its key checked, and logged in where `login` says. Through a
@@ -165,7 +175,7 @@ private openSession(
     plan: SshPlan,
     config: ssh.SshConfig,
     target: SshTarget,
-    login: bool
+    login: bool,
 ) -> Result[ssh.Session, TransportError]
   val options = optionsOf(plan, target.timeout)
   plan.proxyJump match
@@ -173,7 +183,9 @@ private openSession(
       val through = jumpConfig(plan, jump, config).mapErr(e -> sshFailure(e, plan.where, true))?
       through.connect(jumpAlias, options).mapErr(e -> sshFailure(e, plan.where, true))
     None ->
-      val session = ssh.Session.connect(plan.hostName, plan.port, options).mapErr(e -> sshFailure(e, plan.where, true))?
+      val session = ssh.Session.connect(plan.hostName, plan.port, options).mapErr(
+        e -> sshFailure(e, plan.where, true)
+      )?
       if !login then return Ok(session)
       logIn(session, plan, target) match
         Ok(_) -> Ok(session)
@@ -186,8 +198,16 @@ private val jumpAlias = "fettle-target"
 
 // A configuration with a block of its own for the target of `plan` and, for every other host (the
 // jump hosts), the user's configuration `config`, so that what the target says wins over it.
-private jumpConfig(plan: SshPlan, jump: string, config: ssh.SshConfig) -> Result[ssh.SshConfig, ssh.SshError]
-  ssh.SshConfig.parse(jumpConfigText(plan, jump, config.path, fs.exists(config.path)), "(fettle)", ".")
+private jumpConfig(
+    plan: SshPlan,
+    jump: string,
+    config: ssh.SshConfig,
+) -> Result[ssh.SshConfig, ssh.SshError]
+  ssh.SshConfig.parse(
+    jumpConfigText(plan, jump, config.path, fs.exists(config.path)),
+    "(fettle)",
+    ".",
+  )
 
 // The text of `jumpConfig`'s configuration, the user's configuration `userConfig` included where
 // `include` says.
@@ -207,7 +227,9 @@ jumpConfigText(plan: SshPlan, jump: string, userConfig: string, include: bool) -
   text.text
 
 // `w` as one word of an SSH configuration line: in double quotes where it holds a space.
-private configWord(w: string) -> string = if w.exists(c -> c == ' ' || c == '\t') then s"\"$w\"" else w
+private configWord(w: string) -> string = if w.exists(
+  c -> c == ' ' || c == '\t'
+) then s"\"$w\"" else w
 
 // Logs in to `session` as `plan.user`: the SSH agent first (where `SSH_AUTH_SOCK` is set and the
 // configuration does not say `IdentitiesOnly`), then each key of the plan, one under a passphrase
@@ -225,7 +247,9 @@ private logIn(session: ssh.Session, plan: SshPlan, target: SshTarget) -> Result[
   for k in plan.keys
     if !session.isOpen then break
     if !fs.exists(k)
-      if plan.named.contains(k) && missing.isEmpty then missing = Some(ssh.KeyFile(k, "there is no such file"))
+      if plan.named.contains(k) && missing.isEmpty then missing = Some(
+        ssh.KeyFile(k, "there is no such file")
+      )
       continue
     session.authKey(plan.user, k) match
       Ok(_) -> return Ok(())
@@ -284,7 +308,10 @@ execRequest(script: string) -> Result[(string, Array[byte]), string]
 class SshTransport(private val session: ssh.Session, val where: string): Transport
   private var closed = false
 
-  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] = runOn(script, input, None)
+  override run(
+      script: string,
+      input: Array[byte],
+  ) -> Result[Ran, TransportError] = runOn(script, input, None)
 
   // `script` run as `run` runs it but on a pseudo-terminal, as `ssh -t` runs a command, with echo off:
   // its standard error arrives merged into its standard output, and its input goes through the
@@ -293,12 +320,22 @@ class SshTransport(private val session: ssh.Session, val where: string): Transpo
   runOnTerminal(script: string, input: Array[byte]) -> Result[Ran, TransportError] =
     runOn(script, input, Some(ssh.Pty("dumb", 200, 50, [(ssh.TerminalMode.Echo, 0)])))
 
-  private runOn(script: string, input: Array[byte], pty: Option[ssh.Pty]) -> Result[Ran, TransportError]
+  private runOn(
+      script: string,
+      input: Array[byte],
+      pty: Option[ssh.Pty],
+  ) -> Result[Ran, TransportError]
     if closed then return Err(TransportError(s"ssh $where: the transport is closed"))
-    val (line, ahead) = execRequest(script).mapErr(e -> TransportError(s"ssh $where: the script cannot be sent: $e"))?
+    val (line, ahead) = execRequest(script).mapErr(
+      e -> TransportError(s"ssh $where: the script cannot be sent: $e")
+    )?
     // A terminal passes its input line by line, so a script read through it would not arrive whole.
     if pty.isDefined && ahead.length > 0 then
-      return Err(TransportError(s"ssh $where: a script of ${ahead.length} bytes is too long to run on a terminal"))
+      return Err(
+        TransportError(
+          s"ssh $where: a script of ${ahead.length} bytes is too long to run on a terminal"
+        )
+      )
     val running = session.exec(line, pty = pty).mapErr(e -> broke(e))?
     defer _ = running.close()
     if ahead.length > 0 then running.stdin(ahead).mapErr(e -> broke(e))?
@@ -321,18 +358,31 @@ class SshTransport(private val session: ssh.Session, val where: string): Transpo
   private broke(e: ssh.SshError) -> TransportError = sshFailure(e, where, false)
 
   // `script` kept running on a channel of its own, as `Transport.hold` says.
-  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError] = holdOn(script, input, None)
+  override hold(
+      script: string,
+      input: Array[byte],
+  ) -> Result[Holding, TransportError] = holdOn(script, input, None)
 
   // `script` kept running as `hold` keeps it, but on a pseudo-terminal, as `runOnTerminal` runs a
   // script: its standard error arrives among its lines, and closing it hangs the terminal up.
   holdOnTerminal(script: string, input: Array[byte]) -> Result[Holding, TransportError] =
     holdOn(script, input, Some(ssh.Pty("dumb", 200, 50, [(ssh.TerminalMode.Echo, 0)])))
 
-  private holdOn(script: string, input: Array[byte], pty: Option[ssh.Pty]) -> Result[Holding, TransportError]
+  private holdOn(
+      script: string,
+      input: Array[byte],
+      pty: Option[ssh.Pty],
+  ) -> Result[Holding, TransportError]
     if closed then return Err(TransportError(s"ssh $where: the transport is closed"))
-    val (line, ahead) = execRequest(script).mapErr(e -> TransportError(s"ssh $where: the script cannot be sent: $e"))?
+    val (line, ahead) = execRequest(script).mapErr(
+      e -> TransportError(s"ssh $where: the script cannot be sent: $e")
+    )?
     if pty.isDefined && ahead.length > 0 then
-      return Err(TransportError(s"ssh $where: a script of ${ahead.length} bytes is too long to run on a terminal"))
+      return Err(
+        TransportError(
+          s"ssh $where: a script of ${ahead.length} bytes is too long to run on a terminal"
+        )
+      )
     val running = session.exec(line, pty = pty).mapErr(e -> broke(e))?
     val sent = (if ahead.length > 0 then running.stdin(ahead) else Ok(())).flatMap(_ ->
       if input.length > 0 then running.stdin(input) else Ok(())
@@ -428,8 +478,12 @@ hostKeyOf(target: SshTarget, config: ssh.SshConfig) -> Result[HostKeyState, Tran
       _ = session.close()
       Ok(KnownKey(fp?))
     // A jump host's own key is refused under its own name, and is not the target's to record.
-    Err(ssh.UnknownHostKey(h, p, fp)) if h == plan.hostName && p == plan.port -> Ok(UnknownKey(fp, plan.knownHosts))
-    Err(ssh.ChangedHostKey(h, p, fp)) if h == plan.hostName && p == plan.port -> Ok(ChangedKey(fp, plan.knownHosts))
+    Err(ssh.UnknownHostKey(h, p, fp)) if h == plan.hostName && p == plan.port -> Ok(
+      UnknownKey(fp, plan.knownHosts)
+    )
+    Err(ssh.ChangedHostKey(h, p, fp)) if h == plan.hostName && p == plan.port -> Ok(
+      ChangedKey(fp, plan.knownHosts)
+    )
     Err(e) -> Err(sshFailure(e, plan.where, true))
 
 // Records the key of the host `target` names in its known-hosts file, where it is the key whose
@@ -437,7 +491,11 @@ hostKeyOf(target: SshTarget, config: ssh.SshConfig) -> Result[HostKeyState, Tran
 // its own, then the line written there is added to the known-hosts file, so that a key that changed
 // since `fingerprint` was shown is never recorded. A host the file already lists with another key is
 // refused; its old line must be removed first (`ssh-keygen -R`).
-trustHostKey(target: SshTarget, config: ssh.SshConfig, fingerprint: string) -> Result[unit, TransportError]
+trustHostKey(
+    target: SshTarget,
+    config: ssh.SshConfig,
+    fingerprint: string,
+) -> Result[unit, TransportError]
   val plan = planFor(target with {acceptNew = false, hostKey = None}, config)?
   val dir = fs.createTempDir("fettle-trust").mapErr(e -> TransportError(s"trust: ${e.message}"))?
   defer _ = fs.removeDirAll(dir)
@@ -448,7 +506,10 @@ trustHostKey(target: SshTarget, config: ssh.SshConfig, fingerprint: string) -> R
   _ = session.close()
   if seen? != fingerprint
     return Err(
-      TransportError(s"ssh ${plan.where}: the host key is now ${seen?}, not the $fingerprint shown", HostKeyRefused)
+      TransportError(
+        s"ssh ${plan.where}: the host key is now ${seen?}, not the $fingerprint shown",
+        HostKeyRefused,
+      )
     )
   val line = fs.readText(scratch).mapErr(e -> TransportError(s"trust: ${e.message}"))?
   val file = plan.knownHosts

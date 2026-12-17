@@ -6,7 +6,11 @@ import avin.fs
 import avin.process
 import dev.avinlang.fettle.engine.{Pending, readPending, reveal}
 import dev.avinlang.fettle.eval.{evaluate}
-import dev.avinlang.fettle.graph.{CommandV, Graph, GraphBuilder, ModeV, ResourceId, SecretV, StrV, Value}
+
+import dev.avinlang.fettle.graph.{
+  CommandV, Graph, GraphBuilder, ModeV, ResourceId, SecretV, StrV, Value
+}
+
 import dev.avinlang.fettle.report.{outcomeWord, progressLine, showApplied, showPlan}
 
 // Triggers and the pending record, and secrets: their content travels on standard input and never
@@ -29,13 +33,13 @@ triggerRuns()
   val p = planWith(engineIn(dir, providers = providers), triggered(s"$dir/conf", "v1\n"))
   assertEq(
     planText(p, dir),
-    "web1 (debian 12, amd64)\n + file /T/conf 1 line\n > command reload run (file /T/conf)\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 1 action.\n"
+    "web1 (debian 12, amd64)\n + file /T/conf 1 line\n > command reload run (file /T/conf)\n\nPlan: 1 host; 1 to create, 0 to change, 0 to remove, 1 action.\n",
   )
   val heard = Buffer[string]()
   val a = engineIn(
     dir,
     providers = providers,
-    listener = (n, act, o) -> heard += progressLine("web1", n, act, o).replace(dir, "/T")
+    listener = (n, act, o) -> heard += progressLine("web1", n, act, o).replace(dir, "/T"),
   ).apply(p)
   assertEq(outcomesOf(a), "changed ok")
   assertEq(a.actions.map(x -> s"${x.action} ${outcomeWord(x.outcome)}"), ["run changed"])
@@ -82,7 +86,9 @@ twoTriggersOnce()
   assertEq(textAt(log), "reload run\n")
   _ = fs.removeDirAll(dir)
 
-@test("a failed action stays pending on the host and runs on the next apply, though nothing changed")
+@test(
+  "a failed action stays pending on the host and runs on the next apply, though nothing changed"
+)
 pendingSurvives()
   val dir = scratchDir("pending")
   val log = s"$dir/log"
@@ -90,7 +96,9 @@ pendingSurvives()
   _ = fs.writeText(flag, "")
   val providers = withLogging(log, flag)
   val g = triggered(s"$dir/conf", "v1\n")
-  val first = engineIn(dir, providers = providers).apply(planWith(engineIn(dir, providers = providers), g))
+  val first = engineIn(dir, providers = providers).apply(
+    planWith(engineIn(dir, providers = providers), g)
+  )
   assertEq(outcomesOf(first), "changed failed")
   assertEq(textAt(s"$dir/conf"), "v1\n")
   assertEq(readPending(textAt(pendingIn(dir))), [Pending(ResourceId("command", "reload"), "run")])
@@ -99,12 +107,12 @@ pendingSurvives()
     shown.contains(
       "failed: web1 command reload (g.fettle:2:1): the action `run` failed\n command: log reload run\n exited with status 3\n | flagged\n"
     ),
-    true
+    true,
   )
   val second = planWith(engineIn(dir, providers = providers), g)
   assertEq(
     planText(second, dir),
-    "web1 (debian 12, amd64)\n > command reload run (pending from an earlier run)\n\nPlan: 1 host; 0 to create, 0 to change, 0 to remove, 1 action.\n"
+    "web1 (debian 12, amd64)\n > command reload run (pending from an earlier run)\n\nPlan: 1 host; 0 to create, 0 to change, 0 to remove, 1 action.\n",
   )
   _ = fs.remove(flag)
   val a = engineIn(dir, providers = providers).apply(second)
@@ -116,7 +124,9 @@ pendingSurvives()
   assertEq(planWith(engineIn(dir, providers = providers), g).hasWork, false)
   _ = fs.removeDirAll(dir)
 
-@test("the pending record is written before the triggering change, so a change that fails part way still triggers")
+@test(
+  "the pending record is written before the triggering change, so a change that fails part way still triggers"
+)
 pendingBeforeChange()
   val dir = scratchDir("pending-before")
   val log = s"$dir/log"
@@ -127,13 +137,15 @@ pendingBeforeChange()
       "file",
       s"$dir/conf",
       1,
-      [("content", StrV("bad")), ("validate", CommandV("false", [StrV("%s")], None, false))]
+      [("content", StrV("bad")), ("validate", CommandV("false", [StrV("%s")], None, false))],
     )
   )
   val r = b.add(node("command", "reload", 2))
   b.trigger([c], r, "run", at(2))
   val g = b.finish()
-  val first = engineIn(dir, providers = providers).apply(planWith(engineIn(dir, providers = providers), g))
+  val first = engineIn(dir, providers = providers).apply(
+    planWith(engineIn(dir, providers = providers), g)
+  )
   // The command itself is as declared; the action its failed source triggers is skipped.
   assertEq(outcomesOf(first), "failed ok")
   assertEq(first.actions.map(x -> s"${x.action} ${outcomeWord(x.outcome)}"), ["run skipped"])
@@ -141,7 +153,10 @@ pendingBeforeChange()
   assertEq(textAt(log), "(missing)")
   val fixed = triggered(s"$dir/conf", "good")
   val p = planWith(engineIn(dir, providers = providers), fixed)
-  assertEq(planText(p, dir).lines(2), " > command reload run (file /T/conf; pending from an earlier run)")
+  assertEq(
+    planText(p, dir).lines(2),
+    " > command reload run (file /T/conf; pending from an earlier run)",
+  )
   val a = engineIn(dir, providers = providers).apply(p)
   assertEq(outcomesOf(a), "changed ok")
   assertEq(a.changed, 2)
@@ -149,7 +164,9 @@ pendingBeforeChange()
   assertEq(fs.exists(pendingIn(dir)), false)
   _ = fs.removeDirAll(dir)
 
-@test("a pending action of a resource the program does not declare stays recorded, neither run nor shown")
+@test(
+  "a pending action of a resource the program does not declare stays recorded, neither run nor shown"
+)
 pendingOfAnotherProgram()
   val dir = scratchDir("pending-other")
   _ = shOut(
@@ -161,7 +178,10 @@ pendingOfAnotherProgram()
   val p = planWith(engineIn(dir, providers = providers), g)
   assertEq(p.dropped, [])
   assertEq(planText(p, dir).contains("gone"), false)
-  assertEq(planText(p, dir).contains(" > command reload run (file /T/conf; pending from an earlier run)"), true)
+  assertEq(
+    planText(p, dir).contains(" > command reload run (file /T/conf; pending from an earlier run)"),
+    true,
+  )
   _ = engineIn(dir, providers = providers).apply(p)
   // The program's own action ran and is cleared; the other program's is still owed.
   assertEq(textAt(log), "reload run\n")
@@ -177,7 +197,7 @@ pendingLines()
   val odd = Pending(ResourceId("file", "/a \"b\"\n\\c 日本"), "run")
   assertEq(
     readPending(odd.line + "\n" + Pending(ResourceId("service", "x"), "reload").line + "\n"),
-    [odd, Pending(ResourceId("service", "x"), "reload")]
+    [odd, Pending(ResourceId("service", "x"), "reload")],
   )
   assertEq(readPending(""), [])
   assertEq(readPending("[1,2,3]\n[\"a\",\"b\"]\n{}\n"), [])
@@ -185,9 +205,20 @@ pendingLines()
 
 // The graph of one file at `f` holding the secret `text`, with `more` fields.
 secretFile(f: string, text: string, more: List[(string, Value)] = []) -> Graph =
-  graphOf([node("file", f, 1, ("content", SecretV("literal", [StrV(text)])) :: ("mode", ModeV(0o600)) :: more)])
+  graphOf(
+    [
+      node(
+        "file",
+        f,
+        1,
+        ("content", SecretV("literal", [StrV(text)])) :: ("mode", ModeV(0o600)) :: more,
+      ),
+    ]
+  )
 
-@test("a secret's content never appears in the plan, the output or a script, and travels on standard input")
+@test(
+  "a secret's content never appears in the plan, the output or a script, and travels on standard input"
+)
 secretsStayHidden()
   val dir = scratchDir("secret")
   val f = s"$dir/key"
@@ -212,7 +243,13 @@ secretsStayHidden()
   val out3 = showApplied([a3], 0)
   assertEq(out3.contains("  | (not shown: the step handles a secret)\n"), true)
   val hash = encoding.toHex(crypto.sha256(secret.utf8.toVector))
-  for text in [showPlan([p]), showPlan([p2]), showApplied([a], 0), showApplied([a2], 0), out3] ++ t.scripts.toVector
+  for text in [
+    showPlan([p]),
+    showPlan([p2]),
+    showApplied([a], 0),
+    showApplied([a2], 0),
+    out3,
+  ] ++ t.scripts.toVector
     assertEq(text.contains("hunter2"), false)
     assertEq(text.contains(hash), false)
   assertEq(t.inputs.exists(i -> string.fromUtf8Lossy(i) == secret), true)
@@ -224,24 +261,29 @@ revealing()
   assertEq(reveal(SecretV("env HOME", [])), Ok(process.env("HOME").getOrElse("")))
   assertEq(
     reveal(SecretV("env FETTLE_NO_SUCH_VARIABLE", [])),
-    Err("the secret from the environment variable `FETTLE_NO_SUCH_VARIABLE` is not set")
+    Err("the secret from the environment variable `FETTLE_NO_SUCH_VARIABLE` is not set"),
   )
   _ = fs.writeText(s"$dir/s", "from a file\n")
   assertEq(reveal(SecretV(s"file $dir/s", [])), Ok("from a file\n"))
   assertEq(reveal(SecretV(s"file $dir/none", [])).isErr, true)
   assertEq(reveal(SecretV("command printf 'a b\\n\\n'", [])), Ok("a b\n"))
   assertEq(reveal(SecretV("command exit 3", [])).isErr, true)
-  assertEq(reveal(SecretV("concat", [StrV("pw="), SecretV("literal", [StrV("x")]), StrV("!")])), Ok("pw=x!"))
+  assertEq(
+    reveal(SecretV("concat", [StrV("pw="), SecretV("literal", [StrV("x")]), StrV("!")])),
+    Ok("pw=x!"),
+  )
   assertEq(reveal(SecretV("literal", [StrV("")])), Ok(""))
   assertEq(reveal(SecretV("vault s.vault db", [])), Err("the vault `s.vault` is not open"))
   assertEq(
     reveal(SecretV("ssh-agent x", [])),
-    Err("the secret from `ssh-agent x` cannot be read by this version of fettle")
+    Err("the secret from `ssh-agent x` cannot be read by this version of fettle"),
   )
-  val g = graphOf([node("file", s"$dir/k", 1, [("content", SecretV("env FETTLE_NO_SUCH_VARIABLE", []))])])
+  val g = graphOf(
+    [node("file", s"$dir/k", 1, [("content", SecretV("env FETTLE_NO_SUCH_VARIABLE", []))])]
+  )
   assertEq(
     planText(planWith(engineIn(dir), g), dir).lines(1),
-    " x file /T/k cannot be planned: the secret from the environment variable `FETTLE_NO_SUCH_VARIABLE` is not set"
+    " x file /T/k cannot be planned: the secret from the environment variable `FETTLE_NO_SUCH_VARIABLE` is not set",
   )
   _ = fs.removeDirAll(dir)
 
@@ -252,12 +294,15 @@ secretValues()
     "  file \"/k\"",
     "    content = secret.concat(\"pw=\", secret.literal(\"x\"))",
     "  file \"/e\"",
-    "    content = secret.env(\"HOME\")"
+    "    content = secret.env(\"HOME\")",
   ]
   val inventory = ["", "group web", "  host web1 at \"10.0.0.1\"", "", "apply web -> r()"]
   val p = projectOf([("main.fettle", src(lines ++ inventory))])
   val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
   assertEq(e.diagnostics.length, 0)
-  assertEq(e.graph.nodes(0).field("content"), Some(SecretV("concat", [StrV("pw="), SecretV("literal", [StrV("x")])])))
+  assertEq(
+    e.graph.nodes(0).field("content"),
+    Some(SecretV("concat", [StrV("pw="), SecretV("literal", [StrV("x")])])),
+  )
   assertEq(e.graph.nodes(1).field("content"), Some(SecretV("env HOME", [])))
   assertEq(e.graph.nodes(0).field("content").map(v -> v.shown), Some("(secret)"))

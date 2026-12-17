@@ -17,7 +17,7 @@ data Network(
     interfaces: List[Interface],
     defaultInterface: Option[string],
     ipv4: Option[string],
-    ipv6: Option[string]
+    ipv6: Option[string],
 )
 
 // A route of `/proc/net/route`: its network and mask as numbers, whether it has a gateway, and its
@@ -40,7 +40,9 @@ words(line: string) -> Vector[string] = line.replace("\t", " ").split(' ').filte
 // The number `text` writes in hexadecimal, of at most eight digits.
 hexNumber(text: string) -> Option[long]
   if text.isEmpty || text.byteLength > 8 then return None
-  fromHex(text.padStart(8, '0')).ok.map(bs -> bs.foldLeft(long(0), (n, b) -> n * 256 + (long(b) & 0xff)))
+  fromHex(text.padStart(8, '0')).ok.map(
+    bs -> bs.foldLeft(long(0), (n, b) -> n * 256 + (long(b) & 0xff))
+  )
 
 // The IPv4 address of four decimal numbers, as a number.
 private number4(ip: string) -> Option[long]
@@ -94,7 +96,9 @@ private linkLocal6(ip: string) -> bool
   ["fe8", "fe9", "fea", "feb"].exists(p -> t.startsWith(p)) && t.indexOf(':') == 4
 
 // Whether an IPv6 address is a unique local one (`fc00::/7`), not routed on the Internet.
-private uniqueLocal6(ip: string) -> bool = (ip.startsWith("fc") || ip.startsWith("fd")) && ip.indexOf(':') == 4
+private uniqueLocal6(ip: string) -> bool = (
+  ip.startsWith("fc") || ip.startsWith("fd")
+) && ip.indexOf(':') == 4
 
 // The addresses of one interface in a fixed order, as the kernel lists them in none: routed ones
 // first, then those set by hand, then by their text.
@@ -107,7 +111,9 @@ private ordered6(found: Vector[Found6]) -> List[IpAddress] = found.sortBy(
 // does not let read them.
 private macOf(text: string) -> Option[string]
   val t = text.toLower
-  if t.split(':').length != 6 || t == "00:00:00:00:00:00" || t == "02:00:00:00:00:00" then None else Some(t)
+  if t.split(
+    ':'
+  ).length != 6 || t == "00:00:00:00:00:00" || t == "02:00:00:00:00:00" then None else Some(t)
 
 // `name` without the peer a container's interface is printed with: `eth0` of `eth0@if5`.
 private plainName(name: string) -> string = name.takeWhile(c -> c != '@')
@@ -159,7 +165,9 @@ private placed(ip: string, routes: Vector[Route]) -> Option[(string, IpAddress)]
   val n = number4(ip)?
   var best: Option[Route] = None
   for r in routes
-    if !r.gateway && r.mask != 0 && (n & r.mask) == r.network && best.forall(b -> r.mask > b.mask) then best = Some(r)
+    if !r.gateway && r.mask != 0 && (n & r.mask) == r.network && best.forall(
+      b -> r.mask > b.mask
+    ) then best = Some(r)
   best.map(r -> (r.interface, IpAddress(ip, bitsOf(r.mask))))
 
 // What the script's lines say of the network, gathered by interface.
@@ -191,7 +199,7 @@ private class Gathered()
       n,
       macs(n),
       fours.get(n).getOrElse(List.empty[IpAddress]()),
-      ordered6(sixes.get(n).getOrElse(Vector.empty[Found6]()))
+      ordered6(sixes.get(n).getOrElse(Vector.empty[Found6]())),
     )
   ).filter(i -> !(i.name.startsWith("veth") && i.ipv4.isEmpty && i.ipv6.isEmpty)).toList
 
@@ -209,14 +217,26 @@ private ifconfigInto(g: Gathered, lines: Vector[string])
         "ether" -> g.mac(name, ws(1))
         "inet" ->
           val at = ws.indexOf("netmask")
-          val mask = if 0 <= at < ws.length - 1 then hexNumber(ws(at + 1).stripPrefix("0x")) else None
+          val mask = if 0 <= at < ws.length - 1 then hexNumber(
+            ws(at + 1).stripPrefix("0x")
+          ) else None
           g.four(name, IpAddress(ws(1), mask.map(m -> bitsOf(m)).getOrElse(32)))
         "inet6" ->
           val at = ws.indexOf("prefixlen")
-          val prefix = if 0 <= at < ws.length - 1 then ws(at + 1).toLongOption().getOrElse(128) else 128
-          val unusable = ["temporary", "deprecated", "detached", "tentative", "duplicated"].exists(w -> ws.contains(w))
+          val prefix = if 0 <= at < ws.length - 1 then ws(
+            at + 1
+          ).toLongOption().getOrElse(128) else 128
+          val unusable = [
+            "temporary", "deprecated", "detached", "tentative", "duplicated"
+          ].exists(w -> ws.contains(w))
           if !unusable
-            g.six(Found6(name, IpAddress(ws(1).takeWhile(c -> c != '%'), prefix), ws.contains("autoconf")))
+            g.six(
+              Found6(
+                name,
+                IpAddress(ws(1).takeWhile(c -> c != '%'), prefix),
+                ws.contains("autoconf"),
+              )
+            )
         _ -> ()
 
 // The network of the facts script's lines `ls`, each its key and value; a line that is not as its
@@ -240,11 +260,13 @@ networkOf(ls: Vector[(string, string)]) -> Network
   val by4 = lowest(routes.filter(r -> r.mask == 0 && r.network == 0).map(r -> (r.interface, r.metric))).orElse(
     of("net.default4").headOption
   )
-  val by6 = lowest(of("net.route6").flatMap(l -> routeLine6(l).toList)).orElse(of("net.default6").headOption)
+  val by6 = lowest(
+    of("net.route6").flatMap(l -> routeLine6(l).toList)
+  ).orElse(of("net.default6").headOption)
   val at = (name: Option[string]) -> name.flatMap(n -> interfaces.find(i -> i.name == n))
   Network(
     interfaces,
     by4.orElse(by6),
     at(by4).flatMap(i -> i.ipv4.headOption).map(a -> a.ip),
-    at(by6).flatMap(i -> i.ipv6.headOption).map(a -> a.ip)
+    at(by6).flatMap(i -> i.ipv6.headOption).map(a -> a.ip),
   )

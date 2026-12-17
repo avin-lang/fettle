@@ -15,14 +15,17 @@ import dev.avinlang.fettle.vault.{Sources}
 // 24.04) applying the role `r`, evaluates to on each host: its graph, or its diagnostics.
 private hostsOf(lines: Vector[string]) -> string
   val inventory = [
-    "", "group web", "  host web1 at \"10.0.0.1\"", "  host web2 at \"10.0.0.2\"", "", "apply web -> r()"
+    "", "group web", "  host web1 at \"10.0.0.1\"", "  host web2 at \"10.0.0.2\"", "",
+    "apply web -> r()"
   ]
   val p = projectOf([("main.fettle", src(lines ++ inventory))])
   val checked = checkProject(p).filter(d -> !d.warning)
   if !checked.isEmpty then return checked.map(d -> shown(d)).mkString("\n")
   [("web1", "debian12"), ("web2", "ubuntu2404")].map((h, fixture) ->
     val e = evaluate(p.files, h, facts(fixture), x -> p.read(x), p.templates)
-    val text = if e.diagnostics.isEmpty then showGraph(e.graph) else e.diagnostics.map(d -> shown(d)).mkString("\n")
+    val text = if e.diagnostics.isEmpty then showGraph(e.graph) else e.diagnostics.map(
+      d -> shown(d)
+    ).mkString("\n")
     s"$h: $text"
   ).mkString("\n")
 
@@ -32,10 +35,13 @@ private truth(cond: string, x: string = "none") -> string
   val lines = [
     s"role r(x: string? = $x)",
     "  file \"/t\"",
-    "    content = \"${" + cond + "}\""
+    "    content = \"${" + cond + "}\"",
   ]
   val out = graphText(lines)
-  if out.startsWith("1. file") then out.replace("1. file \"/t\"\n     content = \"", "").replace("\"\n", "")
+  if out.startsWith("1. file") then out.replace(
+    "1. file \"/t\"\n     content = \"",
+    "",
+  ).replace("\"\n", "")
   else out
 
 private val keep = ["  package \"git\""]
@@ -43,68 +49,94 @@ private val keep = ["  package \"git\""]
 @test("an assert that holds declares nothing and the plan goes on, with `else` and without")
 holding()
   assertEq(graphText(["role r()", "  assert 1 < 2 else \"never\""] ++ keep), "1. package \"git\"\n")
-  assertEq(graphText(["role r()", "  assert host.distro is Debian(_)"] ++ keep), "1. package \"git\"\n")
+  assertEq(
+    graphText(["role r()", "  assert host.distro is Debian(_)"] ++ keep),
+    "1. package \"git\"\n",
+  )
 
 @test("an assert that fails stops the host with its message, E0315 at the assert, as `fail` does")
 failingWithElse()
   assertEq(
     graphText(
-      ["role r()", "  assert host.distro is Ubuntu(_) else \"for Ubuntu, not ${host.distro}\""] ++ keep
+      [
+        "role r()",
+        "  assert host.distro is Ubuntu(_) else \"for Ubuntu, not ${host.distro}\"",
+      ] ++ keep
     ),
-    "main.fettle:2:3 E0315 for Ubuntu, not Debian(12)"
+    "main.fettle:2:3 E0315 for Ubuntu, not Debian(12)",
   )
   // The same stop written with `fail` gives the same code and message.
   assertEq(
     graphText(
-      ["role r()", "  val _ = if host.distro is Ubuntu(_) then 1 else fail \"for Ubuntu, not ${host.distro}\""] ++ keep
+      [
+        "role r()",
+        "  val _ = if host.distro is Ubuntu(_) then 1 else fail \"for Ubuntu, not ${host.distro}\"",
+      ] ++ keep
     ),
-    "main.fettle:2:51 E0315 for Ubuntu, not Debian(12)"
+    "main.fettle:2:51 E0315 for Ubuntu, not Debian(12)",
   )
 
 @test("an assert without `else` fails with the condition as written: `assertion failed: <cond>`")
 failingWithoutElse()
   assertEq(
     graphText(["role r()", "  assert host.distro is Ubuntu(_)"] ++ keep),
-    "main.fettle:2:3 E0315 assertion failed: host.distro is Ubuntu(_)"
+    "main.fettle:2:3 E0315 assertion failed: host.distro is Ubuntu(_)",
   )
   assertEq(
     graphText(["role r()", "  assert 1 + 1 == 3 && (true || false)"] ++ keep),
-    "main.fettle:2:3 E0315 assertion failed: 1 + 1 == 3 && (true || false)"
+    "main.fettle:2:3 E0315 assertion failed: 1 + 1 == 3 && (true || false)",
   )
 
-@test("an assert stops the host where it stands: nothing after it is declared, and only the first fails")
+@test(
+  "an assert stops the host where it stands: nothing after it is declared, and only the first fails"
+)
 firstStops()
   assertEq(
     graphText(
-      ["role r()", "  package \"a\"", "  assert false else \"one\"", "  assert false else \"two\"", "  package \"b\""]
+      [
+        "role r()", "  package \"a\"", "  assert false else \"one\"", "  assert false else \"two\"",
+        "  package \"b\""
+      ]
     ),
-    "main.fettle:3:3 E0315 one"
+    "main.fettle:3:3 E0315 one",
   )
 
 @test("an assert inside `for` is checked for each item, stopping at the first that fails")
 insideFor()
-  val body = ["role r()", "  for n in [1, 2, 3]", "    assert n < 3 else \"${n} is too many\"", "    package \"p${n}\""]
+  val body = [
+    "role r()",
+    "  for n in [1, 2, 3]",
+    "    assert n < 3 else \"${n} is too many\"",
+    "    package \"p${n}\"",
+  ]
   assertEq(graphText(body), "main.fettle:3:5 E0315 3 is too many")
   assertEq(
     graphText(["role r()", "  for n in [1, 2]", "    assert n < 3", "    package \"p${n}\""]),
-    "1. package \"p1\"\n2. package \"p2\"\n"
+    "1. package \"p1\"\n2. package \"p2\"\n",
   )
 
 @test("an assert inside `as`, `if` and a `match` arm")
 insideBlocks()
   assertEq(
     graphText(
-      ["role r()", "  as \"deploy\"", "    assert host.distro is Ubuntu(_) else \"not here\"", "    package \"a\""]
+      [
+        "role r()",
+        "  as \"deploy\"",
+        "    assert host.distro is Ubuntu(_) else \"not here\"",
+        "    package \"a\"",
+      ]
     ),
-    "main.fettle:3:5 E0315 not here"
+    "main.fettle:3:5 E0315 not here",
   )
   assertEq(
-    graphText(["role r()", "  as \"deploy\"", "    assert host.distro is Debian(_)", "    package \"a\""]),
-    "1. package \"a\" as \"deploy\"\n"
+    graphText(
+      ["role r()", "  as \"deploy\"", "    assert host.distro is Debian(_)", "    package \"a\""]
+    ),
+    "1. package \"a\" as \"deploy\"\n",
   )
   assertEq(
     graphText(["role r()", "  if true", "    assert false else \"in if\""] ++ keep),
-    "main.fettle:3:5 E0315 in if"
+    "main.fettle:3:5 E0315 in if",
   )
   assertEq(
     graphText(
@@ -112,20 +144,27 @@ insideBlocks()
         "role r()",
         "  match host.distro",
         "    Debian(v) ->",
-        "      assert v >= 13 else \"Debian ${v} is too old\""
+        "      assert v >= 13 else \"Debian ${v} is too old\"",
       ] ++ ["    _ ->"] ++ keep.map(l -> "    " + l)
     ),
-    "main.fettle:4:7 E0315 Debian 12 is too old"
+    "main.fettle:4:7 E0315 Debian 12 is too old",
   )
 
 @test("a failed assert stops only its host: of two hosts, the other still evaluates")
 oneHostOfTwo()
   assertEq(
-    hostsOf(["role r()", "  assert host.distro is Ubuntu(_) else \"for Ubuntu, not ${host.distro}\""] ++ keep),
-    "web1: main.fettle:2:3 E0315 for Ubuntu, not Debian(12)\nweb2: 1. package \"git\"\n"
+    hostsOf(
+      [
+        "role r()",
+        "  assert host.distro is Ubuntu(_) else \"for Ubuntu, not ${host.distro}\"",
+      ] ++ keep
+    ),
+    "web1: main.fettle:2:3 E0315 for Ubuntu, not Debian(12)\nweb2: 1. package \"git\"\n",
   )
 
-@test("`is` with a variant and its fields as `_`, with a literal field, and a variant without fields")
+@test(
+  "`is` with a variant and its fields as `_`, with a literal field, and a variant without fields"
+)
 isVariants()
   assertEq(truth("host.distro is Debian(_)"), "true")
   assertEq(truth("host.distro is Ubuntu(_)"), "false")
@@ -169,21 +208,29 @@ isPrecedence()
 isRefusesBindings()
   assertEq(
     truth("host.distro is Debian(v)"),
-    "main.fettle:3:40 E0238 a pattern after `is` cannot bind names, and this binds `v`"
+    "main.fettle:3:40 E0238 a pattern after `is` cannot bind names, and this binds `v`",
   )
-  assertEq(truth("x is y"), "main.fettle:3:23 E0238 a pattern after `is` cannot bind names, and this binds `y`")
+  assertEq(
+    truth("x is y"),
+    "main.fettle:3:23 E0238 a pattern after `is` cannot bind names, and this binds `y`",
+  )
   assertEq(
     truth("(1, 2) is (a, b)"),
-    "main.fettle:3:29 E0238 a pattern after `is` cannot bind names, and this binds `a`\nmain.fettle:3:32 E0238 a pattern after `is` cannot bind names, and this binds `b`"
+    "main.fettle:3:29 E0238 a pattern after `is` cannot bind names, and this binds `a`\nmain.fettle:3:32 E0238 a pattern after `is` cannot bind names, and this binds `b`",
   )
 
 @test("`is` checks its pattern against the value's type, as a `match` arm does")
 isTypes()
   assertEq(
     truth("host.distro is Linux"),
-    "main.fettle:3:33 E0203 `Linux` is a variant of `Os`, and this matches a `Distro`"
+    "main.fettle:3:33 E0203 `Linux` is a variant of `Os`, and this matches a `Distro`",
   )
-  assertEq(truth("host.distro is Debian(_, _)").contains("E0237 `Debian` has 1 fields, and this pattern gives 2"), true)
+  assertEq(
+    truth("host.distro is Debian(_, _)").contains(
+      "E0237 `Debian` has 1 fields, and this pattern gives 2"
+    ),
+    true,
+  )
   assertEq(truth("3 is Some(_)").contains("E0290"), true)
   assertEq(truth("3 is \"a\"").contains("E0203"), true)
   assertEq(truth("host.distro is Nope").contains("E0201"), false)
@@ -196,11 +243,13 @@ assertTypes()
   assertEq(errorsIn(["role r()", "  assert true else \"x\""]), "")
   assertEq(errorsIn(["role r()", "  assert nope"]).contains("E0201"), true)
 
-@test("an assert stands in a role's blocks, not in a resource's block, and not at the top of a module")
+@test(
+  "an assert stands in a role's blocks, not in a resource's block, and not at the top of a module"
+)
 assertPlaces()
   assertEq(
     errorsIn(["role r()", "  package \"git\"", "    assert true"]),
-    "main.fettle:3:5 E0234 `assert` belongs in a role's body, not in a resource's block"
+    "main.fettle:3:5 E0234 `assert` belongs in a role's body, not in a resource's block",
   )
   assertEq(syntaxOf(src(["assert true", "role r()", "  package \"git\""])).isEmpty, false)
   assertEq(syntaxOf(src(["role r()", "  assert"])).isEmpty, false)
@@ -222,7 +271,7 @@ formatting()
       "    as \"deploy\"",
       "      assert n is 1 | 2 else \"n is $n\"",
       "  val y = 1 .. 2 is _",
-      "  val z = x is none == true"
+      "  val z = x is none == true",
     ]
   )
   assertEq(reformat(text), text)
@@ -230,9 +279,21 @@ formatting()
   // subject of `is` without them, a comparison is not, and `is` is a comparison's left operand.
   assertEq(
     reformat(
-      src(["role r()", "  assert   (1  is 1)   else   \"m\"", "  val a = (1 == 1) is true", "  val b = (1 .. 2) is _"])
+      src(
+        [
+          "role r()",
+          "  assert   (1  is 1)   else   \"m\"",
+          "  val a = (1 == 1) is true",
+          "  val b = (1 .. 2) is _",
+        ]
+      )
     ),
-    src(["role r()", "  assert 1 is 1 else \"m\"", "  val a = (1 == 1) is true", "  val b = 1 .. 2 is _"])
+    src(
+      [
+        "role r()", "  assert 1 is 1 else \"m\"", "  val a = (1 == 1) is true",
+        "  val b = 1 .. 2 is _"
+      ]
+    ),
   )
 
 @test("fmt breaks a long assert condition before its operators, the message after the last operand")
@@ -243,7 +304,7 @@ formattingLong()
       "role r()",
       "  assert host.distro is Ubuntu(_)",
       "    && host.init is Systemd",
-      "    && host.cpu is Amd64 else \"unsupported host\""
+      "    && host.cpu is Amd64 else \"unsupported host\"",
     ]
   )
   assertEq(reformat(src(["role r()", wide])), broken)
@@ -257,7 +318,7 @@ private localProject(body: Vector[string]) -> string
     "group g",
     "  host box at \"127.0.0.1\"",
     "",
-    "apply g -> r()"
+    "apply g -> r()",
   ]
   _ = fs.writeText(s"$dir/main.fettle", src(lines))
   dir
@@ -275,10 +336,16 @@ localPlan()
   )
   assertEq(outcome, Ok(["the program cannot be evaluated for it; its errors are reported above"]))
   val failed = localProject(
-    ["val _ = if 1 == 2 then 1 else fail \"stop here\"", "file \"/tmp/fettle-assert-never\"", "  content = \"x\""]
+    [
+      "val _ = if 1 == 2 then 1 else fail \"stop here\"",
+      "file \"/tmp/fettle-assert-never\"",
+      "  content = \"x\"",
+    ]
   )
   assertEq(planCommand(["--local", failed]), 1)
-  val holding = localProject(["assert 1 == 1 else \"stop here\"", s"file \"$failing/made\"", "  content = \"x\""])
+  val holding = localProject(
+    ["assert 1 == 1 else \"stop here\"", s"file \"$failing/made\"", "  content = \"x\""]
+  )
   assertEq(planCommand(["--local", holding]), 2)
   for d in [failing, failed, holding]
     _ = fs.removeDirAll(d)

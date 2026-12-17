@@ -91,7 +91,12 @@ ranStatus(hosts: Vector[HostRan]) -> int = if hosts.forall(h -> ranOk(h)) then 0
 
 // The command `script` run on `t`, the host `name`'s transport, with nothing on its standard input,
 // within `hostTimeout`; or why it could not run (the session broke, sudo refused) or timed out.
-private commandRun(name: string, t: Transport, script: string, hostTimeout: Option[Duration]) -> HostRan
+private commandRun(
+    name: string,
+    t: Transport,
+    script: string,
+    hostTimeout: Option[Duration],
+) -> HostRan
   val go = () -> t.run(script, Array.empty[byte]()).map(
     r -> Ended(r.ending, r.out, r.err)
   ).mapErr(e -> unusable(name, e))
@@ -114,7 +119,7 @@ commandWork(
     name: string,
     reach: @sendable () -> Result[Transport, Unplanned],
     script: string,
-    hostTimeout: Option[Duration]
+    hostTimeout: Option[Duration],
 ) -> HostWork[Result[unit, Unplanned], HostRan] = out ->
   var opened: Option[Transport] = None
   val connect = () -> reach() match
@@ -154,7 +159,7 @@ ranOn(
     works: Vector[HostWork[Result[unit, Unplanned], HostRan]],
     parallel: int,
     rollout: Rollout,
-    sink: @sendable (bool, string) -> unit
+    sink: @sendable (bool, string) -> unit,
 ) -> Vector[HostRan]
   val (_, ran) = fanOut(
     parallel,
@@ -163,7 +168,7 @@ ranOn(
     sink,
     rollout,
     planFailed = (r: Result[unit, Unplanned]) -> r.isErr,
-    failed = (h: HostRan) -> !ranOk(h)
+    failed = (h: HostRan) -> !ranOk(h),
   )
   ran
 
@@ -174,12 +179,14 @@ commandRuns(
     a: RunArgs,
     script: string,
     sources: Sources,
-    sink: @sendable (bool, string) -> unit = printed
+    sink: @sendable (bool, string) -> unit = printed,
 ) -> Result[Vector[HostRan], Refused]
   val r = prepared(a, sources)?
   val config = r.config
   val become = a.become
-  val works = r.ts.map(t -> commandWork(t.name, () -> transportOf(t, config, become), script, a.hostTimeout))
+  val works = r.ts.map(
+    t -> commandWork(t.name, () -> transportOf(t, config, become), script, a.hostTimeout)
+  )
   Ok(ranOn(works, a.parallel, rolloutOf(r.ts, a.maxFailures), sink))
 
 // `fettle run <targets> [--become] [--parallel n] [--max-failures n] [--host-timeout d] [--dir d]
@@ -194,7 +201,12 @@ runCommand(args: Vector[string]) -> int
   val argv = command match
     Some(c) -> c
     None ->
-      eprintln(refused("run", "run needs `--` before the command: `fettle run <targets> -- <command> [args…]`"))
+      eprintln(
+        refused(
+          "run",
+          "run needs `--` before the command: `fettle run <targets> -- <command> [args…]`",
+        )
+      )
       return 2
   val (opts, rest) = vaultOptions(options, "run") match
     Ok(x) -> x

@@ -18,19 +18,26 @@ renderedWith(templates: List[(string, string)], args: string, decls: string = ""
   if !checked.isEmpty then return checked.map(d -> shown(d)).mkString("\n")
   val e = evaluate(p.files, "web1", facts("debian12"), x -> p.read(x), p.templates)
   if !e.diagnostics.isEmpty then return e.diagnostics.map(d -> shown(d)).mkString("\n")
-  val content = e.graph.nodes.find(n -> n.id.kind == "file").flatMap(n -> n.fields.find((k, _) -> k == "content"))
+  val content = e.graph.nodes.find(n -> n.id.kind == "file").flatMap(
+    n -> n.fields.find((k, _) -> k == "content")
+  )
   content match
     Some((_, StrV(t))) -> t
     _ -> "(no content)"
 
 val locationPart: string = "@params(path: string, port: int)\nlocation $path {\n  proxy_pass http://127.0.0.1:$port;\n}\n"
 
-@test("a template renders a fragment with `render(…)`, its arguments checked against the fragment's @params")
+@test(
+  "a template renders a fragment with `render(…)`, its arguments checked against the fragment's @params"
+)
 fragmentRenders()
   val site = "@params(name: string)\nserver {\n  server_name $name;\n  ${render(\"location.tmpl\", path = \"/api\", port = 8080)}\n}\n"
   assertEq(
-    renderedWith([("site.tmpl", site), ("location.tmpl", locationPart)], ", name = \"app.example.com\""),
-    "server {\n  server_name app.example.com;\n  location /api {\n    proxy_pass http://127.0.0.1:8080;\n  }\n}\n"
+    renderedWith(
+      [("site.tmpl", site), ("location.tmpl", locationPart)],
+      ", name = \"app.example.com\"",
+    ),
+    "server {\n  server_name app.example.com;\n  location /api {\n    proxy_pass http://127.0.0.1:8080;\n  }\n}\n",
   )
 
 @test("a fragment's path is relative to the template that renders it, in a subdirectory too")
@@ -40,11 +47,14 @@ fragmentRelativePath()
   val tail = "@params(x: int)\nx=$x\n"
   assertEq(
     renderedWith([("site.tmpl", site), ("parts/head.tmpl", head), ("parts/tail.tmpl", tail)], ""),
-    "x=1\n"
+    "x=1\n",
   )
   assertEq(
-    renderedWith([("site.tmpl", "@params()\n${render(\"tail.tmpl\", x = 1)}\n"), ("parts/tail.tmpl", tail)], ""),
-    "site.tmpl:2:10 E0243 there is no template `tail.tmpl`"
+    renderedWith(
+      [("site.tmpl", "@params()\n${render(\"tail.tmpl\", x = 1)}\n"), ("parts/tail.tmpl", tail)],
+      "",
+    ),
+    "site.tmpl:2:10 E0243 there is no template `tail.tmpl`",
   )
 
 @test("a fragment given a wrong argument is an error at the line of the template that renders it")
@@ -52,33 +62,40 @@ fragmentWrongArgs()
   val site = "@params()\nserver {\n  ${render(\"location.tmpl\", path = \"/\", port = \"80\")}\n}\n"
   assertEq(
     renderedWith([("site.tmpl", site), ("location.tmpl", locationPart)], ""),
-    "site.tmpl:3:48 E0203 `location.tmpl`'s `port` is an `int`, but this is a `string`"
+    "site.tmpl:3:48 E0203 `location.tmpl`'s `port` is an `int`, but this is a `string`",
   )
   val missing = "@params()\n\n${render(\"location.tmpl\", path = \"/\")}\n"
   assertEq(
     renderedWith([("site.tmpl", missing), ("location.tmpl", locationPart)], ""),
-    "site.tmpl:3:3 E0206 `location.tmpl` is missing `port`"
+    "site.tmpl:3:3 E0206 `location.tmpl` is missing `port`",
   )
 
-@test("a fragment in a `@for` body is rendered for each element, each copy indented where it stands")
+@test(
+  "a fragment in a `@for` body is rendered for each element, each copy indented where it stands"
+)
 fragmentInFor()
   val site = "@params(apps: {string: int})\nserver {\n@for (path, port) in apps\n    ${render(\"location.tmpl\", path = path, port = port)}\n@end\n}\n"
   assertEq(
-    renderedWith([("site.tmpl", site), ("location.tmpl", locationPart)], ", apps = {\"/a\": 1, \"/b\": 2}"),
-    "server {\n    location /a {\n      proxy_pass http://127.0.0.1:1;\n    }\n    location /b {\n      proxy_pass http://127.0.0.1:2;\n    }\n}\n"
+    renderedWith(
+      [("site.tmpl", site), ("location.tmpl", locationPart)],
+      ", apps = {\"/a\": 1, \"/b\": 2}",
+    ),
+    "server {\n    location /a {\n      proxy_pass http://127.0.0.1:1;\n    }\n    location /b {\n      proxy_pass http://127.0.0.1:2;\n    }\n}\n",
   )
 
-@test("a template that renders itself is E0345, directly or through other templates, naming the cycle")
+@test(
+  "a template that renders itself is E0345, directly or through other templates, naming the cycle"
+)
 fragmentCycle()
   assertEq(
     renderedWith([("site.tmpl", "@params()\n${render(\"site.tmpl\")}\n")], ""),
-    "site.tmpl:2:3 E0345 this template renders itself, and a template's text must come to an end: site.tmpl -> site.tmpl"
+    "site.tmpl:2:3 E0345 this template renders itself, and a template's text must come to an end: site.tmpl -> site.tmpl",
   )
   val a = "@params()\na\n${render(\"b.tmpl\")}\n"
   val b = "@params()\n${render(\"site.tmpl\")}\n"
   assertEq(
     renderedWith([("site.tmpl", a), ("b.tmpl", b)], ""),
-    "b.tmpl:2:3 E0345 this template renders itself, and a template's text must come to an end: b.tmpl -> site.tmpl -> b.tmpl"
+    "b.tmpl:2:3 E0345 this template renders itself, and a template's text must come to an end: b.tmpl -> site.tmpl -> b.tmpl",
   )
 
 @test("a template that renders itself through a function is E0345 too")
@@ -86,71 +103,116 @@ fragmentCycleThroughFunction()
   val site = "@params()\n${wrap()}\n"
   assertEq(
     renderedWith([("site.tmpl", site)], "", "wrap() -> string = render(\"site.tmpl\")\n\n"),
-    "site.tmpl:2:3 E0345 this template renders itself, and a template's text must come to an end: site.tmpl -> wrap -> site.tmpl"
+    "site.tmpl:2:3 E0345 this template renders itself, and a template's text must come to an end: site.tmpl -> wrap -> site.tmpl",
   )
 
 @test("two templates rendering one fragment, and a fragment rendered twice, are no cycle")
 fragmentSharedNoCycle()
   val site = "@params()\n${render(\"a.tmpl\")}\n${render(\"c.tmpl\")}\n${render(\"c.tmpl\")}\n"
   val a = "@params()\n${render(\"c.tmpl\")}\n"
-  assertEq(renderedWith([("site.tmpl", site), ("a.tmpl", a), ("c.tmpl", "@params()\nc\n")], ""), "c\nc\nc\n")
+  assertEq(
+    renderedWith([("site.tmpl", site), ("a.tmpl", a), ("c.tmpl", "@params()\nc\n")], ""),
+    "c\nc\nc\n",
+  )
 
 // --- Indentation of an interpolation alone on its line -----------------------------------------
 
 @test("an interpolation alone on its line indents every line after its first by the line's blanks")
 aloneIndents()
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x\n")], ", x = \"a\\nb\\nc\""), "  a\n  b\n  c\n")
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n\t${x}\n")], ", x = \"a\\nb\""), "\ta\n\tb\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n  $x\n")], ", x = \"a\\nb\\nc\""),
+    "  a\n  b\n  c\n",
+  )
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n\t${x}\n")], ", x = \"a\\nb\""),
+    "\ta\n\tb\n",
+  )
   assertEq(
     renderedWith([("site.tmpl", "@params(x: string)\n \t $x\nnext\n")], ", x = \"a\\nb\""),
-    " \t a\n \t b\nnext\n"
+    " \t a\n \t b\nnext\n",
   )
 
 @test("a line end ending the value of an interpolation alone on its line adds no blank line")
 aloneTrailingNewline()
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x\nend\n")], ", x = \"a\\nb\\n\""), "  a\n  b\nend\n")
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n$x\nend\n")], ", x = \"a\\r\\n\""), "a\nend\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n  $x\nend\n")], ", x = \"a\\nb\\n\""),
+    "  a\n  b\nend\n",
+  )
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n$x\nend\n")], ", x = \"a\\r\\n\""),
+    "a\nend\n",
+  )
   // Only one line end is left out: a blank line the value ends with stays.
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n$x\nend\n")], ", x = \"a\\n\\n\""), "a\n\nend\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n$x\nend\n")], ", x = \"a\\n\\n\""),
+    "a\n\nend\n",
+  )
 
 @test("a value's empty lines stay empty, so no indented line ends in blanks")
 aloneBlankLines()
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n    $x\n")], ", x = \"a\\n\\nb\""), "    a\n\n    b\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n    $x\n")], ", x = \"a\\n\\nb\""),
+    "    a\n\n    b\n",
+  )
 
-@test("an interpolation at the end of a template without a line end stands alone, its value's line end kept")
+@test(
+  "an interpolation at the end of a template without a line end stands alone, its value's line end kept"
+)
 aloneAtEnd()
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x")], ", x = \"a\\nb\\n\""), "  a\n  b\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n  $x")], ", x = \"a\\nb\\n\""),
+    "  a\n  b\n",
+  )
   assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x")], ", x = \"a\\nb\""), "  a\n  b")
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n# head\n$x")], ", x = \"k: 1\\n\""), "# head\nk: 1\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n# head\n$x")], ", x = \"k: 1\\n\""),
+    "# head\nk: 1\n",
+  )
 
 @test("an interpolation with other text on its line goes in as it is")
 notAloneAsIs()
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  k = $x\n")], ", x = \"a\\nb\\n\""), "  k = a\nb\n\n")
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x;\n")], ", x = \"a\\nb\""), "  a\nb;\n")
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x $x\n")], ", x = \"a\\nb\""), "  a\nb a\nb\n")
-  assertEq(renderedWith([("site.tmpl", "@params(x: string)\nk${x}\n")], ", x = \"a\\nb\""), "ka\nb\n")
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n  k = $x\n")], ", x = \"a\\nb\\n\""),
+    "  k = a\nb\n\n",
+  )
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n  $x;\n")], ", x = \"a\\nb\""),
+    "  a\nb;\n",
+  )
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\n  $x $x\n")], ", x = \"a\\nb\""),
+    "  a\nb a\nb\n",
+  )
+  assertEq(
+    renderedWith([("site.tmpl", "@params(x: string)\nk${x}\n")], ", x = \"a\\nb\""),
+    "ka\nb\n",
+  )
 
 @test("an int or a one-line value alone on its line writes as before")
 aloneOneLine()
   assertEq(renderedWith([("site.tmpl", "@params(n: int)\n  $n\n")], ", n = 3"), "  3\n")
   assertEq(renderedWith([("site.tmpl", "@params(x: string)\n  $x\n")], ", x = \"\""), "  \n")
 
-@test("indentation nests: a fragment alone on an indented line of a fragment alone on an indented line")
+@test(
+  "indentation nests: a fragment alone on an indented line of a fragment alone on an indented line"
+)
 aloneNested()
   val site = "@params()\nhttp {\n  ${render(\"server.tmpl\")}\n}\n"
   val server = "@params()\nserver {\n  ${render(\"loc.tmpl\")}\n}\n"
   val loc = "@params()\nlocation / {\n  root /srv;\n}\n"
   assertEq(
     renderedWith([("site.tmpl", site), ("server.tmpl", server), ("loc.tmpl", loc)], ""),
-    "http {\n  server {\n    location / {\n      root /srv;\n    }\n  }\n}\n"
+    "http {\n  server {\n    location / {\n      root /srv;\n    }\n  }\n}\n",
   )
 
-@test("an interpolation alone on a line inside `@if` and `@for` blocks, and after a block, is indented")
+@test(
+  "an interpolation alone on a line inside `@if` and `@for` blocks, and after a block, is indented"
+)
 aloneInBlocks()
   val t = "@params(enabled: bool, xs: [string], x: string)\n@if enabled\n  $x\n@end\n@for y in xs\n    $x\n@end\n  $x\n"
   assertEq(
     renderedWith([("site.tmpl", t)], ", enabled = true, xs = [\"1\"], x = \"a\\nb\""),
-    "  a\n  b\n    a\n    b\n  a\n  b\n"
+    "  a\n  b\n    a\n    b\n  a\n  b\n",
   )
 
 @test("a YAML fragment lines up under its key")
@@ -159,14 +221,19 @@ yamlFragment()
   val env = "@params(env: {string: string})\n@for (k, v) in env\n$k: \"$v\"\n@end\n"
   assertEq(
     renderedWith([("site.tmpl", site), ("env.tmpl", env)], ", env = {\"A\": \"1\", \"B\": \"2\"}"),
-    "services:\n  app:\n    environment:\n      A: \"1\"\n      B: \"2\"\n    restart: always\n"
+    "services:\n  app:\n    environment:\n      A: \"1\"\n      B: \"2\"\n    restart: always\n",
   )
 
-@test("a CRLF template indents as its LF form does, a CRLF value keeping its own line ends but the last")
+@test(
+  "a CRLF template indents as its LF form does, a CRLF value keeping its own line ends but the last"
+)
 aloneCrlf()
   assertEq(
-    renderedWith([("site.tmpl", "@params(x: string)\r\n  $x\r\nend\r\n")], ", x = \"a\\r\\nb\\r\\n\""),
-    "  a\r\n  b\nend\n"
+    renderedWith(
+      [("site.tmpl", "@params(x: string)\r\n  $x\r\nend\r\n")],
+      ", x = \"a\\r\\nb\\r\\n\"",
+    ),
+    "  a\r\n  b\nend\n",
   )
 
 // --- `indent` ---------------------------------------------------------------------------------
@@ -182,16 +249,22 @@ indentMethod()
 
 @test("`indent` of a negative width is E0346, at check for a literal and at evaluation otherwise")
 indentNegative()
-  assertEq(valueOf("\"a\".indent(-1)"), "E0346 `indent` takes how many spaces to put before each line, 0 or more")
+  assertEq(
+    valueOf("\"a\".indent(-1)"),
+    "E0346 `indent` takes how many spaces to put before each line, 0 or more",
+  )
   assertEq(
     valueOf("\"a\".indent(n)", "val n = 0 - 2\n\n"),
-    "eval E0346 `indent` takes how many spaces to put before each line, 0 or more"
+    "eval E0346 `indent` takes how many spaces to put before each line, 0 or more",
   )
 
 @test("`indent` takes one int")
 indentArgs()
   assertEq(
     valueOf("\"a\".indent()"),
-    "E0267 `indent` takes one argument, its width (an `int`), and this call gives none"
+    "E0267 `indent` takes one argument, its width (an `int`), and this call gives none",
   )
-  assertEq(valueOf("\"a\".indent(\"2\")"), "E0267 `indent`'s width is an `int`, but this is a `string`")
+  assertEq(
+    valueOf("\"a\".indent(\"2\")"),
+    "E0267 `indent`'s width is an `int`, but this is a `string`",
+  )

@@ -37,16 +37,21 @@ data Facts(
     ipv6: Option[string] = None,
     interfaces: List[Interface] = [],
     mounts: List[FileSystem] = [],
-    missing: List[string] = omissible
+    missing: List[string] = omissible,
 )
 
 // The facts a fixture may leave out, as one written by an earlier fettle does.
 val omissible: List[string] = [
-  "codename", "kernel", "swap", "vm", "container", "defaultInterface", "ipv4", "ipv6", "interfaces", "mounts"
+  "codename", "kernel", "swap", "vm", "container", "defaultInterface", "ipv4", "ipv6", "interfaces",
+  "mounts"
 ]
 
 private val oses: Vector[string] = ["Linux", "Darwin", "FreeBsd"]
-private val distros: Vector[string] = ["Debian", "Ubuntu", "Fedora", "Rhel", "Alpine", "Arch", "Macos", "Other"]
+
+private val distros: Vector[string] = [
+  "Debian", "Ubuntu", "Fedora", "Rhel", "Alpine", "Arch", "Macos", "Other"
+]
+
 private val cpuNames: Vector[string] = ["Amd64", "Arm64"]
 private val inits: Vector[string] = ["Systemd", "OpenRc", "Launchd", "NoInit"]
 
@@ -54,15 +59,23 @@ private val inits: Vector[string] = ["Systemd", "OpenRc", "Launchd", "NoInit"]
 // one, otherwise what is wrong.
 private validated(f: Facts) -> Result[Facts, string]
   if !oses.contains(f.os) then return Err(s"`${f.os}` is not an Os (${oses.mkString(", ")})")
-  if !distros.contains(f.distro) then return Err(s"`${f.distro}` is not a Distro (${distros.mkString(", ")})")
-  if !cpuNames.contains(f.arch) then return Err(s"`${f.arch}` is not a Cpu (${cpuNames.mkString(", ")})")
-  if !inits.contains(f.init) then return Err(s"`${f.init}` is not an Init (${inits.mkString(", ")})")
+  if !distros.contains(f.distro) then return Err(
+    s"`${f.distro}` is not a Distro (${distros.mkString(", ")})"
+  )
+  if !cpuNames.contains(f.arch) then return Err(
+    s"`${f.arch}` is not a Cpu (${cpuNames.mkString(", ")})"
+  )
+  if !inits.contains(f.init) then return Err(
+    s"`${f.init}` is not an Init (${inits.mkString(", ")})"
+  )
   if wholeVersion(f.distro) && f.version.toLongOption().isEmpty
     return Err(s"the ${f.distro} version `${f.version}` is not a whole number")
   Ok(f)
 
 // Whether the distribution's version is a whole number.
-private wholeVersion(distro: string) -> bool = distro == "Debian" || distro == "Fedora" || distro == "Rhel"
+private wholeVersion(
+    distro: string
+) -> bool = distro == "Debian" || distro == "Fedora" || distro == "Rhel"
 
 // Reads facts written as JSON, as a fixture or `fettle facts --json` writes them: an object with
 // `os`, `distro`, `version`, `arch`, `init`, `cpus`, `memory` (bytes), `hostname`, `user` and `root`,
@@ -98,7 +111,7 @@ readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
         textAt(at("ipv6"), "ipv6")?,
         listAt(j, "interfaces", x -> interfaceIn(x))?,
         listAt(j, "mounts", x -> mountIn(x))?,
-        missing
+        missing,
       )
     )
 
@@ -128,7 +141,11 @@ private listAt[T](j: Json, k: string, of: Json -> Result[T, string]) -> Result[L
   Ok(out.toList)
 
 // The member `k` of `j`, a string that is not empty, or an error saying `what` lacks it.
-private named(j: Json, k: string, what: string) -> Result[string, string] = j.get(k).flatMap(v -> v.asString) match
+private named(
+    j: Json,
+    k: string,
+    what: string,
+) -> Result[string, string] = j.get(k).flatMap(v -> v.asString) match
   Some(s) if s.nonEmpty -> Ok(s)
   _ -> Err(s"$what of the facts has no `$k`")
 
@@ -139,7 +156,7 @@ private interfaceIn(j: Json) -> Result[Interface, string]
       name,
       textAt(j.get("mac").getOrElse(Json.Null), "mac")?,
       listAt(j, "ipv4", x -> addressIn(x))?,
-      listAt(j, "ipv6", x -> addressIn(x))?
+      listAt(j, "ipv6", x -> addressIn(x))?,
     )
   )
 
@@ -148,14 +165,16 @@ private addressIn(j: Json) -> Result[IpAddress, string] =
 
 private mountIn(j: Json) -> Result[FileSystem, string]
   val path = named(j, "path", "a mount")?
-  if !path.startsWith("/") then return Err(s"the mount `$path` of the facts is not an absolute path")
+  if !path.startsWith("/") then return Err(
+    s"the mount `$path` of the facts is not an absolute path"
+  )
   Ok(
     FileSystem(
       path,
       named(j, "device", s"the mount `$path`")?,
       named(j, "fstype", s"the mount `$path`")?,
       bytesAt(j, "size")?,
-      bytesAt(j, "free")?
+      bytesAt(j, "free")?,
     )
   )
 
@@ -166,14 +185,14 @@ factsJson(f: Facts) -> string
     ("distro", f.distro),
     ("version", f.version),
     ("arch", f.arch),
-    ("init", f.init)
+    ("init", f.init),
   ].map((k, v) -> s"\"$k\": ${jsonQuote(v)}")
   val rest = [
     s"\"cpus\": ${f.cpus}",
     s"\"memory\": ${f.memory}",
     s"\"hostname\": ${jsonQuote(f.hostname)}",
     s"\"user\": ${jsonQuote(f.user)}",
-    s"\"root\": ${f.root}"
+    s"\"root\": ${f.root}",
   ]
   val later = [
     ("codename", jsonText(f.codename)),
@@ -185,7 +204,7 @@ factsJson(f: Facts) -> string
     ("ipv4", jsonText(f.ipv4)),
     ("ipv6", jsonText(f.ipv6)),
     ("interfaces", jsonList(f.interfaces.map(i -> interfaceJson(i)))),
-    ("mounts", jsonList(f.mounts.map(m -> mountJson(m))))
+    ("mounts", jsonList(f.mounts.map(m -> mountJson(m)))),
   ].filter((k, _) -> !f.missing.contains(k)).map((k, v) -> s"\"$k\": $v")
   s"{${(strings ++ rest ++ later).mkString(", ")}}"
 
@@ -218,7 +237,7 @@ showFacts(f: Facts) -> string
     ("memory", s"${f.memory} bytes"),
     ("hostname", f.hostname),
     ("user", f.user),
-    ("root", s"${f.root}")
+    ("root", s"${f.root}"),
   ]
   val later = [
     ("codename", f.codename.getOrElse("none")),
@@ -228,22 +247,30 @@ showFacts(f: Facts) -> string
     ("container", f.container.getOrElse("none")),
     ("defaultInterface", f.defaultInterface.getOrElse("none")),
     ("ipv4", f.ipv4.getOrElse("none")),
-    ("ipv6", f.ipv6.getOrElse("none"))
+    ("ipv6", f.ipv6.getOrElse("none")),
   ].filter((k, _) -> !f.missing.contains(k))
   val interfaces = f.interfaces.map(
-    i -> [i.name, i.mac.getOrElse("-"), (i.ipv4 ++ i.ipv6).map(a -> s"${a.ip}/${a.prefix}").mkString(", ")]
+    i -> [
+      i.name,
+      i.mac.getOrElse("-"),
+      (i.ipv4 ++ i.ipv6).map(a -> s"${a.ip}/${a.prefix}").mkString(", "),
+    ]
   )
-  val mounts = f.mounts.map(m -> [m.fstype, roundSize(m.size), s"${roundSize(m.free)} free", m.device, m.path])
+  val mounts = f.mounts.map(
+    m -> [m.fstype, roundSize(m.size), s"${roundSize(m.free)} free", m.device, m.path]
+  )
   (rows ++ later).map((k, v) -> s"${k.padEnd(17)}$v\n").mkString("") + table("interfaces", interfaces) + table(
     "mounts",
-    mounts
+    mounts,
   )
 
 // `rows` under the heading `title`, their columns lined up; nothing where there are none.
 private table(title: string, rows: List[Vector[string]]) -> string
   if rows.isEmpty then return ""
   val widths = (0 ..< rows.head.length).map(n -> rows.map(r -> r(n).charCount).max).toVector
-  val lines = rows.map(r -> r.zipWithIndex.map((cell, n) -> cell.padEnd(widths(n) + 2)).mkString("").stripTrailing)
+  val lines = rows.map(
+    r -> r.zipWithIndex.map((cell, n) -> cell.padEnd(widths(n) + 2)).mkString("").stripTrailing
+  )
   s"$title\n${lines.map(l -> s"  $l\n").mkString("")}"
 
 // `bytes` in the largest binary unit it holds one of, to a tenth: `38.6GiB`.
@@ -405,7 +432,10 @@ parseFacts(text: string) -> Result[Facts, string]
     if eq <= 0 then return Err(s"line ${n + 1} of the facts is not `key=value`: `$line`")
     val key = line.slice(0, eq)
     val value = line.slice(eq + 1, line.byteLength)
-    if key.startsWith("net.") || key.startsWith("disk.") then many += (key, value) else kv(key) = value
+    if key.startsWith("net.") || key.startsWith("disk.") then many += (
+      key,
+      value,
+    ) else kv(key) = value
   val os = osOf(need(kv, "kernel")?)?
   val arch = cpuOf(need(kv, "machine")?)?
   val cpus = number(need(kv, "cpus")?, "cpus")?
@@ -437,7 +467,7 @@ parseFacts(text: string) -> Result[Facts, string]
       net.ipv6,
       net.interfaces,
       fileSystemsOf(many.toVector, os == "Linux"),
-      []
+      [],
     )
   )
 
@@ -490,7 +520,10 @@ private unquoted(v: string) -> string
         out.write(c.toString())
     if escaped then out.write("\\")
     return out.text
-  if v.byteLength >= 2 && v.startsWith("'") && v.endsWith("'") then return v.slice(1, v.byteLength - 1)
+  if v.byteLength >= 2 && v.startsWith("'") && v.endsWith("'") then return v.slice(
+    1,
+    v.byteLength - 1,
+  )
   v
 
 // The distribution and its version on `os`, from the `os-release.` and `macos` facts in `kv`.

@@ -51,7 +51,7 @@ private val archiveSuffixes: Vector[(string, string)] = [
   (".tbz2", "tar.bz2"),
   (".tbz", "tar.bz2"),
   (".tar", "tar"),
-  (".zip", "zip")
+  (".zip", "zip"),
 ]
 
 // The format of the archive kept at `path`, from its name's suffix, in any case.
@@ -77,16 +77,23 @@ private packageOf(tool: string) -> string = tool match
   other -> s"`$other`"
 
 // The origin of the archive `node`: its `url` (checked as a download's) or its `source`.
-private originOf(node: Node, ctx: Context) -> Result[Origin, string] = (text(node, "url"), node.field("source")) match
+private originOf(node: Node, ctx: Context) -> Result[Origin, string] = (
+  text(node, "url"),
+  node.field("source"),
+) match
   (Some(_), Some(_)) -> Err("an archive takes `url` or `source`, not both")
   (Some(url), None) ->
     val schemes = ["https://", "http://", "ftp://", "file://"]
-    if !schemes.exists(s -> url.startsWith(s)) then return Err(s"`$url` is not an https, http, ftp or file URL")
+    if !schemes.exists(s -> url.startsWith(s)) then return Err(
+      s"`$url` is not an https, http, ftp or file URL"
+    )
     if url.exists(c -> int(c) <= 32 || int(c) == 127) then return Err(
       s"the URL `$url` holds a space or a control character"
     )
     Ok(FromUrl(url))
-  (None, Some(PathV(p))) -> Ok(FromSource(p, ctx.bytesOf(p).mapErr(e -> s"the source `$p` cannot be read: $e")?))
+  (None, Some(PathV(p))) -> Ok(
+    FromSource(p, ctx.bytesOf(p).mapErr(e -> s"the source `$p` cannot be read: $e")?)
+  )
   (None, Some(other)) -> Err(s"an archive's `source` is a local file, not `${other.shown}`")
   (None, None) -> Err("an archive needs a `url` or a `source`")
 
@@ -131,12 +138,14 @@ private archiveStateProbe(
     into: string,
     creates: Option[string],
     marker: string,
-    tools: Vector[string]
+    tools: Vector[string],
 ) -> Result[Command, string]
   val out = StringWriter()
   out.write(s"d=${quote(into)?}\n")
   out.write("if [ -d \"$d\" ]; then\n")
-  out.write("  if [ -n \"$(ls -A \"$d\" 2>/dev/null | head -n 1)\" ]; then echo into=dir; else echo into=empty; fi\n")
+  out.write(
+    "  if [ -n \"$(ls -A \"$d\" 2>/dev/null | head -n 1)\" ]; then echo into=dir; else echo into=empty; fi\n"
+  )
   out.write("elif [ -e \"$d\" ] || [ -h \"$d\" ]; then echo into=other\n")
   out.write("else echo into=absent; fi\n")
   creates match
@@ -186,7 +195,12 @@ class ArchiveProvider(): Provider
     val spec = archiveSpecOf(node, ctx)?
     val out = Buffer[Command]()
     out += pathProbe(node.id.title, None)?
-    out += archiveStateProbe(spec.into, text(node, "creates"), stripMarkerOf(node.id.title), toolsOf(spec.format))?
+    out += archiveStateProbe(
+      spec.into,
+      text(node, "creates"),
+      stripMarkerOf(node.id.title),
+      toolsOf(spec.format),
+    )?
     spec.origin match
       FromUrl(_) -> out += Shell(fetcherProbe)
       FromSource(_, _) -> ()
@@ -214,9 +228,9 @@ class ArchiveProvider(): Provider
         ("creates", creates),
         ("strip", s"$strip"),
         ("missing", missing.mkString(" ")),
-        ("fetcher", fetcher)
+        ("fetcher", fetcher),
       ],
-      None
+      None,
     )
     if into == "other" then return Err(s"`into` ${spec.into} is not a directory")
     if into.isEmpty then return Err("the probe printed nothing of `into`")
@@ -234,7 +248,7 @@ class ArchiveProvider(): Provider
             s"replace the symlink with the archive, unpack into ${spec.into}$note",
             [FieldChange("type", "symlink", "file")],
             None,
-            p
+            p,
           )
         )
       "file" ->
@@ -246,7 +260,7 @@ class ArchiveProvider(): Provider
               s"from ${spec.origin.shown} (sha256 ${shortHash(f.sha256)} -> ${shortHash(spec.sha256)}) into ${spec.into}$note",
               [FieldChange("sha256", f.sha256, spec.sha256)],
               None,
-              p
+              p,
             )
           )
         else
@@ -262,7 +276,11 @@ class ArchiveProvider(): Provider
             changes += FieldChange("creates", "absent", "present")
             why += s"${text(node, "creates").getOrElse("")} is missing"
           val more = Buffer[FieldChange]()
-          if strip != spec.strip then more += FieldChange("stripComponents", s"$strip", s"${spec.strip}")
+          if strip != spec.strip then more += FieldChange(
+            "stripComponents",
+            s"$strip",
+            s"${spec.strip}",
+          )
           more ++= attributeChanges(node, f)
           if more.nonEmpty then why += changesText(more.toVector)
           changes ++= more
@@ -273,7 +291,7 @@ class ArchiveProvider(): Provider
               s"unpack into ${spec.into} again (${why.toVector.mkString(", ")})$note",
               changes.toVector,
               None,
-              p
+              p,
             )
           )
       k -> Err(s"the path is ${kindWords(k)}, not a file")
@@ -281,7 +299,11 @@ class ArchiveProvider(): Provider
   // The tools its format is unpacked with that the host does not have.
   override lacks(node: Node, found: Probed, ctx: Context) -> Vector[Lack] =
     found.value("missing").split(' ').filter(t -> t.nonEmpty).toVector.map(t ->
-      Lack(s"$t is not installed", n -> mayInstall(n), titled(if t == "xzcat" then ["xz-utils", "xz"] else [t]))
+      Lack(
+        s"$t is not installed",
+        n -> mayInstall(n),
+        titled(if t == "xzcat" then ["xz-utils", "xz"] else [t]),
+      )
     )
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
@@ -289,7 +311,9 @@ class ArchiveProvider(): Provider
     val path = node.id.title
     val a = quote(path)?
     val f = foundIn(delta.current)?
-    val fetch = delta.op == Create || f.kind == "link" || delta.changes.exists(c -> c.field == "sha256")
+    val fetch = delta.op == Create
+      || f.kind == "link"
+      || delta.changes.exists(c -> c.field == "sha256")
     val staged = spec.strip > 0 || text(node, "owner").isDefined || text(node, "group").isDefined
     val marker = markerLines(path, spec.strip, recordedStrip(delta.current.value("strip")))?
     val fetcher = delta.current.value("fetcher")
@@ -301,7 +325,9 @@ class ArchiveProvider(): Provider
       if delta.current.value("into") == "absent" then body.write("mkdir \"$d\"\n")
       body.write(unpackLines(spec.format, a, a))
       body.write(marker)
-      return Ok([Step(script(body.text), Array.empty[byte](), s"unpack $a into ${quote(spec.into)?}")])
+      return Ok(
+        [Step(script(body.text), Array.empty[byte](), s"unpack $a into ${quote(spec.into)?}")]
+      )
     val (input, shown) = fetchLines(spec, fetcher, path, body)?
     if delta.current.value("into") == "absent" then body.write("mkdir \"$d\"\n")
     body.write(unpackLines(spec.format, "\"$t\"", a))
@@ -325,7 +351,7 @@ private stagedSteps(
     fetcher: string,
     f: Found,
     marker: string,
-    ctx: Context
+    ctx: Context,
 ) -> Result[Vector[Step], string]
   val path = node.id.title
   val a = quote(path)?
@@ -333,9 +359,14 @@ private stagedSteps(
   val body = StringWriter()
   body.write(toolLines(spec.format))
   body.write(s"i=$i\n")
-  val (input, shown) = if fetch then fetchLines(spec, fetcher, path, body)? else (Array.empty[byte](), s"unpack $a")
+  val (input, shown) = if fetch then fetchLines(spec, fetcher, path, body)? else (
+    Array.empty[byte](),
+    s"unpack $a",
+  )
   body.write(s"d=$$(mktemp -d ${quote(parentOf(spec.into) + "/.fettle.XXXXXX")?})\n")
-  body.write(if fetch then "trap 'rm -f \"$t\"; rm -rf \"$d\"' EXIT\n" else "trap 'rm -rf \"$d\"' EXIT\n")
+  body.write(
+    if fetch then "trap 'rm -f \"$t\"; rm -rf \"$d\"' EXIT\n" else "trap 'rm -rf \"$d\"' EXIT\n"
+  )
   body.write(unpackLines(spec.format, if fetch then "\"$t\"" else a, a))
   body.write(ownerLines(node, "-hR ", "\"$d\"")?)
   val depth = spec.strip + 1
@@ -365,7 +396,7 @@ private fetchLines(
     spec: ArchiveSpec,
     fetcher: string,
     path: string,
-    body: StringWriter
+    body: StringWriter,
 ) -> Result[(Array[byte], string), string]
   val a = quote(path)?
   body.write(s"t=$$(mktemp ${quote(parentOf(path) + "/.fettle.XXXXXX")?})\n")
@@ -382,7 +413,9 @@ private fetchLines(
   )
   body.write(hashLines("cat \"$t\""))
   body.write(s"if [ \"$$h\" != ${spec.sha256} ]; then\n")
-  body.write(s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $origin \"$$h\" ${spec.sha256} >&2\n")
+  body.write(
+    s"  printf 'fettle: %s gave a file whose SHA-256 is %s, not %s\\n' $origin \"$$h\" ${spec.sha256} >&2\n"
+  )
   body.write("  exit 1\nfi\n")
   Ok((input, shown))
 

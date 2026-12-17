@@ -3,8 +3,8 @@ module dev.avinlang.fettle.report
 import avin.diff.{diffLines, renderUnified}
 
 import dev.avinlang.fettle.engine.{
-  Applied, Aside, Changed, Create, Entry, Failed, Held, Kept, Modify, Needed, Op, Outcome, Plan, PlannedAction, Reboot,
-  Remove, Retry, Run, Skipped, Unchanged, Wait, Waited, Working
+  Applied, Aside, Changed, Create, Entry, Failed, Held, Kept, Modify, Needed, Op, Outcome, Plan,
+  PlannedAction, Reboot, Remove, Retry, Run, Skipped, Unchanged, Wait, Waited, Working
 }
 
 import dev.avinlang.fettle.facts.{Facts}
@@ -68,7 +68,9 @@ diffHunks(before: string, after: string) -> Vector[string] =
 private actionText(p: Plan, a: PlannedAction) -> string
   if a.may then return s"${a.action} if ${a.sources.map(s -> resourceLabel(p.graph.nodes(s).id)).mkString(" or ")} changes"
   val why = Buffer[string]()
-  if !a.sources.isEmpty then why += a.sources.map(s -> resourceLabel(p.graph.nodes(s).id)).mkString(", ")
+  if !a.sources.isEmpty then why += a.sources.map(
+    s -> resourceLabel(p.graph.nodes(s).id)
+  ).mkString(", ")
   if a.pending then why += "pending from an earlier run"
   s"${a.action} (${why.mkString("; ")})"
 
@@ -92,8 +94,16 @@ private asideLine(p: Plan, a: Aside) -> string = a match
       Ok(d) -> if d.summary.isEmpty then wouldDo(d.op) else s"${wouldDo(d.op)} (${d.summary})"
       Err(x) -> s"cannot be planned: $x"
     planLine("?", e.node.id, s"needed, but not selected: $why")
-  Held(x) -> planLine("?", p.graph.nodes(x.target).id, s"${actionText(p, x)}: skipped, so it stays pending")
-  Kept(x) -> planLine("?", x.id, s"${x.action} (pending from an earlier run): not selected, so it stays pending")
+  Held(x) -> planLine(
+    "?",
+    p.graph.nodes(x.target).id,
+    s"${actionText(p, x)}: skipped, so it stays pending",
+  )
+  Kept(x) -> planLine(
+    "?",
+    x.id,
+    s"${x.action} (pending from an earlier run): not selected, so it stays pending",
+  )
 
 // One host's part of the plan text.
 showHostPlan(p: Plan) -> string
@@ -117,18 +127,36 @@ showHostPlan(p: Plan) -> string
           out.write(s"      $h\n")
         lines += 1
       Ok(_) if e.may ->
-        out.write(planLine("*", e.node.id, s"${mayWord(e.node.id)}: ${e.follows.map(f -> f.why).mkString("; ")}"))
+        out.write(
+          planLine(
+            "*",
+            e.node.id,
+            s"${mayWord(e.node.id)}: ${e.follows.map(f -> f.why).mkString("; ")}",
+          )
+        )
         lines += 1
       _ -> ()
     for a in p.actions
       if a.after == i
         val id = p.graph.nodes(a.target).id
-        out.write(planLine(">", id, actionText(p, a) + (if id.kind == "reboot" then ": the host will reboot" else "")))
+        out.write(
+          planLine(
+            ">",
+            id,
+            actionText(p, a) + (if id.kind == "reboot" then ": the host will reboot" else ""),
+          )
+        )
         lines += 1
     for a in p.mayActions
       if a.after == i
         val id = p.graph.nodes(a.target).id
-        out.write(planLine("*", id, actionText(p, a) + (if id.kind == "reboot" then ": the host may reboot" else "")))
+        out.write(
+          planLine(
+            "*",
+            id,
+            actionText(p, a) + (if id.kind == "reboot" then ": the host may reboot" else ""),
+          )
+        )
         lines += 1
     i += 1
   for d in p.dropped
@@ -304,7 +332,9 @@ progress(a: Applied) -> (int, int)
       done += 1
     else
       val stand = planned.find(
-        p -> p.0 == r.target && !met.contains(p) && !a.actions.exists(x -> x.target == p.0 && x.action == p.1)
+        p -> p.0 == r.target
+          && !met.contains(p)
+          && !a.actions.exists(x -> x.target == p.0 && x.action == p.1)
       )
       stand match
         Some(p) ->
@@ -316,7 +346,9 @@ progress(a: Applied) -> (int, int)
         None -> ()
   // An action that may run and did not, as nothing that would start it changed, was got to.
   for x in a.plan.mayActions
-    if !met.contains((x.target, x.action)) && x.sources.forall(s -> a.outcomes(s) == Unchanged) then done += 1
+    if !met.contains((x.target, x.action)) && x.sources.forall(
+      s -> a.outcomes(s) == Unchanged
+    ) then done += 1
   (done, total)
 
 // Whether `o` is a resource or an action skipped because of a failure.
@@ -351,12 +383,16 @@ private unapplied(a: Applied) -> string
       Skipped(k) ->
         val on = resourceLabel(a.plan.graph.nodes(r.target).id)
         val source = resourceLabel(a.plan.graph.nodes(k).id)
-        out.write(s"\nskipped: ${a.plan.host} $on: ${r.action}: `$source` did not apply; it stays pending\n")
+        out.write(
+          s"\nskipped: ${a.plan.host} $on: ${r.action}: `$source` did not apply; it stays pending\n"
+        )
       _ -> ()
   out.text
 
 // Where a resource is declared: `site.fettle:12:3`.
-private declaredAt(n: Node) -> string = s"${n.span.file}:${n.span.start.line}:${n.span.start.column}"
+private declaredAt(
+    n: Node
+) -> string = s"${n.span.file}:${n.span.start.line}:${n.span.start.column}"
 
 // Why a host whose apply ran past `--host-timeout`, `limit` milliseconds, was cut off: the limit, what
 // it was at work on (`Engine.atWork`), and that it was waiting for the host to restart where
@@ -409,7 +445,9 @@ showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> stri
   for h in hosts
     h match
       Ok(a) -> out.write(unapplied(a))
-      Err(u) if u.trouble == TimedOut -> out.write(s"\n${troubleWord(TimedOut)}: ${u.host}: ${u.why}\n")
+      Err(u) if u.trouble == TimedOut -> out.write(
+        s"\n${troubleWord(TimedOut)}: ${u.host}: ${u.why}\n"
+      )
       Err(_) -> ()
   for a in results
     for (k, n) in a.notes
@@ -423,10 +461,15 @@ showRunApplied(hosts: Vector[Result[Applied, Unplanned]], seconds: long) -> stri
   out.text
 
 // The apply's ending for hosts that were all applied.
-showApplied(results: Vector[Applied], seconds: long) -> string = showRunApplied(allApplied(results), seconds)
+showApplied(
+    results: Vector[Applied],
+    seconds: long,
+) -> string = showRunApplied(allApplied(results), seconds)
 
 // `results` as the hosts of a run that were all applied.
-private allApplied(results: Vector[Applied]) -> Vector[Result[Applied, Unplanned]] = results.map(a -> Ok(a))
+private allApplied(results: Vector[Applied]) -> Vector[
+  Result[Applied, Unplanned],
+] = results.map(a -> Ok(a))
 
 // The exit status of `fettle apply`: 1 when a resource failed or a host was not reached or not
 // applied, else 0.

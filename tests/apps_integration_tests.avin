@@ -6,13 +6,25 @@ module tests
 // themselves come from the target's distribution; PyPI and the npm registry are never asked.
 import avin.fs
 
-import dev.avinlang.fettle.cli.{RunArgs, apply as applyCommand, plan as planCommand, plans as runPlans}
+import dev.avinlang.fettle.cli.{
+  RunArgs,
+  apply as applyCommand,
+  plan as planCommand,
+  plans as runPlans,
+}
+
 import dev.avinlang.fettle.localfile.{sourceBytes}
 import dev.avinlang.fettle.report.{showRunPlan}
 import dev.avinlang.fettle.transport.{BecomeTransport, SshTransport, Sudo, Transport}
 
 // A target, with a project in `dir` that runs against it, and an account of this run's own, `who`.
-private class AppHost(val ssh: SshTransport, val alias: string, val dir: string, val kh: string, val who: string)
+private class AppHost(
+    val ssh: SshTransport,
+    val alias: string,
+    val dir: string,
+    val kh: string,
+    val who: string,
+)
   val root: Transport = BecomeTransport(ssh, Sudo)
 
   // What `script` prints as root.
@@ -27,7 +39,7 @@ private class AppHost(val ssh: SshTransport, val alias: string, val dir: string,
   // The plan as it is printed, each run of blanks one.
   planned() -> string = runPlans(
     RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
-    noVaults()
+    noVaults(),
   ).map(showRunPlan).getOrElse("").split(" ").filter(w -> w.nonEmpty).mkString(" ")
 
   // The body applied, and a plan of it afterwards that has nothing to do.
@@ -44,7 +56,7 @@ private class AppHost(val ssh: SshTransport, val alias: string, val dir: string,
       sh(
         s"rm -rf $to; id $who >/dev/null 2>&1 || useradd -m -s /bin/sh $who 2>/dev/null || adduser -D -s /bin/sh $who; mkdir -p $to && echo made"
       ),
-      "made\n"
+      "made\n",
     )
     val sent = root.run(s"tar -xf - -C $to && chmod -R a+rX $to", sourceBytes(tar).ok.get)
     assertEq(sent.map(r -> r.succeeded), Ok(true))
@@ -83,7 +95,7 @@ private venvBody(h: AppHost, python: string, requirements: string) -> Vector[str
   s"  content = \"$requirements\\n\"",
   s"command \"$venvNote\"",
   s"  run = sh\"echo ran >>$venvDir/log\"",
-  "  on env -> run"
+  "  on env -> run",
 ]
 
 // An environment's life on the target `alias`, as root for an account that owns its directory: made,
@@ -142,18 +154,24 @@ private venvOn(alias: string, python: string, without: string)
 
 @test(
     "ssh target: a venv on debian12 after python3-venv, as its directory's owner: made, moved, mended, removed",
-    timeout: 400
+    timeout: 400,
 )
 venvDebian() = venvOn(
   "fettle-debian12",
   "python3-venv",
-  "apt-get remove -y -q python3-venv python3.11-venv >/dev/null 2>&1; true"
+  "apt-get remove -y -q python3-venv python3.11-venv >/dev/null 2>&1; true",
 )
 
-@test("ssh target: a venv on alpine3, as its directory's owner: made, moved, mended, removed", timeout: 400)
+@test(
+    "ssh target: a venv on alpine3, as its directory's owner: made, moved, mended, removed",
+    timeout: 400,
+)
 venvAlpine() = venvOn("fettle-alpine3", "python3", "")
 
-@test("ssh target: a venv on rocky9 (Python 3.9), as its directory's owner: made, moved, mended, removed", timeout: 400)
+@test(
+    "ssh target: a venv on rocky9 (Python 3.9), as its directory's owner: made, moved, mended, removed",
+    timeout: 400,
+)
 venvRocky() = venvOn("fettle-rocky9", "python3", "")
 
 // A checkout of `dir/app` from the bare repository `dir/origin.git` on the target at `revision`, an
@@ -171,14 +189,17 @@ private movedBody(h: AppHost, dir: string, revision: string, note: string) -> Ve
   s"  owner = \"${h.who}\"",
   s"command \"$note\"",
   s"  run = sh\"echo ran >>$dir/log\"",
-  "  on env -> run"
+  "  on env -> run",
 ]
 
 private val movedDir: string = named("/srv/fettle-moved")
 
 // A checkout that moves to a commit with another requirements file (decision 260): the plan shows the
 // environment as one that may change and the command it would start, and the apply does both.
-@test("ssh target: a moved checkout on debian12 shows its venv and the action it starts as `*`", timeout: 400)
+@test(
+    "ssh target: a moved checkout on debian12 shows its venv and the action it starts as `*`",
+    timeout: 400,
+)
 movedCheckoutVenv()
   val h = appHost("fettle-debian12", account("fettlemoved")) match
     Some(x) -> x
@@ -205,7 +226,9 @@ movedCheckoutVenv()
     )
   )
   val commits = h.sh(s"cat $movedDir/src/commits").trim.split('\n')
-  val version = () -> h.sh(s"$movedDir/venv/bin/python -B -c 'import fettle_a; print(fettle_a.version)'").trim
+  val version = () -> h.sh(
+    s"$movedDir/venv/bin/python -B -c 'import fettle_a; print(fettle_a.version)'"
+  ).trim
   h.body(movedBody(h, movedDir, commits(0), note))
   h.converges()
   assertEq(version(), "1.0")
@@ -217,7 +240,7 @@ movedCheckoutVenv()
     shown.contains(
       s"* venv $movedDir/venv may change: it reads $movedDir/app/requirements.txt, in `gitCheckout $movedDir/app`, which changes first"
     ),
-    shown
+    shown,
   )
   assert(shown.contains(s"* command $note run if venv $movedDir/venv changes"), shown)
   assert(shown.contains("0 actions. 1 resource may change, 1 action may run."), shown)
@@ -265,12 +288,12 @@ private npmBody(h: AppHost, port: int, version: string, global: string) -> Vecto
   val at = s"{\"version\": \"$version\", \"hasInstallScript\": true, \"resolved\": \"http://127.0.0.1:$port/$version.tgz\"}"
   _ = fs.writeText(
     h.dir + "/package.json",
-    s"{\"name\": \"app\", \"version\": \"1.0.0\", \"dependencies\": {$n: \"$version\"}}\n"
+    s"{\"name\": \"app\", \"version\": \"1.0.0\", \"dependencies\": {$n: \"$version\"}}\n",
   )
   _ = fs.writeText(
     h.dir + "/package-lock.json",
     s"{\"name\": \"app\", \"version\": \"1.0.0\", \"lockfileVersion\": 2, \"requires\": true, \"packages\": {" + s"\"\": {\"name\": \"app\", \"version\": \"1.0.0\", \"dependencies\": {$n: \"$version\"}}, "
-      + s"\"node_modules/$npmName\": $at}, \"dependencies\": {$n: $at}}\n"
+      + s"\"node_modules/$npmName\": $at}, \"dependencies\": {$n: $at}}\n",
   )
   [
     s"val deps = nodeModules \"$npmDir/app\"",
@@ -285,7 +308,7 @@ private npmBody(h: AppHost, port: int, version: string, global: string) -> Vecto
     "package \"npm\"",
     s"command \"$npmNote\"",
     s"  run = sh\"echo ran >>$npmDir/log\"",
-    "  on deps -> run"
+    "  on deps -> run",
   ]
 
 // What npm installs on the target `alias`: a project's dependencies, as the account that owns the
@@ -302,7 +325,7 @@ private npmOn(alias: string, without: string)
     put(
       files,
       "package/package.json",
-      s"{\"name\": \"$npmName\", \"version\": \"$v\", \"scripts\": {\"postinstall\": \"id -un >who\"}}\n"
+      s"{\"name\": \"$npmName\", \"version\": \"$v\", \"scripts\": {\"postinstall\": \"id -un >who\"}}\n",
     )
     _ = shOut(s"cd ${sq(files)} && COPYFILE_DISABLE=1 tar -czf $v.tgz package")
   put(files, "versions", "1.0.0\n2.0.0\n")
@@ -310,8 +333,12 @@ private npmOn(alias: string, without: string)
   _ = h.sh(without)
   val scope = npmName.split("/")(0)
   val setting = s"$scope:registry=http://127.0.0.1:$port/"
-  _ = h.sh(s"echo '$setting' >>~root/.npmrc; su -s /bin/sh ${h.who} -c \"echo '$setting' >~/.npmrc\"")
-  _ = h.sh(s"setsid sh -c ${sq(registry)} registry $port $npmName $npmDir >/dev/null 2>&1 </dev/null &")
+  _ = h.sh(
+    s"echo '$setting' >>~root/.npmrc; su -s /bin/sh ${h.who} -c \"echo '$setting' >~/.npmrc\""
+  )
+  _ = h.sh(
+    s"setsid sh -c ${sq(registry)} registry $port $npmName $npmDir >/dev/null 2>&1 </dev/null &"
+  )
   val local = (f: string) -> s"$npmDir/app/node_modules/$npmName/$f"
   val global = (f: string) -> "\"$(npm root -g)/" + npmName + "/" + f + "\""
   val versionOf = (f: string) -> h.sh(s"sed -n 's/.*\"version\": \"\\([^\"]*\\)\".*/\\1/p' $f").trim
@@ -319,14 +346,20 @@ private npmOn(alias: string, without: string)
   h.body(npmBody(h, port, "1.0.0", "1.0.0"))
   if without.nonEmpty then assert(h.planned().contains("(npm is not installed yet)"), h.planned())
   h.converges()
-  assertEq((versionOf(local("package.json")), versionOf(global("package.json"))), ("1.0.0", "1.0.0"))
+  assertEq(
+    (versionOf(local("package.json")), versionOf(global("package.json"))),
+    ("1.0.0", "1.0.0"),
+  )
   assertEq(h.sh(s"cat ${local("who")} ${global("who")}"), s"${h.who}\nroot\n")
   assertEq(h.sh(s"find $npmDir/app/node_modules ! -user ${h.who}"), "")
 
   // A new lock file in the same run, and the newest version for the host.
   h.body(npmBody(h, port, "2.0.0", "latest"))
   h.converges()
-  assertEq((versionOf(local("package.json")), versionOf(global("package.json"))), ("2.0.0", "2.0.0"))
+  assertEq(
+    (versionOf(local("package.json")), versionOf(global("package.json"))),
+    ("2.0.0", "2.0.0"),
+  )
   assertEq(h.sh(s"cat $npmDir/log"), "ran\nran\n")
   _ = h.sh(s"echo 3.0.0 >>$npmDir/versions")
   assert(h.planned().contains(s"npmPackage $npmName 2.0.0 -> 3.0.0"), h.planned())
@@ -348,7 +381,7 @@ private npmOn(alias: string, without: string)
       s"nodeModules \"$npmDir/app\"",
       "  present = false",
       s"npmPackage \"$npmName\"",
-      "  present = false"
+      "  present = false",
     ]
   )
   h.converges()
@@ -357,18 +390,20 @@ private npmOn(alias: string, without: string)
     h.sh(s"ls $npmDir/app; cd \"$$(npm root -g)\" && ls -A $scope && rmdir $scope"),
     "package-lock.json\npackage.json\n"
   )
-  _ = h.sh(s"kill $$(cat $npmDir/pid); sed -i '/^$scope:/d' ~root/.npmrc; [ -s ~root/.npmrc ] || rm -f ~root/.npmrc")
+  _ = h.sh(
+    s"kill $$(cat $npmDir/pid); sed -i '/^$scope:/d' ~root/.npmrc; [ -s ~root/.npmrc ] || rm -f ~root/.npmrc"
+  )
   _ = fs.removeDirAll(files)
   h.close(npmDir)
 
 @test(
     "ssh target: nodeModules and npmPackage on debian12: installed as owner and root, moved, finished, removed",
-    timeout: 600
+    timeout: 600,
 )
 npmDebian() = npmOn("fettle-debian12", "")
 
 @test(
     "ssh target: nodeModules and npmPackage on alpine3, after its npm: installed, moved, finished, removed",
-    timeout: 400
+    timeout: 400,
 )
 npmAlpine() = npmOn("fettle-alpine3", "apk del -q npm >/dev/null 2>&1; true")
