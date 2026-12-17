@@ -617,7 +617,7 @@ class Checker(
     out ++= types.variantNames
     out ++= [
       "host", "secret", "cmd", "lines", "local", "render", "pathJoin", "version", "none", "true",
-      "false"
+      "false", "managed"
     ]
     out.toVector
 
@@ -3568,8 +3568,11 @@ class Checker(
         s"a kind's `val` is seen only by the lines after it: move `val $n` above this line",
       )
       return ErrTy
+    // The managed-file text (decision 320), hidden by a project's own `managed`.
+    if n == "managed" then return StrTy
     val help =
       if dnfVariables.contains(n) then s"dnf's variable is written `$$$$$n`, leaving `$$$n` to dnf"
+      else if n == "ansible_managed" then s"fettle calls it `managed`: `$${managed.comment()}`"
       else didYouMean(n, env.map(l -> l.name).toVector ++ visibleNames())
     error("E0201", s"there is no value `$n`", s, "unknown name", help)
     ErrTy
@@ -3937,6 +3940,32 @@ class Checker(
       (StrTy, "splitLines") ->
         takes(method, args, [], s, env)
         ListTy(StrTy)
+      // `comment(open = "#", close = "")` (decision 320): literal markers and text are refused here.
+      (StrTy, "comment") ->
+        val wanted: List[(string, Ty)] = [("marker", StrTy), ("end marker", StrTy)]
+        if args.length > 2
+          takes(method, args, wanted, s, env)
+        else
+          for (a, (d, w)) in args.zip(wanted)
+            argType(method, a, d, w, env)
+          val literal = (i: int) -> if i < args.length then literalOf(args(i).value) else None
+          literal(0) match
+            Some(open) if open.isEmpty -> error(
+              "E0470",
+              emptyCommentMarker,
+              args.head.value.extent,
+              "empty marker",
+            )
+            _ -> ()
+          (literalOf(target), literal(1)) match
+            (Some(t), Some(close)) if close.nonEmpty && t.contains(close) -> error(
+              "E0471",
+              s"the text holds `$close`, which would end the comment early",
+              args(1).value.extent,
+              "ends the comment",
+            )
+            _ -> ()
+        StrTy
       (StrTy, "isIpv4") | (StrTy, "isIpv6") ->
         takes(method, args, [], s, env)
         BoolTy
