@@ -5,8 +5,8 @@ import avin.time.{millis, seconds}
 import dev.avinlang.fettle.cli.{apply as applyCommand, plan as planCommand}
 
 import dev.avinlang.fettle.engine.{
-  applyLock, holderText, localPath, lockHeldText, lockScript, lockWait, locked, pendingRecord, stateDir, takeLock,
-  waitingLine
+  applyLock, applyLockAt, holderText, localPath, localState, lockHeldText, lockScript, lockWait, locked, pendingRecord,
+  pendingRecordAt, stateDir, stateDirAt, takeLock, waitingLine
 }
 
 import dev.avinlang.fettle.transport.{Holding, LocalTransport, Ran, Transport, TransportError}
@@ -221,7 +221,7 @@ private localProject(dir: string)
 localPlanAndApply()
   val dir = scratchDir("hostlock-run")
   localProject(dir)
-  val file = localPath(applyLock(false))
+  val file = applyLockAt(LocalTransport(), false)
   val held = takeLock(LocalTransport(), file, "ctl9, pid 9, since t9", 1.seconds, _ -> ()).ok.get
   // A plan that waited for the lock would fail after a second, with status 1.
   assertEq(planCommand(["--local", "--host-timeout", "2s", dir]), 2)
@@ -230,4 +230,29 @@ localPlanAndApply()
   held.release()
   assertEq(applyCommand(["--local", "--yes", dir]), 0)
   assertEq(textAt(s"$dir/out"), "x\n")
+  _ = fs.removeDirAll(dir)
+
+@test("this machine's state directory, where one is set, is a local run's alone; another host keeps its own")
+localStateOverride()
+  val d = localState.get().get
+  assertEq(fs.exists(d), true)
+  val here = LocalTransport()
+  assertEq((stateDirAt(here, false), stateDirAt(here, true)), (d, d))
+  assertEq((pendingRecordAt(here, false), applyLockAt(here, false)), (s"$d/pending", s"$d/lock"))
+  val there = Holds([])
+  assertEq((stateDirAt(there, false), stateDirAt(there, true)), ("~/.local/state/fettle", "/var/lib/fettle"))
+  assertEq(pendingRecordAt(there, true), "/var/lib/fettle/pending")
+  assertEq(applyLockAt(there, false), "~/.local/state/fettle/lock")
+  localState.set(None)
+  assertEq((stateDirAt(here, false), applyLockAt(here, true)), ("~/.local/state/fettle", "/var/lib/fettle/lock"))
+  localState.set(Some(d))
+
+@test("each test has a state directory of its own, not the account's, and a local apply locks in it")
+testsOwnState()
+  val d = localState.get().get
+  assertEq(d.contains("/.local/state/"), false)
+  val dir = scratchDir("hostlock-own")
+  localProject(dir)
+  assertEq(applyCommand(["--local", "--yes", dir]), 0)
+  assertEq(textAt(s"$d/lock").contains(", pid "), true)
   _ = fs.removeDirAll(dir)

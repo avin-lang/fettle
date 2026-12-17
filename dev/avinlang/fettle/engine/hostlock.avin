@@ -7,7 +7,7 @@ module dev.avinlang.fettle.engine
 
 import avin.fs
 import avin.process
-import avin.threads.{withTimeout}
+import avin.threads.{Mutex, withTimeout}
 import avin.time
 import avin.time.{Duration, minutes, now}
 import dev.avinlang.fettle.graph.{durationText}
@@ -41,6 +41,24 @@ pendingRecord(root: bool, testState: Option[string] = process.env(testStateVaria
 // The file an apply locks on a host, beside the pending record.
 applyLock(root: bool, testState: Option[string] = process.env(testStateVariable)) -> string =
   stateDir(root, testState) + "/lock"
+
+// The directory this machine keeps fettle's state in for a run that reaches it (`--local`), in place
+// of `stateDir`'s, where it is set. The tests set it to a scratch directory of each test's own, so no
+// test reads or writes the state of the account running the tests, or waits on another run's lock.
+// It is not a user feature.
+val localState: Mutex[Option[string]] = Mutex(None)
+
+// The state directory on the host `t` reaches: `localState` on this machine where it is set, else
+// `stateDir(root)`.
+stateDirAt(t: Transport, root: bool) -> string = localState.get() match
+  Some(d) if t.thisMachine -> d
+  _ -> stateDir(root)
+
+// The pending record on the host `t` reaches, in its state directory (`stateDirAt`).
+pendingRecordAt(t: Transport, root: bool) -> string = stateDirAt(t, root) + "/pending"
+
+// The file an apply locks on the host `t` reaches, beside its pending record.
+applyLockAt(t: Transport, root: bool) -> string = stateDirAt(t, root) + "/lock"
 
 // How long an apply waits for another's lock on a host: ten minutes, or half the host's timeout
 // (`--host-timeout`) where that is shorter, at least a second, so a lock still held fails with the
