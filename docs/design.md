@@ -633,8 +633,9 @@ before acting on it, because an earlier resource may have changed it (a package 
 
 | Kind | Title | Main fields |
 |---|---|---|
-| `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age) |
+| `package` | name | `present`, `version` (exact or `latest`), `refresh` (index age), `hold` (298) |
 | `upgrade` | mode: `safe` or `full` | `refresh` (index age); every installed package upgraded (228) |
+| `debconf` | question (`tzdata/Areas`) | `type`, `value` (secret-capable), `package`; before that package (297) |
 | `reboot` | `if needed` or `on change` | action `restart`; `timeout` (`10m`) and `delay` (`5s`) bound and pace the wait for the host to come back (255) |
 | `service` | name (and `user`) | `running`, `enabled`, `masked`, `user` (243); actions `start`, `stop`, `restart`, `reload` |
 | `user` | name | `present`, `uid`, `group`, `groups` (exclusive), `shell`, `home`, `system`, `authorizedKeys`, `password` (secret hash) |
@@ -795,6 +796,7 @@ Chosen from facts per host; a program can force one (`package "x"` with `provide
 |---|---|---|
 | `package` | apt, dnf, apk | pacman, zypper, brew |
 | `upgrade` | apt, dnf, apk | pacman, zypper |
+| `debconf` | debconf (Debian, Ubuntu) | |
 | `service` | systemd, openrc | launchd |
 | `user`/`group` | shadow utils (`useradd`…), busybox (`adduser`) | macOS `dscl` |
 | `kernelModule` | kmod's or BusyBox's `modprobe`; `modules-load.d` (systemd, OpenRC) | |
@@ -5140,3 +5142,65 @@ user.
     name, `E0413` a boolean's name, `E0414` a file context's expression, its type, and a root of
     `/` without `restore`; `E0245` a `sefcontext` with no `type`. Ansible's `seport` is a `command`
     with `unless`, as it is rare outside custom ports.
+
+297. **`debconf` answers a question a Debian package asks, before the package installs** (user,
+    2026-12-17; Ansible's `debconf`). (a) **Shape**: `debconf "tzdata/Areas" { type = "select",
+    value = "Etc" }`. The title is the question, because a question's name is unique in debconf's
+    database while a package asks several: titled by the package, two answers to one package would
+    be one resource twice. `package` names the package that asks it, the question's part before its
+    `/` unless set (`shared/accepted-oracle-license` is asked by another). `type` is one of
+    `boolean`, `error`, `multiselect`, `note`, `password`, `select`, `string`, `text`, `title`
+    (E0407); a title that is no `<owner>/<name>` is E0408; a `boolean` answered other than `"true"`
+    or `"false"`, or an answer holding a line end, is E0409. Each is checked where written out, and
+    in the same words at plan where computed. `value` takes a `secret`. (b) **Probe**: debconf's
+    database, `/var/cache/debconf/config.dat`, and for a `password` question `passwords.dat`, read
+    with `awk` rather than `debconf-show` (which omits passwords) or `debconf-get-selections` (in
+    `debconf-utils`, which a server rarely has). It prints whether the question has an answer and
+    that answer's SHA-256, and the answer itself only when it may be shown; a question with no
+    answer yet plans `+ debconf tzdata/Areas set select "Etc"`, another answer `~ … value: "UTC" ->
+    "Etc"`. `passwords.dat` is root's; unreadable, the answer cannot be compared and the resource
+    cannot be planned, saying so. (c) **Apply**: `debconf-set-selections`, the line `<package>
+    <question> <type> <value>` on its standard input, so no answer is part of a command line. A
+    secret, and any answer to a `password` question, is shown as `(secret)` in the plan and the
+    report, and the step's output is withheld. (d) **Order**: each answer comes before the
+    `package` it names, shown by `fettle graph` as "it answers a question the package asks". (e)
+    **Hosts**: Debian and Ubuntu; elsewhere the resource cannot be planned, the message naming the
+    host's distribution. `debconf` has no `present`: debconf drops a package's answers when the
+    package is purged, and fettle never needs to unset one.
+
+298. **`hold = true` keeps a package at its version: apt's hold, dnf's versionlock, apk's pin**
+    (user, 2026-12-17; Ansible's `dpkg_selections` and `dnf versionlock`). (a) `package "nginx" {
+    hold = true }` installs the package as declared and holds it; `hold = false` releases a hold;
+    without `hold` a hold is left as it is. `hold = true` beside `present = false` is E0400 (nothing
+    is installed to hold; `hold = false` is allowed and releases it before the removal), and beside
+    `version = "latest"` E0406 (the one upgrades on every run, the other forbids it); computed ones
+    are refused at plan in the same words. (b) **Probe**: apt's `dpkg-query` prints each package's
+    selection (`want:nginx=hold`) in the command it already runs; apk's probe reads each name's
+    entry in `/etc/apk/world`, held where it pins one version (`nginx=1.26.2-r0`, a repository tag
+    allowed); dnf's runs `dnf versionlock list` only when a package of the host sets `hold`, as it
+    costs a dnf start. (c) **Plan**: a hold to make or release is a change of its own, `~ package
+    nginx hold` (or `unhold`), or joins the install, `+ package nginx install 1.22.1-9, hold`. (d)
+    **Apply**: releases come before the transaction and holds after it, so a package installed in
+    the run is held once installed: `apt-mark hold`/`unhold`; `dnf versionlock add`/`delete`;
+    on apk, the package added again pinned to its installed version, and released by adding it
+    again by name, after the install, as apk's world keeps the last word given. A package held on
+    the host whose version the program changes is let through: apt's
+    `--allow-change-held-packages` (on a removal too), dnf's lock lifted before the transaction and
+    laid again after it. (e) **dnf's plugin**: dnf4 has `versionlock` only from
+    `python3-dnf-plugin-versionlock`, dnf5 has it itself. Without it a hold cannot be planned, the
+    message naming the package to declare; declared in the program, the held packages come after it.
+    (f) **Upgrades**: each manager's own upgrade leaves a held package alone (`apt-get upgrade`'s
+    "kept back", versionlock, apk's world), so an `upgrade` (228) never lists it, and every
+    `upgrade` comes after the packages held from it, shown as "an upgrade comes after the packages
+    held from it", so the hold is in place first.
+
+299. **`host.hasPackage(name)` says whether a package was installed when the host's facts were
+    gathered** (user, 2026-12-17; Ansible's `package_facts`). It is a `bool`, matching the
+    package's name whole (no provided names, no prefixes), and reflects the host BEFORE the apply:
+    a package the same run installs is still `false`, since the program is evaluated once, from the
+    facts, before anything changes. The names are gathered by the facts script itself, so no call
+    costs a round trip: the first of `dpkg-query` (installed packages only), `rpm -qa`, apk's
+    database and `pacman -Qq` the host has prints them on one `packages=` line. They are a fact like
+    the others: `fettle facts` shows their count (`packages  612 installed`), `--json` writes them,
+    and facts an earlier fettle wrote without them make a call E0490, which says to write them
+    again. A host with none of those managers has no packages, so every call is `false`.

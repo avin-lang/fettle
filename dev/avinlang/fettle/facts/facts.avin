@@ -14,8 +14,10 @@ import dev.avinlang.fettle.transport.{Transport}
 // `VERSION_CODENAME` (`bookworm`, `noble`), where it has a non-empty one. `kernel` is the kernel's
 // release, `swap` in bytes; `vm` and `container` name the hypervisor and the container the host runs in, if
 // any. `ipv4` and `ipv6` are the main addresses of the interface the default route of each leaves
-// by, `defaultInterface` that interface, IPv4's before IPv6's. `missing` names the facts a fixture
-// does not hold, which the program may not read.
+// by, `defaultInterface` that interface, IPv4's before IPv6's. `packages` names every package the
+// system's package manager has installed (dpkg's, rpm's, apk's or pacman's), as the host was before
+// the run changed it (decision 299). `missing` names the facts a fixture does not hold, which the
+// program may not read.
 data Facts(
     os: string,
     distro: string,
@@ -38,12 +40,13 @@ data Facts(
     interfaces: List[Interface] = [],
     mounts: List[FileSystem] = [],
     missing: List[string] = omissible,
+    packages: List[string] = [],
 )
 
 // The facts a fixture may leave out, as one written by an earlier fettle does.
 val omissible: List[string] = [
   "codename", "kernel", "swap", "vm", "container", "defaultInterface", "ipv4", "ipv6", "interfaces",
-  "mounts"
+  "mounts", "packages"
 ]
 
 private val oses: Vector[string] = ["Linux", "Darwin", "FreeBsd"]
@@ -112,6 +115,11 @@ readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
         listAt(j, "interfaces", x -> interfaceIn(x))?,
         listAt(j, "mounts", x -> mountIn(x))?,
         missing,
+        listAt(
+          j,
+          "packages",
+          x -> x.asString.map(s -> Ok(s)).getOrElse(Err("a package is not a string")),
+        )?,
       )
     )
 
@@ -205,6 +213,7 @@ factsJson(f: Facts) -> string
     ("ipv6", jsonText(f.ipv6)),
     ("interfaces", jsonList(f.interfaces.map(i -> interfaceJson(i)))),
     ("mounts", jsonList(f.mounts.map(m -> mountJson(m)))),
+    ("packages", jsonList(f.packages.map(p -> jsonQuote(p)))),
   ].filter((k, _) -> !f.missing.contains(k)).map((k, v) -> s"\"$k\": $v")
   s"{${(strings ++ rest ++ later).mkString(", ")}}"
 
@@ -248,6 +257,7 @@ showFacts(f: Facts) -> string
     ("defaultInterface", f.defaultInterface.getOrElse("none")),
     ("ipv4", f.ipv4.getOrElse("none")),
     ("ipv6", f.ipv6.getOrElse("none")),
+    ("packages", s"${f.packages.length} installed"),
   ].filter((k, _) -> !f.missing.contains(k))
   val interfaces = f.interfaces.map(
     i -> [
@@ -295,7 +305,8 @@ private roundSize(bytes: long) -> string
 // A mount is asked for its size only when it is the root or is on a disk of the host: one of a
 // server that does not answer would hold the script for ever. Those that container managers make
 // for themselves are passed over, and so are single files mounted over others. macOS and FreeBSD
-// have `ifconfig`, `route` and `mount` instead.
+// have `ifconfig`, `route` and `mount` instead. `packages=` lists the names of the installed
+// packages on one line, from the first of dpkg, rpm, apk and pacman the host has.
 val factsScript: string = raw"""
   LC_ALL=C
   PATH=$$PATH:/usr/sbin:/sbin:/usr/bin:/bin
@@ -416,6 +427,17 @@ val factsScript: string = raw"""
     printf 'virt.guest=%s\n' "$(sysctl -n kern.hv_vmm_present 2>/dev/null)"
   fi
   if command -v sw_vers >/dev/null 2>&1; then printf 'macos=%s\n' "$(sw_vers -productVersion)"; fi
+  if command -v dpkg-query >/dev/null 2>&1; then
+    printf 'packages=%s\n' "$(dpkg-query -W -f '$${db:Status-Status} $${Package}\n' 2>/dev/null | awk '$$1 == "installed" { printf "%s ", $$2 }')"
+  elif command -v rpm >/dev/null 2>&1; then
+    printf 'packages=%s\n' "$(rpm -qa --qf '%{NAME} ' 2>/dev/null)"
+  elif [ -r /lib/apk/db/installed ]; then
+    printf 'packages=%s\n' "$(awk '/^P:/ { printf "%s ", substr($$0, 3) }' /lib/apk/db/installed)"
+  elif command -v pacman >/dev/null 2>&1; then
+    printf 'packages=%s\n' "$(pacman -Qq 2>/dev/null | tr '\n' ' ')"
+  else
+    printf 'packages=\n'
+  fi
   """
 
 // The facts in the output of `factsScript`. Every line is `key=value`; keys it does not know are
@@ -467,7 +489,8 @@ parseFacts(text: string) -> Result[Facts, string]
       net.ipv6,
       net.interfaces,
       fileSystemsOf(many.toVector, os == "Linux"),
-      [],
+      if kv.get("packages").isDefined then [] else ["packages"],
+      of("packages").split(' ').filter(p -> p.nonEmpty).distinct.toList,
     )
   )
 

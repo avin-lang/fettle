@@ -1,0 +1,136 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node, SecretV, StrV}
+
+import dev.avinlang.fettle.kinds.{
+  debconfOwner, debconfQuestionError, debconfTypeError, debconfValueError
+}
+
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `debconf` (decision 297): the answer to a question a Debian package asks when it
+// is installed, given before the install so that it asks nothing.
+//
+// The probe reads debconf's database where it keeps it, `/var/cache/debconf`: `config.dat`, and for
+// a `password` question `passwords.dat`, which only root may read. Each holds a stanza a question,
+// its `Name:` and, once the question is answered, its `Value:`. The probe prints `found=yes` with
+// `sha=` the SHA-256 of the answer, and `value=` the answer itself unless it is a secret or a
+// password; `found=no` where the question has no answer yet; `found=unreadable` where the file
+// cannot be read. The answer is given with `debconf-set-selections`, on its standard input, so a
+// secret is never part of a command line.
+
+// The answer a `debconf` declares: the question, its type, the answer, the package that asks it,
+// and whether the answer is withheld from the plan (a secret, or a `password` question's).
+private data Answer(question: string, kind: string, value: string, owner: string, hidden: bool)
+
+// The answer `node` declares, each part checked as the checker checks one written out; the secret
+// is read only when `reveal`.
+private answerOf(node: Node, ctx: Context, reveal: bool) -> Result[Answer, string]
+  val question = node.id.title
+  debconfQuestionError(question) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val kind = node.field("type") match
+    Some(StrV(t)) -> t
+    _ -> return Err("a `debconf` needs its `type`")
+  debconfTypeError(kind) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val (value, secret) = node.field("value") match
+    Some(StrV(v)) -> (v, false)
+    Some(SecretV(source, parts)) -> (
+      if reveal then ctx.secretOf(SecretV(source, parts))? else "",
+      true,
+    )
+    Some(other) -> return Err(s"a debconf `value` is a string or a secret, not `${other.shown}`")
+    None -> return Err("a `debconf` needs its `value`")
+  if reveal || !secret
+    debconfValueError(kind, value) match
+      Some(e) -> return Err(e)
+      None -> ()
+  val owner = node.field("package") match
+    Some(StrV(p)) -> p
+    _ -> debconfOwner(question)
+  if !validPackageName(owner) then return Err(s"`$owner` is not a package name")
+  Ok(Answer(question, kind, value, owner, secret || kind == "password"))
+
+// Whether the host whose facts `ctx` holds keeps debconf's answers: Debian and Ubuntu, whose
+// packages ask their questions through it.
+private debconfHost(ctx: Context) -> Result[unit, string]
+  val f = ctx.facts match
+    Some(x) -> x
+    None -> return Err("the host's facts are not known")
+  if f.distro == "Debian" || f.distro == "Ubuntu" then Ok(())
+  else Err(
+    s"a `debconf` answer is for Debian and Ubuntu, whose packages ask their questions through debconf; this host is ${f.distro}"
+  )
+
+// The probe of the question `question` (a shell word), read from the file `file` of debconf's
+// database under `root`, the answer printed only when `show`.
+debconfProbe(question: string, file: string, root: string, show: bool) -> string =
+  "export LC_ALL=C\n"
+    + s"f=$root/var/cache/debconf/$file\n"
+    + "if [ ! -e \"$f\" ]; then echo found=no; exit 0; fi\n"
+    + "if [ ! -r \"$f\" ]; then echo found=unreadable; exit 0; fi\n"
+    + s"v=$$(awk -v q=$question 'BEGIN { RS = \"\"; FS = \"\\n\" } "
+    + "{ n = \"\"; has = 0; for (i = 1; i <= NF; i++) { if ($i ~ /^Name: /) n = substr($i, 7); "
+    + "else if ($i ~ /^Value:/) { v = substr($i, 8); has = 1 } } "
+    + "if (n == q) { if (has) print \"found:\" v; exit } }' \"$f\")\n"
+    + "case \"$v\" in\n"
+    + "  found:*) v=${v#found:}; echo found=yes\n"
+    + hashLines("printf '%s' \"$v\"")
+    + "    printf 'sha=%s\\n' \"$h\"\n"
+    + (if show then "    printf 'value=%s\\n' \"$v\"\n" else "")
+    + "    ;;\n"
+    + "  *) echo found=no ;;\n"
+    + "esac\n"
+    + "exit 0"
+
+// The line `debconf-set-selections` reads for `a`.
+private debconfLine(a: Answer) -> string = s"${a.owner} ${a.question} ${a.kind} ${a.value}\n"
+
+// The provider of `debconf`. `root` is where the host's files are (empty, but a scratch directory in
+// tests).
+class DebconfProvider(val root: string = ""): Provider
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    _ = debconfHost(ctx)?
+    val a = answerOf(node, ctx, false)?
+    val file = if a.kind == "password" then "passwords.dat" else "config.dat"
+    Ok([Shell(debconfProbe(quote(a.question)?, file, root, !a.hidden))])
+
+  // The database changes only when an answer is given or a package is installed or removed, which
+  // gives or drops its questions' answers but never changes one this resource gave.
+  override steady(node: Node) -> bool = true
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    if outputs.length != 1 then return Err("the probe gave no output")
+    val o = outputs(0)
+    if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
+    val p = readProbed(o.stdout)
+    val a = answerOf(node, ctx, true)?
+    val shown = if a.hidden then "(secret)" else s"\"${a.value}\""
+    p.value("found") match
+      "unreadable" -> Err(
+        "debconf's database cannot be read, so the answer cannot be compared: a `password` question's answer is readable by root only (`become`)"
+      )
+      "yes" if p.value("sha") == sha256Hex(a.value) -> Ok(Delta(InSync, "", [], None, p))
+      "yes" ->
+        val before = if a.hidden then "(secret)" else s"\"${p.value("value")}\""
+        Ok(
+          Delta(Modify, s"value: $before -> $shown", [FieldChange("value", before, shown)], None, p)
+        )
+      _ -> Ok(Delta(Create, s"set ${a.kind} $shown", [], None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val a = answerOf(node, ctx, true)?
+    val shown = if a.hidden then "(secret)" else a.value
+    Ok(
+      [
+        Step(
+          "set -e\ndebconf-set-selections\n",
+          debconfLine(a).utf8,
+          s"debconf-set-selections (${a.owner} ${a.question} ${a.kind} $shown)",
+          a.hidden,
+        ),
+      ]
+    )

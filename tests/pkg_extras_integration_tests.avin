@@ -1,0 +1,215 @@
+module tests
+
+// Integration tests of debconf answers (decision 297), held packages (298) and `host.hasPackage`
+// (299) against the targets of `tests/integration/`. The apt and apk targets install from the
+// network; the dnf ones from the repository in their image (`images/dnf/make-repo.sh`).
+import avin.fs
+
+import dev.avinlang.fettle.cli.{
+  RunArgs,
+  apply as applyCommand,
+  plan as planCommand,
+  plans as runPlans,
+}
+
+import dev.avinlang.fettle.report.{showRunPlan}
+import dev.avinlang.fettle.transport.{BecomeTransport, SshTransport, Sudo, Transport}
+
+// A target, with a project in `dir` that runs against it.
+private class PkgHost(val ssh: SshTransport, val alias: string, val dir: string, val kh: string)
+  val root: Transport = BecomeTransport(ssh, Sudo)
+
+  // What `script` prints as root.
+  sh(script: string) -> string = outOf(root, script)
+
+  // The role's body, for the runs that follow.
+  body(lines: Vector[string]) = writeProject(dir, direct(alias, kh).get, "Sudo", lines)
+
+  // The exit status of `fettle plan` and of `fettle apply --yes`.
+  plan() -> int = planCommand(boxArgs(dir, kh))
+  apply() -> int = applyCommand(boxArgs(dir, kh) ++ ["--yes"])
+
+  // The plan as it is printed, each run of blanks one.
+  planned() -> string = runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
+    noVaults(),
+  ).map(showRunPlan).getOrElse("").split(" ").filter(w -> w.nonEmpty).mkString(" ")
+
+  // The body applied, and a plan of it afterwards that has nothing to do.
+  converges()
+    assertEq(plan(), 2)
+    assertEq(apply(), 0)
+    assertEq(plan(), 0)
+
+  close()
+    _ = ssh.close()
+    _ = fs.removeDirAll(dir)
+
+// The target `alias`, or `None` where it is not up.
+private pkgHost(alias: string) -> Option[PkgHost] = onTarget(alias).map(t ->
+  val (dir, kh) = scratchKnownHosts()
+  PkgHost(t, alias, dir, kh)
+)
+
+// --- debconf -------------------------------------------------------------------------------------
+
+// `tzdata/Areas` answered on debian12 with an area other than the one it has, applied, a clean
+// replan, and the old answer given back.
+@test(
+    "ssh target: package extras: a debconf answer applied and replanned clean on debian12",
+    timeout: 240,
+)
+debconfDebian()
+  val h = pkgHost("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val was = h.sh(
+    "awk '/^Name: tzdata\\/Areas$/ { q = 1 } q && /^Value:/ { print $2; exit }' /var/cache/debconf/config.dat"
+  ).trim
+  val wanted = if was == "Europe" then "Asia" else "Europe"
+  h.body(["debconf \"tzdata/Areas\"", "  type = \"select\"", s"  value = \"$wanted\""])
+  val plan = h.planned()
+  assert(plan.contains("debconf tzdata/Areas"))
+  assert(plan.contains(s"\"$wanted\""))
+  h.converges()
+  assertEq(h.sh("debconf-show tzdata | grep 'tzdata/Areas:'").trim, s"* tzdata/Areas: $wanted")
+  // Another answer is a change of the value.
+  val other = if wanted == "Europe" then "Asia" else "Europe"
+  h.body(["debconf \"tzdata/Areas\"", "  type = \"select\"", s"  value = \"$other\""])
+  assert(h.planned().contains(s"~ debconf tzdata/Areas value: \"$wanted\" -> \"$other\""))
+  h.converges()
+  if was.nonEmpty
+    _ = h.sh(s"echo 'tzdata tzdata/Areas select $was' | debconf-set-selections")
+  h.close()
+
+// --- hold -----------------------------------------------------------------------------------------
+
+// `hello` on debian12 installed held, its hold released, and removed; `host.hasPackage` reads the
+// host before the apply, so a package the run installs is not yet had.
+@test(
+    "ssh target: package extras: a package installed held and released, and hasPackage, on debian12",
+    timeout: 300,
+)
+holdDebian()
+  val h = pkgHost("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val mark = named("/tmp/fettle-has")
+  _ = h.sh(
+    "apt-mark unhold hello >/dev/null 2>&1; apt-get purge -y hello >/dev/null 2>&1; apt-get update >/dev/null 2>&1"
+  )
+  h.body(
+    [
+      "package \"hello\"",
+      "  hold = true",
+      "val sshd = if host.hasPackage(\"openssh-server\") then \"yes\" else \"no\"",
+      "val had = if host.hasPackage(\"hello\") then \"yes\" else \"no\"",
+      "val missing = if host.hasPackage(\"fettle-no-such-package\") then \"yes\" else \"no\"",
+      s"file \"$mark\"",
+      "  content = \"$sshd $had $missing\\n\"",
+    ]
+  )
+  val plan = h.planned()
+  assert(plan.contains("+ package hello install"))
+  assert(plan.contains(", hold"))
+  assertEq(h.apply(), 0)
+  assertEq(h.sh(s"cat $mark"), "yes no no\n")
+  assertEq(h.sh("apt-mark showhold hello"), "hello\n")
+  // The next plan sees `hello` installed, so the file changes once, and then the run is clean.
+  assertEq(h.apply(), 0)
+  assertEq(h.sh(s"cat $mark"), "yes yes no\n")
+  assertEq(h.plan(), 0)
+  h.body(["package \"hello\"", "  hold = false"])
+  assert(h.planned().contains("~ package hello unhold"))
+  h.converges()
+  assertEq(h.sh("apt-mark showhold hello"), "")
+  _ = h.sh(s"rm -f $mark; apt-get purge -y hello >/dev/null 2>&1")
+  h.close()
+
+// `fettle-upkeep` 1.0 on the dnf target `alias` held with versionlock, left alone by an `upgrade`
+// though 1.1 is in the repository, and released. `plugin` is what dnf needs for `versionlock`: on
+// dnf4 the package that gives it, which a hold cannot be planned without.
+private holdDnfOn(alias: string, plugin: Option[string])
+  val h = pkgHost(alias) match
+    Some(x) -> x
+    None -> return
+  _ = h.sh(
+    "dnf versionlock delete fettle-upkeep >/dev/null 2>&1; rpm -e fettle-upkeep >/dev/null 2>&1\n" + "cd /srv/fettle/base && rpm -i fettle-upkeep-1.0-1.noarch.rpm"
+  )
+  val first = plugin match
+    Some(p) ->
+      _ = h.sh(s"rpm -e $p >/dev/null 2>&1")
+      h.body(["package \"fettle-upkeep\"", "  hold = true"])
+      assertEq(h.plan(), 1)
+      [s"package \"$p\""]
+    None -> []
+  h.body(first ++ ["package \"fettle-upkeep\"", "  hold = true"])
+  assert(h.planned().contains("~ package fettle-upkeep hold"))
+  h.converges()
+  assert(h.sh("dnf -q versionlock list").contains("fettle-upkeep"))
+  // An upgrade leaves the held package at 1.0.
+  h.body(first ++ ["package \"fettle-upkeep\"", "  hold = true", "upgrade \"safe\""])
+  assertEq(h.planned().contains("fettle-upkeep 1.0-1 -> 1.1-1"), false)
+  h.body(first ++ ["package \"fettle-upkeep\"", "  hold = false"])
+  assert(h.planned().contains("~ package fettle-upkeep unhold"))
+  h.converges()
+  assertEq(h.sh("dnf -q versionlock list").contains("fettle-upkeep"), false)
+  // Released, the upgrade takes it to 1.1.
+  h.body(["upgrade \"safe\""])
+  assert(h.planned().contains("~ fettle-upkeep 1.0-1 -> 1.1-1"))
+  _ = h.sh("rpm -e fettle-upkeep >/dev/null 2>&1")
+  h.close()
+
+@test("ssh target: package extras: held with versionlock, kept from upgrade, released on fedora44")
+holdFedora() = holdDnfOn("fettle-fedora44", None)
+
+@test("ssh target: package extras: held with versionlock, kept from upgrade, released on rocky9")
+holdRocky() = holdDnfOn("fettle-rocky9", Some("python3-dnf-plugin-versionlock"))
+
+// `figlet` on alpine3 installed pinned in apk's world, released, and removed.
+@test(
+    "ssh target: package extras: a package pinned in apk's world and released on alpine3",
+    timeout: 240,
+)
+holdAlpine()
+  val h = pkgHost("fettle-alpine3") match
+    Some(x) -> x
+    None -> return
+  _ = h.sh("apk del figlet >/dev/null 2>&1; apk update >/dev/null 2>&1")
+  h.body(["package \"figlet\"", "  hold = true"])
+  val plan = h.planned()
+  assert(plan.contains("+ package figlet install"))
+  assert(plan.contains(", hold"))
+  h.converges()
+  val pinned = h.sh("v=$(apk info -e -v figlet); echo \"figlet=${v#figlet-}\"").trim
+  assertEq(h.sh("grep '^figlet' /etc/apk/world").trim, pinned)
+  h.body(["package \"figlet\"", "  hold = false"])
+  assert(h.planned().contains("~ package figlet unhold"))
+  h.converges()
+  assertEq(h.sh("grep '^figlet' /etc/apk/world").trim, "figlet")
+  _ = h.sh("apk del figlet >/dev/null 2>&1")
+  h.close()
+
+// --- host.hasPackage -------------------------------------------------------------------------------
+
+// What `host.hasPackage` says on the dnf target `alias` of a package it has and one it lacks.
+private hasPackageOn(alias: string)
+  val h = pkgHost(alias) match
+    Some(x) -> x
+    None -> return
+  val mark = named("/tmp/fettle-has")
+  h.body(
+    [
+      "val sshd = if host.hasPackage(\"openssh-server\") then \"yes\" else \"no\"",
+      "val missing = if host.hasPackage(\"fettle-no-such-package\") then \"yes\" else \"no\"",
+      s"file \"$mark\"",
+      "  content = \"$sshd $missing\\n\"",
+    ]
+  )
+  h.converges()
+  assertEq(h.sh(s"cat $mark"), "yes no\n")
+  _ = h.sh(s"rm -f $mark")
+  h.close()
+
+@test("ssh target: package extras: hasPackage reads the installed packages on rocky9")
+hasPackageRocky() = hasPackageOn("fettle-rocky9")
