@@ -1,0 +1,114 @@
+module dev.avinlang.fettle.kinds
+
+// SELinux (decision 301): its mode, a boolean of its policy, and a file context rule. Each is the
+// RHEL family's and Fedora's; a host with no `/etc/selinux/config` cannot plan them.
+
+// SELinux's mode, the title (`enforcing`, `permissive` or `disabled`), in `/etc/selinux/config` and,
+// where it can be, now; `policy`, when given, its `SELINUXTYPE`.
+val selinuxKind: KindSpec = KindSpec("selinux", StringT, "Selinux", [FieldSpec("policy", StringT)])
+
+// A boolean of the SELinux policy, the title, set to `value` now and, unless `persistent = false`,
+// at every boot.
+val sebooleanKind: KindSpec = KindSpec(
+  "seboolean",
+  StringT,
+  "Seboolean",
+  [FieldSpec("value", BoolT, false, "true"), FieldSpec("persistent", BoolT, false, "true")],
+)
+
+// A file context rule, the title the regular expression of the paths it covers: its SELinux
+// `type`, then the files under `restore` labelled again (`restorecon -R`), the root of the paths
+// the expression covers unless given. A rule that is present needs `type`; one declared `present =
+// false` does not, so the schema requires none.
+val sefcontextKind: KindSpec = KindSpec(
+  "sefcontext",
+  StringT,
+  "Sefcontext",
+  [
+    FieldSpec("type", StringT),
+    FieldSpec("restore", PathT),
+    FieldSpec("present", BoolT, false, "true"),
+  ],
+)
+
+// SELinux's modes, as `/etc/selinux/config` writes them.
+val selinuxModes: Vector[string] = ["enforcing", "permissive", "disabled"]
+
+// Why `mode` is not one of SELinux's modes, or `None`.
+selinuxModeError(mode: string) -> Option[string] =
+  if selinuxModes.contains(mode) then None
+  else Some(s"`$mode` is not an SELinux mode: it is `enforcing`, `permissive` or `disabled`")
+
+// Whether `text` is a name of the policy's: letters, digits and `_`, and `-` where `dash` says.
+private policyName(text: string, dash: bool) -> bool =
+  text.nonEmpty && text.forall(
+    c -> 'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '_' || dash && c == '-'
+  )
+
+// Why `policy` is not the name of an SELinux policy (`targeted`, `mls`), or `None`.
+selinuxPolicyError(policy: string) -> Option[string] =
+  if policyName(policy, true) then None
+  else Some(
+    s"`$policy` is not an SELinux policy's name: it is a directory of /etc/selinux, as `targeted`"
+  )
+
+// Why `name` is not an SELinux boolean's name, or `None`.
+sebooleanError(name: string) -> Option[string] =
+  if policyName(name, false) then None
+  else Some(
+    s"`$name` is not an SELinux boolean: it is letters, digits and `_`, as `getsebool -a` lists it"
+  )
+
+// Why `name` is not an SELinux type, or `None`.
+setypeError(name: string) -> Option[string] =
+  if policyName(name, false) then None
+  else Some(
+    s"`$name` is not an SELinux type: it is letters, digits and `_`, as `httpd_sys_content_t`"
+  )
+
+// Why `pattern` is not a file context's expression, or `None`: an absolute path's expression, one
+// line, with no blank.
+sefcontextPatternError(pattern: string) -> Option[string] =
+  if !pattern.startsWith("/") then Some(
+    s"`$pattern` is not a file context: it is an expression of absolute paths, as `/srv/web(/.*)?`"
+  )
+  else if pattern.exists(c -> int(c) <= 32 || int(c) == 127) then Some(
+    s"`$pattern` holds a blank or a control character, which `semanage fcontext` does not take"
+  )
+  else None
+
+// The directory or file that `restorecon -R` labels again after the rule `pattern` changes: the
+// path the expression spells before its first part that matches more than itself (a `.` followed
+// by `*`, `+`, `?` or `{`, or any of `^$*+?()[]{}|`; a `\` takes the character after it as it is),
+// itself when it ends at a group that begins with `/` (`/srv/web(/.*)?` is `/srv/web`), else its
+// directory. `None` when that is `/`, which no rule should relabel unasked.
+sefcontextRoot(pattern: string) -> Option[string]
+  val prefix = StringWriter()
+  var i = 0
+  val n = pattern.byteLength
+  var stop = n
+  while i < n
+    val c = pattern.slice(i, i + 1)
+    if c == "\\" && i + 1 < n
+      prefix.write(pattern.slice(i + 1, i + 2))
+      i += 2
+    else if "^$*+?()[]{}|".contains(c) || c == "." && i + 1 < n && "*+?{".contains(
+      pattern.slice(i + 1, i + 2)
+    )
+      stop = i
+      i = n
+    else
+      prefix.write(c)
+      i += 1
+  val p = prefix.text
+  val root =
+    if stop == n || pattern.slice(stop, n).startsWith("(/") && !p.endsWith("/") then p
+    else if p.lastIndexOf("/") > 0 then p.slice(0, p.lastIndexOf("/"))
+    else ""
+  val trimmed =
+    if root.byteLength > 1 && root.endsWith("/") then root.slice(0, root.byteLength - 1) else root
+  if trimmed.isEmpty || trimmed == "/" then None else Some(trimmed)
+
+// Why a rule's root cannot be worked out: what `restore` is for.
+sefcontextNoRoot(pattern: string) -> string =
+  s"`$pattern` covers paths from `/`, and fettle does not relabel the whole file system: set `restore` to the directory to label again"

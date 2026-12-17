@@ -1,0 +1,377 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{Node, removal}
+
+import dev.avinlang.fettle.kinds.{
+  sebooleanError, sefcontextNoRoot, sefcontextPatternError, sefcontextRoot, selinuxModeError,
+  selinuxPolicyError, setypeError
+}
+
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The providers of SELinux's kinds (decision 301): `selinux`, its mode; `seboolean`, a boolean of
+// its policy; and `sefcontext`, a file context rule. Every path is under `root` (empty, but a
+// scratch directory in tests); the programs are libselinux-utils' (`getenforce`, `setenforce`,
+// `getsebool`, `setsebool`, `selinuxenabled`), policycoreutils' `restorecon` and
+// policycoreutils-python-utils' `semanage`.
+
+// The lines of a probe that read SELinux's configuration under `root`: `config=` (whether
+// `/etc/selinux/config` is there), `mode=` and `policy=`, the mode and policy it names, and
+// `running=`, what `getenforce` says (`Enforcing`, `Permissive`, `Disabled`), or `getenforce=no`.
+selinuxProbeLines(root: string) -> Result[string, string] = Ok(
+  s"export LC_ALL=C\nc=${quote(s"$root/etc/selinux/config")?}\n" + "if [ -f \"$c\" ]; then echo config=yes; else echo config=no; fi\n"
+    + "printf 'mode=%s\\n' \"$(awk -F= '$1 == \"SELINUX\" { v = $2 } END { print v }' \"$c\" 2>/dev/null | tr -d ' \"')\"\n"
+    + "printf 'policy=%s\\n' \"$(awk -F= '$1 == \"SELINUXTYPE\" { v = $2 } END { print v }' \"$c\" 2>/dev/null | tr -d ' \"')\"\n"
+    + "if command -v getenforce >/dev/null 2>&1; then printf 'running=%s\\n' \"$(getenforce 2>/dev/null)\"; else echo getenforce=no; fi\n"
+)
+
+// The lines of the probe of whether a host asks for a restart (`rebootNeedLines`) that read
+// SELinux's: when `/etc/selinux/config` under `root` turns SELinux on or off and the running system
+// is the other way, `reboot=selinux:<mode>:<running>`. They run `otherwise`, the manager's own
+// lines, when it does not.
+selinuxRebootLines(root: string, otherwise: string) -> string =
+  s"c=$root/etc/selinux/config\n"
+    + "m=$(awk -F= '$1 == \"SELINUX\" { v = $2 } END { print v }' \"$c\" 2>/dev/null | tr -d ' \"')\n"
+    + "e=$(getenforce 2>/dev/null)\n"
+    + "if [ -n \"$m\" ] && [ -n \"$e\" ] && { { [ \"$m\" = disabled ] && [ \"$e\" != Disabled ]; } || { [ \"$m\" != disabled ] && [ \"$e\" = Disabled ]; }; }; then\n"
+    + "echo \"reboot=selinux:$m:$e\"\nelse\n"
+    + otherwise
+    + "fi\n"
+
+// What a reboot is required for, where `detail` is what `selinuxRebootLines` printed after `selinux:`.
+selinuxRebootNote(detail: string) -> string
+  val parts = detail.split(":")
+  val mode = if parts.length > 0 then parts(0) else ""
+  val running = if parts.length > 1 then parts(1).toLower else ""
+  s"a reboot is required (SELinux is $mode from the next boot, and $running until then)"
+
+// Whether SELinux turns on or off only at the next boot, with `mode` the configured mode and
+// `running` what `getenforce` says.
+private selinuxWaitsForBoot(mode: string, running: string) -> bool =
+  running.nonEmpty && mode.nonEmpty && (mode == "disabled") != (running == "Disabled")
+
+// Why a host with no SELinux cannot plan a resource of SELinux's.
+private val noSelinux: string =
+  "this host has no SELinux (no /etc/selinux/config): SELinux is the RHEL family's and Fedora's, and Debian, Ubuntu and Alpine have AppArmor or nothing in its place"
+
+// What a resource of SELinux's needs before anything else, from its probe `p`: SELinux's
+// configuration, and `getenforce`. An error where it cannot be planned; otherwise the words the plan
+// adds while something before it is still to supply what is missing.
+private selinuxReady(node: Node, p: Probed, ctx: Context) -> Result[string, string]
+  if p.value("config") != "yes"
+    val lack = Lack(
+      "this host has no SELinux",
+      n -> mayInstall(n),
+      titled(["selinux-policy-targeted", "selinux-policy", "selinux-policy-mls"]),
+    )
+    leftToEarlier(node, ctx, lack, noSelinux)?
+    return Ok(" (SELinux is not installed yet)")
+  if p.value("getenforce") == "no"
+    val lack = Lack("getenforce is not installed", n -> mayInstall(n), titled(["libselinux-utils"]))
+    leftToEarlier(
+      node,
+      ctx,
+      lack,
+      "getenforce is not installed: declare `package \"libselinux-utils\"` before this",
+    )?
+    return Ok(" (getenforce is not installed yet)")
+  Ok("")
+
+// The one probe of a resource, read; an error where it failed.
+private probedSelinux(outputs: Vector[Output]) -> Result[Probed, string] = probedOnce(outputs)
+
+// `why` as an error, where there is one.
+private refused(why: Option[string]) -> Result[unit, string] = why match
+  Some(e) -> Err(e)
+  None -> Ok(())
+
+// --- selinux ---------------------------------------------------------------------------------------
+
+// The provider of `selinux`. `/etc/selinux/config` is rewritten line by line, its comments kept; the
+// running mode follows with `setenforce` where SELinux is running. A change to or from `disabled`
+// takes effect at the next boot, which the plan and the apply report say, and which `reboot "if
+// needed"` answers (decision 255); until then a host being disabled runs permissive.
+class SelinuxProvider(val root: string = ""): Provider
+  override steady(node: Node) -> bool = true
+
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string] = Ok(
+    [Shell(selinuxProbeLines(root)? + "exit 0")]
+  )
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedSelinux(outputs)?
+    val want = node.id.title
+    refused(selinuxModeError(want))?
+    val policy = text(node, "policy")
+    refused(policy.flatMap(t -> selinuxPolicyError(t)))?
+    val note = selinuxReady(node, p, ctx)?
+    if note.nonEmpty then return Ok(
+      Delta(Modify, s"$want$note", [FieldChange("mode", "none", want)], None, p)
+    )
+    val mode = p.value("mode")
+    val running = p.value("running")
+    val changes = Buffer[FieldChange]()
+    if mode != want then changes += FieldChange("mode", if mode.isEmpty then "none" else mode, want)
+    policy.foreach(
+      t -> if p.value("policy") != t then changes += FieldChange("policy", p.value("policy"), t)
+    )
+    // The mode SELinux runs in until the next boot, where `setenforce` can set it.
+    val now = if want == "disabled" then "Permissive" else if want == "enforcing" then "Enforcing" else "Permissive"
+    val settable = running == "Enforcing" || running == "Permissive"
+    if settable && running != now && !(want == "disabled" && running == "Permissive")
+      changes += FieldChange("running", running, now)
+    if changes.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+    val boot = selinuxWaitsForBoot(want, running)
+    val words = Buffer[string]()
+    for c in changes
+      if c.field == "mode" then words += s"${c.before} -> $want" + (
+        if !boot then "" else if want == "disabled" then " (from the next boot; permissive until then)" else " (from the next boot)"
+      )
+      else if c.field == "policy" then words += s"policy ${if c.before.isEmpty then "none" else c.before} -> ${c.after}"
+    if words.isEmpty then words += s"${running.toLower} -> $want now"
+    Ok(Delta(Modify, words.mkString(", "), changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val want = node.id.title
+    val policy = text(node, "policy").getOrElse("")
+    val c = quote(s"$root/etc/selinux/config")?
+    val script = StringWriter()
+    val shown = Buffer[string]()
+    script.write("set -e\n")
+    if delta.changes.exists(ch -> ch.field == "mode" || ch.field == "policy")
+      script.write(
+        s"c=$c\n" + "[ -f \"$c\" ] || { echo \"there is no $c\" >&2; exit 1; }\n"
+          + "s=$(mktemp \"${c%/*}/.fettle.XXXXXX\")\n"
+          + "trap 'rm -f \"$s\"' EXIT\n"
+          + s"M=${quote(want)?} T=${quote(policy)?} awk 'BEGIN { m = ENVIRON[\"M\"]; t = ENVIRON[\"T\"] }\n"
+          + "/^[[:space:]]*SELINUX=/ { if (!dm) print \"SELINUX=\" m; dm = 1; next }\n"
+          + "/^[[:space:]]*SELINUXTYPE=/ && t != \"\" { if (!dt) print \"SELINUXTYPE=\" t; dt = 1; next }\n"
+          + "{ print }\n"
+          + "END { if (!dm) print \"SELINUX=\" m; if (t != \"\" && !dt) print \"SELINUXTYPE=\" t }' \"$c\" >\"$s\"\n"
+          + "chmod 0644 \"$s\"\n"
+          + "mv -f \"$s\" \"$c\"\n"
+          + "trap - EXIT\n"
+          + "if command -v restorecon >/dev/null 2>&1; then restorecon \"$c\" 2>/dev/null || true; fi\n"
+      )
+      shown += s"write $root/etc/selinux/config"
+    delta.changes.find(ch -> ch.field == "running") match
+      Some(ch) ->
+        val v = if ch.after == "Enforcing" then "1" else "0"
+        script.write(s"setenforce $v\n")
+        shown += s"setenforce $v"
+      None -> ()
+    Ok([Step(script.text, Array.empty[byte](), shown.mkString("; "))])
+
+  // A host whose SELinux turns on or off at the next boot says so after every apply, until it
+  // restarts (decision 230).
+  override notes(node: Node, found: Probed, ctx: Context) -> Vector[string] =
+    if selinuxWaitsForBoot(found.value("mode"), found.value("running")) then [
+      selinuxRebootNote(s"${found.value("mode")}:${found.value("running")}"),
+    ]
+    else []
+
+// --- seboolean -------------------------------------------------------------------------------------
+
+// The probe of the boolean `name` of the policy under `root`: `selinuxProbeLines`, then `bool=` (`on`
+// or `off`, what runs now) or `bool-error=`, and `saved=` (`1` or `0`, the value the policy store
+// keeps for the next boot, empty where it keeps none), or `getsebool=no`.
+seboolProbe(root: string, name: string) -> Result[string, string] = Ok(
+  selinuxProbeLines(root)?
+    + s"n=$name\nr=${quote(root)?}\n"
+    + "if command -v getsebool >/dev/null 2>&1; then\n"
+    + "  if v=$(getsebool \"$n\" 2>&1); then printf '%s\\n' \"$v\" | awk '{ print \"bool=\" $3 }'; else printf 'bool-error=%s\\n' \"$v\"; fi\n"
+    + "else echo getsebool=no; fi\n"
+    + "p=$(awk -F= '$1 == \"SELINUXTYPE\" { v = $2 } END { print v }' \"$c\" 2>/dev/null | tr -d ' \"')\n"
+    + "s=\n"
+    + "for f in \"$r/var/lib/selinux/$p/active/booleans.local\" \"$r/etc/selinux/$p/active/booleans.local\"; do\n"
+    + "  if [ -f \"$f\" ]; then s=$(N=$n awk -F= '$1 == ENVIRON[\"N\"] { v = $2 } END { print v }' \"$f\" | tr -d ' '); break; fi\n"
+    + "done\n"
+    + "printf 'saved=%s\\n' \"$s\"\n"
+    + "exit 0"
+)
+
+// Why SELinux disabled leaves the booleans unset, and what to declare first.
+private val seboolDisabled: string =
+  "SELinux is disabled on this host, so its policy's booleans cannot be set: declare `selinux \"enforcing\"` and `reboot \"if needed\"` before this"
+
+// The provider of `seboolean`: `setsebool`, with `-P` where the value at boot differs too.
+class SebooleanProvider(val root: string = ""): Provider
+  override steady(node: Node) -> bool = true
+
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val name = node.id.title
+    refused(sebooleanError(name))?
+    Ok([Shell(seboolProbe(root, name)?)])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedSelinux(outputs)?
+    val name = node.id.title
+    refused(sebooleanError(name))?
+    val want = if flag(node, "value").getOrElse(true) then "on" else "off"
+    val persistent = flag(node, "persistent").getOrElse(true)
+    val note = selinuxReady(node, p, ctx)?
+    if note.nonEmpty then return Ok(
+      Delta(Modify, s"$want$note", [FieldChange("value", "none", want)], None, p)
+    )
+    if p.value("running") == "Disabled"
+      val lack = Lack(
+        "SELinux is disabled",
+        n -> n.id.kind == "selinux" && n.id.title != "disabled" || n.id.kind == "reboot",
+      )
+      leftToEarlier(node, ctx, lack, seboolDisabled)?
+      return Ok(
+        Delta(
+          Modify,
+          s"$want (SELinux is not enabled yet)",
+          [FieldChange("value", "none", want)],
+          None,
+          p,
+        )
+      )
+    if p.value("getsebool") == "no"
+      val lack = Lack(
+        "getsebool is not installed",
+        n -> mayInstall(n),
+        titled(["libselinux-utils"]),
+      )
+      leftToEarlier(
+        node,
+        ctx,
+        lack,
+        "getsebool is not installed: declare `package \"libselinux-utils\"` before this",
+      )?
+      return Ok(
+        Delta(
+          Modify,
+          s"$want (getsebool is not installed yet)",
+          [FieldChange("value", "none", want)],
+          None,
+          p,
+        )
+      )
+    if p.get("bool-error").isDefined then return Err(
+      s"the policy has no boolean `$name` (`getsebool -a` lists them)"
+    )
+    val running = p.value("bool")
+    val saved = p.value("saved")
+    val bit = if want == "on" then "1" else "0"
+    val changes = Buffer[FieldChange]()
+    if running != want then changes += FieldChange("value", running, want)
+    if persistent && saved != bit then changes += FieldChange(
+      "persistent",
+      if saved == "1" then "on" else if saved == "0" then "off" else "default",
+      want,
+    )
+    if changes.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+    val summary = if running != want then s"$running -> $want" else s"$want at boot"
+    Ok(Delta(Modify, summary, changes.toVector, None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val name = node.id.title
+    refused(sebooleanError(name))?
+    val want = if flag(node, "value").getOrElse(true) then "on" else "off"
+    val p = if delta.changes.exists(c -> c.field == "persistent") then "-P " else ""
+    val line = s"setsebool $p$name $want"
+    Ok([Step(s"set -e\n$line\n", Array.empty[byte](), line)])
+
+// --- sefcontext ------------------------------------------------------------------------------------
+
+// The probe of the file context rule `pattern` under `root`: `selinuxProbeLines`, then `rule=`, the
+// type of the rule `semanage fcontext -l -C` lists for exactly `pattern` (empty where there is none),
+// or `semanage=no`.
+sefcontextProbe(root: string, pattern: string) -> Result[string, string] = Ok(
+  selinuxProbeLines(root)?
+    + "if command -v semanage >/dev/null 2>&1; then\n"
+    + "  l=$(semanage fcontext -l -C) || exit 1\n"
+    + s"  printf '%s\\n' \"$$l\" | P=${quote(pattern)?} awk '$$1 == ENVIRON[\"P\"] { n = split($$NF, a, \":\"); t = a[3] } END { print \"rule=\" t }'\n"
+    + "else echo semanage=no; fi\n"
+    + "exit 0"
+)
+
+// The `type` of a `sefcontext` that is present, checked.
+private setypeOf(node: Node) -> Result[string, string] = text(node, "type") match
+  None -> Err("a `sefcontext` needs the field `type`")
+  Some(t) -> setypeError(t) match
+    Some(e) -> Err(e)
+    None -> Ok(t)
+
+// The pattern of a `sefcontext` and the path `restorecon -R` labels again, checked.
+private sefcontextOf(node: Node) -> Result[(string, string), string]
+  val pattern = node.id.title
+  refused(sefcontextPatternError(pattern))?
+  text(node, "restore") match
+    Some(r) -> Ok((pattern, r))
+    None -> sefcontextRoot(pattern) match
+      Some(r) -> Ok((pattern, r))
+      None -> Err(sefcontextNoRoot(pattern))
+
+// The provider of `sefcontext`: `semanage fcontext`, then `restorecon -R` on the rule's root where
+// SELinux is running and the root exists.
+class SefcontextProvider(val root: string = ""): Provider
+  override steady(node: Node) -> bool = true
+
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val (pattern, _) = sefcontextOf(node)?
+    Ok([Shell(sefcontextProbe(root, pattern)?)])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = probedSelinux(outputs)?
+    val (pattern, _) = sefcontextOf(node)?
+    val absent = removal(node)
+    val want = if absent then "" else setypeOf(node)?
+    val note = selinuxReady(node, p, ctx)?
+    if note.nonEmpty then return Ok(
+      Delta(Create, s"$want$note", [FieldChange("type", "none", want)], None, p)
+    )
+    if p.value("semanage") == "no"
+      val lack = Lack(
+        "semanage is not installed",
+        n -> mayInstall(n),
+        titled(["policycoreutils-python-utils", "policycoreutils-python"]),
+      )
+      leftToEarlier(
+        node,
+        ctx,
+        lack,
+        "semanage is not installed: declare `package \"policycoreutils-python-utils\"` before this",
+      )?
+      if absent then return Ok(Delta(InSync, "", [], None, p))
+      return Ok(
+        Delta(
+          Create,
+          s"$want (semanage is not installed yet)",
+          [FieldChange("type", "none", want)],
+          None,
+          p,
+        )
+      )
+    val rule = p.value("rule")
+    if absent
+      if rule.isEmpty then return Ok(Delta(InSync, "", [], None, p))
+      return Ok(
+        Delta(
+          Remove,
+          s"remove the rule ($rule)",
+          [FieldChange("present", "true", "false")],
+          None,
+          p,
+        )
+      )
+    if rule == want then return Ok(Delta(InSync, "", [], None, p))
+    if rule.isEmpty then return Ok(
+      Delta(Create, want, [FieldChange("type", "none", want)], None, p)
+    )
+    Ok(Delta(Modify, s"$rule -> $want", [FieldChange("type", rule, want)], None, p))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val (pattern, restore) = sefcontextOf(node)?
+    val pat = quote(pattern)?
+    val line =
+      if delta.op == Remove then s"semanage fcontext -d $pat"
+      else
+        val t = setypeOf(node)?
+        val verb = if delta.op == Create then "-a" else "-m"
+        s"semanage fcontext $verb -t $t $pat"
+    val r = quote(restore)?
+    val label = s"if selinuxenabled 2>/dev/null && [ -e $r ]; then restorecon -R $r; fi"
+    Ok([Step(s"set -e\n$line\n$label\n", Array.empty[byte](), s"$line; restorecon -R $restore")])

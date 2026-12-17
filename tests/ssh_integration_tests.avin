@@ -1675,6 +1675,70 @@ baseSettingsDebian() = baseSettingsOn("fettle-debian12")
 )
 baseSettingsAlpine() = baseSettingsOn("fettle-alpine3")
 
+// A `kernelModule` and SELinux's kinds on the target `alias` (decisions 300 and 301). A container
+// shares the machine's kernel and has no /lib/modules of its own, so a module the kernel already
+// runs is kept for the boot (its file written, then removed again at the end) and one it does not
+// run cannot be planned, saying why; no module is loaded or unloaded, as that would change the
+// machine's kernel under every container. No target runs SELinux, so each of SELinux's kinds cannot
+// be planned, saying the host has none.
+kernelModuleAndSelinuxOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val planned = () -> runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
+    noVaults(),
+  ).map(showRunPlan).getOrElse("")
+  val loaded = outOf(root, "awk 'NR == 1 { print $1 }' /proc/modules").trim
+  if loaded.isEmpty
+    _ = t.close()
+    _ = fs.removeDirAll(dir)
+    skipping(s"$alias's kernel shows no loaded module")
+    return
+  val conf = s"/etc/modules-load.d/$loaded.conf"
+  writeProject(dir, target, "Sudo", [s"kernelModule \"$loaded\""])
+  assertEq(planned().contains(s"kernelModule $loaded"), true)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(
+    outOf(root, s"cat $conf"),
+    s"# Managed by fettle (kernelModule $loaded): changes made here are overwritten.\n$loaded\n",
+  )
+  assertEq(planCommand(args), 0)
+  // Not persistent, the module is as declared and its file is left.
+  writeProject(dir, target, "Sudo", [s"kernelModule \"$loaded\"", "  persistent = false"])
+  assertEq(planCommand(args), 0)
+  // A module the kernel does not run cannot be loaded from a container.
+  writeProject(dir, target, "Sudo", ["kernelModule \"fettle_no_such_module\""])
+  assertEq(planCommand(args), 1)
+  assertEq(planned().contains("this host has no modules for its running kernel"), true)
+  for body in [
+    ["selinux \"enforcing\""],
+    ["seboolean \"httpd_can_network_connect\""],
+    ["sefcontext \"/srv/web(/.*)?\"", "  type = \"httpd_sys_content_t\""],
+  ]
+    writeProject(dir, target, "Sudo", body)
+    assertEq(planCommand(args), 1)
+    assertEq((body(0), planned().contains("this host has no SELinux")), (body(0), true))
+  _ = root.run(s"rm -f $conf", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test(
+    "ssh target: a kernel module is kept for the boot, and SELinux is refused, on debian12",
+    timeout: 240,
+)
+kernelModuleDebian() = kernelModuleAndSelinuxOn("fettle-debian12")
+
+@test(
+    "ssh target: a kernel module is kept for the boot, and SELinux is refused, on alpine3",
+    timeout: 240,
+)
+kernelModuleAlpine() = kernelModuleAndSelinuxOn("fettle-alpine3")
+
 // A `locale` on the target `alias` (decision 240), made the default and then removed, the host put
 // back at the end: on Debian and Ubuntu after `package "locales"`, which their images lack, in one
 // run (decision 229), the locale listed in /etc/locale.gen and made by `locale-gen`, `LANG` in

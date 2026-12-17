@@ -665,6 +665,10 @@ before acting on it, because an earlier resource may have changed it (a package 
 | `timezone` | the zone | `/etc/localtime` and Debian's `/etc/timezone` (236) |
 | `mount` | mount point | `src`, `fstype`, `options`, `dump`, `passno`, `mounted`, `present`; its `/etc/fstab` line and the mount (236) |
 | `locale` | the locale | `default`, `present`; made by `locale-gen` (Debian, Ubuntu) or a langpack (RHEL), and `LANG` (240) |
+| `kernelModule` | module name | `params`, `persistent`, `present`; loaded by `modprobe`, and at boot by `/etc/modules-load.d` and `/etc/modprobe.d` (300) |
+| `selinux` | mode | `policy`; `/etc/selinux/config` and `setenforce` (301) |
+| `seboolean` | boolean | `value`, `persistent`; `setsebool` (301) |
+| `sefcontext` | path expression | `type`, `restore`, `present`; `semanage fcontext`, then `restorecon -R` (301) |
 
 Every kind also has `timeout`, `retries` (`0`) and `delay` (`5s`): a change or an action that fails
 is tried again `retries` more times, `delay` apart (decision 235).
@@ -795,6 +799,8 @@ Chosen from facts per host; a program can force one (`package "x"` with `provide
 | `debconf` | debconf (Debian, Ubuntu) | |
 | `service` | systemd, openrc | launchd |
 | `user`/`group` | shadow utils (`useradd`…), busybox (`adduser`) | macOS `dscl` |
+| `kernelModule` | kmod's or BusyBox's `modprobe`; `modules-load.d` (systemd, OpenRC) | |
+| `selinux`/`seboolean`/`sefcontext` | libselinux-utils, policycoreutils, `semanage` (RHEL family, Fedora) | |
 
 Adjacent `package` resources with no ordering edge between them install in one command. A provider's
 index refresh (`apt-get update`) happens once per run, only when something will be installed or
@@ -5064,6 +5070,78 @@ user.
     services counted are those before the resource in the order apply follows. With the host's lock
     (294) an apply plans and applies under one lock, so the start it plans is the one it applies.
     No other diagnostic code: the waits are plan outcomes, as 229's are.
+300. **`kernelModule "br_netfilter"` loads a kernel module now and at every boot** (2026-12-17;
+    Ansible's `community.general.modprobe`, which every Kubernetes, hardening and network role
+    uses). (a) **The name**: `kernelModule`, not `modprobe`. A kind names what is managed (`package`,
+    not `dnf`; `mount`, not `fstab`), and `modprobe` is the program, a verb; Ansible's own name is
+    that of its program. `sysctl` is no counterexample: it is the name of the settings themselves.
+    (b) **The form**: the frequent one is one line, `kernelModule "br_netfilter"`, loaded now and
+    at boot; `params = {"max_loop": "64"}` gives its options, strings as a `sysctl`'s `value` is;
+    `persistent = false` loads it now only and leaves the boot files as they are; `present = false`
+    unloads it (`modprobe -r`) and removes both files. Persistent is the default, unlike Ansible's
+    `disabled`, as a `sysctl` always writes its drop-in: a module loaded until the next reboot is
+    rarely what a server wants. (c) **The files**: `/etc/modules-load.d/<name>.conf`, which
+    systemd-modules-load and OpenRC's `modules` service read, holding the name; and, where `params`
+    are given, `/etc/modprobe.d/<name>.conf` holding `options <name> k=v …`, so the options hold
+    whoever loads it. Each starts with fettle's comment; the name is the kernel's (`-` read as
+    `_`). With no `params` the options file is left as it is: it may be the distribution's. (d)
+    **The probe** reads `/proc/modules`, the running kernel's `modules.builtin`, its
+    `/lib/modules/<release>` directory, `kernel.modules_disabled`, the loaded module's parameters
+    under `/sys/module`, and both files; it needs no program, and is steady (253). A module built
+    into the kernel counts as loaded; `present = false` on one cannot be planned (`… is built into
+    the kernel, so it cannot be unloaded`), and nor can `params` on one, whose options go on the
+    kernel's command line (`ext4.x=1`). (e) **A host that cannot load modules fails the plan, in
+    words saying why**: a missing `/lib/modules/<release>` is a container sharing its host's kernel
+    (`… so load the module on the host`), and `kernel.modules_disabled` set loads nothing until a
+    reboot. A module already loaded needs neither, so a container's boot files are still managed.
+    `modprobe` missing waits for an earlier `package`, `command` or `archive` (229), naming `kmod`.
+    (f) **The apply** loads first and writes the files after, so a module that does not load is
+    never kept for the next boot, as 236's `sysctl` sets the running value first. A loaded module is
+    never reloaded for its options, since unloading one in use breaks what uses it: the apply report
+    notes each option the loaded module runs without (230's notes), until it is loaded again. (g) A
+    `kernelModule` before a `sysctl` supplies its settings (229): `sysctl
+    "net.bridge.bridge-nf-call-iptables"` after `kernelModule "br_netfilter"` plans `(not in the
+    running kernel yet)`. (h) `E0411`: a module's name, an option's name or value, an option given
+    twice. No blacklisting: a `file` in `/etc/modprobe.d` writes one, and Ansible's module has none.
+301. **SELinux is three built-in kinds: `selinux "enforcing"`, `seboolean
+    "httpd_can_network_connect"` and `sefcontext "/srv/web(/.*)?"`** (2026-12-17; Ansible's
+    `selinux`, `seboolean` and `sefcontext`, which every RHEL-family production role needs). (a)
+    **The shapes** follow 236: the identity is the title, and the frequent form one line. The mode
+    is the title, as a `timezone`'s zone is, since a host has one; `policy` sets `SELINUXTYPE`
+    where given. A boolean's title is its name, `value` defaults to `true` and `persistent` to
+    `true` (Ansible's `persistent` defaults to `no`; a boolean lost at the next boot is rarely
+    meant), so `seboolean "httpd_can_network_connect"` turns it on for good. A file context's
+    title is the expression, its identity in `semanage`; `type` is required unless `present =
+    false`. (b) **`selinux`**: `/etc/selinux/config` is rewritten line by line, comments kept, a
+    missing `SELINUX=` or `SELINUXTYPE=` line added; then `setenforce` sets the running mode where
+    SELinux runs. A change to or from `disabled` takes effect at the next boot: the plan says
+    `enforcing -> disabled (from the next boot; permissive until then)`, as a host being disabled
+    is set permissive at once; every apply's report then notes `a reboot is required (SELinux is
+    disabled from the next boot, and permissive until then)` (230), and the probe of whether a host
+    asks for a restart (`rebootNeedLines`) reads the same, before the package manager's own signs, so
+    `reboot "if needed"` (255) answers it, and a `selinux` before a `reboot "if needed"` makes the
+    plan say `the host may reboot`. (c) **`seboolean`** reads `getsebool` and the policy store's
+    `booleans.local` (`/var/lib/selinux/<policy>/active`, or `/etc/selinux/<policy>/active`), and
+    sets with `setsebool`, `-P` where the value at boot differs. A boolean the policy lacks cannot
+    be planned; with SELinux disabled it waits for a `selinux` that is not `disabled` or a `reboot`
+    before it (229), else cannot be planned, saying to declare both. (d) **`sefcontext`** reads
+    `semanage fcontext -l -C`, the local rules, and adds (`-a`), changes (`-m`) or deletes (`-d`)
+    the rule, then labels the files again with `restorecon -R` where SELinux runs. **The path
+    labelled** is `restore` where given, else the root of the paths the expression covers: the path
+    it spells before its first part that matches more than itself (a `.` before `*`, `+`, `?` or
+    `{`, or any of `^$*+?()[]{}|`; `\.` is a dot), itself where that part is a group beginning with
+    `/` (`/srv/web(/.*)?` is `/srv/web`), else its directory (`/srv/a.*` is `/srv`). A root of `/` is
+    refused without `restore`: fettle never relabels the whole file system unasked. A root not
+    there yet is labelled when it is made, by the rule. (e) **Hosts without SELinux** (Debian,
+    Ubuntu, Alpine, and containers whose image has no `/etc/selinux/config`) cannot plan any of
+    them: `this host has no SELinux (no /etc/selinux/config): SELinux is the RHEL family's and
+    Fedora's, and Debian, Ubuntu and Alpine have AppArmor or nothing in its place`, unless a
+    package before it may bring the policy. A program missing waits for an earlier installer
+    (229), the plan naming the package to declare: `libselinux-utils` for `getenforce` and
+    `getsebool`, `policycoreutils-python-utils` for `semanage`. (f) `E0412` a mode or policy's
+    name, `E0413` a boolean's name, `E0414` a file context's expression, its type, and a root of
+    `/` without `restore`; `E0245` a `sefcontext` with no `type`. Ansible's `seport` is a `command`
+    with `unless`, as it is rare outside custom ports.
 
 297. **`debconf` answers a question a Debian package asks, before the package installs** (user,
     2026-12-17; Ansible's `debconf`). (a) **Shape**: `debconf "tzdata/Areas" { type = "select",

@@ -1,0 +1,47 @@
+module dev.avinlang.fettle.kinds
+
+// A kernel module (decision 300), titled by its name: loaded now, with `params` its options, and,
+// unless `persistent = false`, loaded at every boot by `/etc/modules-load.d/<name>.conf`, its options
+// in `/etc/modprobe.d/<name>.conf`; `present = false` unloads it and removes both files.
+val kernelModuleKind: KindSpec = KindSpec(
+  "kernelModule",
+  StringT,
+  "KernelModule",
+  [
+    FieldSpec("params", MapT(StringT, StringT)),
+    FieldSpec("persistent", BoolT, false, "true"),
+    FieldSpec("present", BoolT, false, "true"),
+  ],
+)
+
+// Whether `c` may be in a module's name or an option's: a letter, a digit or `_`, and in a
+// module's name `-` as well.
+private moduleChar(c: char, dash: bool) -> bool =
+  'a' <= c <= 'z' || 'A' <= c <= 'Z' || '0' <= c <= '9' || c == '_' || dash && c == '-'
+
+// Why `name` is not a kernel module's name, or `None` when it is one: 1 to 55 letters, digits, `_`
+// and `-`, not beginning with `-`, as `modprobe` takes it.
+kernelModuleError(name: string) -> Option[string] =
+  if name.nonEmpty && name.byteLength <= 55 && !name.startsWith("-") && name.forall(
+    c -> moduleChar(c, true)
+  ) then None
+  else Some(
+    s"`$name` is not a kernel module's name: it is letters, digits, `_` and `-`, as `lsmod` lists it (`br_netfilter`)"
+  )
+
+// The name the kernel knows the module `name` by: `modprobe` reads `-` and `_` alike, and
+// `/proc/modules` lists `_`.
+moduleName(name: string) -> string = name.replace("-", "_")
+
+// Why the option `key` set to `value` is not one `modprobe` takes, or `None`: the key is letters,
+// digits and `_`, and the value one word, not empty, with no quote.
+moduleParamError(key: string, value: string) -> Option[string] =
+  if key.isEmpty || !key.forall(c -> moduleChar(c, false)) then Some(
+    s"`$key` is not a module option's name: it is letters, digits and `_`, as `modinfo` lists it"
+  )
+  else if value.isEmpty || value.exists(
+    c -> int(c) <= 32 || int(c) == 127 || c == '"' || c == '\''
+  ) then Some(
+    s"the option `$key` is `$value`, and a module option's value is one word with no quote"
+  )
+  else None

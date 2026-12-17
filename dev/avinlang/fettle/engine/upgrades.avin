@@ -62,8 +62,13 @@ private aptVerb(mode: UpgradeMode) -> string = if mode == Full then "dist-upgrad
 // under `root`, says it needs a reboot: apt's hosts by `/var/run/reboot-required`, with the packages
 // that ask; dnf's by `needs-restarting -r`, the program of its own or the subcommand dnf5 has, and
 // `reboot-unknown=` where there is neither; apk's by a running kernel whose modules are gone from
-// `/lib/modules`, as that kernel has been upgraded.
-rebootNeedLines(m: Manager, root: string) -> string = m match
+// `/lib/modules`, as that kernel has been upgraded. On every manager's host, SELinux turned on or off
+// in its configuration and not yet in the running system asks first (`selinuxRebootLines`).
+rebootNeedLines(m: Manager, root: string) -> string =
+  selinuxRebootLines(root, managerRebootLines(m, root))
+
+// The lines of `rebootNeedLines` that ask the manager `m`.
+private managerRebootLines(m: Manager, root: string) -> string = m match
   Apt ->
     s"if [ -e $root/var/run/reboot-required ]; then "
       + s"echo \"reboot=$$(sort -u $root/var/run/reboot-required.pkgs 2>/dev/null | tr '\\n' ' ')\"; fi\n"
@@ -163,7 +168,13 @@ upgradeSummary(pending: Vector[string]) -> string
   parts.mkString(", ")
 
 // The note of a reboot the host needs, from the probe's `reboot=` line `detail` on manager `m`.
-rebootNote(m: Manager, detail: string) -> string = m match
+rebootNote(m: Manager, detail: string) -> string =
+  if detail.startsWith("selinux:") then selinuxRebootNote(
+    detail.drop(8)
+  ) else managerRebootNote(m, detail)
+
+// What a reboot is required for, by what the manager `m`'s lines of `rebootNeedLines` printed.
+private managerRebootNote(m: Manager, detail: string) -> string = m match
   Apt ->
     val names = detail.split(" ").filter(w -> w.nonEmpty)
     if names.isEmpty then "a reboot is required (/var/run/reboot-required)"
