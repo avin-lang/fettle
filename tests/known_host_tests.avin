@@ -1,0 +1,587 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.engine.{KnownHostProvider}
+import dev.avinlang.fettle.graph.{BoolV, GraphBuilder, IntV, ListV, ModeV, Node, StrV, Value, repoServer}
+
+import dev.avinlang.fettle.kinds.{
+  declaredHostKeys, hostLineOf, hostNameIs, knownHostError, knownHostName, knownHostPortError
+}
+
+import dev.avinlang.fettle.shell.{Output}
+
+// The `knownHost` kind (decision 285): the keys of one SSH server in a `known_hosts` file, read as
+// lines written out and hashed, added, replaced and removed on a stub host whose `getent` knows the
+// user, the file's other lines kept byte for byte; the host's own file through its probe and step;
+// and its identity, order and conflicts in the graph and the checker.
+
+// Host keys: the laptop and phone keys of `authorized_key_tests`, bare as `ssh-keyscan` prints them.
+val hostKey: string = laptopBare
+val otherKey: string = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHkI9H4YZ532bKfBtYKLIuSI6o+dnYSBKcl9VSay9jwB"
+
+// `github.com` and `[git.example.com]:2222` with `hostKey` and `otherKey`, hashed by `ssh-keygen -H`.
+val hashedGithub: string = s"|1|Gy7Klht7j941xDnoGuq2wBY/41Q=|xW/TuozNQ09VAI1YZGREzXPtptE= $hostKey"
+val hashedPort: string = s"|1|cExkbUkx7Ij/coPFfmDnqz+DAeU=|6vD9wOplnZcDU2jhokJ6naj46/c= $otherKey"
+
+// A `knownHost` of `host` declaring `key`, for `ana` unless `more` says otherwise.
+kh(host: string, key: Value, at: int = 1, more: List[(string, Value)] = [("user", StrV("ana"))]) -> Node =
+  node("knownHost", host, at, ("key", key) :: more)
+
+// A stub host whose `~ana/.ssh/known_hosts` holds `text`; answers the host and the file.
+hostsHost(name: string, text: string) -> (string, string)
+  val dir = sshHost(name)
+  _ = fs.createDirAll(s"$dir/home/ana/.ssh")
+  _ = shOut(s"chmod 700 ${sq(dir)}/home/ana/.ssh")
+  val f = s"$dir/home/ana/.ssh/known_hosts"
+  _ = fs.writeText(f, text)
+  _ = shOut(s"chmod 600 ${sq(f)}")
+  (dir, f)
+
+// `ana`'s `known_hosts` after `n` is applied to `text`, having checked that it changed and that a
+// second plan is empty.
+hostsEdited(name: string, text: string, n: Node) -> string
+  val (dir, f) = hostsHost(name, text)
+  val out = edited(dir, f, [n])
+  _ = fs.removeDirAll(dir)
+  out
+
+// Whether `n` finds `text` already as it declares.
+hostsHeld(name: string, text: string, n: Node) -> bool
+  val (dir, _) = hostsHost(name, text)
+  val held = !linePlan(dir, graphOf([n])).hasWork
+  _ = fs.removeDirAll(dir)
+  held
+
+// --- reading a line ---------------------------------------------------------------------------------
+
+@test("a known_hosts line is read as its marker, its host names and its key; a hashed name matches its host")
+hostLines()
+  val l = hostLineOf(s"github.com,140.82.112.3 $hostKey").getOrElse(fail("not read"))
+  assertEq((l.marker, l.names, l.key.keyType), ("", ["github.com", "140.82.112.3"], "ssh-ed25519"))
+  val ca = hostLineOf(s"@cert-authority *.example.com $hostKey").getOrElse(fail("not read"))
+  assertEq((ca.marker, ca.names), ("@cert-authority", ["*.example.com"]))
+  assertEq(hostLineOf("# a comment").isDefined, false)
+  assertEq(hostLineOf("").isDefined, false)
+  assertEq(hostLineOf("github.com ssh-ed25519").isDefined, false)
+  assertEq(hostLineOf("github.com not-a-type AAAA").isDefined, false)
+  // The names `ssh-keygen -H` hashed are matched, each only by its own host.
+  val hashed = (line: string) -> hostLineOf(line).getOrElse(fail("not read")).names(0)
+  assertEq(hostNameIs(hashed(hashedGithub), "github.com"), true)
+  assertEq(hostNameIs(hashed(hashedGithub), "gitlab.com"), false)
+  assertEq(hostNameIs(hashed(hashedPort), "[git.example.com]:2222"), true)
+  assertEq(hostNameIs(hashed(hashedPort), "git.example.com"), false)
+  assertEq(hostNameIs("|1|notbase64|x", "github.com"), false)
+  assertEq(hostNameIs("|1|a|b|c", "github.com"), false)
+  assertEq(hostNameIs("github.com", "github.com"), true)
+  assertEq(hostNameIs("*.com", "github.com"), false)
+
+@test("the name of a server is its host on port 22, else `[host]:port`")
+knownHostNames()
+  assertEq(knownHostName("github.com", 22), "github.com")
+  assertEq(knownHostName("git.example.com", 2222), "[git.example.com]:2222")
+  assertEq(knownHostName("2001:db8::1", 2222), "[2001:db8::1]:2222")
+
+@test("a host is named as ssh is given it (E0360), its port 1 to 65535 (E0361)")
+hostTitles()
+  assertEq(knownHostError("github.com"), None)
+  assertEq(knownHostError("203.0.113.10"), None)
+  assertEq(knownHostError("2001:db8::1"), None)
+  assertEq(knownHostError("web_1.internal"), None)
+  val shape =
+    "a `knownHost` is titled by the host as `ssh` is given it (`github.com`, `203.0.113.10`), its port in `port`"
+  assertEq(knownHostError(""), Some(s"$shape, and the title is empty"))
+  assertEq(knownHostError("GitHub.com"), Some(s"$shape, in lower case as `ssh` looks it up: `github.com`"))
+  assertEq(
+    knownHostError("[git.example.com]:2222"),
+    Some(s"$shape, and `[git.example.com]:2222` holds a port: write the host alone and give `port`")
+  )
+  assertEq(knownHostError("*.example.com"), Some(s"$shape, and `*.example.com` is not a host name or an address"))
+  assertEq(knownHostError("a b"), Some(s"$shape, and `a b` is not a host name or an address"))
+  assertEq(knownHostError("a,b"), Some(s"$shape, and `a,b` is not a host name or an address"))
+  assertEq(knownHostPortError(22), None)
+  assertEq(knownHostPortError(65535), None)
+  assertEq(knownHostPortError(0), Some("`port` is a TCP port, 1 to 65535, and this is 0"))
+  assertEq(knownHostPortError(65536), Some("`port` is a TCP port, 1 to 65535, and this is 65536"))
+
+@test("`key` holds public host keys: bare, as ssh-keyscan prints them for this host, or several lines")
+hostKeysDeclared()
+  val keys = (texts: Vector[string], name: string) -> declaredHostKeys(texts, name) match
+    Ok(ks) -> ks.map(k -> k.text).mkString(" | ")
+    Err((code, e)) -> s"$code $e"
+  assertEq(keys([hostKey], "github.com"), hostKey)
+  assertEq(keys([s"$hostKey a comment"], "github.com"), s"$hostKey a comment")
+  // ssh-keyscan's output: the host first, which must name this server.
+  assertEq(keys([s"github.com $hostKey"], "github.com"), hostKey)
+  assertEq(keys([s"github.com,140.82.112.3 $hostKey"], "github.com"), hostKey)
+  assertEq(keys([s"[git.example.com]:2222 $hostKey"], "[git.example.com]:2222"), hostKey)
+  assertEq(
+    keys([s"gitlab.com $hostKey"], "github.com"),
+    "E0362 `key` holds a line for `gitlab.com`, and this `knownHost` is `github.com`"
+  )
+  assertEq(
+    keys([s"git.example.com $hostKey"], "[git.example.com]:2222"),
+    "E0362 `key` holds a line for `git.example.com`, and this `knownHost` is `[git.example.com]:2222`"
+  )
+  // Several lines, comments and blank lines skipped; a key given twice is one.
+  assertEq(
+    keys([s"# github.com:22 SSH-2.0-babeld\ngithub.com $hostKey\n\r\ngithub.com $otherKey\n"], "github.com"),
+    s"$hostKey | $otherKey"
+  )
+  assertEq(keys([hostKey, s"github.com $hostKey", otherKey], "github.com"), s"$hostKey | $otherKey")
+  assertEq(
+    keys([], "github.com"),
+    "E0362 `key` holds no key; give the host's public key, as `ssh-keyscan` prints it"
+  )
+  assertEq(
+    keys(["# only a comment\n"], "github.com"),
+    "E0362 `key` holds no key; give the host's public key, as `ssh-keyscan` prints it"
+  )
+  assertEq(
+    keys(["-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----"], "github.com"),
+    "E0363 `key` is a private key; give the host's public key, as `ssh-keyscan` prints it"
+  )
+  assertEq(
+    keys([s"@cert-authority *.example.com $hostKey"], "github.com"),
+    "E0362 `key` holds a line marked `@cert-authority`, which a `knownHost` does not declare"
+  )
+  assertEq(
+    keys(["github.com"], "github.com"),
+    "E0362 `key` begins with `github.com`, which is not a key type OpenSSH reads (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, …)"
+  )
+  assertEq(
+    keys(["ssh-ed25519 AAAA"], "github.com"),
+    "E0362 the key of `key` is not an `ssh-ed25519` key; was it cut short, or copied from another key?"
+  )
+
+// --- on a host --------------------------------------------------------------------------------------
+
+@test("a user's missing ~/.ssh and known_hosts are made, owned by the user, modes 0700 and 0600")
+hostsFileMade()
+  val dir = sshHost("hosts-made")
+  val g = graphOf([kh("github.com", StrV(hostKey))])
+  assertEq(
+    lineShown(dir, g),
+    s" ~ knownHost github.com user=ana 1 key added\n @@ -0,0 +1 @@\n +github.com $hostKey"
+  )
+  assertEq(outcomesOf(lineApply(dir, g)), "changed")
+  val f = s"$dir/home/ana/.ssh/known_hosts"
+  assertEq(textAt(f), s"github.com $hostKey\n")
+  assertEq(modeOf(s"$dir/home/ana/.ssh"), "700")
+  assertEq(modeOf(f), "600")
+  assertEq(
+    logOf(dir).replace(dir, "/T").lines.filter(l -> l.startsWith("chown")).map(
+      l -> if l.contains(".fettle.") then l.slice(0, l.indexOf(".fettle.")) + ".fettle" else l
+    ).mkString("\n"),
+    "chown -h ana:ana /T/home/ana/.ssh\nchown ana:ana /T/home/ana/.ssh/.fettle"
+  )
+  assertEq(lineShown(dir, g), " no changes")
+  _ = fs.removeDirAll(dir)
+
+@test("the declared keys are the server's: another key of it is removed, every other line kept byte for byte")
+hostsReplaced()
+  val others = s"# pinned by hand\n@cert-authority *.example.com $otherKey\n*.internal $otherKey\ngitlab.com $otherKey\n"
+  assertEq(
+    hostsEdited("hosts-replace", s"github.com $otherKey\n$others", kh("github.com", StrV(hostKey))),
+    s"${others}github.com $hostKey\n"
+  )
+  // A key already held stays where it is; a second line of it is removed.
+  assertEq(
+    hostsEdited(
+      "hosts-dup",
+      s"github.com $hostKey\ngitlab.com $otherKey\ngithub.com $hostKey\n",
+      kh("github.com", StrV(hostKey))
+    ),
+    s"github.com $hostKey\ngitlab.com $otherKey\n"
+  )
+  // Two keys declared, one held: the other is added after the file's lines.
+  assertEq(
+    hostsEdited("hosts-two", s"github.com $hostKey\n", kh("github.com", ListV([StrV(hostKey), StrV(otherKey)]))),
+    s"github.com $hostKey\ngithub.com $otherKey\n"
+  )
+  assertEq(
+    hostsHeld("hosts-held", s"gitlab.com $otherKey\ngithub.com $hostKey extra words\n", kh("github.com", StrV(hostKey))),
+    true
+  )
+
+@test("the plan shows a replaced key as hunks: the old line removed, the new one added")
+hostsReplacedShown()
+  val (dir, _) = hostsHost("hosts-shown", s"github.com $otherKey\ngitlab.com $otherKey\n")
+  assertEq(
+    lineShown(dir, graphOf([kh("github.com", StrV(hostKey))])),
+    [
+      " ~ knownHost github.com user=ana 1 key added, 1 key removed",
+      " @@ -1 +0,0 @@",
+      s" -github.com $otherKey",
+      " @@ -2,0 +2 @@",
+      s" +github.com $hostKey"
+    ].mkString("\n")
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a hashed line of the server with a declared key is kept as it is; with another key it is removed")
+hostsHashed()
+  assertEq(hostsHeld("hosts-hashed-held", s"$hashedGithub\n", kh("github.com", StrV(hostKey))), true)
+  assertEq(
+    hostsEdited("hosts-hashed-other", s"$hashedGithub\n", kh("github.com", StrV(otherKey))),
+    s"github.com $otherKey\n"
+  )
+  // A hashed line of another server, or of the host on another port, is not the server's.
+  assertEq(
+    hostsEdited("hosts-hashed-port", s"$hashedPort\n", kh("git.example.com", StrV(hostKey))),
+    s"$hashedPort\ngit.example.com $hostKey\n"
+  )
+  assertEq(
+    hostsHeld(
+      "hosts-hashed-port-held",
+      s"$hashedPort\n",
+      kh("git.example.com", StrV(otherKey), 1, [("user", StrV("ana")), ("port", IntV(2222))])
+    ),
+    true
+  )
+
+@test("a line naming the server and other hosts keeps the others when the server's key there is not declared")
+hostsShared()
+  assertEq(
+    hostsEdited("hosts-shared", s"github.com,140.82.112.3 $otherKey\n", kh("github.com", StrV(hostKey))),
+    s"140.82.112.3 $otherKey\ngithub.com $hostKey\n"
+  )
+  assertEq(hostsHeld("hosts-shared-held", s"140.82.112.3,github.com $hostKey\n", kh("github.com", StrV(hostKey))), true)
+
+@test("a port other than 22 names the server `[host]:port`; the host on port 22 is another server")
+hostsPort()
+  val n = kh("git.example.com", StrV(hostKey), 1, [("user", StrV("ana")), ("port", IntV(2222))])
+  assertEq(
+    hostsEdited("hosts-port", s"git.example.com $otherKey\n", n),
+    s"git.example.com $otherKey\n[git.example.com]:2222 $hostKey\n"
+  )
+
+@test("`present = false` removes every line of the server, and its name from shared lines; nothing else")
+hostsRemoved()
+  val gone = kh("github.com", StrV(""), 1, [("user", StrV("ana")), ("present", BoolV(false))])
+  val absent = node("knownHost", "github.com", 1, [("user", StrV("ana")), ("present", BoolV(false))])
+  assertEq(
+    hostsEdited(
+      "hosts-remove",
+      s"github.com $hostKey\n$hashedGithub\ngitlab.com $otherKey\n140.82.112.3,github.com $otherKey\n",
+      absent
+    ),
+    s"gitlab.com $otherKey\n140.82.112.3 $otherKey\n"
+  )
+  assertEq(hostsHeld("hosts-remove-none", s"gitlab.com $otherKey\n", absent), true)
+  // No file, and no user, are as declared.
+  val dir = sshHost("hosts-remove-nofile")
+  assertEq(linePlan(dir, graphOf([absent])).hasWork, false)
+  assertEq(
+    linePlan(
+      dir,
+      graphOf([node("knownHost", "github.com", 1, [("user", StrV("carl")), ("present", BoolV(false))])])
+    ).hasWork,
+    false
+  )
+  _ = fs.removeDirAll(dir)
+  // `key` with `present = false` is refused when the host is planned, as at `fettle check`.
+  assertEq(
+    planned(deltaOf(KnownHostProvider(), gone, [printed("passwd=\n")])),
+    "error: a `knownHost` with `present = false` removes every key of the host, and takes no `key`"
+  )
+
+@test("a CRLF file and a last line with no line break are edited byte for byte")
+hostsCrlf()
+  assertEq(
+    hostsEdited("hosts-crlf", s"gitlab.com $otherKey\r\n", kh("github.com", StrV(hostKey))),
+    s"gitlab.com $otherKey\r\ngithub.com $hostKey\r\n"
+  )
+  assertEq(
+    hostsEdited("hosts-noeol", s"gitlab.com $otherKey", kh("github.com", StrV(hostKey))),
+    s"gitlab.com $otherKey\ngithub.com $hostKey\n"
+  )
+
+@test("a user's known_hosts or ~/.ssh of another owner or mode is a change, and the write gives them back")
+hostsOwnership()
+  val (dir, f) = hostsHost("hosts-owner", s"github.com $hostKey\n")
+  _ = shOut(s"chmod 644 ${sq(f)}")
+  val g = graphOf([kh("github.com", StrV(hostKey))])
+  assertEq(lineShown(dir, g), " ~ knownHost github.com user=ana ownership and modes")
+  assertEq(outcomesOf(lineApply(dir, g)), "changed")
+  assertEq(modeOf(f), "600")
+  assertEq(textAt(f), s"github.com $hostKey\n")
+  _ = fs.removeDirAll(dir)
+
+@test("a user with no account or no home cannot be planned, unless a resource before it makes them")
+hostsNoUser()
+  val p = KnownHostProvider()
+  val n = kh("github.com", StrV(hostKey), 1, [("user", StrV("bo"))])
+  assertEq(
+    planned(deltaOf(p, n, [printed("passwd=\n")])),
+    "error: there is no user `bo` on the host, and a `knownHost` does not create one"
+  )
+  val homeless = "passwd=bo:x:1002:1002::/home/bo:/bin/sh\nhome=no\nfile=/home/bo/.ssh/known_hosts\ndir=absent\nkeys=absent\n"
+  assertEq(planned(deltaOf(p, n, [printed(homeless)])), "error: the home directory `/home/bo` of `bo` does not exist")
+  // A `user` or a `directory` still to apply before it makes them.
+  for maker in [node("user", "bo", 1), node("directory", "/home/bo", 1)]
+    val g = graphOf([maker, n])
+    val ctx = contextOn("debian12", g)
+    ctx.toApply += maker.id
+    assertEq(planned(deltaOf(p, n, [printed(homeless)], ctx)), "~ 1 key added (no home `/home/bo` yet)")
+  val user = node("user", "bo", 1)
+  val g = graphOf([user, n])
+  val ctx = contextOn("debian12", g)
+  ctx.toApply += user.id
+  assertEq(planned(deltaOf(p, n, [printed("passwd=\n")], ctx)), "~ 1 key added (no user `bo` yet)")
+  // On the stub host, `bo`'s home does not exist.
+  val dir = sshHost("hosts-homeless")
+  assertEq(
+    lineShown(dir, graphOf([n])),
+    " x knownHost github.com user=bo cannot be planned: the home directory `/T/home/bo` of `bo` does not exist"
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("the host's own known_hosts: its probe and step, made 0644 for root, an existing one keeping its owner and mode")
+hostsSystem()
+  val p = KnownHostProvider()
+  val n = kh("github.com", StrV(hostKey), 1, [])
+  assertGolden("known-host-probe.txt", probeText(p, n))
+  val absent = "file=/etc/ssh/ssh_known_hosts\ndir=755 root root\nkeys=absent\n"
+  val d = deltaOf(p, n, [printed(absent)])
+  assertEq(planned(d), "~ 1 key added")
+  assertGolden("known-host-step.txt", stepsText(p, n, d))
+  val held = s"file=/etc/ssh/ssh_known_hosts\ndir=755 root root\nkeys=640 root ssh\nsum=1 2\n--\ngitlab.com $otherKey\n"
+  val kept = deltaOf(p, n, [printed(held)])
+  assertEq(planned(kept), "~ 1 key added")
+  assertGolden("known-host-step-kept.txt", stepsText(p, n, kept))
+  // The host's file is never a change of ownership or mode.
+  val same = s"file=/etc/ssh/ssh_known_hosts\ndir=700 ana ana\nkeys=666 ana ana\nsum=1 2\n--\ngithub.com $hostKey\n"
+  assertEq(planned(deltaOf(p, n, [printed(same)])), "=")
+  assertEq(
+    planned(deltaOf(p, n, [printed("file=/etc/ssh/ssh_known_hosts\ndir=link\nkeys=absent\n")])),
+    "error: `/etc/ssh` is a symlink, which fettle does not write through"
+  )
+  assertEq(
+    planned(deltaOf(p, n, [printed("file=/etc/ssh/ssh_known_hosts\ndir=755 root root\nkeys=link\n")])),
+    "error: `/etc/ssh/ssh_known_hosts` is a symlink, which fettle does not write through"
+  )
+  assertEq(planned(deltaOf(p, n, [Output(1, "", "boom")])), "error: the probe failed with status 1: boom")
+
+@test("a file changed after the plan fails the step and is left as it is")
+hostsRace()
+  val (dir, f) = hostsHost("hosts-race", s"gitlab.com $otherKey\n")
+  val e = stubEngine(dir, StubTransport(dir))
+  val p = stubPlan(e, graphOf([kh("github.com", StrV(hostKey))]), "debian12")
+  _ = fs.writeText(f, s"gitlab.com $otherKey\n# edited\n")
+  assertEq(outcomesOf(e.apply(p)), "failed")
+  assertEq(textAt(f), s"gitlab.com $otherKey\n# edited\n")
+  _ = fs.removeDirAll(dir)
+
+@test("what the provider refuses of computed fields, as `fettle check` refuses them written out")
+hostsComputed()
+  val p = KnownHostProvider()
+  val bad = [
+    kh("GitHub.com", StrV(hostKey)),
+    kh("github.com", StrV(hostKey), 1, [("port", IntV(0))]),
+    kh("github.com", StrV("ssh-ed25519 AAAA")),
+    kh("github.com", StrV("-----BEGIN OPENSSH PRIVATE KEY-----")),
+    kh("github.com", StrV(s"gitlab.com $hostKey")),
+    kh("github.com", ListV([])),
+    kh("github.com", IntV(3)),
+    node("knownHost", "github.com", 1, [("user", StrV("ana"))]),
+    kh("github.com", StrV(hostKey), 1, [("user", StrV("a b"))])
+  ]
+  assertEq(
+    bad.map(b -> planned(deltaOf(p, b, [printed("passwd=\n")]))),
+    [
+      "error: a `knownHost` is titled by the host as `ssh` is given it (`github.com`, `203.0.113.10`), its port in `port`, in lower case as `ssh` looks it up: `github.com`",
+      "error: `port` is a TCP port, 1 to 65535, and this is 0",
+      "error: the key of `key` is not an `ssh-ed25519` key; was it cut short, or copied from another key?",
+      "error: `key` is a private key; give the host's public key, as `ssh-keyscan` prints it",
+      "error: `key` holds a line for `gitlab.com`, and this `knownHost` is `github.com`",
+      "error: `key` holds no key; give the host's public key, as `ssh-keyscan` prints it",
+      "error: `key` is a public key or a list of them, not `3`",
+      "error: a `knownHost` needs the field `key`",
+      "error: `a b` is not a user or group name: a letter or `_`, then letters, digits, `_`, `.` or `-`, at most 32"
+    ]
+  )
+
+// --- in the graph and the language -----------------------------------------------------------------
+
+@test("a known host is its host, its user and its port: the same host for two users or ports is two")
+hostsIdentity()
+  val b = GraphBuilder()
+  b.add(kh("github.com", StrV(hostKey), 1, []))
+  b.add(kh("github.com", StrV(hostKey), 2))
+  b.add(kh("github.com", StrV(hostKey), 3, [("user", StrV("ana")), ("port", IntV(2222))]))
+  b.add(kh("github.com", StrV(hostKey), 4, [("port", IntV(22))]))
+  b.add(kh("github.com", StrV(otherKey), 5))
+  val g = b.finish()
+  assertEq(
+    g.nodes.map(n -> n.id.shown).mkString("\n"),
+    "knownHost github.com\nknownHost github.com user=ana\nknownHost github.com user=ana port=2222"
+  )
+  // Port 22 is the port left out: the fourth is the first again.
+  assertEq(
+    errorsOf(b),
+    "4 E0401 `knownHost github.com` is declared twice with different fields; 5 E0401 `knownHost github.com user=ana` is declared twice with different fields"
+  )
+
+@test("a known host comes after its user and the directory of its file; a git checkout of its server after it")
+hostsOrder()
+  val g = graphOf(
+    [
+      kh("github.com", StrV(hostKey), 1, [("user", StrV("deploy"))]),
+      node("user", "deploy", 2, [("home", StrV("/srv/deploy"))]),
+      node("directory", "/srv/deploy/.ssh", 3)
+    ]
+  )
+  assertEq(g.nodes.map(n -> n.id.kind).mkString(" "), "user directory knownHost")
+  assertEq(
+    graphOf(
+      [kh("github.com", StrV(hostKey), 1, []), node("directory", "/etc/ssh", 2)]
+    ).nodes.map(n -> n.id.kind).mkString(" "),
+    "directory knownHost"
+  )
+  // A checkout from the server comes after the server's keys, whatever the order declared.
+  val checkout = (repo: string, host: string, more: List[(string, Value)]) ->
+    graphOf([node("gitCheckout", "/srv/app", 1, [("repo", StrV(repo))]), kh(host, StrV(hostKey), 2, more)]).nodes.map(
+      n -> n.id.kind
+    ).mkString(" ")
+  assertEq(checkout("git@github.com:acme/app.git", "github.com", []), "knownHost gitCheckout")
+  assertEq(
+    checkout("ssh://git@github.com/acme/app.git", "github.com", [("user", StrV("deploy"))]),
+    "knownHost gitCheckout"
+  )
+  assertEq(
+    checkout("ssh://git@git.example.com:2222/app.git", "git.example.com", [("port", IntV(2222))]),
+    "knownHost gitCheckout"
+  )
+  assertEq(checkout("ssh://git@git.example.com:2222/app.git", "git.example.com", []), "gitCheckout knownHost")
+  assertEq(checkout("https://github.com/acme/app.git", "github.com", []), "gitCheckout knownHost")
+  assertEq(checkout("git@gitlab.com:acme/app.git", "github.com", []), "gitCheckout knownHost")
+  assertEq(
+    checkout("git@github.com:acme/app.git", "github.com", [("present", BoolV(false))]),
+    "gitCheckout knownHost"
+  )
+
+@test("the server of a git repository, as known_hosts names it")
+repoServers()
+  assertEq(repoServer("git@github.com:acme/app.git"), Some("github.com"))
+  assertEq(repoServer("github.com:acme/app.git"), Some("github.com"))
+  assertEq(repoServer("ssh://git@github.com/acme/app.git"), Some("github.com"))
+  assertEq(repoServer("ssh://GitHub.com/acme/app.git"), Some("github.com"))
+  assertEq(repoServer("git+ssh://git@github.com/acme/app.git"), Some("github.com"))
+  assertEq(repoServer("ssh://git@git.example.com:2222/app.git"), Some("[git.example.com]:2222"))
+  assertEq(repoServer("ssh://git@git.example.com:22/app.git"), Some("git.example.com"))
+  assertEq(repoServer("ssh://git@[2001:db8::1]:2222/app.git"), Some("[2001:db8::1]:2222"))
+  assertEq(repoServer("https://github.com/acme/app.git"), None)
+  assertEq(repoServer("file:///srv/repo.git"), None)
+  assertEq(repoServer("/srv/repo.git"), None)
+  assertEq(repoServer("./repo:x"), None)
+
+@test("a `file` declaring the known_hosts whole beside a known host is E0364; one of only attributes goes first")
+hostsFileConflict()
+  val keys = (file: Node, user: List[(string, Value)]) ->
+    val b = GraphBuilder()
+    b.add(kh("github.com", StrV(hostKey), 1, user))
+    b.add(file)
+    _ = b.finish()
+    errorsOf(b)
+  assertEq(
+    keys(node("file", "/etc/ssh/ssh_known_hosts", 2, [("content", StrV(""))]), []),
+    "1 E0364 `knownHost github.com` edits the keys of a host in /etc/ssh/ssh_known_hosts, which `file /etc/ssh/ssh_known_hosts` declares whole"
+  )
+  assertEq(
+    keys(node("file", "/home/ana/.ssh/known_hosts", 2, [("content", StrV(""))]), [("user", StrV("ana"))]),
+    "1 E0364 `knownHost github.com user=ana` edits the keys of a host in /home/ana/.ssh/known_hosts, which `file /home/ana/.ssh/known_hosts` declares whole"
+  )
+  assertEq(
+    keys(node("file", "/etc/ssh/ssh_known_hosts", 2, [("content", StrV("")), ("present", BoolV(false))]), []),
+    ""
+  )
+  assertEq(keys(node("file", "/etc/ssh/ssh_known_hosts", 2, [("content", StrV(""))]), [("user", StrV("ana"))]), "")
+  val g = graphOf(
+    [kh("github.com", StrV(hostKey), 1, []), node("file", "/etc/ssh/ssh_known_hosts", 2, [("mode", ModeV(0o644))])]
+  )
+  assertEq(g.nodes.map(n -> n.id.kind).mkString(" "), "file knownHost")
+
+@test("what the checker refuses of a `knownHost`, and its identity in a role")
+hostsChecked()
+  val head = ["role r(k: string)", "  knownHost \"github.com\""]
+  val cases = [
+    head ++ ["    port = 2222"],
+    ["role r()", "  knownHost \"GitHub.com\"", s"    key = \"$hostKey\""],
+    ["role r()", "  knownHost \"[git.example.com]:2222\"", s"    key = \"$hostKey\""],
+    head ++ ["    key = k", "    port = 0"],
+    head ++ ["    key = k", "    port = -1"],
+    head ++ ["    key = \"ssh-ed25519\""],
+    head ++ ["    key = \"-----BEGIN OPENSSH PRIVATE KEY-----\""],
+    head ++ [s"    key = \"gitlab.com $hostKey\""],
+    head ++ [s"    key = [\"$hostKey\", \"ssh-rsa\"]"],
+    head ++ ["    key = k", "    present = false"],
+    head ++ ["    key = 3"],
+    head ++ ["    key = k", "    user = 3"],
+    [
+      "role r()",
+      "  knownHost \"github.com\"",
+      s"    key = \"$hostKey\"",
+      "  knownHost \"github.com\"",
+      s"    key = \"$otherKey\""
+    ]
+  ]
+  assertEq(
+    cases.map(c -> errorsIn(c)),
+    [
+      "main.fettle:2:3 E0245 a `knownHost` needs the field `key`",
+      "main.fettle:2:13 E0360 a `knownHost` is titled by the host as `ssh` is given it (`github.com`, `203.0.113.10`), its port in `port`, in lower case as `ssh` looks it up: `github.com`",
+      "main.fettle:2:13 E0360 a `knownHost` is titled by the host as `ssh` is given it (`github.com`, `203.0.113.10`), its port in `port`, and `[git.example.com]:2222` holds a port: write the host alone and give `port`",
+      "main.fettle:4:5 E0361 `port` is a TCP port, 1 to 65535, and this is 0",
+      "main.fettle:4:5 E0361 `port` is a TCP port, 1 to 65535, and this is -1",
+      "main.fettle:3:11 E0362 `key` has no key after its type `ssh-ed25519`",
+      "main.fettle:3:11 E0363 `key` is a private key; give the host's public key, as `ssh-keyscan` prints it",
+      "main.fettle:3:11 E0362 `key` holds a line for `gitlab.com`, and this `knownHost` is `github.com`",
+      "main.fettle:3:11 E0362 `key` has no key after its type `ssh-rsa`",
+      "main.fettle:3:5 E0365 a `knownHost` with `present = false` removes every key of the host, and takes no `key`",
+      "main.fettle:3:11 E0207 the field `key` of `knownHost` is a `string or [string]`, but this is an `int`",
+      "main.fettle:4:12 E0207 the field `user` of `knownHost` is a `string`, but this is an `int`",
+      "main.fettle:4:3 E0218 `knownHost github.com` is declared twice in this role with different fields"
+    ]
+  )
+  // Every field, computed ones, ssh-keyscan's lines, and one host for two users and two ports.
+  assertEq(
+    errorsIn(
+      [
+        "role r(k: string, u: string)",
+        "  knownHost \"github.com\"",
+        s"    key = \"\"\"",
+        "      # github.com:22 SSH-2.0-babeld",
+        s"      github.com $hostKey",
+        s"      github.com $otherKey",
+        "      \"\"\"",
+        "  knownHost \"github.com\"",
+        s"    key = [\"$hostKey\", k]",
+        "    user = \"deploy\"",
+        "  knownHost \"github.com\"",
+        "    key = k",
+        "    user = u",
+        "  knownHost \"git.example.com\"",
+        s"    key = \"[git.example.com]:2222 $hostKey\"",
+        "    port = 2222",
+        "  knownHost \"old.example.com\"",
+        "    present = false"
+      ]
+    ),
+    ""
+  )
+
+@test("a `knownHost` in the language: its name shows its user and port, its edge its user")
+hostsInLanguage()
+  assertEq(
+    graphText(
+      [
+        "role r()",
+        "  user \"deploy\"",
+        "  knownHost \"git.example.com\"",
+        s"    key = \"$hostKey\"",
+        "    user = \"deploy\"",
+        "    port = 2222"
+      ]
+    ),
+    s"1. user \"deploy\"\n2. knownHost \"git.example.com\"\n     key = \"$hostKey\"\n     port = 2222\n     user = \"deploy\"\nedges:\n  user deploy -> knownHost git.example.com user=deploy port=2222: its `user` names it\n"
+  )

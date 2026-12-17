@@ -1,0 +1,252 @@
+module dev.avinlang.fettle.engine
+
+import dev.avinlang.fettle.graph.{IntV, ListV, Node, ResourceId, StrV, removal, systemKnownHosts}
+
+import dev.avinlang.fettle.kinds.{
+  KeyLine, declaredHostKeys, hostLineOf, hostNameIs, knownHostError, knownHostName, knownHostPortError
+}
+
+import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
+
+// The provider of `knownHost`, Ansible's `known_hosts` (decision 285): the keys of one SSH server in
+// a `known_hosts` file, whose other lines are not the program's. The file is `~/.ssh/known_hosts` of
+// `user` (its home from the host's entry, `getent`), else the host's `/etc/ssh/ssh_known_hosts`. The
+// server is named as `ssh` looks it up: the host alone on port 22, else `[host]:port`. It edits on
+// the control machine, as an `authorizedKey` does: the probe sends the file's text, the keys are made
+// in it as swaps of whole lines, shown as hunks, and the step writes the text back while the file
+// still has the checksum the probe read.
+//
+// The declared keys are the server's keys whole. Present: a line naming the server, written out or
+// hashed (`HashKnownHosts`), whose key is declared is kept, the first one of each key; any other
+// naming it is removed, or, where it names other hosts too, loses the server's name; each declared
+// key no line holds is added at the end, as `<name> <type> <key> [comment]`, ending as the file's last
+// line that ends does. Absent: every line naming the server is removed, or loses its name. Lines
+// marked `@cert-authority` or `@revoked`, patterns (`*.example.com`), comments and every other line
+// are never touched. A user's file is made when missing, and `~/.ssh` too, as an `authorizedKey`'s
+// are: owned by the user and its primary group, modes 0700 and 0600, given them again on a write, and
+// either of another owner or mode is a change. The host's file is made 0644 owned by root, and
+// `/etc/ssh` 0755 when missing; an existing one keeps its owner and mode. A symlink at `~/.ssh` or
+// at the file is refused.
+
+// What a `knownHost` declares: the name its lines give the server, its keys, its user (empty for
+// the host's file), and whether it is present.
+private data WantedHost(name: string, keys: Vector[KeyLine], user: string, present: bool)
+
+private wantedHost(node: Node) -> Result[WantedHost, string]
+  knownHostError(node.id.title) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val port = node.field("port") match
+    Some(IntV(n)) -> n
+    _ -> 22
+  knownHostPortError(port) match
+    Some(e) -> return Err(e)
+    None -> ()
+  val name = knownHostName(node.id.title, port)
+  val on = present(node)
+  val texts: Vector[string] = node.field("key") match
+    None -> []
+    Some(StrV(t)) -> [t]
+    Some(ListV(items)) ->
+      val out = Buffer[string]()
+      for item in items
+        item match
+          StrV(t) -> out += t
+          other -> return Err(s"`key` holds public keys, not `${other.shown}`")
+      out.toVector
+    Some(other) -> return Err(s"`key` is a public key or a list of them, not `${other.shown}`")
+  if !on && node.field("key").isDefined
+    return Err("a `knownHost` with `present = false` removes every key of the host, and takes no `key`")
+  if on && node.field("key").isEmpty then return Err("a `knownHost` needs the field `key`")
+  val keys: Vector[KeyLine] = if !on then []
+  else declaredHostKeys(texts, name) match
+    Ok(ks) -> ks
+    Err((_, why)) -> return Err(why)
+  val user = text(node, "user").getOrElse("")
+  if user.nonEmpty
+    _ = accountName(user)?
+  Ok(WantedHost(name, keys, user, on))
+
+// The lines that set `f` to the file and `d` to its directory: with a user, whose entry is `$e`, `h`
+// to its home and the file its `~/.ssh/known_hosts`; else the host's own.
+private val hostsPlace: string =
+  "if [ -n \"$n\" ]; then\n"
+    + "  h=$(printf '%s\\n' \"$e\" | cut -d: -f6)\n"
+    + "  d=\"$h/.ssh\"; f=\"$d/known_hosts\"\n"
+    + s"else d=/etc/ssh; f=$systemKnownHosts; fi\n"
+
+// The probe of the file of the user `user` (empty for the host's): with a user, `passwd=` with its
+// entry (empty when there is none) and `home=yes` or `home=no`; then `file=` the file, `dir=` and
+// `keys=` the mode, owner and group of its directory and of the file (or `absent`, `link`, `other`),
+// and for a file `sum=` its `cksum` and after `--` its text.
+private hostsProbe(user: string) -> Result[Command, string]
+  val out = StringWriter()
+  out.write(s"n=${quote(user)?}\n")
+  out.write("if [ -n \"$n\" ]; then\n")
+  out.write(entryLines("passwd"))
+  out.write("  if [ -z \"$e\" ]; then echo passwd=; exit 0; fi\n")
+  out.write("  printf 'passwd=%s\\n' \"$e\"\nfi\n")
+  out.write(hostsPlace)
+  out.write("if [ -n \"$n\" ]; then if [ -d \"$h\" ]; then echo home=yes; else echo home=no; fi; fi\n")
+  out.write("printf 'file=%s\\n' \"$f\"\n")
+  out.write("if [ -L \"$d\" ]; then echo dir=link\n")
+  out.write(s"elif [ -d \"$$d\" ]; then printf 'dir=%s\\n' \"$$(${statLine("\"$d\"")})\"\n")
+  out.write("elif [ -e \"$d\" ]; then echo dir=other\nelse echo dir=absent; fi\n")
+  out.write("if [ -L \"$f\" ]; then echo keys=link\n")
+  out.write(s"elif [ -f \"$$f\" ]; then printf 'keys=%s\\n' \"$$(${statLine("\"$f\"")})\"\n")
+  out.write("  echo \"sum=$(cksum <\"$f\")\"; echo --; cat \"$f\"\n")
+  out.write("elif [ -e \"$f\" ]; then echo keys=other\nelse echo keys=absent; fi")
+  Ok(Shell(out.text))
+
+// `names`, the host names of a line, without the ones that are `name`, written out or hashed.
+private namesWithout(names: Vector[string], name: string) -> Vector[string] = names.filter(n -> !hostNameIs(n, name))
+
+// The swaps the server's keys `w` make in `text`, and what they do in words; none when the file
+// already holds them as declared.
+private hostsChange(w: WantedHost, text: string) -> (Vector[Swap], string)
+  val lines = iniLines(text)
+  val out = Buffer[Swap]()
+  val held = Buffer[KeyLine]()
+  var removed = 0
+  for l in lines
+    val found = hostLineOf(l.text).filter(h -> h.marker.isEmpty && h.names.exists(n -> hostNameIs(n, w.name)))
+    if found.isEmpty then continue
+    val h = found.get
+    if w.present && w.keys.exists(k -> k.sameKey(h.key)) && !held.exists(k -> k.sameKey(h.key))
+      held += h.key
+      continue
+    removed += 1
+    val others = namesWithout(h.names, w.name)
+    // A line naming other hosts too stays for them, without the server, written as fettle writes one.
+    if others.isEmpty then out += Swap(l.start, l.next, "")
+    else out += Swap(l.start, l.start + l.text.byteLength, s"${others.mkString(",")} ${h.key.text}")
+  val missing = w.keys.filter(k -> !held.exists(h -> h.sameKey(k)))
+  if missing.nonEmpty
+    var eol = "\n"
+    for l in lines
+      if l.ended then eol = if text.slice(l.start, l.next).endsWith("\r\n") then "\r\n" else "\n"
+    val end = text.byteLength
+    val added = missing.map(k -> s"${w.name} ${k.text}$eol").mkString("")
+    val lead = if lines.isEmpty || lines(lines.length - 1).ended then "" else eol
+    out += Swap(end, end, lead + added)
+  val words = Buffer[string]()
+  if missing.nonEmpty then words += keysWord(missing.length, "added")
+  if removed > 0 then words += keysWord(removed, "removed")
+  (out.toVector, words.mkString(", "))
+
+// `n` keys and what was done with them: `1 key added`, `2 keys removed`.
+private keysWord(n: int, done: string) -> string = if n == 1 then s"1 key $done" else s"$n keys $done"
+
+class KnownHostProvider(): Provider
+  override steady(node: Node) -> bool = true
+
+  override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
+    val w = wantedHost(node)?
+    Ok([hostsProbe(w.user)?])
+
+  override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val p = accountProbed(outputs)?
+    val w = wantedHost(node)?
+    var owner = "root"
+    if w.user.nonEmpty
+      val entry = p.value("passwd")
+      if entry.isEmpty
+        if !w.present then return Ok(Delta(InSync, "", [], None, p))
+        val none = s"there is no user `${w.user}` on the host, and a `knownHost` does not create one"
+        leftToEarlier(node, ctx, userLack(w.user), none)?
+        return Ok(
+          Delta(Modify, s"${keysWord(w.keys.length, "added")} (no user `${w.user}` yet)", [], None, p)
+        )
+      val user = passwdEntry(entry)?
+      owner = user.name
+      if p.value("home") != "yes"
+        if !w.present then return Ok(Delta(InSync, "", [], None, p))
+        val lack = Lack(
+          s"there is no home directory `${user.home}`",
+          n -> !removal(n) && (n.id == ResourceId("user", w.user) || n.id == ResourceId("directory", user.home))
+        )
+        leftToEarlier(node, ctx, lack, s"the home directory `${user.home}` of `${w.user}` does not exist")?
+        return Ok(Delta(Modify, s"${keysWord(w.keys.length, "added")} (no home `${user.home}` yet)", [], None, p))
+    val file = p.value("file")
+    val dir = dirOf(file)
+    val dirAttrs = p.value("dir")
+    val keys = p.value("keys")
+    if dirAttrs == "link" then return Err(s"`$dir` is a symlink, which fettle does not write through")
+    if dirAttrs == "other" then return Err(s"`$dir` is not a directory")
+    if keys == "link" then return Err(s"`$file` is a symlink, which fettle does not write through")
+    if keys == "other" then return Err(s"`$file` is not a file")
+    if !w.present && keys == "absent" then return Ok(Delta(InSync, "", [], None, p))
+    val text = keysText(p)?
+    val (swaps, words) = hostsChange(w, text)
+    val attrsWrong = w.present && w.user.nonEmpty && (
+      (dirAttrs != "absent" && !ownedAs(dirAttrs, "700", owner)) || (keys != "absent" && !ownedAs(keys, "600", owner))
+    )
+    if swaps.isEmpty && !attrsWrong then return Ok(Delta(InSync, "", [], None, p))
+    val changes = Buffer[FieldChange]()
+    var hunks: Vector[string] = []
+    if swaps.nonEmpty
+      val (h, lines) = swapHunks(text, swaps)
+      hunks = h
+      for (was, now) in lines
+        changes += FieldChange("text", was, now)
+    val said = Buffer[string]()
+    if words.nonEmpty then said += words
+    if attrsWrong
+      changes += FieldChange("ownership", "ownership and modes", "0700/0600 owned by the user")
+      said += "ownership and modes"
+    Ok(Delta(Modify, said.mkString(", "), changes.toVector, None, p, hunks))
+
+  override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
+    val w = wantedHost(node)?
+    val text = keysText(delta.current)?
+    val (swaps, _) = hostsChange(w, text)
+    val whose = if w.user.isEmpty then "the host" else w.user
+    Ok(
+      [
+        Step(
+          hostsWrite(w.user, delta.current.value("sum"), delta.current.value("keys"))?,
+          swapped(text, swaps).utf8,
+          s"write the known hosts of $whose"
+        )
+      ]
+    )
+
+// The script writing standard input as the `known_hosts` of `user` (empty: the host's), while the
+// file still has the checksum `sum` (empty: while it is absent). A user's `~/.ssh` is made if missing
+// and, as that directory, owned by the user and its primary group, mode 0700, the file staged beside
+// its place given that owner and mode 0600. The host's `/etc/ssh` is made 0755 if missing, and the
+// file given the owner, group and mode `attrs` the probe found (`<mode> <owner> <group>`), or root's
+// and 0644 for a new one. Then the staged file is moved over the file.
+private hostsWrite(user: string, sum: string, attrs: string) -> Result[string, string]
+  val out = StringWriter()
+  out.write(s"n=${quote(user)?}\n")
+  out.write(s"s=${quote(sum)?}\n")
+  out.write("if [ -n \"$n\" ]; then\n")
+  out.write(entryLines("passwd"))
+  out.write("  if [ -z \"$e\" ]; then echo \"fettle: there is no user $n\" >&2; exit 1; fi\nfi\n")
+  out.write(hostsPlace)
+  out.write("if [ -L \"$d\" ]; then echo \"fettle: $d is a symlink\" >&2; exit 1; fi\n")
+  out.write("if [ -n \"$n\" ]; then\n")
+  out.write("  if [ ! -d \"$h\" ]; then echo \"fettle: the home directory of $n does not exist\" >&2; exit 1; fi\n")
+  out.write("  g=$(id -gn \"$n\")\n")
+  out.write("  if [ ! -d \"$d\" ]; then mkdir \"$d\"; fi\n")
+  out.write("  chown -h \"$n:$g\" \"$d\"\n")
+  out.write("  chmod 0700 \"$d\"\n")
+  out.write("elif [ ! -d \"$d\" ]; then mkdir -m 0755 \"$d\"; fi\n")
+  out.write("if [ -L \"$f\" ]; then echo \"fettle: $f is a symlink\" >&2; exit 1; fi\n")
+  out.write("if [ -f \"$f\" ]; then c=$(cksum <\"$f\"); else c=; fi\n")
+  out.write("if [ \"$c\" != \"$s\" ]; then echo 'knownHost: the file changed after it was read' >&2; exit 1; fi\n")
+  out.write("t=$(mktemp \"$d/.fettle.XXXXXX\")\n")
+  out.write("trap 'rm -f \"$t\"' EXIT\n")
+  out.write("cat >\"$t\"\n")
+  if user.nonEmpty
+    out.write("chown \"$n:$g\" \"$t\"\n")
+    out.write("chmod 0600 \"$t\"\n")
+  else
+    val words = attrs.split(' ').filter(w -> w.nonEmpty).toVector
+    val (mode, own, grp) = if words.length == 3 then (words(0), words(1), words(2)) else ("644", "root", "root")
+    out.write(s"chown ${quote(own)?}:${quote(grp)?} \"$$t\"\n")
+    out.write(s"chmod ${quote("0" + mode)?} \"$$t\"\n")
+  out.write("mv -f \"$t\" \"$f\"\n")
+  out.write("trap - EXIT\n")
+  Ok(script(out.text))

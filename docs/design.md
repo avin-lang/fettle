@@ -628,7 +628,8 @@ before acting on it, because an earlier resource may have changed it (a package 
 | `group` | name | `present`, `gid`, `system` |
 | `groupMember` | group and user | `user`, `present`; one user in one group, the group's other members and the user's other groups not the program's (266) |
 | `authorizedKey` | user and key | `key` (one public key line), `options`, `path` (another file), `present`; one key of `authorized_keys`, the rest not the program's (245) |
-| `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present` |
+| `knownHost` | host (and `user`, `port`) | `key` (one host key, a list, or `ssh-keyscan`'s lines; required unless absent), `port` (`22`), `user` (that user's `~/.ssh/known_hosts`; none: `/etc/ssh/ssh_known_hosts`), `present`; the server's keys whole, the file's other lines not the program's (285) |
+| `file` | path | `content` (string or secret), `source` (local file), `owner`, `group`, `mode`, `validate`, `present`; with neither `content` nor `source`, made empty when missing and its content never changed, Ansible's `touch` (287) |
 | `directory` | path | `owner`, `group`, `mode`, `present`, `source` (copy a local tree, 163–165) with `fileMode`, `purge` (remove undeclared entries, off by default, 166–168), `recurse` (hand `owner`, `group`, `mode` and `fileMode` down to all it holds, off by default, 252) |
 | `symlink` | path | `target`, `present` |
 | `lineInFile` | path and line | `line`, `replaces` (anchored regex), `insertAfter`/`insertBefore` or `atStart` (239), `validate`, `present` |
@@ -644,7 +645,7 @@ before acting on it, because an earlier resource may have changed it (a package 
 | `nodeModules` | a Node.js project's directory | `dev`, `owner`, `present`; `npm ci` from the lock file (256) |
 | `npmPackage` | name | `version` (exact or `latest`), `present`; installed for the whole host (256) |
 | `command` | name | `run`, and one of `creates`, `removes`, `unless`, `onlyIf`, or `on … -> run`; `always = true` says so; `okStatus` (`[0]`), `failIfOutputHas` |
-| `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, any 2xx), `contains`; `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
+| `waitFor` | `port <n>`, an `http(s)://` URL, or a path | `address` (a port's host, `127.0.0.1`), `status` (a URL's, one or a list; any 2xx), `contains`, `insecure` (an `https` URL's certificate unverified, 286); `timeout` (`5m`) and `delay` (`1s`) bound and pace the wait (235) |
 | `sysctl` | key | `value`, `present`; the running value and a drop-in in `/etc/sysctl.d` (236) |
 | `hostname` | the name | the running name and `/etc/hostname` (236) |
 | `timezone` | the zone | `/etc/localtime` and Debian's `/etc/timezone` (236) |
@@ -4845,3 +4846,59 @@ user.
     `remove` is evaluated only for this. `present = false` written on a resource of a kind without
     `remove` is E0372 at its line, its help naming `remove` and `exists`; a computed `false` leaves
     the resource unplanned in the same words.
+285. **The keys of an SSH server: the kind `knownHost`, Ansible's `known_hosts`** (user, 2026-12-16).
+    (a) **Shape**: `knownHost "github.com"` with `key = "ssh-ed25519 AAAA…"`; `key` is one host key,
+    a list of them, or lines as `ssh-keyscan` prints them (`github.com ssh-ed25519 AAAA…`, whose
+    host names must include the server; blank lines and `#` comments skipped), so the frequent form
+    is a paste. There is no key scan and no trust on first use: the program pins the key. `port`
+    (`22`) names the server `[host]:port` as `ssh` looks it up; `user = "deploy"` edits that user's
+    `~/.ssh/known_hosts`, else the host's `/etc/ssh/ssh_known_hosts`. The title is the host as `ssh`
+    is given it, in lower case, with no port, pattern or hashing (`E0360`); `port` is 1 to 65535
+    (`E0361`); a key that is not a public host key is `E0362`, a private one `E0363`; `key` is
+    required (`E0245`) unless `present = false`, which removes every key of the server and takes
+    none (`E0365`). (b) **Identity**: the host, the user and the port, named like a program's own
+    kind's `key` parameters (268): `knownHost github.com`, `knownHost github.com user=deploy
+    port=2222`; port 22 is the port left out. (c) **The declared keys are the server's whole** in
+    that file: a line naming the server, written out or hashed (`|1|salt|hash`, the HMAC-SHA1 of the
+    name, as `HashKnownHosts` writes it), whose key is declared is kept as it is, the first of each
+    key; any other line naming it is removed, or, when it names other hosts too, loses the server's
+    name and keeps the rest. Each declared key no line holds is added at the end, `<name> <type>
+    <key> [comment]`, written out (fettle does not hash: the program names the host anyway). So a
+    hashed line of a declared key is left alone and a hashed line of another key is removed, which
+    is what pinning means: a stale key is the risk the kind exists to remove. Lines marked
+    `@cert-authority` or `@revoked`, patterns, comments and other servers' lines are never touched.
+    (d) **Editing** is an `authorizedKey`'s (245): the probe sends the file and its checksum, the
+    edit is made on the control machine as line swaps shown as hunks (`~ knownHost github.com 1 key
+    added, 1 key removed`), and the step writes while the checksum still holds. A user's file and
+    `~/.ssh` are made as 245's are, owned by the user, 0600 and 0700, and either with another owner
+    or mode is a change; the host's file is made 0644 root's (and `/etc/ssh` 0755 when missing), and
+    an existing one keeps its owner and mode, which a `file` of that path may manage. A user that
+    does not exist, or whose home does not, is left to a `user` or `directory` still to apply before
+    it, else cannot be planned. (e) **Order**: after the `user` it names and the directory holding
+    the file; a `file` of that path declaring only attributes goes first, one declaring its content
+    is `E0364` (both positions shown). A `gitCheckout` whose `repo` is on that server (`ssh://`,
+    `git+ssh://`, scp's `git@host:path`, with its port) comes after it, as after 259's credentials,
+    whatever its user: the order costs nothing when the file is another account's.
+286. **A `waitFor` URL takes a list of statuses and `insecure`** (user, 2026-12-16; extends 235).
+    The URL stays the title, as 235 decided, so a health check is still one line
+    (`waitFor "http://127.0.0.1:3000/health"`); there is no `url` field. (a) `status` is one status or
+    a list, any of which holds (`status = [200, 401]`); each is 100 to 599 (`E0298`), and an empty
+    list is `E0366`. (b) `insecure = true` fetches an `https://` URL without verifying its
+    certificate (`curl -k`, `wget --no-check-certificate`), for a service on the host with a
+    self-signed one; on an `http://` URL, a port or a path it is `E0297`. (c) The fetch runs on the
+    host, so `127.0.0.1` is the application there; a host with neither `curl` nor `wget` cannot plan
+    the wait unless a resource before it may install one, and at apply fails naming both and the
+    resource that failed to install it (229), never passing silently.
+287. **Ansible's `file state=touch` is a `file` with neither `content` nor `source`** (user,
+    2026-12-16; confirms 35). Probed: `file "/x" { mode = 0o644 }` on an existing file holding
+    `kept` planned ` ~ file /x mode 0600 -> 0644`, changed the mode in place (the same inode) and left
+    `kept`; on a missing path it made an empty file; a second plan was empty. `content = ""` is a
+    different declaration, the file empty, and plans ` ~ file /x` with the hunk removing `kept`. So
+    no `touch` field is added: the touch is the form that declares no content, its `owner`, `group`
+    and `mode` still managed. Unlike Ansible's, it does not update the time stamps, which would make
+    every run a change.
+288. **A field may take one value or a list of them** (2026-12-16; met by 285's `key` and 286's
+    `status`). The checker's field type `T or [T]` takes a `T` or a `[T]` (`E0207` otherwise, naming
+    `string or [string]`), and a list literal there types its items as `T`. Where a list is the
+    frequent form for some and one value for most, one field serves both, as Ansible's modules
+    accept `key: …` or a list, rather than two fields or a list always written.
