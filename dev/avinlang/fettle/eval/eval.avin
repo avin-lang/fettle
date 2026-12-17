@@ -7,10 +7,13 @@ import dev.avinlang.fettle.shell.{quoteIn}
 
 import dev.avinlang.fettle.check.{
   Names, Unopened, Unreadable, VaultNames, base64Of, base64Text, baseName, builtinData, connectionFields, dirName,
-  intOf, joinPaths, leavesPackage, packageOf, quotedPattern, regexOf, sha256Hex, splitText, templatePath, vaultPath
+  boolOf, digestHex, formEncoded, inNetworkOf, isIpAddress, jsonValueOf, networkOf, saltProblem, sha512Crypt,
+  shellQuoted, textLines, urlEncoded, indentedLine, indentText, intOf, negativeIndent, joinPaths, leavesPackage,
+  packageOf, quotedPattern, regexOf, sha256Hex, splitText, templatePath, vaultPath
 }
 
 import avin.regex.{Match, MatchError, Regex}
+import dev.avinlang.json.{Json}
 
 import dev.avinlang.fettle.kinds.{
   ContentT, FieldType, KindSpec, ListT, MapT, PathT, ReplacementT, StringT, kindNamed, normalAbsolute
@@ -27,8 +30,8 @@ import dev.avinlang.fettle.graph.{
 import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
-  FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindDecl, LambdaE, ListE, LitP, MapE, MatchE,
-  MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
+  FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindDecl, LambdaE, LineP, ListE, LitP, MapE,
+  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, ResourceDecl,
   ResourceS, RoleD, RoleDecl, Scopes, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP, TupleE,
   TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, qualified,
   ProgramKinds, ProgramTypes, shellHoles
@@ -682,6 +685,9 @@ class Evaluator(
         p match
           TextP(t) -> out += StrV(t)
           ExprP(x) -> if mentions(x, ps) then replacementParts(x, ps, env, out) else out += StrV(interpolate([p], env))
+          LineP(x, _) -> if mentions(x, ps) then replacementParts(x, ps, env, out) else out += StrV(
+            interpolate([p], env)
+          )
       BinaryE(_, l, r, _) ->
         replacementParts(l, ps, env, out)
         replacementParts(r, ps, env, out)
@@ -793,7 +799,8 @@ class Evaluator(
       ReE(parts, _) -> StrV(
         parts.map(p -> p match
           TextP(t) -> t
-          ExprP(x) -> quotedPattern(text(expr(x, env)))).mkString("")
+          ExprP(x) -> quotedPattern(text(expr(x, env)))
+          LineP(x, _) -> quotedPattern(text(expr(x, env)))).mkString("")
       )
       NameE(n, s) -> name(n, s, env)
       FieldE(t, f, s) -> fieldOf(expr(t, env), f, s)
@@ -912,6 +919,7 @@ class Evaluator(
       p match
         TextP(t) -> out.write(t)
         ExprP(x) -> out.write(text(expr(x, env)))
+        LineP(x, indent) -> out.write(indentedLine(text(expr(x, env)), indent))
     out.text
 
   // The text of an `sh"…"` form: its literal text as shell, each interpolation quoted for the shell
@@ -938,6 +946,8 @@ class Evaluator(
               Err(e) ->
                 error("E0320", e, x.extent, "not a shell word")
                 return ""
+        // Only a template's text stands an interpolation alone on its line.
+        LineP(_, _) -> ()
     out.text
 
   // The command a `cmd"…"` stands for, as the `cmd(…)` of its words: a word that is one interpolation
@@ -1122,6 +1132,62 @@ class Evaluator(
     (StrV(t), "trim") -> StrV(t.trim)
     (StrV(t), "toLower") -> StrV(t.toLower)
     (StrV(t), "toUpper") -> StrV(t.toUpper)
+    (StrV(t), "indent") -> arg(args, 0, env) match
+      IntV(n) if n >= 0 -> StrV(indentText(t, " ".repeat(int(n))))
+      _ ->
+        error("E0346", negativeIndent, s, "below zero")
+        NoneV
+    (StrV(t), "sha1") -> StrV(digestHex("sha1", t))
+    (StrV(t), "sha512") -> StrV(digestHex("sha512", t))
+    (StrV(t), "md5") -> StrV(digestHex("md5", t))
+    (StrV(t), "shellQuote") -> StrV(shellQuoted(t))
+    (StrV(t), "urlEncode") -> StrV(urlEncoded(t))
+    (StrV(t), "splitLines") -> ListV(textLines(t).map(x -> StrV(x)))
+    (StrV(t), "isIpv4") -> BoolV(isIpAddress(t, 4))
+    (StrV(t), "isIpv6") -> BoolV(isIpAddress(t, 6))
+    (StrV(t), "toBool") -> read(boolOf(t), s, "E0349", "not a bool", b -> BoolV(b))
+    (StrV(t), "network") -> read(networkOf(t), s, "E0348", "not a network", n -> StrV(n))
+    (StrV(t), "inNetwork") -> read(inNetworkOf(t, argText(args, 0, env)), s, "E0348", "not a network", b -> BoolV(b))
+    (StrV(t), "fromJson") -> read(jsonValueOf(t), s, "E0353", "not JSON", j -> fromJson(j))
+    (StrV(t), "passwordHash") ->
+      val salt = argText(args, 0, env)
+      saltProblem(salt) match
+        Some(why) ->
+          error("E0347", why, s, "not a salt")
+          NoneV
+        None -> StrV(sha512Crypt(t, salt))
+    (SecretV(_, _), "passwordHash") ->
+      val salt = argText(args, 0, env)
+      saltProblem(salt) match
+        Some(why) ->
+          error("E0347", why, s, "not a salt")
+          NoneV
+        None -> SecretV("passwordHash", [target, StrV(salt)])
+    // A map's pairs as a query string, as Jinja's `urlencode` writes a dict: a space as `+`.
+    (MapV(es), "urlEncode") -> StrV(es.map((k, v) -> s"${formEncoded(text(k))}=${formEncoded(text(v))}").mkString("&"))
+    (MapV(es), "entries") -> ListV(es.map((k, v) -> RecordV("", [("", k), ("", v)])))
+    (MapV(es), "mergeDeep") -> arg(args, 0, env) match
+      MapV(more) -> MapV(mergedDeep(es, more))
+      _ -> target
+    (ListV(xs), "min") -> if xs.isEmpty then NoneV else sortedBy(xs.map(x -> (x, x))).head
+    (ListV(xs), "max") -> if xs.isEmpty then NoneV else sortedBy(xs.map(x -> (x, x))).last
+    (ListV(xs), "sum") ->
+      var total: long = 0
+      for x in xs
+        x match
+          IntV(n) -> total += n
+          _ -> ()
+      IntV(total)
+    (ListV(xs), "zip") -> arg(args, 0, env) match
+      ListV(ys) -> ListV(xs.zip(ys).map((x, y) -> RecordV("", [("", x), ("", y)])).toList)
+      _ -> NoneV
+    (ListV(xs), "toMap") ->
+      var out: List[(Value, Value)] = []
+      for x in xs
+        x match
+          RecordV("", [(_, k), (_, v)]) -> out = merged(out, [(k, v)])
+          _ -> ()
+      MapV(out)
     (StrV(t), "length") -> IntV(long(t.charCount))
     (StrV(t), "split") -> ListV(splitText(t, argText(args, 0, env)).map(x -> StrV(x)))
     (StrV(t), "replace") -> StrV(t.replace(argText(args, 0, env), argText(args, 1, env)))
@@ -1307,6 +1373,38 @@ class Evaluator(
     for (k, v) in more
       if !es.exists((x, _) -> x == k) then out += (k, v)
     out.toList
+
+  // `es` with `more` merged in, as `merged` does, but where both hold a map at one key, those maps
+  // merged the same way, at any depth.
+  private mergedDeep(es: List[(Value, Value)], more: List[(Value, Value)]) -> List[(Value, Value)]
+    val out = Buffer[(Value, Value)]()
+    for (k, v) in es
+      out += (k, more.find((x, _) -> x == k).map((_, w) -> (v, w) match
+        (MapV(a), MapV(b)) -> MapV(mergedDeep(a, b))
+        _ -> w).getOrElse(v))
+    for (k, v) in more
+      if !es.exists((x, _) -> x == k) then out += (k, v)
+    out.toList
+
+  // What `r`, the reading of a function's text, gives as a value, or its refusal as the error `code`
+  // for this host at the call.
+  private read[T](r: Result[T, string], s: Span, code: string, label: string, value: (T) -> Value) -> Value =
+    r match
+      Ok(x) -> value(x)
+      Err(why) ->
+        error(code, why, s, label)
+        NoneV
+
+  // A JSON document as a `json` value: null `none`, an object a map by string keys in its order.
+  private fromJson(j: Json) -> Value = j match
+    Json.Null -> NoneV
+    Json.Bool(b) -> BoolV(b)
+    Json.Long(n) -> IntV(n)
+    Json.Str(t) -> StrV(t)
+    Json.Arr(xs) -> ListV(xs.toList.map(x -> fromJson(x)))
+    Json.Obj(ms) -> MapV(ms.toList.map((k, x) -> (StrV(k), fromJson(x))))
+    // `jsonValueOf` refuses a document holding a real.
+    Json.Real(_) -> NoneV
 
   // The values of `keyed` in the order of their keys, values with equal keys in their own order.
   private sortedBy(keyed: List[(Value, Value)]) -> List[Value] =
