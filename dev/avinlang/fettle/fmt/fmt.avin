@@ -1,11 +1,11 @@
 module dev.avinlang.fettle.fmt
 
 import dev.avinlang.fettle.syntax.{
-  ActionS, AfterS, AltP, ApplyD, Arg, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment, ConnectD,
-  DataD, Decl, DurationE, Expr, ExprP, LineP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE, KindD, IfS,
-  Import, IntE, IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS, OptionalT, Param,
-  Pattern, ReE, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE, TupleP, TypeExpr,
-  UnaryE, ValD, ValS, VariantP, WildP, WithE, octal, rawText
+  ActionS, AfterS, AltP, ApplyD, Arg, AscribeE, Arm, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, Comment,
+  ConnectD, DataD, Decl, DurationE, Expr, ExprP, LineP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, HostDecl, IfE,
+  KindD, IfS, Import, IntE, IsE, LambdaE, ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, NoneE, OnS,
+  OptionalT, Param, Pattern, ReE, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, TextP, TupleE,
+  TupleP, TypeExpr, UnaryE, ValD, ValS, VariantP, WildP, WithE, octal, rawText
 }
 
 // The canonical text of a file: two spaces a level, nothing aligned, operators spaced. One blank line
@@ -258,7 +258,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         block(x.body, 1)
       ValD(x) ->
         val p = if x.isPrivate then "private " else ""
-        assigned(s"${p}val ${showPattern(x.pattern)} = ", x.value, 0, at)
+        assigned(s"${p}val ${showPattern(x.pattern)}${declared(x.declared)} = ", x.value, 0, at)
       ApplyD(x) ->
         val a = if x.alias.isEmpty then "" else s" as ${x.alias}"
         val head = s"apply ${x.target}$a ->"
@@ -358,7 +358,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
         val bind = if name.isEmpty then "" else s"val $name = "
         line(level, s"$bind${r.kind} ${showExpr(r.title)}", at)
         block(r.body, level + 1)
-      ValS(p, v, _) -> assigned(s"val ${showPattern(p)} = ", v, level, at)
+      ValS(p, t, v, _) -> assigned(s"val ${showPattern(p)}${declared(t)} = ", v, level, at)
       CallS(call, after, name, _) ->
         val bind = if name.isEmpty then "" else s"val $name = "
         val a = if after.isEmpty then "" else s" after ${after.map(e -> showExpr(e)).mkString(", ")}"
@@ -377,7 +377,7 @@ class Printer(val comments: List[Comment], val blankLines: List[int], val traili
           a.body match
             // `pattern -> fail message`, on the arm's line where it fits, else alone on the line
             // under the `->` where it fits there, as an expression arm's value goes.
-            [ValS(WildP(_), f, _)] if f is FailE(_, _) ->
+            [ValS(WildP(_), None, f, _)] if f is FailE(_, _) ->
               val head = s"${showPattern(a.pattern)} ->"
               val shown = showExpr(f)
               val free = !commentWithin(a.span.start.line, f.extent.end.line)
@@ -688,6 +688,9 @@ private showParam(p: Param) -> string
 
 showType(t: TypeExpr) -> string = t.written
 
+// A `val`'s type as written after its pattern, `: T`, or nothing where it has none.
+private declared(t: Option[TypeExpr]) -> string = t.map(x -> s": ${showType(x)}").getOrElse("")
+
 showPattern(p: Pattern) -> string = p match
   WildP(_) -> "_"
   BindP(n, _) -> n
@@ -766,13 +769,15 @@ showExpr(e: Expr) -> string = e match
     _
   ) -> s"${operand(t, 7)} with { ${fields.map(f -> s"${f.name} = ${showExpr(f.value)}").mkString(", ")} }"
   LambdaE(_, body, _) -> s"${lambdaHead(e)}${showExpr(body)}"
+  AscribeE(x, t, _) -> s"(${showExpr(x)}: ${showType(t)})"
   FailE(m, _) -> s"fail ${showExpr(m)}"
   IsE(x, p, _) -> s"${operand(x, 4)} is ${showPattern(p)}"
 
-// A function value's parameters and its `->`, with the space after it: `p -> `, `(a, b) -> `.
+// A function value's parameters and its `->`, with the space after it: `p -> `, `(a, b) -> `,
+// `((a, b)) -> `.
 private lambdaHead(e: Expr) -> string = e match
-  LambdaE([p], _, _) -> s"$p -> "
-  LambdaE(ps, _, _) -> s"(${ps.mkString(", ")}) -> "
+  LambdaE([p], _, _) if !(p is TupleP(_, _)) -> s"${showPattern(p)} -> "
+  LambdaE(ps, _, _) -> s"(${ps.map(p -> showPattern(p)).mkString(", ")}) -> "
   _ -> ""
 
 private showArg(a: Arg) -> string = if a.name.isEmpty then showExpr(a.value) else s"${a.name} = ${showExpr(a.value)}"

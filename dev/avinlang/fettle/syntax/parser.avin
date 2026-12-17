@@ -759,17 +759,30 @@ object Grammar: TokenParsers[Token]
     | name ~ (sym("=") ~> expr) ^^ (match ((n, s), v) -> Arg(n, v, s.through(v.extent)))
     | expr ^^ (e -> Arg("", e, e.extent))
 
-  lazy val lambda: P[Expr] = name ~ (sym("->") ~> expr) ^^ (
-    match ((n, s), body) -> LambdaE([n], body, s.through(body.extent))
+  // `x -> body`, or `(p, q) -> body`. A parameter in parentheses may itself be a tuple of them,
+  // `((host, port), weight) -> …`, as a `for`'s pattern may.
+  lazy val lambda: P[Expr] = lambdaName ~ (sym("->") ~> expr) ^^ (
+    match (p, body) -> LambdaE([p], body, p.extent.through(body.extent))
   )
-    | sym("(") ~ repsep(name, sym(",")) ~ (sym(")") ~ sym("->") ~> expr) ^^ (
-      match ((open, ns), body) -> LambdaE(ns.map((n, _) -> n), body, open.extent.through(body.extent))
+    | sym("(") ~ repsep(lambdaParam, sym(",")) ~ (sym(")") ~ sym("->") ~> expr) ^^ (
+      match ((open, ps), body) -> LambdaE(ps, body, open.extent.through(body.extent))
+    )
+
+  lazy val lambdaName: P[Pattern] = kw("_") ^^ (t -> WildP(t.extent))
+    | name ^^ (match (n, s) -> BindP(n, s))
+
+  lazy val lambdaParam: P[Pattern] = lambdaName
+    | sym("(") ~ rep1sep(lambdaParam, sym(",")) ~ sym(")") ^^ (
+      match ((open, ps), close) -> TupleP(ps, open.extent.through(close.extent))
     )
 
   lazy val primary: P[Expr] = literal
     | name ^^ (match (n, s) -> NameE(n, s))
     | sym("(") ~ commas(expr) ~ opt(sym(",")) ~ sym(")") ^^ (match (((open, items), comma), close) ->
       if items.length == 1 && comma.isEmpty then items.head else TupleE(items, open.extent.through(close.extent)))
+    | sym("(") ~ expr ~ (sym(":") ~> typeExpr) ~ sym(")") ^^ (
+      match (((open, x), t), close) -> AscribeE(x, t, open.extent.through(close.extent))
+    )
     | sym("[") ~ commas(expr) ~ (opt(sym(",")) ~> sym("]")) ^^ (
       match ((open, items), close) -> ListE(items, open.extent.through(close.extent))
     )
@@ -858,21 +871,35 @@ object Grammar: TokenParsers[Token]
 
   lazy val resourceStmt: P[Stmt] = resourceDecl ^^ (r -> ResourceS(r, "", r.span))
 
-  lazy val valStmt: P[Stmt] = kw("val") ~! (pattern ~ (sym("=") ~> (valResource | valBlock | valValue))) ^^ (match (v, (p, rhs)) ->
+  // `val pattern = value`, a resource or a role call it names, or `val pattern: T = value`, whose
+  // value is a value.
+  lazy val valStmt: P[Stmt] = kw("val") ~! (typedVal | untypedVal) ^^ (match (v, s) -> s match
+    ResourceS(r, n, x) -> ResourceS(r, n, v.extent.through(x))
+    CallS(c, after, n, x) -> CallS(c, after, n, v.extent.through(x))
+    ValS(p, t, e, x) -> ValS(p, t, e, v.extent.through(x))
+    other -> other)
+
+  // `pattern: T = value`, after a `val`.
+  lazy val typedVal: P[Stmt] = guard(pattern ~ sym(":")) ~> pattern ~ (sym(":") ~> typeExpr) ~ (sym("=") ~> rhs) ^^ (
+    match ((p, t), e) -> ValS(p, Some(t), e, e.extent)
+  )
+
+  // `pattern = value`, after a `val`: a value, a resource or a role call.
+  lazy val untypedVal: P[Stmt] = pattern ~ (sym("=") ~> (valResource | valBlock | valValue)) ^^ (match (p, rhs) ->
     val bound = p match
       BindP(n, _) -> n
       _ -> ""
     rhs match
-      ResourceS(r, _, s) -> ResourceS(r, bound, v.extent.through(s))
-      CallS(c, after, _, s) -> CallS(c, after, bound, v.extent.through(s))
-      ValS(_, e, s) -> ValS(p, e, v.extent.through(s))
+      ResourceS(r, _, s) -> ResourceS(r, bound, s)
+      CallS(c, after, _, s) -> CallS(c, after, bound, s)
+      ValS(_, _, e, s) -> ValS(p, None, e, s)
       other -> other)
 
   lazy val valResource: P[Stmt] = resourceDecl ^^ (r -> ResourceS(r, "", r.span))
 
   lazy val valValue: P[Stmt] = expr ~ opt(kw("after") ~> refs) <~ lineEnd ^^ (match (e, after) -> after match
     Some(list) -> CallS(e, list, "", e.extent.through(list.last.extent))
-    None -> ValS(WildP(e.extent), e, e.extent))
+    None -> ValS(WildP(e.extent), None, e, e.extent))
 
   // A `val`'s value alone in the indented block under its line, which ends at the `=`.
   lazy val valBlock: P[Stmt] = newline ~> indent ~> valValue <~ dedent
@@ -894,7 +921,7 @@ object Grammar: TokenParsers[Token]
     match (p, body) -> StmtArm(p, body, blockSpan(p.extent, body))
   )
 
-  lazy val failArm: P[List[Stmt]] = failExpr <~ lineEnd ^^ (f -> List[Stmt](ValS(WildP(f.extent), f, f.extent)))
+  lazy val failArm: P[List[Stmt]] = failExpr <~ lineEnd ^^ (f -> List[Stmt](ValS(WildP(f.extent), None, f, f.extent)))
 
   lazy val matchStmt: P[Stmt] = kw("match") ~! (expr ~ (newline ~> indent ~> rep1(stmtArm) <~ dedent)) ^^ (
     match (m, (s, arms)) -> MatchS(s, arms, m.extent.through(arms.last.span))
@@ -968,9 +995,9 @@ object Grammar: TokenParsers[Token]
     match ((a, (n, _)), (_, v)) -> ActionS(n, v, a.extent.through(v.extent))
   )
 
-  // `val pattern = value` in a kind's block: a value its parts and actions after it read.
-  lazy val kindVal: P[Stmt] = kw("val") ~! (pattern ~ (sym("=") ~> rhs)) ^^ (
-    match (v, (p, e)) -> ValS(p, e, v.extent.through(e.extent))
+  // `val pattern[: T] = value` in a kind's block: a value its parts and actions after it read.
+  lazy val kindVal: P[Stmt] = kw("val") ~! (pattern ~ opt(sym(":") ~> typeExpr) ~ (sym("=") ~> rhs)) ^^ (
+    match (v, ((p, t), e)) -> ValS(p, t, e, v.extent.through(e.extent))
   )
 
   lazy val kindPart: P[Stmt] = kindPartName ~ (sym("=") ~! rhs) ^^ (
@@ -982,10 +1009,10 @@ object Grammar: TokenParsers[Token]
     t -> isName(t) || isWord(t, "apply")
   ) ^^ (t -> (textOf(t), t.extent))
 
-  lazy val valDecl: P[Decl] = opt(kw("private")) ~ (kw("val") ~! (pattern ~ (sym("=") ~> rhs))) ^^ (
-    match (q, (v, (p, e))) ->
-      val start = q.map(t -> t.extent).getOrElse(v.extent)
-      ValD(ValDecl(p, e, q.isDefined, start.through(e.extent)))
+  lazy val valDecl: P[Decl] = opt(kw("private")) ~ (kw("val") ~! (pattern ~ opt(sym(":") ~> typeExpr) ~ (sym("=") ~> rhs))) ^^ (
+    match (q, (v, ((p, t), e))) ->
+      val start = q.map(x -> x.extent).getOrElse(v.extent)
+      ValD(ValDecl(p, t, e, q.isDefined, start.through(e.extent)))
   )
 
   lazy val fnDecl: P[Decl] = opt(kw("private")) ~ (name ~ params ~ (sym("->") ~! (typeExpr ~ (sym("=") ~> rhs)))) ^^ (
