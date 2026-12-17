@@ -450,7 +450,8 @@ call in statement position adds its resources; in `val` position it binds the gr
   algebraic types (variants indented under the name, as Avin writes them). Construction by position
   or by name; `with` copies with changes (`site with { port = 8443 }`).
 - **Collections:** a list `[T]` and a map `{K: V}` (keys `string` or `int`), each written as its
-  literal is (`["a"]`, `{ "a": 1 }`), and `Set[T]` (decision 216); optional values `T?`
+  literal is (`["a"]`, `{ "a": 1 }`), and `Set[T]` (decision 216); a tuple `(A, B)`, written as
+  its value is (`("a", 1)`, decision 293); optional values `T?`
   with `none`, taken apart by `orElse` or by `match`: after a `none` arm a binding arm binds the `T`,
   and the pattern `Some(x)` matches a present value anywhere (decision 207).
 - **`json`**: any JSON value, a string, int, bool, `none`, or a list or map of them, nested; a
@@ -4851,9 +4852,8 @@ user.
     value's, and a list given for a `Set[T]` becomes that set, as it does for a parameter. (b) A
     `val` that names a resource or a role call (`val site = file "/a"`, `val db = postgres() after
     x`) has no type to write; one written before such a value does not parse. (c) A pattern that is
-    a tuple may have a type only where the language writes one for a tuple, which it does not yet,
-    so `val (a, b): T` is E0203 for any `T` written today. (d) `fettle fmt` writes `name: T` as
-    written.
+    a tuple takes a tuple's type, `val (a, b): (string, int) = …` (293). (d) `fettle fmt` writes
+    `name: T` as written.
 292. **An expression's type may be written: `(e: T)`** (user, 2026-12-16): `([]: [int])`,
     `(none: string?)`, `(base: json)`. In parentheses only, so it never reads as a map literal's
     `key: value`. (a) `T` must accept `e` by 291's rule, the value checked expecting `T`; one it
@@ -4938,3 +4938,23 @@ user.
     `string or [string]`), and a list literal there types its items as `T`. Where a list is the
     frequent form for some and one value for most, one field serves both, as Ansible's modules
     accept `key: …` or a list, rather than two fields or a list always written.
+293. **A tuple's type is written as its value is: `(string, int)`** (user, 2026-12-17; a gap: the
+    tuples of `zip`, `entries()` and `for (k, v) in` had no type to write, so `[(string, int)]` did
+    not parse and 291's `val (a, b): T` could never be satisfied). (a) **Where**: wherever a type
+    is written — a `val` (291), a parameter of a function, a role, a kind or a `data`, a function's
+    result, an ascription (292) — and inside another type: `[(string, int)]`,
+    `{string: (int, int)}`, `(string, int)?`, `[(string, (int, int))]`. (b) **One element**: as
+    `(x)` is the expression `x` and `(x,)` a tuple of one, `(T)` is the type `T` in parentheses and
+    `(T,)` a tuple of one; `fettle fmt` writes `(T)` as `T`. `()` is not a type. (c) **Typing**: a
+    tuple's value fits a tuple type of as many elements, each fitting its own, so a `zip` or an
+    `entries()` fits `[(K, V)]` exactly; another number of elements, or an element that does not
+    fit, is E0203 (``ps` is a `[(string, int)]`, but this is a `[(int, string)]``). A path given for
+    a `string` element is that string, as it is for a `string`. (d) **A kind's parameter** may be a
+    tuple, its resource's field shown as written (`addr = ("::", 80)`). A tuple never crosses into
+    a command or a string whole: as a command's argument or an interpolation it stays E0203, the
+    help saying to take it apart first (`val (h, port) = addr`) and pass its elements. It cannot be
+    a kind's `key` (E0332). (e) **A top-level `val` binds one name**: one whose pattern takes a
+    value apart (`val (host, port) = …` at the top of a file) is E0390, as its names would be seen
+    nowhere; the tuple is bound to one name and taken apart in a block. (f) Both grammars colour
+    `(A, B)` where a type is written, as they do `[T]` and `{K: V}`; a lambda's `(k, v) -> (v, k)`
+    stays an expression.

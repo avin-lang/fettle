@@ -326,6 +326,9 @@ private oldCollectionType(t: TypeExpr, out: Buffer[Diagnostic])
       oldCollectionType(k, out)
       oldCollectionType(v, out)
     OptionalT(inner, _) -> oldCollectionType(inner, out)
+    TupleOfT(items, _) ->
+      for i in items
+        oldCollectionType(i, out)
     RefT(_, _) -> ()
 
 // `t` with each `List[T]` in it written `[T]` and each `Map[K, V]` written `{K: V}`.
@@ -336,6 +339,7 @@ private converted(t: TypeExpr) -> TypeExpr = t match
   ListOfT(e, s) -> ListOfT(converted(e), s)
   MapOfT(k, v, s) -> MapOfT(converted(k), converted(v), s)
   OptionalT(inner, s) -> OptionalT(converted(inner), s)
+  TupleOfT(items, s) -> TupleOfT(items.map(i -> converted(i)), s)
   RefT(_, _) -> t
 
 // The position just past the end of `text`.
@@ -612,17 +616,24 @@ object Grammar: TokenParsers[Token]
 
   // --- Types and parameters -------------------------------------------------------------------
 
-  // A type: a name (`string`, `Person`, `Set[string]`), a list `[T]`, a map `{K: V}` or a reference
-  // `ref K`, each made optional by a `?` after it. A type is read only where one is written, after a
-  // parameter's `:` and a function's `->`, so a `[` or a `{` there begins a type, never a list or
-  // map literal.
+  // A type: a name (`string`, `Person`, `Set[string]`), a list `[T]`, a map `{K: V}`, a tuple
+  // `(A, B)` or a reference `ref K`, each made optional by a `?` after it. A type is read only where
+  // one is written, after a parameter's `:` and a function's `->`, so a `[`, a `{` or a `(` there
+  // begins a type, never a list, map or tuple literal.
   lazy val typeExpr: P[TypeExpr] = baseType ~ opt(sym("?")) ^^ (match (t, q) ->
     q match
       Some(m) -> OptionalT(t, t.extent.through(m.extent))
       None -> t)
 
-  lazy val baseType: P[TypeExpr] = guard(token("a type", t -> isSym(t, "[") || isSym(t, "{") || isName(t))) ~> (
-    listType | mapType | refType | namedType
+  lazy val baseType: P[TypeExpr] = guard(
+    token("a type", t -> isSym(t, "[") || isSym(t, "{") || isSym(t, "(") || isName(t))
+  ) ~> (listType | mapType | tupleType | refType | namedType)
+
+  // A tuple's type, as its value is written (decision 293): `(string, int)`, and `(T,)` for one of a
+  // single element. `(T)` with no comma is `T` in parentheses, as `(x)` is the expression `x`.
+  lazy val tupleType: P[TypeExpr] = sym("(") ~ commas1(typeExpr) ~ opt(sym(",")) ~ sym(")") ^^ (
+    match (((open, items), comma), close) ->
+      if items.length == 1 && comma.isEmpty then items.head else TupleOfT(items, open.extent.through(close.extent))
   )
 
   // `ref network`: a resource of that kind named by its title (decision 276). `ref` is a word only
