@@ -1,0 +1,408 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{
+  Engine, KernelModuleProvider, Provider, SysctlProvider, moduleLoadText, moduleOptionsText,
+  moduleParams, readProbed
+}
+
+import dev.avinlang.fettle.graph.{BoolV, MapV, Node, StrV, Value}
+
+import dev.avinlang.fettle.kinds.{
+  BoolT, MapT, StringT, kernelModuleError, kindNamed, moduleName, moduleParamError
+}
+
+import dev.avinlang.fettle.shell.{Output}
+
+// The kind `kernelModule` (decision 300): its schema, the names and options it takes, the checker's
+// errors, what its probe's answers need, and its provider on a stub host whose scripts really run,
+// `/proc`, `/lib/modules` and `/etc` in a scratch directory and `modprobe` a stub.
+
+// --- the stub host ---------------------------------------------------------------------------------
+
+// `modprobe NAME [OPTION…]` loads a module the stub's `lib/modules/<kernel>` holds as `NAME.ko`,
+// writing its options to `sys/module/NAME/parameters`; `modprobe -r NAME` unloads it, unless
+// `$STUB/busy` exists.
+val modprobeStub: string = "#!/bin/sh\n"
+  + "echo \"modprobe $*\" >>\"$STUB/log\"\n"
+  + "if [ \"$1\" = -r ]; then\n"
+  + "  [ -f \"$STUB/busy\" ] && { echo \"modprobe: FATAL: Module $2 is in use.\" >&2; exit 1; }\n"
+  + "  awk -v n=\"$2\" '$1 != n' \"$STUB/proc/modules\" >\"$STUB/modules.new\"\n"
+  + "  mv \"$STUB/modules.new\" \"$STUB/proc/modules\"; exit 0\n"
+  + "fi\n"
+  + "k=$(uname -r)\n"
+  + "[ -f \"$STUB/lib/modules/$k/$1.ko\" ] || { echo \"modprobe: FATAL: Module $1 not found in directory /lib/modules/$k\" >&2; exit 1; }\n"
+  + "echo \"$1 16384 0 - Live 0x0000000000000000\" >>\"$STUB/proc/modules\"\n"
+  + "n=$1; shift\n"
+  + "mkdir -p \"$STUB/sys/module/$n/parameters\"\n"
+  + "for o in \"$@\"; do printf '%s\\n' \"${o#*=}\" >\"$STUB/sys/module/$n/parameters/${o%%=*}\"; done\n"
+
+// The running kernel's release, as the probe's `uname -r` reads it.
+private kernelRelease() -> string = shOut("uname -r").trim
+
+// A stub host for modules: `xt_hl` loaded, `br_netfilter` and `loop` loadable, `ext4` built in.
+moduleHost(name: string) -> string
+  val dir = stubHost(name)
+  val k = kernelRelease()
+  put(dir, "proc/modules", "xt_hl 12288 0 - Live 0x0000000000000000")
+  put(dir, "proc/sys/kernel/modules_disabled", "0")
+  put(dir, s"lib/modules/$k/br_netfilter.ko", "")
+  put(dir, s"lib/modules/$k/loop.ko", "")
+  put(dir, s"lib/modules/$k/modules.builtin", "kernel/fs/ext4/ext4.ko")
+  _ = fs.writeText(s"$dir/bin/modprobe", modprobeStub)
+  _ = shOut(s"chmod +x ${sq(dir)}/bin/modprobe")
+  dir
+
+private moduleEngine(dir: string) -> Engine = Engine(
+  StubTransport(dir),
+  testContext(),
+  pendingIn(dir),
+  k -> if k == "kernelModule" then Some(KernelModuleProvider(dir)) else stubProviders(dir)(k),
+)
+
+// The plan's lines for `nodes` on the stub host `dir`, without its heading.
+private modulePlan(dir: string, nodes: Vector[Node]) -> Vector[string]
+  val lines = planText(stubPlan(moduleEngine(dir), graphOf(nodes), "debian12"), dir).lines
+  var end = 1
+  while end < lines.length && lines(end).nonEmpty
+    end += 1
+  lines.slice(1, end).toVector
+
+private moduleApply(dir: string, nodes: Vector[Node]) -> string
+  val e = moduleEngine(dir)
+  outcomesOf(e.apply(stubPlan(e, graphOf(nodes), "debian12")))
+
+private moduleSettled(dir: string, nodes: Vector[Node]) -> bool =
+  !stubPlan(moduleEngine(dir), graphOf(nodes), "debian12").hasWork
+
+// A `kernelModule` named `name`, with `more` fields.
+kmod(name: string, more: List[(string, Value)] = []) -> Node = node("kernelModule", name, 1, more)
+
+// The `params` field holding `pairs`.
+private paramsOf(pairs: List[(string, string)]) -> (string, Value) =
+  ("params", MapV(pairs.map((k, v) -> (StrV(k), StrV(v)))))
+
+// The two probe outputs: the module's state `state` with its boot file `load` (none when empty),
+// and its options file `options` (none when empty).
+private moduleOut(state: string, load: string = "", options: string = "") -> Vector[Output] = [
+  Output(0, if load.isEmpty then s"${state}load=no\n" else s"${state}load=yes\n--\n$load", ""),
+  Output(0, if options.isEmpty then "options=no\n" else s"options=yes\n--\n$options", ""),
+]
+
+// A probe's state lines: `/proc/modules` readable, the kernel's modules there, `modprobe` installed.
+private val moduleReady: string = "proc=yes\nkernel=6.8.0\ntree=yes\nbuiltin=no\nmodprobe=yes\ndisabled=0\n"
+
+private moduleNeeds(n: Node, out: Vector[Output]) -> string =
+  planned(deltaOf(KernelModuleProvider(), n, out, contextOn("debian12", graphOf([n]))))
+
+// --- schema and names ------------------------------------------------------------------------------
+
+@test("kernelModule: titled by the module's name; params, persistent and present, none required")
+kernelModuleSchema()
+  val k = kindNamed("kernelModule").get
+  assertEq((k.refType, k.title == StringT), ("KernelModule", true))
+  assertEq(k.fields.map(f -> f.name).mkString(" "), "params persistent present")
+  assertEq(k.fields.map(f -> f.default).mkString(","), ",true,true")
+  assertEq(k.field("params").get.kind == MapT(StringT, StringT), true)
+  assertEq(k.field("persistent").get.kind == BoolT, true)
+  assertEq((k.actions.isEmpty, k.fields.exists(f -> f.required || f.secret)), (true, false))
+
+@test("kernelModule: a name is letters, digits, `_` and `-`; the kernel knows it by `_`")
+kernelModuleNames()
+  for ok in ["br_netfilter", "nf_conntrack", "8021q", "snd-hda-intel", "loop"]
+    assertEq((ok, kernelModuleError(ok)), (ok, None))
+  for bad in [
+    "",
+    "-r",
+    "br netfilter",
+    "a/b",
+    "x.ko",
+    "a;b",
+    "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd",
+  ]
+    assertEq((bad, kernelModuleError(bad).isDefined), (bad, true))
+  assertEq(
+    kernelModuleError("x.ko"),
+    Some(
+      "`x.ko` is not a kernel module's name: it is letters, digits, `_` and `-`, as `lsmod` lists it (`br_netfilter`)"
+    ),
+  )
+  assertEq(moduleName("snd-hda-intel"), "snd_hda_intel")
+  assertEq(moduleParamError("max_loop", "64"), None)
+  assertEq(moduleParamError("ids", "1,2,3"), None)
+  assertEq(
+    moduleParamError("max-loop", "64"),
+    Some(
+      "`max-loop` is not a module option's name: it is letters, digits and `_`, as `modinfo` lists it"
+    ),
+  )
+  for v in ["", "a b", "\"x\"", "'x'", "a\nb"]
+    assertEq(
+      (v, moduleParamError("k", v)),
+      (v, Some(s"the option `k` is `$v`, and a module option's value is one word with no quote")),
+    )
+  assertEq(
+    moduleParams(Some(MapV([(StrV("b"), StrV("2")), (StrV("a"), StrV("1"))]))),
+    Ok([("a", "1"), ("b", "2")]),
+  )
+  assertEq(
+    moduleParams(Some(MapV([(StrV("a"), StrV("1")), (StrV("a"), StrV("2"))]))),
+    Err("the option `a` is given twice"),
+  )
+  assertEq(moduleParams(None), Ok([]))
+
+@test("kernelModule: the files it writes")
+kernelModuleFiles()
+  assertEq(
+    moduleLoadText("snd-hda-intel"),
+    "# Managed by fettle (kernelModule snd-hda-intel): changes made here are overwritten.\nsnd_hda_intel\n",
+  )
+  assertEq(
+    moduleOptionsText("loop", [("max_loop", "64"), ("max_part", "8")]),
+    "# Managed by fettle (kernelModule loop): changes made here are overwritten.\noptions loop max_loop=64 max_part=8\n",
+  )
+
+// --- the checker -----------------------------------------------------------------------------------
+
+@test("kernelModule: the checker takes a name and options, and refuses bad ones with E0411")
+kernelModuleChecks()
+  assertEq(baseDiags(["kernelModule \"br_netfilter\""]), "")
+  assertEq(
+    baseDiags(
+      ["kernelModule \"loop\"", "  params = { \"max_loop\": \"64\" }", "  persistent = false"]
+    ),
+    "",
+  )
+  assertEq(baseDiags(["kernelModule \"loop\"", "  present = false"]), "")
+  assertEq(
+    baseDiags(["kernelModule \"br netfilter\""]),
+    "main.fettle:2:16 E0411 `br netfilter` is not a kernel module's name: it is letters, digits, `_` and `-`, as `lsmod` lists it (`br_netfilter`)",
+  )
+  assertEq(
+    baseDiags(["kernelModule \"loop\"", "  params = { \"max-loop\": \"64\" }"]),
+    "main.fettle:3:16 E0411 `max-loop` is not a module option's name: it is letters, digits and `_`, as `modinfo` lists it",
+  )
+  assertEq(
+    baseDiags(["kernelModule \"loop\"", "  params = { \"max_loop\": \"6 4\" }"]),
+    "main.fettle:3:28 E0411 the option `max_loop` is `6 4`, and a module option's value is one word with no quote",
+  )
+  assertEq(
+    baseDiags(["kernelModule \"loop\"", "  params = { \"a\": \"1\", \"a\": \"2\" }"]),
+    "main.fettle:3:26 E0411 the option `a` is given twice",
+  )
+  assertEq(
+    baseDiags(["kernelModule \"loop\"", "  params = { \"a\": 1 }"]).contains("E0207"),
+    true,
+  )
+
+// --- what the probe's answers need -----------------------------------------------------------------
+
+@test("kernelModule: what a module needs in each state the probe finds")
+kernelModuleDeltas()
+  val n = kmod("br_netfilter")
+  val load = moduleLoadText("br_netfilter")
+  assertEq(moduleNeeds(n, moduleOut(s"${moduleReady}loaded=yes\n", load)), "=")
+  assertEq(moduleNeeds(n, moduleOut(s"${moduleReady}loaded=no\n")), "+ load")
+  assertEq(moduleNeeds(n, moduleOut(s"${moduleReady}loaded=no\n", load)), "+ load")
+  assertEq(moduleNeeds(n, moduleOut(s"${moduleReady}loaded=yes\n")), "~ at boot")
+  assertEq(moduleNeeds(n, moduleOut(s"${moduleReady}loaded=yes\n", "br_netfilter\n")), "~ at boot")
+  // Not persistent: the boot files are left as they are.
+  val now = kmod("br_netfilter", [("persistent", BoolV(false))])
+  assertEq(moduleNeeds(now, moduleOut(s"${moduleReady}loaded=yes\n")), "=")
+  assertEq(moduleNeeds(now, moduleOut(s"${moduleReady}loaded=no\n")), "+ load")
+  // Options: on the load, and in the options file.
+  val lp = kmod("loop", [paramsOf([("max_loop", "64")])])
+  val opts = moduleOptionsText("loop", [("max_loop", "64")])
+  val loopLoad = moduleLoadText("loop")
+  assertEq(moduleNeeds(lp, moduleOut(s"${moduleReady}loaded=no\n")), "+ load max_loop=64")
+  assertEq(moduleNeeds(lp, moduleOut(s"${moduleReady}loaded=yes\n", loopLoad, opts)), "=")
+  assertEq(
+    moduleNeeds(lp, moduleOut(s"${moduleReady}loaded=yes\n", loopLoad)),
+    "~ at boot max_loop=64",
+  )
+  // A module built into the kernel is loaded, and takes no options from modprobe.
+  val builtin = s"proc=yes\nkernel=6.8.0\ntree=yes\nbuiltin=yes\nmodprobe=yes\ndisabled=0\nloaded=no\n"
+  assertEq(moduleNeeds(kmod("ext4", [("persistent", BoolV(false))]), moduleOut(builtin)), "=")
+  assertEq(
+    moduleNeeds(kmod("ext4", [paramsOf([("x", "1")])]), moduleOut(builtin)),
+    "error: `ext4` is built into the kernel, so its options are set on the kernel's command line (`ext4.x=1`), not by modprobe",
+  )
+  assertEq(
+    moduleNeeds(kmod("ext4", [("present", BoolV(false))]), moduleOut(builtin)),
+    "error: `ext4` is built into the kernel, so it cannot be unloaded",
+  )
+  // Declared absent: unloaded, its files removed.
+  val gone = kmod("loop", [("present", BoolV(false))])
+  assertEq(
+    moduleNeeds(gone, moduleOut(s"${moduleReady}loaded=yes\n", loopLoad, opts)),
+    "- unload, remove /etc/modules-load.d/loop.conf, remove /etc/modprobe.d/loop.conf",
+  )
+  assertEq(
+    moduleNeeds(gone, moduleOut(s"${moduleReady}loaded=no\n", loopLoad)),
+    "- remove /etc/modules-load.d/loop.conf",
+  )
+  assertEq(moduleNeeds(gone, moduleOut(s"${moduleReady}loaded=no\n")), "=")
+  assertEq(
+    moduleNeeds(
+      gone,
+      moduleOut("proc=yes\nkernel=6.8.0\ntree=yes\nbuiltin=no\nmodprobe=no\nloaded=yes\n"),
+    ),
+    "error: `loop` is loaded, and this host has no `modprobe` to unload it",
+  )
+
+@test("kernelModule: a host that cannot load the module fails the plan, saying why")
+kernelModuleCannotLoad()
+  val n = kmod("br_netfilter")
+  assertEq(
+    moduleNeeds(
+      n,
+      moduleOut(
+        "proc=yes\nkernel=6.8.0-117-generic\ntree=no\nbuiltin=no\nmodprobe=yes\nloaded=no\n"
+      ),
+    ),
+    "error: `br_netfilter` is not loaded, and this host has no modules for its running kernel 6.8.0-117-generic (no /lib/modules/6.8.0-117-generic): a container shares its host's kernel, so load the module on the host",
+  )
+  // A container is told so whether or not it has modprobe, as installing it would load nothing.
+  assertEq(
+    moduleNeeds(n, moduleOut("proc=yes\nkernel=6.8\ntree=no\nbuiltin=no\nmodprobe=no\nloaded=no\n")),
+    "error: `br_netfilter` is not loaded, and this host has no modules for its running kernel 6.8 (no /lib/modules/6.8): a container shares its host's kernel, so load the module on the host",
+  )
+  // A module already loaded needs no modules directory: its boot file is still written.
+  assertEq(
+    moduleNeeds(
+      n,
+      moduleOut("proc=yes\nkernel=6.8.0\ntree=no\nbuiltin=no\nmodprobe=yes\nloaded=yes\n"),
+    ),
+    "~ at boot",
+  )
+  assertEq(
+    moduleNeeds(
+      n,
+      moduleOut(
+        "proc=yes\nkernel=6.8.0\ntree=yes\nbuiltin=no\nmodprobe=yes\ndisabled=1\nloaded=no\n"
+      ),
+    ),
+    "error: `br_netfilter` is not loaded, and this host's kernel loads no more modules until it restarts (kernel.modules_disabled is 1)",
+  )
+  assertEq(
+    moduleNeeds(n, moduleOut("proc=no\nloaded=no\n")),
+    "error: this host has no /proc/modules, so it loads no kernel modules fettle can see",
+  )
+  // No modprobe: an error, unless something before it may install it.
+  val bare = moduleOut("proc=yes\nkernel=6.8.0\ntree=yes\nbuiltin=no\nmodprobe=no\nloaded=no\n")
+  assertEq(
+    moduleNeeds(n, bare),
+    "error: `br_netfilter` is not loaded, and modprobe is not installed: declare `package \"kmod\"` before this",
+  )
+  val pkg = node("package", "kmod", 1)
+  val ctx = contextOn("debian12", graphOf([pkg, n]))
+  ctx.toApply += pkg.id
+  assertEq(
+    planned(deltaOf(KernelModuleProvider(), n, bare, ctx)),
+    "+ load (modprobe is not installed yet)",
+  )
+  // A name computed wrong is refused at plan in the checker's words.
+  assertEq(
+    probeText(KernelModuleProvider(), kmod("a b")).contains("is not a kernel module's name"),
+    true,
+  )
+
+@test("kernelModule: a sysctl of a module's waits for the kernelModule before it")
+kernelModuleBeforeSysctl()
+  val m = kmod("br_netfilter")
+  val s = node("sysctl", "net.bridge.bridge-nf-call-iptables", 2, [("value", StrV("1"))])
+  val ctx = contextOn("debian12", graphOf([m, s]))
+  ctx.toApply += m.id
+  assertEq(
+    planned(deltaOf(SysctlProvider(), s, stubbed("proc=yes\nknown=no\nfile=no\n"), ctx)),
+    "+ 1 (not in the running kernel yet)",
+  )
+  // One declared absent loads nothing.
+  val off = kmod("br_netfilter", [("present", BoolV(false))])
+  val ctx2 = contextOn("debian12", graphOf([off, s]))
+  ctx2.toApply += off.id
+  assertEq(
+    planned(
+      deltaOf(SysctlProvider(), s, stubbed("proc=yes\nknown=no\nfile=no\n"), ctx2)
+    ).startsWith("error:"),
+    true,
+  )
+
+@test("kernelModule: options a loaded module still runs without are noted")
+kernelModuleNotes()
+  val p = KernelModuleProvider()
+  val lp = kmod("loop", [paramsOf([("max_loop", "64"), ("debug", "1")])])
+  val ctx = contextOn("debian12", graphOf([lp]))
+  assertEq(
+    p.notes(lp, readProbed("loaded=yes\nparam.max_loop=8\nparam.debug=Y\n"), ctx),
+    ["`loop` is loaded with max_loop=8; max_loop=64 takes effect when it is loaded again"],
+  )
+  assertEq(p.notes(lp, readProbed("loaded=yes\nparam.max_loop=64\nparam.debug=Y\n"), ctx), [])
+  assertEq(p.notes(lp, readProbed("loaded=yes\n"), ctx), [])
+
+// --- the provider on a stub host -------------------------------------------------------------------
+
+@test("kernelModule: a module is loaded with its options and kept for the boot, then nothing to do")
+kernelModuleApplies()
+  val dir = moduleHost("kmod-apply")
+  val nodes: Vector[Node] = [
+    kmod("br_netfilter"),
+    kmod("loop", [paramsOf([("max_loop", "64")])]),
+    kmod("xt_hl", [("persistent", BoolV(false))]),
+    kmod("ext4"),
+  ]
+  assertEq(
+    modulePlan(dir, nodes),
+    [
+      " + kernelModule br_netfilter load",
+      " + kernelModule loop load max_loop=64",
+      " ~ kernelModule ext4 at boot",
+    ],
+  )
+  assertEq(moduleApply(dir, nodes), "changed changed ok changed")
+  assertEq(logOf(dir), "modprobe br_netfilter\nmodprobe loop max_loop=64\n")
+  assertEq(textAt(s"$dir/etc/modules-load.d/br_netfilter.conf"), moduleLoadText("br_netfilter"))
+  assertEq(
+    textAt(s"$dir/etc/modprobe.d/loop.conf"),
+    moduleOptionsText("loop", [("max_loop", "64")]),
+  )
+  assertEq(fs.exists(s"$dir/etc/modprobe.d/br_netfilter.conf"), false)
+  assertEq(fs.exists(s"$dir/etc/modules-load.d/xt_hl.conf"), false)
+  assertEq(
+    shOut(s"ls -l ${sq(dir)}/etc/modules-load.d/loop.conf").startsWith("-rw-r--r--"),
+    true,
+  )
+  assertEq(moduleSettled(dir, nodes), true)
+  // A boot file changed by hand is written again; the module is not loaded twice.
+  put(dir, "etc/modules-load.d/loop.conf", "loop")
+  assertEq(modulePlan(dir, nodes), [" ~ kernelModule loop at boot max_loop=64"])
+  assertEq(moduleApply(dir, nodes), "ok changed ok ok")
+  // Declared absent: unloaded, and its files removed.
+  val gone: Vector[Node] = [kmod("loop", [("present", BoolV(false))])]
+  assertEq(
+    modulePlan(dir, gone),
+    [
+      " - kernelModule loop unload, remove /T/etc/modules-load.d/loop.conf, remove /T/etc/modprobe.d/loop.conf",
+    ],
+  )
+  assertEq(moduleApply(dir, gone), "changed")
+  assertEq(textAt(s"$dir/proc/modules").contains("loop"), false)
+  assertEq(fs.exists(s"$dir/etc/modules-load.d/loop.conf"), false)
+  assertEq(fs.exists(s"$dir/etc/modprobe.d/loop.conf"), false)
+  assertEq(moduleSettled(dir, gone), true)
+  _ = fs.removeDirAll(dir)
+
+@test("kernelModule: a module that does not load fails, and is not kept for the next boot")
+kernelModuleRefused()
+  val dir = moduleHost("kmod-refused")
+  val nodes: Vector[Node] = [kmod("nosuch", [paramsOf([("a", "1")])])]
+  assertEq(moduleApply(dir, nodes), "failed")
+  assertEq(fs.exists(s"$dir/etc/modules-load.d/nosuch.conf"), false)
+  assertEq(fs.exists(s"$dir/etc/modprobe.d/nosuch.conf"), false)
+  // A module in use is not unloaded, and its boot file stays.
+  put(dir, "busy", "")
+  put(dir, "etc/modules-load.d/xt_hl.conf", "xt_hl")
+  assertEq(moduleApply(dir, [kmod("xt_hl", [("present", BoolV(false))])]), "failed")
+  assertEq(fs.exists(s"$dir/etc/modules-load.d/xt_hl.conf"), true)
+  _ = fs.removeDirAll(dir)

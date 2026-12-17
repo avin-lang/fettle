@@ -14,7 +14,9 @@ import dev.avinlang.fettle.kinds.{
   requirementError, requirementName, requirementTwice, retriesError, serviceMaskedConflict,
   sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError, waitAddressError,
   waitContainsError, waitFieldError, waitStatusEmpty, waitStatusError, waitTargetOf,
-  declaredHostKeys, knownHostError, knownHostName, knownHostPortError
+  declaredHostKeys, knownHostError, knownHostName, knownHostPortError, kernelModuleError,
+  moduleParamError, sebooleanError, sefcontextNoRoot, sefcontextPatternError, sefcontextRoot,
+  selinuxModeError, selinuxPolicyError, setypeError
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
@@ -1510,6 +1512,8 @@ class Checker(
     if r.kind == "reboot" then reboot(r, triggered)
     if r.kind == "sysctl" || r.kind == "hostname" || r.kind == "timezone" || r.kind == "mount" then baseSetting(r)
     if r.kind == "locale" then localeSetting(r)
+    if r.kind == "kernelModule" then kernelModule(r)
+    if r.kind == "selinux" || r.kind == "seboolean" || r.kind == "sefcontext" then selinuxSetting(r)
     if r.kind == "service" then serviceMasked(r)
     if r.kind == "waitFor" then waitFor(r)
     else if r.kind != "reboot" then retriesField(r)
@@ -1885,6 +1889,101 @@ class Checker(
           )
         )
     )
+
+  // What a `kernelModule` owes beyond its fields' types (decision 300), checked where it is written
+  // out: a module's name, and each option's name and value, given once (`E0411`). Computed ones are
+  // checked when the host is planned, in the same words.
+  private kernelModule(r: ResourceDecl)
+    r.title match
+      StrE(parts, _, sp) -> literalText(parts).flatMap(t -> kernelModuleError(t)).foreach(
+        e -> error("E0411", e, sp, "not a module", "`lsmod` lists the loaded ones")
+      )
+      _ -> ()
+    for s in r.body
+      s match
+        FieldS("params", MapE(entries, _), _) ->
+          val seen = Buffer[string]()
+          for (k, v) in entries
+            val key = k match
+              StrE(parts, _, _) -> literalText(parts)
+              _ -> None
+            val value = v match
+              StrE(parts, _, _) -> literalText(parts)
+              _ -> None
+            key.foreach(
+              n ->
+                if seen.contains(n) then error(
+                  "E0411",
+                  s"the option `$n` is given twice",
+                  k.extent,
+                  "given before",
+                )
+                seen += n
+            )
+            // The name is judged first, at the name; then the value, at the value.
+            key.foreach(
+              n -> moduleParamError(n, "1") match
+                Some(e) -> error("E0411", e, k.extent, "not an option")
+                None -> value.flatMap(t -> moduleParamError(n, t)).foreach(
+                  e -> error("E0411", e, v.extent, "not a value")
+                )
+            )
+        _ -> ()
+
+  // What a `selinux`, `seboolean` or `sefcontext` owes beyond its fields' types (decision 301),
+  // checked where it is written out: a mode and a policy's name (`E0412`), a boolean's name
+  // (`E0413`), and a file context's expression, its type, and a path to label again (`E0414`); and,
+  // unless declared `present = false`, a file context's `type` (`E0245`). Computed ones are checked
+  // when the host is planned, in the same words.
+  private selinuxSetting(r: ResourceDecl)
+    val title: Option[(string, Span)] = r.title match
+      StrE(parts, _, sp) -> literalText(parts).map(t -> (t, sp))
+      _ -> None
+    if r.kind == "selinux"
+      title.foreach(
+        (t, sp) -> selinuxModeError(t).foreach(e -> error("E0412", e, sp, "not a mode"))
+      )
+      for s in r.body
+        s match
+          FieldS("policy", StrE(parts, _, sp), _) -> literalText(parts).flatMap(
+            t -> selinuxPolicyError(t)
+          ).foreach(e -> error("E0412", e, sp, "not a policy"))
+          _ -> ()
+      return
+    if r.kind == "seboolean"
+      title.foreach(
+        (t, sp) -> sebooleanError(t).foreach(
+          e -> error("E0413", e, sp, "not a boolean", "`getsebool -a` lists them")
+        )
+      )
+      return
+    var absent = false
+    var restore = false
+    for s in r.body
+      s match
+        FieldS("present", BoolE(true, _), _) -> ()
+        FieldS("present", _, _) -> absent = true
+        FieldS("restore", _, _) -> restore = true
+        FieldS("type", StrE(parts, _, sp), _) -> literalText(parts).flatMap(t -> setypeError(t)).foreach(
+          e -> error("E0414", e, sp, "not a type")
+        )
+        _ -> ()
+    title.foreach(
+      (t, sp) -> sefcontextPatternError(t) match
+        Some(e) -> error("E0414", e, sp, "not a file context")
+        None -> if !restore && sefcontextRoot(t).isEmpty then error(
+          "E0414",
+          sefcontextNoRoot(t),
+          sp,
+          "covers /",
+        )
+    )
+    if !absent && !r.body.exists(
+      x -> x match
+        FieldS("type", _, _) -> true
+        _ -> false
+    )
+      error("E0245", "a `sefcontext` needs the field `type`", r.span, "no `type`")
 
   // A `service` written `masked = true` beside `running = true` or `enabled = true` (`E0410`): a
   // masked unit never starts. Computed ones are checked when the host is planned, in the same words

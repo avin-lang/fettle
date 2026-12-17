@@ -1,0 +1,515 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{
+  Dnf, Engine, Provider, SebooleanProvider, SefcontextProvider, SelinuxProvider, readProbed,
+  rebootNote, selinuxRebootLines
+}
+
+import dev.avinlang.fettle.graph.{BoolV, Node, PathV, StrV, Value}
+
+import dev.avinlang.fettle.kinds.{
+  BoolT, PathT, StringT, kindNamed, sebooleanError, sefcontextPatternError, sefcontextRoot,
+  selinuxModeError, selinuxPolicyError, setypeError
+}
+
+// SELinux's kinds (decision 301), `selinux`, `seboolean` and `sefcontext`: their schemas, the names
+// they take, the checker's errors, what their probes' answers need, and their providers on a stub
+// host whose scripts really run, `/etc/selinux` and the policy store in a scratch directory and
+// libselinux-utils, policycoreutils and semanage stubs.
+
+// --- the stub host ---------------------------------------------------------------------------------
+
+// `getenforce`: the stub's `enforce` file.
+val getenforceStub: string = "#!/bin/sh\ncat \"$STUB/enforce\"\n"
+
+// `setenforce 1|0`, refused while SELinux is disabled.
+val setenforceStub: string = "#!/bin/sh\n"
+  + "echo \"setenforce $*\" >>\"$STUB/log\"\n"
+  + "[ \"$(cat \"$STUB/enforce\")\" = Disabled ] && { echo 'setenforce: SELinux is disabled' >&2; exit 1; }\n"
+  + "if [ \"$1\" = 1 ]; then echo Enforcing >\"$STUB/enforce\"; else echo Permissive >\"$STUB/enforce\"; fi\n"
+
+// `selinuxenabled`: whether the stub's SELinux runs.
+val selinuxenabledStub: string = "#!/bin/sh\n[ \"$(cat \"$STUB/enforce\")\" != Disabled ]\n"
+
+// `getsebool NAME`: the stub's `bools/NAME`.
+val getseboolStub: string = "#!/bin/sh\n"
+  + "f=\"$STUB/bools/$1\"\n"
+  + "[ -f \"$f\" ] || { echo \"Error getting active value for $1\" >&2; exit 1; }\n"
+  + "echo \"$1 --> $(cat \"$f\")\"\n"
+
+// `setsebool [-P] NAME on|off`; `-P` keeps the value in the policy store's `booleans.local`.
+val setseboolStub: string = "#!/bin/sh\n"
+  + "echo \"setsebool $*\" >>\"$STUB/log\"\n"
+  + "p=; if [ \"$1\" = -P ]; then p=1; shift; fi\n"
+  + "echo \"$2\" >\"$STUB/bools/$1\"\n"
+  + "if [ -n \"$p\" ]; then\n"
+  + "  l=\"$STUB/var/lib/selinux/targeted/active/booleans.local\"; mkdir -p \"${l%/*}\"; touch \"$l\"\n"
+  + "  b=0; [ \"$2\" = on ] && b=1\n"
+  + "  { grep -v \"^$1=\" \"$l\"; echo \"$1=$b\"; } >\"$l.new\"; mv \"$l.new\" \"$l\"\n"
+  + "fi\n"
+
+// `semanage fcontext -l -C`, `-a|-m -t TYPE PATTERN` and `-d PATTERN`, the rules in `fcontext`.
+val semanageStub: string = "#!/bin/sh\n"
+  + "f=\"$STUB/fcontext\"; touch \"$f\"\n"
+  + "[ \"$1\" = fcontext ] || exit 1\n"
+  + "case $2 in\n"
+  + "-l) echo 'SELinux fcontext                                   type               Context'; echo; cat \"$f\" ;;\n"
+  + "-a|-m) echo \"semanage $*\" >>\"$STUB/log\"; P=$5 awk '$1 != ENVIRON[\"P\"]' \"$f\" >\"$f.new\"; mv \"$f.new\" \"$f\"; printf '%s    all files    system_u:object_r:%s:s0\\n' \"$5\" \"$4\" >>\"$f\" ;;\n"
+  + "-d) echo \"semanage $*\" >>\"$STUB/log\"; P=$3 awk '$1 != ENVIRON[\"P\"]' \"$f\" >\"$f.new\"; mv \"$f.new\" \"$f\" ;;\n"
+  + "esac\n"
+
+// `restorecon`: logs itself.
+val restoreconStub: string = "#!/bin/sh\necho \"restorecon $*\" >>\"$STUB/log\"\n"
+
+// The configuration of the stub's SELinux, in `mode`, with its comments.
+selinuxConfig(mode: string) -> string =
+  s"# This file controls the state of SELinux on the system.\nSELINUX=$mode\n# SELINUXTYPE= can take one of these values\nSELINUXTYPE=targeted"
+
+// A stub host with SELinux configured `mode` and running as `running`, its programs installed
+// unless `tools` is false.
+selinuxHost(name: string, mode: string, running: string, tools: bool = true) -> string
+  val dir = stubHost(name)
+  put(dir, "etc/selinux/config", selinuxConfig(mode))
+  put(dir, "enforce", running)
+  put(dir, "bools/httpd_can_network_connect", "off")
+  _ = fs.createDirAll(s"$dir/var/lib/selinux/targeted/active")
+  if tools
+    for (n, text) in [
+      ("getenforce", getenforceStub),
+      ("setenforce", setenforceStub),
+      ("selinuxenabled", selinuxenabledStub),
+      ("getsebool", getseboolStub),
+      ("setsebool", setseboolStub),
+      ("semanage", semanageStub),
+      ("restorecon", restoreconStub),
+    ]
+      _ = fs.writeText(s"$dir/bin/$n", text)
+    _ = shOut(s"chmod +x ${sq(dir)}/bin/*")
+  dir
+
+private selinuxEngine(dir: string) -> Engine = Engine(
+  StubTransport(dir),
+  testContext(),
+  pendingIn(dir),
+  k -> k match
+    "selinux" -> Some(SelinuxProvider(dir))
+    "seboolean" -> Some(SebooleanProvider(dir))
+    "sefcontext" -> Some(SefcontextProvider(dir))
+    _ -> stubProviders(dir)(k),
+)
+
+// The plan's lines for `nodes` on the stub host `dir`, without its heading.
+private selinuxPlan(dir: string, nodes: Vector[Node]) -> Vector[string]
+  val lines = planText(stubPlan(selinuxEngine(dir), graphOf(nodes), "rocky93"), dir).lines
+  var end = 1
+  while end < lines.length && lines(end).nonEmpty
+    end += 1
+  lines.slice(1, end).toVector
+
+private selinuxApply(dir: string, nodes: Vector[Node]) -> string
+  val e = selinuxEngine(dir)
+  outcomesOf(e.apply(stubPlan(e, graphOf(nodes), "rocky93")))
+
+private selinuxSettled(dir: string, nodes: Vector[Node]) -> bool =
+  !stubPlan(selinuxEngine(dir), graphOf(nodes), "rocky93").hasWork
+
+// What `p` finds `n` to need when its probe printed `text`, on Rocky.
+private seNeeds(p: Provider, n: Node, text: string) -> string =
+  planned(deltaOf(p, n, stubbed(text), contextOn("rocky93", graphOf([n]))))
+
+private sebool(name: string, more: List[(string, Value)] = []) -> Node =
+  node("seboolean", name, 1, more)
+
+private fcontext(pattern: string, more: List[(string, Value)] = []) -> Node =
+  node("sefcontext", pattern, 1, more)
+
+// --- schemas and names -----------------------------------------------------------------------------
+
+@test("SELinux's kinds: their titles and fields, none required by the schema, no actions")
+selinuxSchemas()
+  val s = kindNamed("selinux").get
+  assertEq((s.refType, s.title == StringT), ("Selinux", true))
+  assertEq(s.fields.map(f -> f.name).mkString(" "), "policy")
+  val b = kindNamed("seboolean").get
+  assertEq((b.refType, b.title == StringT), ("Seboolean", true))
+  assertEq(b.fields.map(f -> s"${f.name}=${f.default}").mkString(" "), "value=true persistent=true")
+  assertEq(b.field("value").get.kind == BoolT, true)
+  val c = kindNamed("sefcontext").get
+  assertEq((c.refType, c.title == StringT), ("Sefcontext", true))
+  assertEq(c.fields.map(f -> f.name).mkString(" "), "type restore present")
+  assertEq(c.field("restore").get.kind == PathT, true)
+  for k in [s, b, c]
+    assertEq(
+      (k.name, k.actions.isEmpty, k.fields.exists(f -> f.required || f.secret)),
+      (k.name, true, false),
+    )
+
+@test("SELinux's names: modes, policies, booleans, types and file contexts")
+selinuxNames()
+  for m in ["enforcing", "permissive", "disabled"]
+    assertEq(selinuxModeError(m), None)
+  assertEq(
+    selinuxModeError("Enforcing"),
+    Some("`Enforcing` is not an SELinux mode: it is `enforcing`, `permissive` or `disabled`"),
+  )
+  assertEq((selinuxPolicyError("targeted"), selinuxPolicyError("mls")), (None, None))
+  assertEq(selinuxPolicyError("../x").isDefined, true)
+  assertEq(sebooleanError("httpd_can_network_connect"), None)
+  assertEq(
+    sebooleanError("httpd can"),
+    Some(
+      "`httpd can` is not an SELinux boolean: it is letters, digits and `_`, as `getsebool -a` lists it"
+    ),
+  )
+  assertEq(setypeError("httpd_sys_content_t"), None)
+  assertEq(setypeError("system_u:object_r:httpd_sys_content_t:s0").isDefined, true)
+  assertEq(sefcontextPatternError("/srv/web(/.*)?"), None)
+  assertEq(
+    sefcontextPatternError("srv/web"),
+    Some(
+      "`srv/web` is not a file context: it is an expression of absolute paths, as `/srv/web(/.*)?`"
+    ),
+  )
+  assertEq(sefcontextPatternError("/srv/my web").isDefined, true)
+
+@test("sefcontext: the path labelled again is the root of the paths the expression covers")
+sefcontextRoots()
+  for (pattern, root) in [
+    ("/srv/web(/.*)?", "/srv/web"),
+    ("/srv/web/.*", "/srv/web"),
+    ("/srv/web", "/srv/web"),
+    ("/srv/web/", "/srv/web"),
+    ("/srv/a.*", "/srv"),
+    ("/etc/app.conf", "/etc/app.conf"),
+    ("/etc/app\\.conf", "/etc/app.conf"),
+    ("/home/[^/]+/public_html(/.*)?", "/home"),
+    ("/var/www(/.*)?/uploads", "/var/www"),
+  ]
+    assertEq((pattern, sefcontextRoot(pattern)), (pattern, Some(root)))
+  for pattern in ["/(.*)", "/.*", "/[a-z]+"]
+    assertEq((pattern, sefcontextRoot(pattern)), (pattern, None))
+
+// --- the checker -----------------------------------------------------------------------------------
+
+@test("SELinux's kinds: the checker's errors, E0412 to E0414, and a file context's type")
+selinuxChecks()
+  assertEq(baseDiags(["selinux \"enforcing\"", "  policy = \"targeted\""]), "")
+  assertEq(baseDiags(["seboolean \"httpd_can_network_connect\""]), "")
+  assertEq(baseDiags(["sefcontext \"/srv/web(/.*)?\"", "  type = \"httpd_sys_content_t\""]), "")
+  assertEq(baseDiags(["sefcontext \"/srv/web(/.*)?\"", "  present = false"]), "")
+  assertEq(
+    baseDiags(["sefcontext \"/(.*)\"", "  type = \"httpd_sys_content_t\"", "  restore = \"/srv\""]),
+    "",
+  )
+  assertEq(
+    baseDiags(["selinux \"on\""]),
+    "main.fettle:2:11 E0412 `on` is not an SELinux mode: it is `enforcing`, `permissive` or `disabled`",
+  )
+  assertEq(
+    baseDiags(["selinux \"enforcing\"", "  policy = \"a b\""]),
+    "main.fettle:3:14 E0412 `a b` is not an SELinux policy's name: it is a directory of /etc/selinux, as `targeted`",
+  )
+  assertEq(
+    baseDiags(["seboolean \"httpd can\""]),
+    "main.fettle:2:13 E0413 `httpd can` is not an SELinux boolean: it is letters, digits and `_`, as `getsebool -a` lists it",
+  )
+  assertEq(
+    baseDiags(["sefcontext \"srv\"", "  type = \"httpd_sys_content_t\""]),
+    "main.fettle:2:14 E0414 `srv` is not a file context: it is an expression of absolute paths, as `/srv/web(/.*)?`",
+  )
+  assertEq(
+    baseDiags(["sefcontext \"/srv\"", "  type = \"httpd_sys_content_t:s0\""]),
+    "main.fettle:3:12 E0414 `httpd_sys_content_t:s0` is not an SELinux type: it is letters, digits and `_`, as `httpd_sys_content_t`",
+  )
+  assertEq(
+    baseDiags(["sefcontext \"/(.*)\"", "  type = \"httpd_sys_content_t\""]),
+    "main.fettle:2:14 E0414 `/(.*)` covers paths from `/`, and fettle does not relabel the whole file system: set `restore` to the directory to label again",
+  )
+  assertEq(
+    baseDiags(["sefcontext \"/srv/web\""]),
+    "main.fettle:2:3 E0245 a `sefcontext` needs the field `type`",
+  )
+  assertEq(baseDiags(["seboolean \"x\"", "  value = \"on\""]).contains("E0207"), true)
+
+// --- selinux ---------------------------------------------------------------------------------------
+
+// A `selinux` probe's answer: configured `mode`, running as `running`.
+private seState(mode: string, running: string) -> string =
+  s"config=yes\nmode=$mode\npolicy=targeted\nrunning=$running\n"
+
+@test("selinux: what a mode needs in each state the probe finds")
+selinuxDeltas()
+  val p = SelinuxProvider()
+  val enforcing = node("selinux", "enforcing", 1)
+  val disabled = node("selinux", "disabled", 1)
+  assertEq(seNeeds(p, enforcing, seState("enforcing", "Enforcing")), "=")
+  assertEq(seNeeds(p, enforcing, seState("permissive", "Permissive")), "~ permissive -> enforcing")
+  assertEq(
+    seNeeds(p, enforcing, seState("enforcing", "Permissive")),
+    "~ permissive -> enforcing now",
+  )
+  assertEq(
+    seNeeds(p, enforcing, seState("disabled", "Disabled")),
+    "~ disabled -> enforcing (from the next boot)",
+  )
+  assertEq(
+    seNeeds(p, disabled, seState("enforcing", "Enforcing")),
+    "~ enforcing -> disabled (from the next boot; permissive until then)",
+  )
+  assertEq(
+    seNeeds(p, disabled, seState("permissive", "Permissive")),
+    "~ permissive -> disabled (from the next boot; permissive until then)",
+  )
+  // Configured, and waiting for the boot: nothing more to do.
+  assertEq(seNeeds(p, disabled, seState("disabled", "Permissive")), "=")
+  assertEq(seNeeds(p, enforcing, seState("enforcing", "Disabled")), "=")
+  assertEq(
+    seNeeds(
+      p,
+      node("selinux", "enforcing", 1, [("policy", StrV("mls"))]),
+      seState("enforcing", "Enforcing"),
+    ),
+    "~ policy targeted -> mls",
+  )
+  assertEq(
+    seNeeds(
+      p,
+      node("selinux", "on", 1),
+      seState("enforcing", "Enforcing"),
+    ).startsWith("error: `on`"),
+    true,
+  )
+
+@test("selinux: a host with no SELinux cannot plan it, unless a package before it may bring it")
+selinuxAbsent()
+  val p = SelinuxProvider()
+  val n = node("selinux", "enforcing", 2)
+  assertEq(
+    seNeeds(p, n, "config=no\nmode=\npolicy=\ngetenforce=no\n"),
+    "error: this host has no SELinux (no /etc/selinux/config): SELinux is the RHEL family's and Fedora's, and Debian, Ubuntu and Alpine have AppArmor or nothing in its place",
+  )
+  assertEq(
+    seNeeds(p, n, "config=yes\nmode=enforcing\npolicy=targeted\ngetenforce=no\n"),
+    "error: getenforce is not installed: declare `package \"libselinux-utils\"` before this",
+  )
+  val pkg = node("package", "selinux-policy-targeted", 1)
+  val ctx = contextOn("rocky93", graphOf([pkg, n]))
+  ctx.toApply += pkg.id
+  assertEq(
+    planned(deltaOf(p, n, stubbed("config=no\nmode=\npolicy=\ngetenforce=no\n"), ctx)),
+    "~ enforcing (SELinux is not installed yet)",
+  )
+  for kind in ["seboolean", "sefcontext"]
+    val m = node(
+      kind,
+      if kind == "seboolean" then "httpd_can_network_connect" else "/srv/web",
+      2,
+      [("type", StrV("httpd_sys_content_t"))],
+    )
+    val d = planned(
+      deltaOf(
+        if kind == "seboolean" then SebooleanProvider() else SefcontextProvider(),
+        m,
+        stubbed("config=no\nmode=\npolicy=\ngetenforce=no\n"),
+        contextOn("debian12", graphOf([m])),
+      )
+    )
+    assertEq((kind, d.startsWith("error: this host has no SELinux")), (kind, true))
+
+@test("selinux: a mode is written to the configuration and set now, comments kept")
+selinuxApplies()
+  val dir = selinuxHost("selinux-apply", "enforcing", "Enforcing")
+  val nodes: Vector[Node] = [node("selinux", "permissive", 1)]
+  assertEq(selinuxPlan(dir, nodes), [" ~ selinux permissive enforcing -> permissive"])
+  assertEq(selinuxApply(dir, nodes), "changed")
+  assertEq(textAt(s"$dir/etc/selinux/config"), selinuxConfig("permissive") + "\n")
+  assertEq(textAt(s"$dir/enforce"), "Permissive\n")
+  assertEq(logOf(dir).contains("setenforce 0"), true)
+  assertEq(selinuxSettled(dir, nodes), true)
+  // A policy is set beside the mode; a configuration without the lines gets them.
+  put(dir, "etc/selinux/config", "# nothing set")
+  val mls: Vector[Node] = [node("selinux", "permissive", 1, [("policy", StrV("mls"))])]
+  assertEq(selinuxApply(dir, mls), "changed")
+  assertEq(
+    textAt(s"$dir/etc/selinux/config"),
+    "# nothing set\nSELINUX=permissive\nSELINUXTYPE=mls\n",
+  )
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "selinux: turned off, it runs permissive until the next boot, which the report and a reboot ask for"
+)
+selinuxDisables()
+  val dir = selinuxHost("selinux-disable", "enforcing", "Enforcing")
+  val nodes: Vector[Node] = [node("selinux", "disabled", 1)]
+  assertEq(
+    selinuxPlan(dir, nodes),
+    [" ~ selinux disabled enforcing -> disabled (from the next boot; permissive until then)"],
+  )
+  assertEq(selinuxApply(dir, nodes), "changed")
+  assertEq(textAt(s"$dir/enforce"), "Permissive\n")
+  assertEq(selinuxSettled(dir, nodes), true)
+  val ctx = contextOn("rocky93", graphOf(nodes))
+  assertEq(
+    SelinuxProvider(dir).notes(nodes(0), readProbed(seState("disabled", "Permissive")), ctx),
+    ["a reboot is required (SELinux is disabled from the next boot, and permissive until then)"],
+  )
+  assertEq(
+    SelinuxProvider(dir).notes(nodes(0), readProbed(seState("disabled", "Disabled")), ctx),
+    [],
+  )
+  // The probe of whether the host asks for a restart reads the same, before the manager's own.
+  val lines = selinuxRebootLines(dir, "echo manager\n")
+  assertEq(
+    shOut(s"PATH=${sq(dir)}/bin:$$PATH\nSTUB=${sq(dir)}\nexport STUB\n$lines"),
+    "reboot=selinux:disabled:Permissive\n",
+  )
+  assertEq(
+    rebootNote(Dnf, "selinux:disabled:Permissive"),
+    "a reboot is required (SELinux is disabled from the next boot, and permissive until then)",
+  )
+  put(dir, "enforce", "Disabled")
+  assertEq(shOut(s"PATH=${sq(dir)}/bin:$$PATH\nSTUB=${sq(dir)}\nexport STUB\n$lines"), "manager\n")
+  // Turned on while it runs disabled: the boot turns it on.
+  put(dir, "etc/selinux/config", selinuxConfig("enforcing"))
+  assertEq(
+    shOut(s"PATH=${sq(dir)}/bin:$$PATH\nSTUB=${sq(dir)}\nexport STUB\n$lines"),
+    "reboot=selinux:enforcing:Disabled\n",
+  )
+  put(dir, "enforce", "Enforcing")
+  assertEq(shOut(s"PATH=${sq(dir)}/bin:$$PATH\nSTUB=${sq(dir)}\nexport STUB\n$lines"), "manager\n")
+  // A host with no SELinux asks its manager only.
+  assertEq(shOut(selinuxRebootLines("/nonexistent", "echo manager\n")), "manager\n")
+  _ = fs.removeDirAll(dir)
+
+// --- seboolean -------------------------------------------------------------------------------------
+
+@test("seboolean: what a boolean needs in each state the probe finds")
+seboolDeltas()
+  val p = SebooleanProvider()
+  val on = sebool("httpd_can_network_connect")
+  val st = seState("enforcing", "Enforcing")
+  assertEq(seNeeds(p, on, s"${st}bool=on\nsaved=1\n"), "=")
+  assertEq(seNeeds(p, on, s"${st}bool=off\nsaved=\n"), "~ off -> on")
+  assertEq(seNeeds(p, on, s"${st}bool=on\nsaved=\n"), "~ on at boot")
+  assertEq(seNeeds(p, on, s"${st}bool=on\nsaved=0\n"), "~ on at boot")
+  val now = sebool("httpd_can_network_connect", [("persistent", BoolV(false))])
+  assertEq(seNeeds(p, now, s"${st}bool=on\nsaved=\n"), "=")
+  val off = sebool("httpd_can_network_connect", [("value", BoolV(false))])
+  assertEq(seNeeds(p, off, s"${st}bool=on\nsaved=1\n"), "~ on -> off")
+  assertEq(
+    seNeeds(p, on, s"${st}bool-error=Error getting active value for x\nsaved=\n"),
+    "error: the policy has no boolean `httpd_can_network_connect` (`getsebool -a` lists them)",
+  )
+  assertEq(
+    seNeeds(p, on, s"${st}getsebool=no\nsaved=\n"),
+    "error: getsebool is not installed: declare `package \"libselinux-utils\"` before this",
+  )
+  assertEq(
+    seNeeds(p, on, s"${seState("enforcing", "Disabled")}bool-error=x\nsaved=\n"),
+    "error: SELinux is disabled on this host, so its policy's booleans cannot be set: declare `selinux \"enforcing\"` and `reboot \"if needed\"` before this",
+  )
+  // SELinux enabled by a `selinux` before it and a reboot: deferred.
+  val mode = node("selinux", "enforcing", 1)
+  val ctx = contextOn("rocky93", graphOf([mode, on]))
+  ctx.toApply += mode.id
+  assertEq(
+    planned(
+      deltaOf(p, on, stubbed(s"${seState("enforcing", "Disabled")}bool-error=x\nsaved=\n"), ctx)
+    ),
+    "~ on (SELinux is not enabled yet)",
+  )
+
+@test("seboolean: a boolean is set now and kept for the boot, then nothing to do")
+seboolApplies()
+  val dir = selinuxHost("sebool-apply", "enforcing", "Enforcing")
+  val nodes: Vector[Node] = [sebool("httpd_can_network_connect")]
+  assertEq(selinuxPlan(dir, nodes), [" ~ seboolean httpd_can_network_connect off -> on"])
+  assertEq(selinuxApply(dir, nodes), "changed")
+  assertEq(logOf(dir).contains("setsebool -P httpd_can_network_connect on"), true)
+  assertEq(textAt(s"$dir/bools/httpd_can_network_connect"), "on\n")
+  assertEq(selinuxSettled(dir, nodes), true)
+  // Not persistent: set now only.
+  val now: Vector[Node] = [
+    sebool("httpd_can_network_connect", [("value", BoolV(false)), ("persistent", BoolV(false))]),
+  ]
+  assertEq(selinuxApply(dir, now), "changed")
+  assertEq(logOf(dir).contains("setsebool httpd_can_network_connect off"), true)
+  assertEq(
+    textAt(s"$dir/var/lib/selinux/targeted/active/booleans.local"),
+    "httpd_can_network_connect=1\n",
+  )
+  assertEq(selinuxSettled(dir, now), true)
+  // A boolean the policy does not have cannot be planned.
+  assertEq(
+    planText(stubPlan(selinuxEngine(dir), graphOf([sebool("no_such_bool")]), "rocky93"), dir).contains(
+      "the policy has no boolean `no_such_bool`"
+    ),
+    true,
+  )
+  _ = fs.removeDirAll(dir)
+
+// --- sefcontext ------------------------------------------------------------------------------------
+
+@test("sefcontext: what a rule needs in each state the probe finds")
+sefcontextDeltas()
+  val p = SefcontextProvider()
+  val n = fcontext("/srv/web(/.*)?", [("type", StrV("httpd_sys_content_t"))])
+  val st = seState("enforcing", "Enforcing")
+  assertEq(seNeeds(p, n, s"${st}rule=httpd_sys_content_t\n"), "=")
+  assertEq(seNeeds(p, n, s"${st}rule=\n"), "+ httpd_sys_content_t")
+  assertEq(seNeeds(p, n, s"${st}rule=var_t\n"), "~ var_t -> httpd_sys_content_t")
+  val gone = fcontext("/srv/web(/.*)?", [("present", BoolV(false))])
+  assertEq(seNeeds(p, gone, s"${st}rule=var_t\n"), "- remove the rule (var_t)")
+  assertEq(seNeeds(p, gone, s"${st}rule=\n"), "=")
+  assertEq(
+    seNeeds(p, n, s"${st}semanage=no\n"),
+    "error: semanage is not installed: declare `package \"policycoreutils-python-utils\"` before this",
+  )
+  val pkg = node("package", "policycoreutils-python-utils", 1)
+  val ctx = contextOn("rocky93", graphOf([pkg, n]))
+  ctx.toApply += pkg.id
+  assertEq(
+    planned(deltaOf(p, n, stubbed(s"${st}semanage=no\n"), ctx)),
+    "+ httpd_sys_content_t (semanage is not installed yet)",
+  )
+  assertEq(
+    seNeeds(p, fcontext("/srv/web"), s"${st}rule=\n"),
+    "error: a `sefcontext` needs the field `type`",
+  )
+  assertEq(
+    probeText(p, fcontext("/(.*)", [("type", StrV("var_t"))])).contains("set `restore`"),
+    true,
+  )
+
+@test("sefcontext: a rule is added, changed and removed, and its root labelled again each time")
+sefcontextApplies()
+  val dir = selinuxHost("sefcontext-apply", "enforcing", "Enforcing")
+  _ = fs.createDirAll(s"$dir/srv/web")
+  val pattern = s"$dir/srv/web(/.*)?"
+  val nodes: Vector[Node] = [fcontext(pattern, [("type", StrV("httpd_sys_content_t"))])]
+  assertEq(selinuxPlan(dir, nodes), [" + sefcontext /T/srv/web(/.*)? httpd_sys_content_t"])
+  assertEq(selinuxApply(dir, nodes), "changed")
+  assertEq(
+    logOf(dir).replace(dir, "/T"),
+    "semanage fcontext -a -t httpd_sys_content_t /T/srv/web(/.*)?\nrestorecon -R /T/srv/web\n",
+  )
+  assertEq(selinuxSettled(dir, nodes), true)
+  val changed: Vector[Node] = [fcontext(pattern, [("type", StrV("public_content_t"))])]
+  assertEq(selinuxApply(dir, changed), "changed")
+  assertEq(logOf(dir).contains("semanage fcontext -m -t public_content_t"), true)
+  assertEq(selinuxSettled(dir, changed), true)
+  val gone: Vector[Node] = [fcontext(pattern, [("present", BoolV(false))])]
+  assertEq(selinuxApply(dir, gone), "changed")
+  assertEq(logOf(dir).contains("semanage fcontext -d"), true)
+  assertEq(selinuxSettled(dir, gone), true)
+  // `restore` names the path labelled again; one not there yet is left for when it is made.
+  _ = fs.writeText(s"$dir/log", "")
+  val other: Vector[Node] = [
+    fcontext(s"$dir/data/.*", [("type", StrV("var_t")), ("restore", PathV(s"$dir/data/x"))]),
+  ]
+  assertEq(selinuxApply(dir, other), "changed")
+  assertEq(logOf(dir).contains("restorecon"), false)
+  _ = fs.removeDirAll(dir)

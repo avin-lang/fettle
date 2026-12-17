@@ -1,6 +1,6 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{IntV, Node}
+import dev.avinlang.fettle.graph.{IntV, Node, removal}
 
 import dev.avinlang.fettle.kinds.{
   hostnameError, localeBuiltin, localeBuiltinAbsent, localeDefaultAbsent, localeError,
@@ -117,7 +117,9 @@ class SysctlProvider(val dir: string = "/etc/sysctl.d", val proc: string = "/pro
     val fileOk = hasFile && content == sysctlFileText(key, value)
     if runningOk && fileOk then return Ok(Delta(InSync, "", [], None, p))
     val absent = s"the running kernel has no setting `$key` (no $proc/${sysctlPath(key)})"
-    if !known then leftToEarlier(node, ctx, Lack(absent, n -> mayInstall(n)), absent)?
+    // A module loaded before it brings its settings (`br_netfilter`'s `net.bridge.*`).
+    val loads = (n: Node) -> mayInstall(n) || n.id.kind == "kernelModule" && !removal(n)
+    if !known then leftToEarlier(node, ctx, Lack(absent, loads), absent)?
     val changes = Buffer[FieldChange]()
     if !runningOk then changes += FieldChange("value", if known then running else "none", value)
     if !fileOk then changes += FieldChange(
