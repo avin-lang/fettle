@@ -248,15 +248,16 @@ grammarCollectionTypes()
   assertEq(forms.length, 2)
   val names = alternatives(regexesOf(rule(g, "primitiveName"))(0), "(?:")
   val position = "(?:(?<=[\\p{L}\\p{N}_])\\s*(:)|(?<=\\))\\s*(->))\\s*"
-  val typeStart = s"(?=\\s*(?:[\\[{A-Z]|(?:${names.mkString("|")})(?![\\p{L}\\p{N}_])))"
+  val typeStart = s"(?=\\s*(?:[\\[{A-Z]|ref\\s+[\\p{L}_]|(?:${names.mkString("|")})(?![\\p{L}\\p{N}_])))"
   for (form, (opening, closing)) in forms.zip([("(\\[)", "\\]"), ("(\\{)", "\\}")])
     assertEq(form.get("begin").flatMap(b -> b.asString), Some(s"$position$opening$typeStart"))
     assertEq(form.get("end").flatMap(e -> e.asString), Some(closing))
     assertEq(includesOf(form), ["#typeInner"])
-  // Inside a type: the nested forms, bracketed types, the built-in and capitalised types, and `?`.
+  // Inside a type: references, the nested forms, bracketed types, the built-in and capitalised
+  // types, and `?`.
   assertEq(
     includesOf(rule(g, "typeInner")),
-    ["#typeBrackets", "#typeArguments", "#primitiveName", "#type", "#operator"]
+    ["#refType", "#typeBrackets", "#typeArguments", "#primitiveName", "#type", "#operator"]
   )
   val nested = rule(g, "typeBrackets").get("patterns").flatMap(p -> p.asVector).getOrElse([])
   assertEq(nested.map(n -> n.get("begin").flatMap(b -> b.asString).getOrElse("")), ["\\[", "\\{"])
@@ -264,6 +265,18 @@ grammarCollectionTypes()
   for n in nested
     assertEq(includesOf(n), ["#typeInner"])
   assertEq(includesOf(rule(g, "typeArguments")), ["#typeInner"])
+
+@test("the grammar colours `ref K` after a name's `:` and inside a type, before the list and map types")
+grammarRefType()
+  val g = grammarJson("fettle.tmLanguage.json")
+  val top = includesOf(g)
+  assert(top.contains("#refType"))
+  assert(top.indexOf("#refType") < top.indexOf("#collectionType"))
+  val name = "([\\p{L}_][\\p{L}\\p{N}_]*)"
+  assertEq(
+    regexesOf(rule(g, "refType")),
+    [s"(?<=[\\p{L}\\p{N}_])\\s*(:)\\s*(ref)\\s+$name", s"(?<![\\p{L}\\p{N}_])(ref)\\s+$name"]
+  )
 
 @test(
   "the grammar's triple forms are the lexer's: `\"\"\"…\"\"\"`, `sh\"\"\"…\"\"\"` and `cmd\"\"\"…\"\"\"`, closed by the last three quotes of a run"

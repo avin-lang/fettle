@@ -65,6 +65,8 @@ data Why
   Held
   // `from` is the `mount` whose file system holds `to`'s path.
   Mounted
+  // `to`'s parameter `field`, of a type `ref K`, names `from` by its title (decision 276).
+  NamedBy(field: string)
 
 // `to` comes after `from`, because of `why`, as written at `span`.
 data Edge(from: int, to: int, why: Why, span: Span)
@@ -137,6 +139,7 @@ impl Why
     Recurses -> "it hands that directory's owner, group and modes down"
     Held -> "it hands over what that one puts in the directory"
     Mounted -> "it is on the file system mounted there"
+    NamedBy(f) -> s"its `$f` names it"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
 // it, then the edges and the triggers, each naming the resource its action runs after when that is
@@ -173,6 +176,8 @@ class GraphBuilder
   private val triggers = Buffer[TriggerEdge]()
   // The resources a directory's `source`, `recurse` and `purge` made, by the index of that directory.
   private val made = Table[int, Vector[int]]()
+  // The titles references name, recorded by `names`, not yet made edges.
+  private val named = Buffer[(int, string, string, string, Span)]()
   val diagnostics = Buffer[Diagnostic]()
 
   // Adds a resource, merging it with an identical earlier declaration of the same identity; one
@@ -212,6 +217,25 @@ class GraphBuilder
     if from != to && !edges.exists(e -> e.from == from && e.to == to && e.why == why)
       edges += Edge(from, to, why, span)
 
+  // Records that the parameter `field` of the resource `to`, of a type `ref <kind>`, names `title`:
+  // `to` comes after every resource of that kind and title the host declares, before or after it,
+  // once all are known (decision 276).
+  names(to: int, field: string, kind: string, title: string, span: Span)
+    named += (to, field, kind, title, span)
+
+  // Orders each resource after those its references name (`names`): every resource of the kind
+  // and title, whatever its `key` parameters, so a title that several keyed resources share orders
+  // after each of them. A title no resource of the host has names nothing: it may stand on the
+  // host outside the program, as a built-in kind's reference to an undeclared user or directory
+  // does.
+  private resolveNames()
+    for (to, field, kind, title, span) in named
+      var i = 0
+      for n in nodes
+        if n.id.kind == kind && n.id.title == title then order(i, to, NamedBy(field), span)
+        i += 1
+    named.clear()
+
   // Adds a trigger of `action` on `target` from `sources`. It orders nothing: the action runs after
   // the last of them and `target`, wherever the order puts them (decision 233). A resource that
   // triggers an action on itself is an error.
@@ -240,6 +264,7 @@ class GraphBuilder
   // triggered by it, is ordered after or triggered by each of them too. A tree that cannot be listed
   // makes nothing: the plan finds the directory's `source` cannot be copied.
   expandTrees(list: (string) -> Result[Vector[TreeEntry], string])
+    resolveNames()
     val declared = nodes.length
     val claimed = Table[string, Node]()
     for k in 0 ..< declared
@@ -308,6 +333,7 @@ class GraphBuilder
   // declared absent after the rest and in the reverse of that order, and every ordering cycle
   // reported with each of its edges.
   finish() -> Graph
+    resolveNames()
     addKnownRelationships()
     credentialsFirst()
     recursesLast()
@@ -931,6 +957,7 @@ private putsIn(n: Node, top: string) -> bool
 // made too: one the program wrote (a reference, an `after`), not a known relationship.
 private followsTree(why: Why) -> bool = why match
   Reference(_) -> true
+  NamedBy(_) -> true
   After -> true
   _ -> false
 
