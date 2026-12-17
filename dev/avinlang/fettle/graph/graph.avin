@@ -67,6 +67,9 @@ data Why
   Mounted
   // `to`'s parameter `field`, of a type `ref K`, names `from` by its title (decision 276).
   NamedBy(field: string)
+  // `from` is a service the kind of `to` names in its `needs`, which its probe needs running
+  // (decision 296).
+  Needs
 
 // `to` comes after `from`, because of `why`, as written at `span`.
 data Edge(from: int, to: int, why: Why, span: Span)
@@ -140,6 +143,7 @@ impl Why
     Held -> "it hands over what that one puts in the directory"
     Mounted -> "it is on the file system mounted there"
     NamedBy(f) -> s"its `$f` names it"
+    Needs -> "its probe needs that service running"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
 // it, then the edges and the triggers, each naming the resource its action runs after when that is
@@ -178,6 +182,8 @@ class GraphBuilder
   private val made = Table[int, Vector[int]]()
   // The titles references name, recorded by `names`, not yet made edges.
   private val named = Buffer[(int, string, string, string, Span)]()
+  // The services a resource's kind's `needs` names, recorded by `needs`, not yet made edges.
+  private val needed = Buffer[(int, string, Span)]()
   val diagnostics = Buffer[Diagnostic]()
 
   // Adds a resource, merging it with an identical earlier declaration of the same identity; one
@@ -235,6 +241,24 @@ class GraphBuilder
         if n.id.kind == kind && n.id.title == title then order(i, to, NamedBy(field), span)
         i += 1
     named.clear()
+
+  // Records that the probe of the resource `to` needs the service `title` running: `to` comes after
+  // that service wherever the host declares it, once all are known (decision 296).
+  needs(to: int, title: string, span: Span)
+    needed += (to, title, span)
+
+  // Orders each resource after the services its kind's `needs` names (`needs`), each declared to run:
+  // one declared stopped or masked leaves the probe nothing to wait for, and one the program orders
+  // after the resource stays after it. A service the host does not declare orders nothing.
+  private resolveNeeds()
+    for (to, title, span) in needed
+      val after = reachedFrom(to)
+      var i = 0
+      for n in nodes
+        val stops = n.field("running") == Some(BoolV(false)) || n.field("masked") == Some(BoolV(true))
+        if n.id.kind == "service" && n.id.title == title && !stops && !after(i) then order(i, to, Needs, span)
+        i += 1
+    needed.clear()
 
   // Adds a trigger of `action` on `target` from `sources`. It orders nothing: the action runs after
   // the last of them and `target`, wherever the order puts them (decision 233). A resource that
@@ -334,6 +358,7 @@ class GraphBuilder
   // reported with each of its edges.
   finish() -> Graph
     resolveNames()
+    resolveNeeds()
     addKnownRelationships()
     credentialsFirst()
     recursesLast()

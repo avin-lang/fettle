@@ -1,0 +1,213 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{waitsNote}
+import dev.avinlang.fettle.eval.{Evaluated}
+import dev.avinlang.fettle.graph.{showGraph}
+import dev.avinlang.fettle.syntax.{KindD, NeedsS, parseSource}
+
+// A kind's `needs` names the services its probe needs running (decision 296): where the plan starts
+// one of them before the resource, the resource waits for it, as one whose program is not installed
+// waits for its installer (229), and is probed again at apply once the service runs.
+
+// A box kept by the stub daemon `boxd` as the file `$STUB/box/<name>`. Its probe answers only while
+// the stub's `boxd` unit is active, and its resource stops where it does not, as Docker's do.
+val cubbyKind: Vector[string] = [
+  "kind box(name: string)",
+  "  needs = service \"boxd\"",
+  "  probe = cmd(\"sh\", \"-c\", \"[ \\\"$$(cat \\\"$$STUB/units/boxd.service.active\\\" 2>/dev/null)\\\" = active ] || { echo down; exit 0; }; cat \\\"$$STUB/box/$$1\\\" 2>/dev/null; true\", \"sh\", name)",
+  "  val out = if probe.stdout.trim() == \"down\" then fail \"the box daemon is not answering\" else probe.stdout.trim()",
+  "  ok = out == \"made\"",
+  "  exists = out == \"made\"",
+  "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/box\\\" && echo made >\\\"$$STUB/box/$$1\\\"\", \"sh\", name)",
+  "  remove = cmd(\"sh\", \"-c\", \"rm \\\"$$STUB/box/$$1\\\"\", \"sh\", name)",
+  "  show = \"make\"",
+  ""
+]
+
+// The role `r`: `lines`, each under it, after the box kind `kind`.
+cubbyProgram(lines: Vector[string], kind: Vector[string] = cubbyKind) -> Evaluated =
+  kindProgram(kind ++ ["role r()"] ++ lines.map(l -> s"  $l"))
+
+// A stub host whose unit `boxd` is installed and enabled, and active where `up`.
+cubbyHost(name: string, up: bool) -> string
+  val dir = kindHost(name)
+  put(dir, "units/boxd.service.load", "loaded")
+  put(dir, "units/boxd.service.enabled", "enabled")
+  put(dir, "units/boxd.service.active", if up then "active" else "inactive")
+  dir
+
+// The box `name` declared, with `fields` under it.
+cubbyLines(name: string, fields: Vector[string] = []) -> Vector[string] =
+  [s"box \"$name\""] ++ fields.map(f -> s"  $f")
+
+// The service `boxd` declared running.
+val boxdRunning: Vector[string] = ["service \"boxd\"", "  running = true"]
+
+// --- Parsing, formatting and checking ----------------------------------------------------------
+
+@test("`needs` parses to the services it names, one or several, and is a name elsewhere")
+needsParses()
+  val f = parseSource("t.fettle", src(["kind k(name: string)", "  needs = service \"a\", service name"]))
+  assertEq(f.diagnostics.map(d -> shown(d)).mkString("\n"), "")
+  f.file.decls match
+    [KindD(k)] -> k.body match
+      [NeedsS(needs, _)] -> assertEq(needs.map(n -> n.kind).mkString(" "), "service service")
+      _ -> fail("no `needs`")
+    other -> fail(s"parsed to ${other.length} declarations")
+  assertEq(syntaxOf(src(["val needs = 1", "role r()", "  file \"/a\"", "    content = \"$needs\""])), "")
+
+@test("fmt writes `needs` as declared")
+needsFormats()
+  assertEq(
+    reformat("kind k(name: string)\n  needs   =  service  \"a\" ,service name\n"),
+    "kind k(name: string)\n  needs = service \"a\", service name\n"
+  )
+
+@test("a kind with `needs` checks clean, and its title may read a parameter")
+needsChecks()
+  assertEq(errorsIn(cubbyKind ++ ["role r()", "  box \"a\""]), "")
+  val k = ["kind k(name: string, unit: string = \"x\")", "  needs = service unit", "  probe = cmd(\"true\")"]
+  assertEq(errorsIn(k ++ ["  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]), "")
+
+@test("`needs` naming another kind than `service` is E0395, its help naming `service`")
+needsOnlyService()
+  val k = ["kind k(name: string)", "  needs = servce \"a\"", "  probe = cmd(\"true\")", "  ok = true"]
+  val all = k ++ ["  apply = cmd(\"true\")", "  show = \"\""]
+  assertEq(errorsIn(all), "main.fettle:2:11 E0395 a kind's `needs` names a service, and `servce` is not `service`")
+  assertEq(kindAdvice(all, ["role r()", "  package \"x\""]).contains("E0395 | did you mean `service`?"), true)
+  val pkg = ["kind k(name: string)", "  needs = package \"a\""] ++ all.drop(2)
+  assertEq(kindAdvice(pkg, ["role r()", "  package \"x\""]).contains("E0395 | name a service the probe needs"), true)
+
+@test("`needs` set twice is E0235; a service's name that is not a string is E0203")
+needsOnceAndString()
+  val tail = ["  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]
+  val twice = errorsIn(["kind k(name: string)", "  needs = service \"a\"", "  needs = service \"b\""] ++ tail)
+  assertEq(twice.contains("E0235 `needs` is set twice"), true)
+  assertEq(errorsIn(["kind k(name: string)", "  needs = service 3"] ++ tail).contains("E0203"), true)
+
+@test("`needs` cannot read the probe's result, which it comes before")
+needsWithoutProbe()
+  val k = ["kind k(name: string)", "  probe = cmd(\"true\")", "  val unit = probe.stdout", "  needs = service unit"]
+  assertEq(errorsIn(k ++ ["  ok = true", "  apply = cmd(\"true\")", "  show = \"\""]).contains("E0304"), true)
+
+@test("a kind's `val` may not be named `needs`")
+needsNotAVal()
+  val k = ["kind k(name: string)", "  val needs = 1", "  probe = cmd(\"true\")", "  ok = needs == 1"]
+  assertEq(errorsIn(k ++ ["  apply = cmd(\"true\")", "  show = \"\""]).contains("E0303"), true)
+
+@test("the plan's note names the services waited for")
+waitsNoteWords()
+  assertEq(waitsNote(["docker"]), "(waits for service docker to start)")
+  assertEq(waitsNote(["a", "b"]), "(waits for services a and b to start)")
+  assertEq(waitsNote(["a", "b", "c"]), "(waits for services a, b and c to start)")
+
+// --- The graph ----------------------------------------------------------------------------------
+
+@test("a resource comes after the service its kind needs, declared after it too")
+needsOrders()
+  val e = cubbyProgram(cubbyLines("a") ++ boxdRunning)
+  val g = showGraph(e.graph)
+  assertEq(g.indexOf("service boxd") < g.indexOf("box a"), true)
+  assertEq(g.contains("its probe needs that service running"), true)
+
+@test("a service declared stopped orders nothing, and one the program orders after the resource stays after it")
+needsStoppedNoOrder()
+  val stopped = showGraph(cubbyProgram(cubbyLines("a") ++ ["service \"boxd\"", "  running = false"]).graph)
+  assertEq(stopped.contains("its probe needs that service running"), false)
+  val later = cubbyProgram(["val a = box \"a\""] ++ ["service \"boxd\"", "  running = true", "  after a"])
+  val shown = showGraph(later.graph)
+  assertEq(shown.indexOf("box a") < shown.indexOf("service boxd"), true)
+  assertEq(shown.contains("its probe needs that service running"), false)
+
+// --- Planning and applying ----------------------------------------------------------------------
+
+@test("the service stopped and started by the plan: the resource waits, one apply converges, the replan is empty")
+waitsForStart()
+  val dir = cubbyHost("kn-wait", false)
+  val e = cubbyProgram(cubbyLines("a") ++ boxdRunning)
+  val text = planText(kindPlan(dir, e), dir)
+  assertEq(text.contains("~ service boxd start\n"), true)
+  assertEq(text.contains("~ box a (waits for service boxd to start)\n"), true)
+  assertEq(kindOutcomes(kindApply(dir, e)), "changed changed")
+  assertEq(textAt(s"$dir/box/a").trim, "made")
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("the service already running: the resource plans from its probe")
+runningPlansNow()
+  val dir = cubbyHost("kn-up", true)
+  val text = planText(kindPlan(dir, cubbyProgram(cubbyLines("a") ++ boxdRunning)), dir)
+  assertEq(text.contains("+ box a make\n"), true)
+  assertEq(text.contains("waits for"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("the service not declared, or declared without starting it: the probe's own failure stands")
+undeclaredFails()
+  for svc in [[], ["service \"boxd\"", "  enabled = true"], ["service \"other\"", "  running = true"]]
+    val dir = cubbyHost("kn-none", false)
+    val text = planText(kindPlan(dir, cubbyProgram(cubbyLines("a") ++ svc)), dir)
+    assertEq(text.contains("the box daemon is not answering"), true)
+    assertEq(text.contains("waits for"), false)
+    _ = fs.removeDirAll(dir)
+
+@test("`present = false` waits too, and the one apply removes the resource once the service runs")
+removalWaits()
+  val dir = cubbyHost("kn-remove", false)
+  put(dir, "box/a", "made")
+  val e = cubbyProgram(cubbyLines("a", ["present = false"]) ++ boxdRunning)
+  assertEq(planText(kindPlan(dir, e), dir).contains("~ box a (waits for service boxd to start)\n"), true)
+  assertEq(kindOutcomes(kindApply(dir, e)), "changed changed")
+  assertEq(fs.exists(s"$dir/box/a"), false)
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a resource naming another by `ref` waits as that one does, and both converge in one apply")
+refWaits()
+  val shelf = [
+    "kind shelf(name: string, box: ref box)",
+    "  needs = service \"boxd\"",
+    "  probe = cmd(\"sh\", \"-c\", \"[ \\\"$$(cat \\\"$$STUB/units/boxd.service.active\\\" 2>/dev/null)\\\" = active ] || { echo down; exit 0; }; cat \\\"$$STUB/shelf/$$1\\\" 2>/dev/null; true\", \"sh\", name)",
+    "  ok = probe.stdout.trim() == box",
+    "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/shelf\\\" && echo \\\"$$2\\\" >\\\"$$STUB/shelf/$$1\\\"\", \"sh\", name, box)",
+    "  show = \"put $box\"",
+    ""
+  ]
+  val dir = cubbyHost("kn-ref", false)
+  val e = cubbyProgram(["shelf \"s\"", "  box = \"a\""] ++ cubbyLines("a") ++ boxdRunning, cubbyKind ++ shelf)
+  val text = planText(kindPlan(dir, e), dir)
+  assertEq(text.contains("~ box a (waits for service boxd to start)\n"), true)
+  assertEq(text.contains("~ shelf s (waits for service boxd to start)\n"), true)
+  assertEq(text.indexOf("~ box a") < text.indexOf("~ shelf s"), true)
+  assertEq(kindOutcomes(kindApply(dir, e)), "changed changed changed")
+  assertEq(textAt(s"$dir/shelf/s").trim, "a")
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)
+
+@test("a service that fails to start skips the resources waiting for it")
+failedStartSkips()
+  val dir = cubbyHost("kn-fail", false)
+  _ = fs.writeText(s"$dir/fail", "")
+  val a = kindApply(dir, cubbyProgram(cubbyLines("a") ++ boxdRunning))
+  assertEq(kindOutcomes(a), "failed skipped")
+  assertEq(fs.exists(s"$dir/box/a"), false)
+  _ = fs.removeDirAll(dir)
+
+@test("a restart a trigger fires leaves a running service's resources to their own probes")
+restartNoWait()
+  val dir = cubbyHost("kn-restart", true)
+  val lines = ["val conf = file \"$$STUB/boxd.conf\"", "  content = \"x\""] ++ cubbyLines("a") ++ [
+    "service \"boxd\"",
+    "  running = true",
+    "  on conf -> restart"
+  ]
+  val e = cubbyProgram(lines.map(l -> l.replace("$$STUB", dir)))
+  val text = planText(kindPlan(dir, e), dir)
+  assertEq(text.contains("+ box a make\n"), true)
+  assertEq(text.contains("waits for"), false)
+  _ = kindApply(dir, e)
+  assertEq(textAt(s"$dir/box/a").trim, "made")
+  assertEq(logOf(dir).contains("systemctl restart boxd"), true)
+  assertEq(kindPlan(dir, e).hasWork, false)
+  _ = fs.removeDirAll(dir)

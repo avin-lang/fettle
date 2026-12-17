@@ -1367,6 +1367,72 @@ kindPresentDebian()
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
+@test("ssh target: a kind's resources wait for the service their probe needs, one apply converging, on debian12")
+kindNeedsDebian()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct("fettle-debian12", kh).get
+  val args = boxArgs(dir, kh)
+  // A tiny daemon of the test's own: a cubby is a file in its directory, which the probe reads only
+  // while the daemon runs, and stops where it does not, as Docker's objects do.
+  val svc = named("fettle-needs")
+  val store = "/var/tmp/" + svc
+  val kind = [
+    "kind cubby(name: string)",
+    "  needs = service \"" + svc + "\"",
+    "  probe = sh\"systemctl is-active --quiet " + svc
+      + " || { echo down; exit 0; }; cat "
+      + store
+      + "/$name 2>/dev/null; true\"",
+    "  val out = if probe.stdout.trim() == \"down\" then fail \"the daemon is not answering\" else probe.stdout.trim()",
+    "  ok = out == \"made\"",
+    "  exists = out == \"made\"",
+    "  apply = sh\"mkdir -p " + store + " && echo made > " + store + "/$name\"",
+    "  remove = sh\"rm " + store + "/$name\"",
+    "  show = \"make\"",
+    ""
+  ]
+  val declared = (present: string) -> [
+    "cubby \"a\"",
+    "  present = " + present,
+    "file \"/etc/systemd/system/" + svc + ".service\"",
+    "  content = \"[Service]\\nExecStart=/bin/sleep 100000\\n\"",
+    "service \"" + svc + "\"",
+    "  running = true"
+  ]
+  val planned = () -> runPlans(
+    RunArgs(false, "", true, dir, Some("/dev/null"), Some(kh), true, ["box"]),
+    noVaults()
+  ).map(showRunPlan).getOrElse("")
+  val waits = s"(waits for service $svc to start)"
+  // A unit not yet written: the cubby waits for its first start, declared before it.
+  writeProject(dir, target, "Sudo", declared("true"), kind)
+  assertEq(planned().contains(waits), true)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "cat " + store + "/a").trim, "made")
+  assertEq(planCommand(args), 0)
+  // The daemon stopped by hand: the plan starts it, the cubby waits again, and is in sync after.
+  _ = root.run("systemctl stop " + svc + "; rm -f " + store + "/a", Array.empty[byte]())
+  assertEq(planned().contains(waits), true)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(planCommand(args), 0)
+  // Removed with the daemon down: the cubby waits, then goes in the same apply.
+  _ = root.run("systemctl stop " + svc, Array.empty[byte]())
+  writeProject(dir, target, "Sudo", declared("false"), kind)
+  assertEq(planned().contains(waits), true)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "test -e " + store + "/a || echo gone").trim, "gone")
+  assertEq(planCommand(args), 0)
+  _ = root.run(
+    "systemctl stop " + svc + "; rm -rf " + store + " /etc/systemd/system/" + svc + ".service; systemctl daemon-reload",
+    Array.empty[byte]()
+  )
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
 @test("ssh target: a declared kind (kernel) plans, applies, converges and fails on alpine3")
 ownKindAlpine() = ownKindOn("fettle-alpine3")
 
