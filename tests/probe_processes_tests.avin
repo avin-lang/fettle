@@ -1,0 +1,108 @@
+module tests
+
+import avin.fs
+import dev.avinlang.fettle.engine.{DirectoryProvider, FileProvider, Provider}
+import dev.avinlang.fettle.facts.{factsScript}
+import dev.avinlang.fettle.graph.{Node}
+import dev.avinlang.fettle.transport.{LocalTransport}
+
+// The scripts that probe a host start as few processes as they can: on a busy host each one waits
+// its turn to run, so a probe of many processes is a slow one. These tests put a logging stand-in
+// for each program they count first on `PATH`, and read back the programs a script started.
+
+// A directory of stand-ins for `names`: each writes its name to `<dir>/log` and runs the real
+// program, or, where `failing` holds its name, fails without running it.
+private standIns(names: Vector[string], failing: Vector[string] = []) -> string
+  val dir = fs.createTempDir("fettle-standins").getOrElse("/nonexistent")
+  for n in names
+    val body = if failing.contains(n) then "exit 1\n"
+    else
+      "for d in /usr/bin /bin /usr/sbin /sbin; do\n"
+        + s"  if [ -x \"$$d/$n\" ]; then exec \"$$d/$n\" \"$$@\"; fi\n"
+        + "done\nexit 127\n"
+    _ = fs.writeText(s"$dir/$n", s"#!/bin/sh\necho $n >>\"$dir/log\"\n" + body)
+    _ = fs.setPermissions(s"$dir/$n", 0o755)
+  dir
+
+// The programs, in order, that the stand-ins in `dir` were run as.
+private programsStarted(dir: string) -> Vector[string] =
+  fs.readText(s"$dir/log").getOrElse("").split("\n").filter(l -> l.nonEmpty).toVector
+
+// What `script` prints run here with the stand-ins in `dir` first on `PATH`.
+private runWithStandIns(dir: string, script: string) -> string =
+  LocalTransport().run(s"PATH=$dir:$$PATH\nexport PATH\n" + script, Array.empty[byte]()) match
+    Ok(r) -> r.out
+    Err(e) -> s"error: ${e.message}"
+
+// The text of the one probe `p` gives for `node`.
+private firstProbe(p: Provider, node: Node) -> string = p.probes(node, rootContext()) match
+  Ok(cs) -> cs(0).render.getOrElse("(no render)")
+  Err(e) -> s"error: $e"
+
+private val countedPrograms: Vector[string] = ["stat", "wc", "tr", "sha256sum", "od", "readlink", "uname"]
+
+// The line of `out` that begins with `key=`, or "" where there is none.
+private keyLine(out: string, key: string) -> string =
+  out.split("\n").find(l -> l.startsWith(key + "=")).getOrElse("")
+
+@test("a file's probe starts stat, wc and sha256sum, and no tr")
+fileProbeProcesses()
+  val dir = standIns(countedPrograms)
+  val f = s"$dir/data"
+  _ = fs.writeText(f, "hello")
+  _ = fs.setPermissions(f, 0o640)
+  val out = runWithStandIns(dir, firstProbe(FileProvider(), resourceOf("file", f)))
+  val ran = programsStarted(dir)
+  assertEq(ran.filter(n -> n != "stat"), ["wc", "sha256sum"])
+  // GNU `stat` answers at once; BSD `stat` after GNU's form is refused.
+  assertEq(ran.count(n -> n == "stat") >= 1 && ran.count(n -> n == "stat") <= 2, true)
+  assertEq(keyLine(out, "type"), "type=file")
+  assertEq(keyLine(out, "size"), "size=5")
+  val attrs = keyLine(out, "attrs")
+  assertEq(attrs.startsWith("attrs=0640 ") || attrs.startsWith("attrs=640 "), true)
+  assertEq(keyLine(out, "sha256"), "sha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+  _ = fs.removeDirAll(dir)
+
+@test("an empty file's probe reports its size as 0")
+emptyFileProbe()
+  val dir = standIns([])
+  val f = s"$dir/empty"
+  _ = fs.writeText(f, "")
+  val out = runWithStandIns(dir, firstProbe(FileProvider(), resourceOf("file", f)))
+  assertEq(keyLine(out, "size"), "size=0")
+  _ = fs.removeDirAll(dir)
+
+@test("a directory's probe starts only stat, and reports its mode")
+directoryProbeProcesses()
+  val dir = standIns(countedPrograms)
+  val d = s"$dir/sub"
+  _ = fs.createDirAll(d)
+  _ = fs.setPermissions(d, 0o750)
+  val out = runWithStandIns(dir, firstProbe(DirectoryProvider(), resourceOf("directory", d)))
+  assertEq(programsStarted(dir).filter(n -> n != "stat"), [])
+  assertEq(keyLine(out, "type"), "type=dir")
+  val attrs = keyLine(out, "attrs")
+  assertEq(attrs.startsWith("attrs=0750 ") || attrs.startsWith("attrs=750 "), true)
+  _ = fs.removeDirAll(dir)
+
+@test("a probe whose stat fails in both forms still prints an empty attrs line, once")
+statFailsProbe()
+  val dir = standIns(["stat"], failing = ["stat"])
+  val f = s"$dir/data"
+  _ = fs.writeText(f, "hello")
+  val out = runWithStandIns(dir, firstProbe(FileProvider(), resourceOf("file", f)))
+  assertEq(programsStarted(dir), ["stat", "stat"])
+  assertEq(out.split("\n").filter(l -> l.startsWith("attrs=")).toVector, ["attrs="])
+  assertEq(keyLine(out, "size"), "size=5")
+  _ = fs.removeDirAll(dir)
+
+@test("fact gathering asks uname once, and still reports the kernel, release, machine and host name")
+factsUnameOnce()
+  val dir = standIns(["uname"])
+  val out = runWithStandIns(dir, factsScript)
+  assertEq(programsStarted(dir), ["uname"])
+  assertEq(keyLine(out, "kernel").byteLength > "kernel=".byteLength, true)
+  assertEq(keyLine(out, "release").byteLength > "release=".byteLength, true)
+  assertEq(keyLine(out, "machine").byteLength > "machine=".byteLength, true)
+  assertEq(keyLine(out, "hostname").byteLength > "hostname=".byteLength, true)
+  _ = fs.removeDirAll(dir)
