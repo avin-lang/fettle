@@ -3,8 +3,8 @@ module tests
 import avin.fs
 
 import dev.avinlang.fettle.engine.{
-  Apk, Apt, DebconfProvider, Dnf, InSync, Modify, Create, PackageProvider, debconfProbe, heldOn,
-  readProbed, sha256Hex
+  Apk, Apt, DebconfProvider, Dnf, InSync, Modify, Create, PackageProvider, debconfProbe, dnfLocks,
+  heldOn, readProbed, sha256Hex
 }
 
 import dev.avinlang.fettle.graph.{BoolV, Node, SecretV, StrV, Value}
@@ -297,6 +297,36 @@ debconfSteps()
 private bytesText(b: Array[byte]) -> string = string.fromUtf8(b) match
   Ok(t) -> t
   _ -> "(not UTF-8)"
+
+// What dnf's lock lines print, and what the probe makes of it, where `dnf` prints `listed` for
+// `versionlock list` and exits with `code`.
+private locksRead(listed: string, code: int = 0) -> (string, Vector[bool])
+  val dir = scratchDir("dnflocks")
+  _ = fs.writeText(s"$dir/listed", listed)
+  _ = fs.writeText(s"$dir/dnf", s"#!/bin/sh\ncat $dir/listed\nexit $code\n")
+  _ = local(s"chmod +x $dir/dnf")
+  val out = local(s"PATH=$dir:$$PATH\n$dnfLocks").out
+  _ = fs.removeDirAll(dir)
+  val p = readProbed(out)
+  (out, ["nginx", "fettle-upkeep", "evr"].map(n -> heldOn(Dnf, n, p)))
+
+@test("dnf's lock lines read dnf4's and dnf5's `versionlock list` as held packages")
+dnfLocksRun()
+  // dnf4: a comment, then `<name>-<epoch>:<version>-<release>.*`.
+  val (four, fourHeld) = locksRead(
+    "# Added lock on Thu Dec 17 2026\nfettle-upkeep-0:1.0-1.*\nnginx-1:1.20.1-14.el9.*\n"
+  )
+  assertEq(four, "held:fettle-upkeep=\nheld:nginx=\n")
+  assertEq(fourHeld, [true, true, false])
+  // dnf5: a comment, `Package name: <name>`, then its conditions.
+  val (five, fiveHeld) = locksRead(
+    "# Added by 'versionlock add' command\nPackage name: fettle-upkeep\nevr = 1.0-1\n"
+  )
+  assertEq(five, "held:fettle-upkeep=\n")
+  assertEq(fiveHeld, [false, true, false])
+  // Nothing locked, and no `versionlock` command at all.
+  assertEq(locksRead("").0, "")
+  assertEq(locksRead("No such command: versionlock\n", 2).0, "versionlock=missing\n")
 
 @test("the debconf probe reads the answer from debconf's database")
 debconfProbeRuns()

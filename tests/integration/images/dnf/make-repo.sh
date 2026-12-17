@@ -1,7 +1,8 @@
 #!/bin/sh
 # Makes the repositories of a dnf target under the directory $1, while its image is built:
 #
-#   base/                  enabled on the target, unsigned: packages of the distribution, and
+#   base/                  enabled on the target, unsigned: packages of the distribution (on dnf4
+#                            python3-dnf-plugin-versionlock among them), and
 #     fettle-demo            1.0, 1.1 and 2.0, each providing `fettle-virtual`
 #     fettle-upkeep          1.0 and 1.1
 #     fettle-before          1.0
@@ -16,9 +17,16 @@ mkdir -p "$out/base" "$out/signed"
 
 # The distribution's packages, with the dependencies the target lacks. This comes before the build
 # tools are installed, as what is installed here is taken to be installed there. dnf4 downloads with a
-# plugin, dnf5 by itself.
+# plugin, dnf5 by itself. dnf4's `versionlock` is a plugin too (dnf5 has it itself), which needs what
+# the download plugin brought, so that is downloaded with it.
+rpm -qa --qf '%{NAME}\n' | sort >/root/before
 dnf download --help >/dev/null 2>&1 || dnf -y install 'dnf-command(download)'
+rpm -qa --qf '%{NAME}\n' | sort >/root/after
 dnf download --resolve --destdir "$out/base" nginx tree cronie glibc-langpack-fr
+if ! command -v dnf5 >/dev/null; then
+  dnf download --resolve --destdir "$out/base" python3-dnf-plugin-versionlock \
+    $(comm -13 /root/before /root/after)
+fi
 
 dnf -y install rpm-build rpm-sign createrepo_c gnupg2
 
