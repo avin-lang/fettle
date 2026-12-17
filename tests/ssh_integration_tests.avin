@@ -2557,6 +2557,99 @@ authorizedKeyDebian() = authorizedKeyOn("fettle-debian12")
 @test("ssh target: authorizedKey adds a key for a user made in the same apply, changes and removes it, on alpine3")
 authorizedKeyAlpine() = authorizedKeyOn("fettle-alpine3")
 
+// This run's user of the `knownHost` tests, and the servers it pins: one in the user's file, one on
+// another port in the host's `/etc/ssh/ssh_known_hosts`, each named for this run.
+private val hostsUser: string = account("fettlekh")
+private val userServer: string = s"$hostsUser.example.com"
+private val hostServer: string = s"$hostsUser.example.net"
+
+// The user `hostsUser`, the key `key` of `userServer` in its file, and `laptopBare` of `hostServer`
+// on port 2222 in the host's, present as said.
+private hostsBody(key: string, present: bool) -> Vector[string] =
+  if !present then [
+    s"user \"$hostsUser\"",
+    "  shell = \"/bin/sh\"",
+    s"knownHost \"$userServer\"",
+    s"  user = \"$hostsUser\"",
+    "  present = false",
+    s"knownHost \"$hostServer\"",
+    "  port = 2222",
+    "  present = false"
+  ]
+  else [
+    s"user \"$hostsUser\"",
+    "  shell = \"/bin/sh\"",
+    s"knownHost \"$userServer\"",
+    s"  user = \"$hostsUser\"",
+    s"  key = \"$key\"",
+    s"knownHost \"$hostServer\"",
+    "  port = 2222",
+    s"  key = \"[$hostServer]:2222 $laptopBare\""
+  ]
+
+// The keys of two servers on the target `alias`: the user's file made with its ownership and modes
+// in the apply that makes the user, the host's file beside lines the program does not declare,
+// both found by OpenSSH's own `ssh-keygen -F`; a file hashed by `ssh-keygen -H` still as declared; a
+// new key replacing the hashed line; then both servers removed and the other lines kept.
+knownHostOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val gone = s"id $hostsUser >/dev/null 2>&1 && { userdel -r $hostsUser 2>/dev/null || deluser --remove-home $hostsUser; }; true"
+  _ = root.run(gone, Array.empty[byte]())
+  val system = "/etc/ssh/ssh_known_hosts"
+  val other = s"other-$hostServer $phone"
+  _ = root.run(s"printf '%s\\n' ${sq(other)} >>$system", Array.empty[byte]())
+  val home = s"h=$$(getent passwd $hostsUser | cut -d: -f6); "
+  val file = "\"$h/.ssh/known_hosts\""
+  val show = home + s"cat $file; stat -c '%a %U' \"$$h/.ssh\" $file"
+  val found = home
+    + s"ssh-keygen -F $userServer -f $file | grep -vc '^#'; ssh-keygen -F '[$hostServer]:2222' -f $system | grep -vc '^#'"
+  val mine = s"grep -e ${sq(hostServer)} $system"
+
+  // The user and both servers in one apply.
+  writeProject(dir, target, "Sudo", hostsBody(laptopBare, true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, show), s"$userServer $laptopBare\n700 $hostsUser\n600 $hostsUser\n")
+  assertEq(outOf(root, mine), s"$other\n[$hostServer]:2222 $laptopBare\n")
+  assertEq(outOf(root, found), "1\n1\n")
+  assertEq(planCommand(args), 0)
+
+  // Hashed by OpenSSH, the user's line is still the declared key.
+  val hash = s"ssh-keygen -H -f $file >/dev/null 2>&1; rm -f $file.old; chown $hostsUser $file; chmod 600 $file"
+  _ = root.run(home + hash, Array.empty[byte]())
+  assertEq(outOf(root, home + s"grep -c '^|1|' $file"), "1\n")
+  assertEq(planCommand(args), 0)
+
+  // Another key replaces the hashed line.
+  writeProject(dir, target, "Sudo", hostsBody(phone, true))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, home + s"cat $file"), s"$userServer $phone\n")
+  assertEq(planCommand(args), 0)
+
+  // Declared absent, both servers' lines go and the other line stays.
+  writeProject(dir, target, "Sudo", hostsBody(phone, false))
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, home + s"cat $file"), "")
+  assertEq(outOf(root, mine), s"$other\n")
+  assertEq(planCommand(args), 0)
+  _ = root.run(s"$gone; sed -i '/$hostServer/d' $system", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: knownHost pins servers in a user's and the host's known_hosts, hashed and replaced, on debian12")
+knownHostDebian() = knownHostOn("fettle-debian12")
+
+@test("ssh target: knownHost pins servers in a user's and the host's known_hosts, hashed and replaced, on alpine3")
+knownHostAlpine() = knownHostOn("fettle-alpine3")
+
 // This run's user of the `groupMember` tests, the group it is put in, and one it joins outside fettle.
 private val memberUser: string = account("fettlegm")
 private val memberGroup: string = account("fettlegma")
@@ -3162,6 +3255,10 @@ replaceAlpine() = replaceOn("fettle-alpine3")
 private val waitDir: string = named("/tmp/fettle-wait")
 private val waitPid: string = named("/tmp/fettle-wait-pid")
 
+// The listener's directory and process file of the URL waits, apart from the others'.
+private val urlWaitDir: string = named("/tmp/fettle-url-wait")
+private val urlWaitPid: string = named("/tmp/fettle-url-wait-pid")
+
 // The listener, run by `sh -c` with the port, the file to write and the file to keep its pid in.
 private val listener: string = "echo $$ >\"$3\"\nexec python3 -c 'import socket, sys, time\n"
   + "time.sleep(6)\n"
@@ -3222,6 +3319,54 @@ private waitsOn(alias: string, url: bool)
   _ = root.run(s"kill $$(cat $waitPid) 2>/dev/null; rm -rf $waitDir $waitPid", Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
+
+// A health check on the target `alias` (decision 286): where the host has `curl` or `wget` and
+// Python for the listener, the wait holds once the URL answers a listed status with the text, and one
+// listing only statuses the URL never answers fails at its timeout; where it has neither fetcher,
+// the wait cannot be planned.
+urlWaitsOn(alias: string)
+  val t = onTarget(alias) match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct(alias, kh).get
+  val args = boxArgs(dir, kh)
+  val port = runId(10000) + 2
+  val url = s"http://127.0.0.1:$port/health"
+  val wait = (statuses: string, timeout: string) -> [
+    s"waitFor \"$url\"",
+    s"  status = $statuses",
+    "  contains = \"status: ok\"",
+    s"  timeout = $timeout",
+    "  delay = 500ms"
+  ]
+  val fetcher = outOf(root, "command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 && echo yes")
+  if fetcher != "yes\n"
+    // Nothing before the wait may install one: it cannot be planned.
+    writeProject(dir, target, "Sudo", wait("[200]", "1m"))
+    assertEq(planCommand(args), 1)
+  else if outOf(root, "command -v python3 >/dev/null 2>&1 && echo yes") == "yes\n"
+    assertEq(root.run(s"rm -rf $urlWaitDir; mkdir -p $urlWaitDir", Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+    val start = s"setsid sh -c ${sq(listener)} listener $port $urlWaitDir/ready $urlWaitPid >/dev/null 2>&1 </dev/null &"
+    assertEq(root.run(start, Array.empty[byte]()).map(r -> r.succeeded), Ok(true))
+    writeProject(dir, target, "Sudo", wait("[204, 200]", "1m"))
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 0)
+    assertEq(planCommand(args), 0)
+    // The URL answers 200, which this list leaves out: the wait fails at its timeout.
+    writeProject(dir, target, "Sudo", wait("[204, 401]", "3s"))
+    assertEq(planCommand(args), 2)
+    assertEq(applyCommand(args ++ ["--yes"]), 1)
+    _ = root.run(s"kill $$(cat $urlWaitPid) 2>/dev/null; rm -rf $urlWaitDir $urlWaitPid", Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test("ssh target: a waitFor URL on debian12, which has neither curl nor wget, cannot be planned", timeout: 240)
+urlWaitsDebian() = urlWaitsOn("fettle-debian12")
+
+@test("ssh target: a waitFor URL with a list of statuses on alpine3, BusyBox wget fetching", timeout: 240)
+urlWaitsAlpine() = urlWaitsOn("fettle-alpine3")
 
 @test("ssh target: waitFor a port and a path on debian12, bash's /dev/tcp connecting", timeout: 240)
 waitsDebian() = waitsOn("fettle-debian12", false)

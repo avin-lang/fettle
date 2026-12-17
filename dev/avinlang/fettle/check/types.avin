@@ -1,7 +1,8 @@
 module dev.avinlang.fettle.check
 
 import dev.avinlang.fettle.kinds.{
-  BoolT, CommandT, ContentT, DurationT, FieldType, IntT, ListT, MapT, ModeT, PathT, RegexT, ReplacementT, SizeT, StringT
+  BoolT, CommandT, ContentT, DurationT, FieldType, IntT, ListT, MapT, ModeT, OneOrListT, PathT, RegexT, ReplacementT,
+  SizeT, StringT
 }
 
 import dev.avinlang.fettle.syntax.{shownType}
@@ -39,6 +40,8 @@ data Ty
   GroupTy
   // A `file`'s content: a `string` or, where the field allows, a `secret`.
   ContentTy
+  // A field that takes one value of `element` or a list of them.
+  OneOrListTy(element: Ty)
   // What `fail` and `none` and an empty list have: fits any type.
   NothingTy
   // The type of an expression already reported wrong: fits anything, so one mistake is one error.
@@ -71,6 +74,7 @@ impl Ty
     RefTy(k) -> refName(k)
     GroupTy -> "a role's resources"
     ContentTy -> "string or secret"
+    OneOrListTy(e) -> s"${e.shown} or [${e.shown}]"
     NothingTy -> "Nothing"
     ErrTy -> "?"
 
@@ -89,6 +93,8 @@ fits(actual: Ty, expected: Ty) -> bool = (actual, expected) match
   (StrTy, PathTy) -> true
   // A path is text: it widens to a string wherever one is wanted.
   (PathTy, StrTy) | (PathTy, ContentTy) -> true
+  (OneOrListTy(a), OneOrListTy(b)) -> fits(a, b)
+  (a, OneOrListTy(e)) -> fits(a, e) || fits(a, ListTy(e))
   (RefTy(_), RefTy("")) -> true
   (GroupTy, RefTy("")) -> true
   (OptTy(a), OptTy(i)) -> fits(a, i)
@@ -182,6 +188,7 @@ fieldTy(t: FieldType) -> Ty = t match
   DurationT -> DurationTy
   SizeT -> SizeTy
   ListT(e) -> ListTy(fieldTy(e))
+  OneOrListT(e) -> OneOrListTy(fieldTy(e))
   MapT(k, v) -> MapTy(fieldTy(k), fieldTy(v))
   CommandT -> CommandTy
   ContentT -> ContentTy

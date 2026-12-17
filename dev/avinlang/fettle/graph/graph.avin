@@ -1,7 +1,7 @@
 module dev.avinlang.fettle.graph
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.kinds.{blockLines, blockMarkers}
+import dev.avinlang.fettle.kinds.{blockLines, blockMarkers, knownHostName}
 import dev.avinlang.fettle.localfile.{TreeEntry}
 import dev.avinlang.fettle.syntax.{Diagnostic, Span}
 
@@ -346,9 +346,10 @@ class GraphBuilder
     )
 
   // Orders each git checkout after the files of its account's SSH and git configuration that the
-  // program writes or edits (`gitCredential`), since git may need them to read the repository
-  // (decision 259): the account is the `owner`, its home the one its `user` declares or the usual one,
-  // or, with no `owner`, the login, taken to be root, as no other login's home is known here. One the program orders after
+  // program writes or edits (`gitCredential`), and after each `knownHost` of the server its `repo`
+  // names (decision 285), since git may need them to read the repository (decision 259): the account
+  // is the `owner`, its home the one its `user` declares or the usual one, or, with no `owner`, the
+  // login, taken to be root, as no other login's home is known here. One the program orders after
   // the checkout, at any remove, stays after it, and so does one inside the checkout.
   private credentialsFirst()
     for k in 0 ..< nodes.length
@@ -358,12 +359,19 @@ class GraphBuilder
         Some(StrV(o)) -> find(ResourceId("user", o)).map(i -> homeOf(nodes(i))).getOrElse(usualHome(o))
         _ -> usualHome("root")
       val after = reachedFrom(k)
+      val server = node.field("repo") match
+        Some(StrV(r)) -> repoServer(r)
+        _ -> None
       for j in 0 ..< nodes.length
         val n = nodes(j)
         val writes = n.id.kind == "file" || n.id.kind == "download" || editsLines(n.id.kind)
         if writes && !removal(n) && !after(j) && gitCredential(n.id.title, [home]) && !within(
           n.id.title,
           node.id.title
+        )
+          order(j, k, Credential, node.span)
+        else if n.id.kind == "knownHost" && !removal(n) && !after(j) && server.isDefined && server == Some(
+          knownHostName(n.id.title, intField(n, "port").getOrElse(22))
         )
           order(j, k, Credential, node.span)
 
@@ -572,6 +580,7 @@ class GraphBuilder
           Some(i) if i != k -> order(i, k, Mounted, node.span)
           _ -> ()
       if kind == "authorizedKey" then authorizedKeyOrder(k)
+      if kind == "knownHost" then knownHostOrder(k)
       if kind == "groupMember" then groupMemberOrder(k)
       if kind == "cron"
         node.field("user") match
@@ -675,6 +684,39 @@ class GraphBuilder
             [(user.span, s"`${user.id.shown}` declared here")]
           )
       None -> ()
+
+  // The `knownHost` `k` after the `user` whose `known_hosts` it edits, and after the directory that
+  // holds the file (decision 285). A `file` of that path is edited after it when it declares only
+  // attributes; one declaring the file's content holds every line of it, so a host's keys in it
+  // beside it are `E0364`.
+  private knownHostOrder(k: int)
+    val node = nodes(k)
+    val file = node.field("user") match
+      Some(StrV(name)) ->
+        val home = find(ResourceId("user", name)) match
+          Some(i) ->
+            order(i, k, Owner("user"), node.span)
+            homeOf(nodes(i))
+          None -> usualHome(name)
+        s"$home/.ssh/known_hosts"
+      _ -> systemKnownHosts
+    parentDirectory(file) match
+      Some(i) -> order(i, k, Parent, node.span)
+      None -> ()
+    find(ResourceId("file", file)) match
+      Some(i) if attributesOnly(nodes(i)) -> order(i, k, Edited, node.span)
+      Some(i) if !removal(nodes(i)) ->
+        diagnostics += Diagnostic(
+          "E0364",
+          s"`${node.id.shown}` edits the keys of a host in $file, which `${nodes(i).id.shown}` declares whole",
+          node.span,
+          "keys of a file declared whole",
+          [],
+          "put the host's line in the file's content, or leave the file's content undeclared",
+          false,
+          [(nodes(i).span, s"`${nodes(i).id.shown}` declared here")]
+        )
+      _ -> ()
 
   // The `groupMember` `k` after the `group` it adds to and the `user` it adds (decision 266). A
   // `user` of that name declaring `groups` owns all of its groups, so a membership beside it is
@@ -817,6 +859,49 @@ gitCredential(path: string, homes: Vector[string]) -> bool =
     below(path, h) && credentialFile(path.drop(if h == "/" then 1 else h.charCount + 1))
   )
 
+// The path of the host's own `known_hosts`, which every account's `ssh` reads.
+val systemKnownHosts: string = "/etc/ssh/ssh_known_hosts"
+
+// The name a `known_hosts` line gives the SSH server of the git repository `repo` (decision 285): the
+// host of `ssh://[user@]host[:port]/path`, `git+ssh://…`, or `[user@]host:path` (scp's form), with
+// its port as `knownHostName` writes it; none for a URL that is not SSH (`https://`, `file://`, a
+// local path).
+repoServer(repo: string) -> Option[string]
+  val ssh = ["ssh://", "git+ssh://", "ssh+git://"].find(p -> repo.startsWith(p))
+  ssh match
+    Some(p) ->
+      val rest = repo.drop(p.charCount)
+      val slash = rest.indexOf("/")
+      val authority = if slash < 0 then rest else rest.slice(0, slash)
+      val at = authority.lastIndexOf("@")
+      val place = if at < 0 then authority else authority.slice(at + 1, authority.byteLength)
+      if place.startsWith("[")
+        val close = place.indexOf("]")
+        if close < 0 then return None
+        val host = place.slice(1, close)
+        val after = place.slice(close + 1, place.byteLength)
+        val port = if after.startsWith(":") then after.drop(1).toLongOption() else Some(22)
+        return port.map(n -> knownHostName(host.toLower, n))
+      val colon = place.lastIndexOf(":")
+      if colon < 0 then return if place.isEmpty then None else Some(knownHostName(place.toLower, 22))
+      place.slice(colon + 1, place.byteLength).toLongOption().map(
+        n -> knownHostName(place.slice(0, colon).toLower, n)
+      )
+    None ->
+      if repo.contains("://") || repo.startsWith("/") then return None
+      val colon = repo.indexOf(":")
+      val slash = repo.indexOf("/")
+      if colon <= 0 || slash >= 0 && slash < colon then return None
+      val authority = repo.slice(0, colon)
+      val at = authority.lastIndexOf("@")
+      val host = if at < 0 then authority else authority.slice(at + 1, authority.byteLength)
+      if host.isEmpty then None else Some(knownHostName(host.toLower, 22))
+
+// The int field `name` of `n`, if it holds one.
+private intField(n: Node, name: string) -> Option[long] = n.field(name) match
+  Some(IntV(v)) -> Some(v)
+  _ -> None
+
 // `gitCredential` for `rel`, a path from the home.
 private credentialFile(rel: string) -> bool =
   [".gitconfig", ".git-credentials", ".netrc", ".config/git/config", ".config/git/credentials"].contains(rel)
@@ -839,6 +924,7 @@ private putsIn(n: Node, top: string) -> bool
     "command" -> held("creates")
     "user" -> held("home")
     "authorizedKey" -> held("path")
+    "knownHost" -> n.field("user").isEmpty && below(systemKnownHosts, top)
     k -> (pathKinds.contains(k) || k == "gitCheckout" || k == "mount" || editsLines(k)) && below(n.id.title, top)
 
 // Whether an edge out of a tree's directory, of the kind `why`, holds for every resource the tree

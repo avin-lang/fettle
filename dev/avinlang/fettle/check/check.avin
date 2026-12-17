@@ -11,13 +11,15 @@ import dev.avinlang.fettle.kinds.{
   rebootRetriesError, rebootWhenError, recurseFileModeError, recurseModeError, recurseNothing, refusedPurge,
   refusedRecurse, RegexT, ReplacementT, requirementError, requirementName, requirementTwice, retriesError,
   serviceMaskedConflict, sha256Error, sysctlKeyError, sysctlValueError, timezoneError, upgradeModeError,
-  waitAddressError, waitContainsError, waitFieldError, waitStatusError, waitTargetOf
+  waitAddressError, waitContainsError, waitFieldError, waitStatusEmpty, waitStatusError, waitTargetOf, declaredHostKeys,
+  knownHostError, knownHostName, knownHostPortError
 }
 
 import dev.avinlang.fettle.fmt.{showExpr}
 
 import dev.avinlang.fettle.graph.{
-  ResourceId, authorizedKeyResource, identityField, iniKey, keyedResource, ownKeyResource, versionError, versionHelp
+  ResourceId, authorizedKeyResource, identityField, iniKey, keyedResource, knownHostResource, ownKeyResource,
+  versionError, versionHelp
 }
 
 import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InSingle}
@@ -1176,6 +1178,7 @@ class Checker(
     if r.kind == "replaceInFile" then replaceFields(r, env)
     if r.kind == "iniSetting" then iniFields(r)
     if r.kind == "authorizedKey" then authorizedKeyFields(r)
+    if r.kind == "knownHost" then knownHostFields(r, set.toVector)
     if r.kind == "archive" && !set.contains("url") && !set.contains("source")
       error("E0245", "an `archive` needs the field `url` or `source`", r.span, "no `url` or `source`")
     if r.kind == "archive" then stripComponents(r)
@@ -1253,7 +1256,8 @@ class Checker(
 
   // What a `waitFor` owes beyond its fields' types (decision 235), checked where it is written out:
   // a title that says what it waits for (`E0296`); only the fields its form reads, and no `retries`
-  // (`E0297`); a `status` of 100 to 599, and a `contains` and an `address` it can test (`E0298`).
+  // (`E0297`); a `status` of 100 to 599, or a list of them that is not empty (`E0366`), and a
+  // `contains` and an `address` it can test (`E0298`).
   // Computed ones are checked when the host is planned, in the same words.
   private waitFor(r: ResourceDecl)
     val target = r.title match
@@ -1280,15 +1284,25 @@ class Checker(
             None -> None
           refused match
             Some(e) -> error("E0297", e, sp, "not for this wait")
+            None if name == "status" -> value match
+              ListE(items, lsp) ->
+                if items.isEmpty then error("E0366", waitStatusEmpty, lsp, "no status")
+                for item in items
+                  writtenStatusError(item).foreach(e -> error("E0298", e, item.extent, "refused"))
+              _ -> writtenStatusError(value).foreach(e -> error("E0298", e, value.extent, "refused"))
             None ->
               val bad: Option[string] = (name, value) match
-                ("status", IntE(n, _)) -> waitStatusError(n)
-                ("status", UnaryE("-", IntE(n, _), _)) -> waitStatusError(-n)
                 ("contains", StrE(parts, _, _)) -> literalText(parts).flatMap(t -> waitContainsError(t))
                 ("address", StrE(parts, _, _)) -> literalText(parts).flatMap(t -> waitAddressError(t))
                 _ -> None
               bad.foreach(e -> error("E0298", e, value.extent, "refused"))
         _ -> ()
+
+  // Why a `waitFor`'s `status` written out as `e` is not an HTTP status, if it is not.
+  private writtenStatusError(e: Expr) -> Option[string] = e match
+    IntE(n, _) -> waitStatusError(n)
+    UnaryE("-", IntE(n, _), _) -> waitStatusError(-n)
+    _ -> None
 
   // What a `directory` owes beyond its fields' types (decisions 163 to 167 and 252): `fileMode` only
   // with a `source` or `recurse`; neither `source` nor `purge = true` nor `recurse = true` where it is
@@ -1683,6 +1697,62 @@ class Checker(
           literalText(parts).flatMap(t -> keyPathError(t)).foreach(e -> error("E0463", e, sp, "not a file"))
         _ -> ()
 
+  // A `knownHost`'s host, port and keys, where written out (decision 285): a host name as `ssh` is
+  // given it (`E0360`), a port of 1 to 65535 (`E0361`), public host keys (`E0362`, a private key
+  // `E0363`), at least one unless it is `present = false`, which takes none (`E0365`).
+  private knownHostFields(r: ResourceDecl, set: Vector[string])
+    val host = r.title match
+      StrE(parts, _, sp) -> literalText(parts).map(t -> (t, sp))
+      _ -> None
+    host.foreach(
+      (t, sp) -> knownHostError(t).foreach(e -> error("E0360", e, sp, "not a host name"))
+    )
+    var port: Option[long] = Some(22)
+    var absent = false
+    for s in r.body
+      s match
+        FieldS("port", IntE(n, _), sp) ->
+          port = Some(n)
+          knownHostPortError(n).foreach(e -> error("E0361", e, sp, "not a port"))
+        FieldS("port", UnaryE("-", IntE(n, _), _), sp) -> knownHostPortError(-n).foreach(
+          e -> error("E0361", e, sp, "not a port")
+        )
+        FieldS("port", _, _) -> port = None
+        FieldS("present", BoolE(false, _), _) -> absent = true
+        _ -> ()
+    for s in r.body
+      s match
+        FieldS("key", value, sp) ->
+          if absent
+            error(
+              "E0365",
+              "a `knownHost` with `present = false` removes every key of the host, and takes no `key`",
+              sp,
+              "a key to remove",
+              "drop `key`; to keep some keys of the host, declare them present instead"
+            )
+          val items: Vector[Expr] = value match
+            ListE(xs, _) -> xs.toVector
+            other -> [other]
+          val texts = items.map(
+            e -> e match
+              StrE(parts, _, _) -> literalText(parts)
+              _ -> None
+          )
+          val named = host.flatMap((h, _) -> port.map(p -> knownHostName(h, p)))
+          if texts.forall(t -> t.isDefined) && named.isDefined
+            declaredHostKeys(texts.map(t -> t.getOrElse("")), named.getOrElse("")) match
+              Err((code, e)) -> error(
+                code,
+                e,
+                value.extent,
+                if code == "E0363" then "a private key" else "not a host key"
+              )
+              Ok(_) -> ()
+        _ -> ()
+    if !absent && !set.contains("key")
+      error("E0245", "a `knownHost` needs the field `key`", r.span, "no `key`")
+
   // An `iniSetting`'s names, value and separator, where written out (decision 242): each must read
   // back from the file as written (`E0390` to `E0393`).
   private iniFields(r: ResourceDecl)
@@ -1926,6 +1996,22 @@ class Checker(
       val q = find(callee, m -> if m.roles.contains(callee) || m.fns.contains(callee) then Some(m.name) else None)
       calls.getOrElseUpdate(caller, Buffer[(string, Span)]()) += (qualified(q.getOrElse(""), callee), s)
 
+  // The identity of the `knownHost` `r` titled `t`, where its `user` and `port` are each left out or
+  // written as a literal.
+  private knownHostWritten(r: ResourceDecl, t: string) -> Option[ResourceId]
+    var user: Option[string] = None
+    var port: long = 22
+    for s in r.body
+      s match
+        FieldS("user", StrE(parts, _, _), _) -> literalText(parts) match
+          Some(u) -> user = Some(u)
+          None -> return None
+        FieldS("user", _, _) -> return None
+        FieldS("port", IntE(n, _), _) -> port = n
+        FieldS("port", _, _) -> return None
+        _ -> ()
+    Some(knownHostResource(t, user, port))
+
   // Duplicate literal titles in one role's block: an error unless the declarations are identical.
   private duplicateTitles(stmts: List[Stmt])
     val seen = Table[string, ResourceDecl]()
@@ -1959,6 +2045,10 @@ class Checker(
             // the graph compares once evaluated.
             val (key, named) = findKind(r.kind).filter(k -> !k.keyParams.isEmpty) match
               Some(k) -> ownWritten(r, t, k) match
+                Some(id) -> (s"${r.kind} $t\n${id.key.getOrElse("")}", id.shown)
+                None -> ("", "")
+              // A `knownHost` is its host, its user and its port (decision 285).
+              None if r.kind == "knownHost" -> knownHostWritten(r, t) match
                 Some(id) -> (s"${r.kind} $t\n${id.key.getOrElse("")}", id.shown)
                 None -> ("", "")
               None -> (line, written) match
@@ -2338,6 +2428,7 @@ class Checker(
       val wanted = target match
         Some(ListTy(t)) -> Some(t)
         Some(SetTy(t)) -> Some(t)
+        Some(OneOrListTy(t)) -> Some(t)
         // A JSON array: its items are each a `json`, of any types (decision 273).
         Some(JsonTy) -> Some(JsonTy)
         _ -> None

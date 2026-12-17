@@ -1,0 +1,104 @@
+module dev.avinlang.fettle.kinds
+
+import avin.crypto
+import avin.encoding
+
+// The keys of a `knownHost` (decision 285) and the lines of a `known_hosts` file, as the checker (for
+// what a program writes out) and the provider (for what it computes and what the file holds) both
+// read them. A line of the file is OpenSSH's: a marker (`@cert-authority`, `@revoked`) if it has one,
+// the host names it is for, separated by commas, the key's type, the key in base64 and a comment if
+// it has one. A name is a host (`github.com`), a host and a port (`[git.example.com]:2222`), a
+// pattern (`*.example.com`, `!bad.example.com`) or hashed (`|1|<salt>|<hash>`, `HashKnownHosts`):
+// the HMAC-SHA1 of the name, keyed by the salt, both in base64.
+
+// The host names of a `known_hosts` line, its key, and its marker (empty for none).
+data HostLine(marker: string, names: Vector[string], key: KeyLine)
+
+// The name a `known_hosts` line gives the host `host` on the port `port`: the host alone on port 22,
+// else `[host]:port`, as `ssh` looks it up.
+knownHostName(host: string, port: long) -> string = if port == 22 then host else s"[$host]:$port"
+
+// Whether the name `name` of a `known_hosts` line is `wanted` itself, written out or hashed.
+hostNameIs(name: string, wanted: string) -> bool
+  if !name.startsWith("|1|") then return name == wanted
+  val parts = name.split('|')
+  if parts.length != 4 then return false
+  (encoding.fromBase64(parts(2)), encoding.fromBase64(parts(3))) match
+    (Ok(salt), Ok(hash)) -> crypto.constantTimeEquals(crypto.hmacSha1(salt, wanted.bytes), hash)
+    _ -> false
+
+// `line`, a line of a `known_hosts` file without its line break and a carriage return before it,
+// read as a line of host names and a key, if it is one.
+hostLineOf(line: string) -> Option[HostLine]
+  val words = line.replace("\t", " ").split(' ').filter(w -> w.nonEmpty).toVector
+  if words.isEmpty || words(0).startsWith("#") then return None
+  val marked = words(0).startsWith("@")
+  val at = if marked then 1 else 0
+  if words.length < at + 3 then return None
+  val keyText = words.drop(at + 1).mkString(" ")
+  keyLineOf(keyText) match
+    Some(k) if k.options.isEmpty && keyTypeKnown(words(at + 1)) ->
+      Some(HostLine(if marked then words(0) else "", words(at).split(',').toVector, k))
+    _ -> None
+
+// Why `host`, the title of a `knownHost`, is not a host name `ssh` looks up as it is written (`E0360`),
+// if it is not: a name or an address, in lower case, with no port, pattern or hashing of
+// `known_hosts`.
+knownHostError(host: string) -> Option[string]
+  val shape =
+    "a `knownHost` is titled by the host as `ssh` is given it (`github.com`, `203.0.113.10`), its port in `port`"
+  if host.isEmpty then return Some(s"$shape, and the title is empty")
+  if host.exists(c -> 'A' <= c <= 'Z')
+    return Some(s"$shape, in lower case as `ssh` looks it up: `${host.toLower}`")
+  if host.startsWith("[") || host.contains("]:")
+    return Some(s"$shape, and `$host` holds a port: write the host alone and give `port`")
+  val allowed = (c: char) -> 'a' <= c <= 'z' || '0' <= c <= '9' || c == '.' || c == '-' || c == '_' || c == ':'
+  if !host.forall(c -> allowed(c)) || host.byteLength > 253
+    return Some(s"$shape, and `$host` is not a host name or an address")
+  None
+
+// Why the `port` of a `knownHost` is refused (`E0361`): a TCP port is 1 to 65535.
+knownHostPortError(n: long) -> Option[string] =
+  if 1 <= n <= 65535 then None else Some(s"`port` is a TCP port, 1 to 65535, and this is $n")
+
+// The keys `texts`, the `key` of the `knownHost` whose line names `name`, or the diagnostic code and
+// message refusing them: `E0363` for a private key, `E0362` for anything else that is not a key. Each
+// text holds one key a line, as `ssh-ed25519 AAAA… [comment]` or as `ssh-keyscan` prints it, after
+// the host names, which must then include `name`; blank lines and `#` comments are skipped, and a
+// key given twice is one. At least one key is given.
+declaredHostKeys(texts: Vector[string], name: string) -> Result[Vector[KeyLine], (string, string)]
+  val out = Buffer[KeyLine]()
+  for text in texts
+    if text.contains("PRIVATE KEY") || text.startsWith("PuTTY-User-Key-File")
+      return Err(("E0363", "`key` is a private key; give the host's public key, as `ssh-keyscan` prints it"))
+    if text.exists(c -> int(c) == 0) then return Err(("E0362", "`key` holds a NUL byte"))
+    for raw in text.split('\n')
+      val t = raw.trim
+      if t.isEmpty || t.startsWith("#") then continue
+      val k = hostKeyOf(t, name)?
+      if !out.exists(o -> o.sameKey(k)) then out += k
+  if out.isEmpty then return Err(
+    ("E0362", "`key` holds no key; give the host's public key, as `ssh-keyscan` prints it")
+  )
+  Ok(out.toVector)
+
+// The key the line `t` of a `knownHost`'s `key` declares, for the host named `name`.
+private hostKeyOf(t: string, name: string) -> Result[KeyLine, (string, string)]
+  if t.startsWith("@")
+    return Err(("E0362", s"`key` holds a line marked `${t.split(' ')(0)}`, which a `knownHost` does not declare"))
+  val words = t.replace("\t", " ").split(' ').filter(w -> w.nonEmpty).toVector
+  var keyText = t
+  if !keyTypeKnown(words(0))
+    if words.length < 2 || !keyTypeKnown(words(1))
+      return Err(
+        (
+          "E0362",
+          s"`key` begins with `${words(0)}`, which is not a key type OpenSSH reads (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, …)"
+        )
+      )
+    if !words(0).split(',').exists(n -> n == name)
+      return Err(("E0362", s"`key` holds a line for `${words(0)}`, and this `knownHost` is `$name`"))
+    keyText = words.drop(1).mkString(" ")
+  declaredKey(keyText) match
+    Ok(k) -> Ok(k)
+    Err((_, why)) -> Err(("E0362", why))
