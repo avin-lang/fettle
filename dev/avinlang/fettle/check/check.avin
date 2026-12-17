@@ -6,7 +6,7 @@ import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError, cronVariableNameError,
   cronVariableValueError, declaredKey, failTextEmpty, gitRefNameError, gitRevisionError, gitTargetFields, hostnameError,
   iniFieldCode, iniFieldError, keyOptionsError, keyPathError, kindNamed, linePatternError, localeBuiltin,
-  localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError, mountPointError, mountWordError,
+  localeBuiltinAbsent, localeDefaultAbsent, localeError, mountNumberError, mountPointError, mountWordError, noRemove,
   mountedAbsent, normalAbsolute, npmNameError, npmVersionError, okStatusError, PathWait, pythonError, rebootOnChange,
   rebootRetriesError, rebootWhenError, recurseFileModeError, recurseModeError, recurseNothing, refusedPurge,
   refusedRecurse, RegexT, ReplacementT, requirementError, requirementName, requirementTwice, retriesError,
@@ -100,8 +100,8 @@ private val spelledInitialisms: List[string] = ["rpm"]
 // The parts a `kind` sets, each once, in the order the design writes them.
 val kindParts: List[string] = ["probe", "ok", "apply", "show"]
 
-// Every part a `kind` may set: its four, and `makes`, which it may leave out.
-val kindPartsAll: List[string] = ["probe", "ok", "apply", "show", "makes"]
+// Every part a `kind` may set: its four, and `exists`, `remove` and `makes`, which it may leave out.
+val kindPartsAll: List[string] = ["probe", "ok", "apply", "show", "exists", "remove", "makes"]
 
 // A name in backquotes after its article: `an `int``, `a `string``.
 quotedWithArticle(name: string) -> string = s"${article(name)} `$name`"
@@ -762,12 +762,14 @@ class Checker(
     env
 
   // A `kind` declaration (section 2.6). Its first parameter is its title, a `string` or a `path`; no
-  // parameter takes the name `probe`, which its parts read, or the name of a field every resource
-  // has; a parameter marked `key` is a `string`, a `path` or an `int`, and the title is not marked.
-  // Its block sets each part once: `probe` a `Command` over the parameters, which may take a secret
-  // on its standard input; `ok` a `bool`, `apply` a `Command` and `show` a `string`, each over the
-  // parameters and the probe's result, `probe`; `makes`, which it may leave out, a `[path]` over the
-  // parameters alone, as a plan reads it before any probe. Each action it declares is a `Command` over the
+  // parameter takes the name `probe`, which its parts read, `present`, which every kind's resource
+  // has (decision 277), or the name of a field every resource has; a parameter marked `key` is a
+  // `string`, a `path` or an `int`, and the title is not marked. Its block sets each part once:
+  // `probe` a `Command` over the parameters, which may take a secret on its standard input; `ok` a
+  // `bool`, `apply` a `Command` and `show` a `string`, each over the parameters and the probe's
+  // result, `probe`, as are `exists`, a `bool`, and `remove`, a `Command`, which it may leave out,
+  // `remove` only beside `exists`; `makes`, which it may leave out, a `[path]` over the parameters
+  // alone, as a plan reads it before any probe. Each action it declares is a `Command` over the
   // parameters alone, as it runs when a trigger fires whatever the probe found, and has a name of
   // its own. A `val` in the block is seen by the lines after it, and by nothing before it; it may
   // read the probe's result, and one that does, directly or through another `val`, is then refused
@@ -793,7 +795,15 @@ class Checker(
             "not a title's type"
           )
     for p in k.params
-      if p.name == "probe" || commonFields.exists(f -> f.name == p.name)
+      if p.name == "present"
+        error(
+          "E0370",
+          s"the kind `${k.name}` cannot declare `present`, which every kind's resource has",
+          p.span,
+          "every kind has it",
+          "remove it: a resource is `present = true` unless it says otherwise, and the kind's `exists` and `remove` say how to tell and how to take it away"
+        )
+      else if p.name == "probe" || commonFields.exists(f -> f.name == p.name)
         val why = if p.name == "probe" then "the probe's result" else "a field every resource has"
         error("E0280", s"a kind's parameter cannot be named `${p.name}`, which names $why", p.span, "reserved name")
     // The parameters marked `key` identify a resource beside its title (decision 268): text a plan
@@ -845,6 +855,8 @@ class Checker(
             "ok" -> mismatch(expr(value, withProbe, Some(BoolTy)), BoolTy, value, "a kind's `ok`")
             "apply" -> mismatch(expr(value, withProbe, Some(CommandTy)), CommandTy, value, "a kind's `apply`")
             "show" -> mismatch(expr(value, withProbe, Some(StrTy)), StrTy, value, "a kind's `show`")
+            "exists" -> mismatch(expr(value, withProbe, Some(BoolTy)), BoolTy, value, "a kind's `exists`")
+            "remove" -> mismatch(expr(value, withProbe, Some(CommandTy)), CommandTy, value, "a kind's `remove`")
             "makes" ->
               mismatch(expr(value, plain, Some(ListTy(PathTy))), ListTy(PathTy), value, "a kind's `makes`")
               withoutProbe(value, "a kind's `makes`", "a plan reads it before any probe", readers)
@@ -855,7 +867,7 @@ class Checker(
               "unknown part",
               didYouMean(other, kindPartsAll),
               [
-                "a kind sets `probe`, `ok`, `apply` and `show`, may set `makes`, and declares an action as `action name = command`"
+                "a kind sets `probe`, `ok`, `apply` and `show`, may set `exists`, `remove` and `makes`, and declares an action as `action name = command`"
               ]
             )
         ActionS(name, value, sp) ->
@@ -898,6 +910,24 @@ class Checker(
           s"no `$part`",
           "a kind sets `probe`, `ok`, `apply` and `show`"
         )
+    // A removal needs to know whether there is anything to remove (decision 277).
+    if !seen.contains("exists")
+      for s in k.body
+        s match
+          FieldS("remove", _, sp) ->
+            error(
+              "E0371",
+              s"the kind `${k.name}` sets `remove` but not `exists`",
+              sp,
+              "cannot tell when to remove",
+              "add `exists = …`, true where the probe found the resource, so a resource declared `present = false` is removed only where it is there"
+            )
+          _ -> ()
+
+  // Whether the block of `k` sets the part `name`.
+  private kindSets(k: KindDecl, name: string) -> bool = k.body.exists(s -> s match
+    FieldS(n, _, _) -> n == name
+    _ -> false)
 
   // Reports each of `readers`, the kind's values that read the probe's result, that `value`, the
   // kind's `what`, names: it runs without the result, `why`.
@@ -1249,23 +1279,37 @@ class Checker(
     RefTy(r.kind)
 
   // Checks a resource of `k`, a kind the program declares: its title has the type of `k`'s first
-  // parameter; its fields are `k`'s other parameters and the fields every resource has, each set
-  // once and each parameter without a default set; `after` orders it. An `on` in its block names
-  // one of the actions `k` declares; a resource of it may also be the source of another's `on`.
+  // parameter; its fields are `k`'s other parameters, `present`, and the fields every resource has,
+  // each set once and each parameter without a default set, and `present = false` only where `k`
+  // sets `remove` (`E0372`; a computed one is checked when the host is planned); `after` orders it.
+  // An `on` in its block names one of the actions `k` declares; a resource of it may also be the
+  // source of another's `on`.
   private ownKindResource(r: ResourceDecl, k: KindDecl, env: List[Local], where: Where) -> Ty
     val titleTy = k.params.headOption.map(p -> reportedType(p.declared)).getOrElse(ErrTy)
     mismatch(expr(r.title, env, Some(titleTy)), titleTy, r.title, s"${article(r.kind)} `${r.kind}`'s title")
     val fields = k.params.drop(1)
-    val names = fields.map(p -> p.name) ++ commonFields.map(f -> f.name)
+    val names = fields.map(p -> p.name) ++ ["present"] ++ commonFields.map(f -> f.name)
     val set = Buffer[string]()
     for s in r.body
       s match
         FieldS(name, value, sp) ->
           if set.contains(name) then error("E0235", s"`$name` is set twice", sp, "set again here")
           set += name
+          // Every kind's resource has `present` (decision 277); removing one takes the kind's `remove`.
+          val absent = value match
+            BoolE(false, _) -> true
+            _ -> false
+          if name == "present" && absent && !kindSets(k, "remove")
+            error(
+              "E0372",
+              noRemove(r.kind),
+              sp,
+              "nothing removes it",
+              s"give `${k.name}` a `remove = cmd(…)` that removes what its `apply` makes, and an `exists`"
+            )
           val wanted = fields.find(p -> p.name == name).map(p -> reportedType(p.declared)).orElse(
-            commonFields.find(f -> f.name == name).map(f -> fieldTy(f.kind))
-          )
+            if name == "present" then Some(BoolTy) else None
+          ).orElse(commonFields.find(f -> f.name == name).map(f -> fieldTy(f.kind)))
           wanted match
             None ->
               error("E0202", s"`${r.kind}` has no field `$name`", sp, "unknown field", didYouMean(name, names))
@@ -2930,17 +2974,19 @@ class Checker(
                 didYouMean(field, titleName :: spec.fields.map(f -> f.name))
               )
               ErrTy
-        // A resource of a kind the program declares has its parameters as its fields.
+        // A resource of a kind the program declares has its parameters as its fields, and
+        // `present`, as every kind's resource has it (decision 277).
         None -> programKinds.get(k) match
           Some(kd) -> kd.params.find(p -> p.name == field) match
             Some(p) -> reportedType(p.declared)
+            None if field == "present" -> BoolTy
             None ->
               error(
                 "E0202",
                 s"`$k` has no field `$field`",
                 s,
                 "unknown field",
-                didYouMean(field, kd.params.map(p -> p.name))
+                didYouMean(field, kd.params.map(p -> p.name) ++ ["present"])
               )
               ErrTy
           None -> ErrTy

@@ -327,6 +327,20 @@ kind appSetup(name: string)
   makes = ["/etc/$name"]
 ```
 
+Every kind's resource has `present`, as a built-in's has. A kind that says whether its resource
+exists, with `exists`, plans a missing one `+` and one that differs `~`; with `remove` as well, a
+resource declared `present = false` is removed where it exists (decision 277):
+
+```fettle
+kind dockerNetwork(name: string)
+  probe = cmd"docker network inspect $name"
+  ok = probe.exit == 0
+  exists = probe.exit == 0
+  apply = cmd"docker network create $name"
+  remove = cmd"docker network rm $name"
+  show = "create"
+```
+
 A kind may also declare actions, which run only when a trigger fires them (section 4.6), never on a
 plain apply:
 
@@ -2707,8 +2721,9 @@ user.
     act without a probe saying so; a change wanted on a trigger is a `command`'s `on … -> run`.
     (Revised by decision 214: a kind may declare actions, `action rotate = …`, which only a trigger
     runs, and `on … -> rotate` names one; `E0214` remains for an action it does not declare.) It
-    has no `present`: removing what a kind made is a kind of its own (a `pgRoleAbsent`), or a
-    parameter the kind's own parts read. Its other parameters are its fields, required unless they
+    has `present`, `true` unless it is set, as a built-in kind's resource has, and a kind may not
+    declare a parameter of that name (`E0370`); `present = false` takes the kind's `remove`
+    (decision 277). Its other parameters are its fields, required unless they
     have a default (`E0245`, `E0202`, `E0207`), the graph's node holding every parameter, the title's
     and the defaults included, so a reference reads any of them (`s.value`) and orders after it.
     Its identity is kind and title, as for most built-in kinds. (Revised by decision 268: the
@@ -2718,11 +2733,13 @@ user.
     unplanned ("its probe could not be run"), unless something applied before it may still install
     the program (decision 229); any other status goes to `ok`. A part that stops
     (`fail`, the step budget) leaves it unplanned with the part's message ("its `ok` stopped: …").
-    `apply` and `show` are evaluated only where `ok` is false. The plan shows such a resource as a
-    change, `~ kind title show`, since a kind cannot tell making from changing; applying evaluates
-    the parts again over the same probe output, runs `apply` as one step, probes again, and fails the
-    resource with "it did not converge: <show>" where `ok` is still false; a failed `apply` fails
-    it with the command's error output. Review with the user.
+    `apply` and `show` are evaluated only where `ok` is false. The plan shows such a resource as
+    `+ kind title show` where the kind's `exists` says it is missing, and as a change, `~ kind title
+    show`, where it exists or the kind sets no `exists`, which cannot tell making from changing; a
+    resource declared `present = false` is judged by `exists` and `remove` alone (decision 277).
+    Applying evaluates the parts again over the same probe output, runs `apply` (or `remove`) as
+    one step, probes again, and fails the resource with "it did not converge: <show>" where it is
+    still not as declared; a failed `apply` fails it with the command's error output.
 205. **Secrets and users in a kind.** A parameter may be a `secret`. `show` is a `string`, so a
     secret cannot reach the plan (`E0210`, as for any text); `apply` takes one only on its standard
     input, and that step's error output is withheld from reports, as a `command`'s is. `probe` takes a
@@ -4846,6 +4863,25 @@ user.
     `(k, v) -> …` a function, `name = (e: T)` a named argument; a tuple's item cannot be ascribed
     without its own parentheses (`(1: int, 2)` does not parse; `((1: int), 2)` does). (c) Its value
     is `e`'s, a list given for a `Set[T]` becoming that set. (d) `fettle fmt` writes `(e: T)`.
+277. **Every kind's resource has `present`; a kind may say whether its resource exists and how
+    to remove it** (user, 2026-12-16; the Docker package's containers planned `~` when made and
+    when removed). (a) **`present`**: a resource of a declared kind has `present: bool = true`, as
+    a built-in kind's does, read by a reference (`s.present`) and ordering a removal by 4.4's
+    rule 5 as every removal does, a `ref K` (276) included. A kind that declares a parameter
+    `present` is E0370, its help to remove it. (b) **`exists`**: an optional part, a `bool` over
+    the parameters and the probe's result as `ok` is (`exists = probe.exit == 0`). A resource
+    declared present whose `ok` is false plans `+ kind title show` where `exists` is false, the
+    count "to create", and `~ kind title show` where it is true, "to change"; a kind without
+    `exists` plans every such resource `~`, as 204 says. (c) **`remove`**: an optional part, a
+    `Command` over the parameters and the probe's result as `apply` is (`remove = cmd"docker rm
+    -f $name"`). It needs `exists`, E0371 at `remove` without it, as only `exists` says whether
+    there is anything to remove. (d) **`present = false`**: the resource is judged by `exists`
+    alone: where it holds, `- kind title`, no `show`, counted "to remove", applied by running
+    `remove` as one step, probed again, and failed "it did not converge: present" where `exists`
+    still holds; where it does not, nothing. `ok`, `apply` and `show` are not evaluated, and
+    `remove` is evaluated only for this. `present = false` written on a resource of a kind without
+    `remove` is E0372 at its line, its help naming `remove` and `exists`; a computed `false` leaves
+    the resource unplanned in the same words.
 285. **The keys of an SSH server: the kind `knownHost`, Ansible's `known_hosts`** (user, 2026-12-16).
     (a) **Shape**: `knownHost "github.com"` with `key = "ssh-ed25519 AAAA…"`; `key` is one host key,
     a list of them, or lines as `ssh-keyscan` prints them (`github.com ssh-ed25519 AAAA…`, whose

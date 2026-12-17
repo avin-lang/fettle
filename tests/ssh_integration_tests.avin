@@ -1185,16 +1185,20 @@ kindRefDebian()
   // A network is a directory, which `rmdir` cannot remove while an endpoint's file is in it; an
   // endpoint is a file of its name in each of its networks.
   val kind = [
-    "kind net(name: string, present: bool = true)",
+    "kind net(name: string)",
     "  probe = cmd\"test -d $name\"",
-    "  ok = (probe.exit == 0) == present",
-    "  apply = if present then cmd\"mkdir -p $name\" else cmd\"rmdir $name\"",
+    "  ok = probe.exit == 0",
+    "  exists = probe.exit == 0",
+    "  apply = cmd\"mkdir -p $name\"",
+    "  remove = cmd\"rmdir $name\"",
     "  show = name",
     "",
-    "kind endpoint(name: string, nets: [ref net] = [], present: bool = true)",
+    "kind endpoint(name: string, nets: [ref net] = [])",
     "  probe = sh\"for n in $nets; do test -e \\\"$$n/$name\\\" || exit 1; done\"",
-    "  ok = (probe.exit == 0) == present",
-    "  apply = if present then sh\"for n in $nets; do touch \\\"$$n/$name\\\"; done\" else sh\"for n in $nets; do rm -f \\\"$$n/$name\\\"; done\"",
+    "  ok = probe.exit == 0",
+    "  exists = probe.exit == 0",
+    "  apply = sh\"for n in $nets; do touch \\\"$$n/$name\\\"; done\"",
+    "  remove = sh\"for n in $nets; do rm -f \\\"$$n/$name\\\"; done\"",
     "  show = name",
     ""
   ]
@@ -1216,6 +1220,54 @@ kindRefDebian()
   assertEq(outOf(root, "test -e " + net + " || echo gone").trim, "gone")
   assertEq(planCommand(args), 0)
   _ = root.run("rm -rf " + net, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
+@test(
+  "ssh target: a kind with `exists` and `remove` makes, changes and removes its resource, each in one apply on debian12"
+)
+kindPresentDebian()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct("fettle-debian12", kh).get
+  val args = boxArgs(dir, kh)
+  // A setting is a file holding its value: missing, holding another value, or as declared.
+  val kind = [
+    "kind setting(name: string, value: string)",
+    "  probe = cmd\"cat $name\"",
+    "  ok = probe.exit == 0 && probe.stdout == value",
+    "  exists = probe.exit == 0",
+    "  apply = sh\"printf '%s' $value > $name\"",
+    "  remove = cmd\"rm $name\"",
+    "  show = value",
+    ""
+  ]
+  val file = "/tmp/" + named("fettle-present")
+  val declared = (value: string, present: string) -> [
+    "setting \"" + file + "\"",
+    "  value = \"" + value + "\"",
+    "  present = " + present
+  ]
+  // Missing: made.
+  writeProject(dir, target, "Sudo", declared("one", "true"), kind)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "cat " + file), "one")
+  assertEq(planCommand(args), 0)
+  // Holding another value: changed.
+  writeProject(dir, target, "Sudo", declared("two", "true"), kind)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "cat " + file), "two")
+  // Declared `present = false`: removed, then nothing to do.
+  writeProject(dir, target, "Sudo", declared("two", "false"), kind)
+  assertEq(planCommand(args), 2)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "test -e " + file + " || echo gone").trim, "gone")
+  assertEq(planCommand(args), 0)
+  _ = root.run("rm -f " + file, Array.empty[byte]())
   _ = t.close()
   _ = fs.removeDirAll(dir)
 

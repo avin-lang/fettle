@@ -16,15 +16,16 @@ import avin.regex.{Match, MatchError, Regex}
 import dev.avinlang.json.{Json}
 
 import dev.avinlang.fettle.kinds.{
-  ContentT, FieldType, KindSpec, ListT, MapT, OneOrListT, PathT, ReplacementT, StringT, kindNamed, normalAbsolute
+  ContentT, FieldType, KindSpec, ListT, MapT, OneOrListT, PathT, ReplacementT, StringT, kindNamed, noRemove,
+  normalAbsolute
 }
 
 import dev.avinlang.fettle.localfile.{TreeEntry, walkTree}
 
 import dev.avinlang.fettle.graph.{
-  After, BoolV, CommandV, DurationV, FunctionV, Graph, GraphBuilder, GroupV, IntV, identityOf, Judged, ListV, MapV,
-  ModeV, Node, NoneV, NoOwnKinds, OwnKinds, ownKeyResource, PathV, RecordV, RefV, Reference, ResourceId, SecretV, SetV,
-  SizeV, StrV, Value, VariantV, Version, VersionV, compareVersions, versionError
+  After, BoolV, CommandV, Differs, DurationV, FunctionV, Graph, GraphBuilder, GroupV, Holds, IntV, identityOf, Judged,
+  ListV, MapV, Missing, Unwanted, ModeV, Node, NoneV, NoOwnKinds, OwnKinds, ownKeyResource, PathV, RecordV, RefV,
+  Reference, ResourceId, SecretV, SetV, SizeV, StrV, Value, VariantV, Version, VersionV, compareVersions, versionError
 }
 
 import dev.avinlang.fettle.syntax.{
@@ -156,12 +157,31 @@ class Evaluator(
   override judge(node: Node, stdout: string, stderr: string, exit: int) -> Result[Judged, string]
     val k = kindOf(node)?
     val probed = RecordV("Probe", [("stdout", StrV(stdout)), ("stderr", StrV(stderr)), ("exit", IntV(long(exit)))])
+    // Every kind's resource has `present`, `true` unless it is set (decision 277).
+    if node.field("present") == Some(BoolV(false))
+      if !sets(k, "remove") then return Err(noRemove(k.name))
+      // `exists` is set where `remove` is: the checker refuses `remove` without it.
+      if !partExists(k, node, probed)? then return Ok(Judged(Holds, NoneV, ""))
+      return Ok(Judged(Unwanted, part(k, "remove", node, Some(probed))?, ""))
     part(k, "ok", node, Some(probed))? match
-      BoolV(true) -> Ok(Judged(true, NoneV, ""))
+      BoolV(true) -> Ok(Judged(Holds, NoneV, ""))
       BoolV(false) ->
+        // A kind without `exists` cannot tell a missing resource from one that differs.
+        val verdict = if sets(k, "exists") && !partExists(k, node, probed)? then Missing else Differs
         val change = part(k, "apply", node, Some(probed))?
-        Ok(Judged(false, change, text(part(k, "show", node, Some(probed))?)))
+        Ok(Judged(verdict, change, text(part(k, "show", node, Some(probed))?)))
       other -> Err(s"its `ok` is `${other.shown}`, not a `bool`")
+
+  // The value of `k`'s `exists` for `node` over the probe's result `probed`.
+  private partExists(k: KindDecl, node: Node, probed: Value) -> Result[bool, string] =
+    part(k, "exists", node, Some(probed))? match
+      BoolV(b) -> Ok(b)
+      other -> Err(s"its `exists` is `${other.shown}`, not a `bool`")
+
+  // Whether `k`'s block sets the part `name`.
+  private sets(k: KindDecl, name: string) -> bool = k.body.exists(s -> s match
+    FieldS(n, _, _) -> n == name
+    _ -> false)
 
   override offers(kind: string, name: string) -> bool =
     ownKinds.get(kind).exists(k -> k.body.exists(s -> s match
@@ -181,10 +201,7 @@ class Evaluator(
 
   override makes(node: Node) -> Result[Option[Vector[string]], string]
     val k = kindOf(node)?
-    val sets = k.body.exists(s -> s match
-      FieldS(n, _, _) -> n == "makes"
-      _ -> false)
-    if !sets then return Ok(None)
+    if !sets(k, "makes") then return Ok(None)
     val items = part(k, "makes", node, None)? match
       ListV(vs) -> vs
       other -> return Err(s"its `makes` is `${other.shown}`, not a list of paths")
@@ -701,9 +718,9 @@ class Evaluator(
 
   // Declares a resource of the kind the program knows as `kind`: its title is its first parameter's value
   // and its fields every parameter's, the title's among them, a parameter not set taking its
-  // default, then `timeout` where it is set. A field that reads a resource orders it after that
-  // resource, and `after` orders it too; `on` makes a trigger of one of the kind's actions. Answers
-  // its identity.
+  // default, then `present`, `true` unless it is set, then `timeout` where it is set. A field that
+  // reads a resource orders it after that resource, and `after` orders it too; `on` makes a trigger
+  // of one of the kind's actions. Answers its identity.
   private ownResource(r: ResourceDecl, kind: string, env: List[(string, Value)], user: string) -> ResourceId
     val k = ownKinds.get(kind).get
     val titleParam = k.params.head
@@ -736,7 +753,10 @@ class Evaluator(
         (StrV(t), true) -> PathV(normalPath(t, r.span))
         (other, _) -> other
       bound = bound ++ [(p.name, value)]
-    val fields = bound ++ given.get("timeout").map(v -> ("timeout", v)).toList
+    // Every kind's resource has `present`, `true` unless it is set (decision 277), held where it is
+    // set as a built-in's is.
+    val fields = bound ++ given.get("present").map(v -> ("present", v)).toList
+      ++ given.get("timeout").map(v -> ("timeout", v)).toList
     // The kind's `key` parameters identify it beside its title (decision 268).
     val keys = k.keyParams.map(p -> (p.name, bound.find((n, _) -> n == p.name).map((_, v) -> text(v)).getOrElse("")))
     val id = ownKeyResource(kind, title, keys)
@@ -929,10 +949,13 @@ class Evaluator(
     VariantV(_, _, fs) -> fs.find((k, _) -> k == f).map((_, v) -> v).getOrElse(NoneV)
     RefV(id) ->
       touched += id
-      // A declared kind's resource holds every parameter, its title's too, as a field.
+      // A declared kind's resource holds every parameter, its title's too, as a field, and
+      // `present` where it is set, `true` where it is not (decision 277).
       val spec = kindNamed(id.kind) match
         Some(k) -> k
-        None -> return builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(NoneV)
+        None -> return builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(
+          if f == "present" then BoolV(true) else NoneV
+        )
       val titleName = if spec.title == PathT then "path" else "name"
       if f == titleName then (if spec.title == PathT then PathV(id.title) else StrV(id.title))
       else builder.find(id).flatMap(i -> builder.nodeAt(i).field(f)).getOrElse(NoneV)

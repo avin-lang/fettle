@@ -13,10 +13,12 @@ import dev.avinlang.fettle.syntax.{KindD, parseSource}
 // A network the stub host keeps as the directory `$STUB/net/<name>`, which `rmdir` cannot remove
 // while a container's file is in it, as `docker network rm` refuses a network with endpoints.
 val networkKind: Vector[string] = [
-  "kind network(name: string, present: bool = true)",
+  "kind network(name: string)",
   "  probe = cmd(\"sh\", \"-c\", \"test -d \\\"$$STUB/net/$$1\\\"\", \"sh\", name)",
-  "  ok = (probe.exit == 0) == present",
-  "  apply = cmd(\"sh\", \"-c\", if present then \"mkdir -p \\\"$$STUB/net/$$1\\\"\" else \"rmdir \\\"$$STUB/net/$$1\\\"\", \"sh\", name)",
+  "  ok = probe.exit == 0",
+  "  exists = probe.exit == 0",
+  "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/net/$$1\\\"\", \"sh\", name)",
+  "  remove = cmd(\"sh\", \"-c\", \"rmdir \\\"$$STUB/net/$$1\\\"\", \"sh\", name)",
   "  show = name",
   ""
 ]
@@ -24,10 +26,12 @@ val networkKind: Vector[string] = [
 // A container the stub host keeps as the file `$STUB/ctr/<name>`, with a file of its name in each
 // of its networks' directories, its networks given as `netType`.
 containerKind(netType: string = "[ref network]") -> Vector[string] = [
-  s"kind container(name: string, networks: $netType = [], present: bool = true)",
+  s"kind container(name: string, networks: $netType = [])",
   "  probe = cmd(\"sh\", \"-c\", \"test -f \\\"$$STUB/ctr/$$1\\\"\", \"sh\", name)",
-  "  ok = (probe.exit == 0) == present",
-  "  apply = if present then sh\"mkdir -p $$STUB/ctr && touch $$STUB/ctr/$name && for n in $networks; do touch $$STUB/net/$$n/$name; done\" else sh\"rm -f $$STUB/ctr/$name $$STUB/net/*/$name\"",
+  "  ok = probe.exit == 0",
+  "  exists = probe.exit == 0",
+  "  apply = sh\"mkdir -p $$STUB/ctr && touch $$STUB/ctr/$name && for n in $networks; do touch $$STUB/net/$$n/$name; done\"",
+  "  remove = sh\"rm -f $$STUB/ctr/$name $$STUB/net/*/$name\"",
   "  show = name",
   ""
 ]
@@ -98,28 +102,25 @@ formatsRefTypes()
 
 // The reference page's example of a Docker network and the containers on it, as the page shows it.
 val dockerExample: Vector[string] = [
-  "kind network(name: string, present: bool = true)",
-  "  val verb = if present then \"create\" else \"rm\"",
+  "kind network(name: string)",
   "  probe = cmd\"docker network inspect $name\"",
-  "  ok = (probe.exit == 0) == present",
-  "  apply = cmd\"docker network $verb $name\"",
-  "  show = \"docker network $verb\"",
+  "  ok = probe.exit == 0",
+  "  exists = probe.exit == 0",
+  "  apply = cmd\"docker network create $name\"",
+  "  remove = cmd\"docker network rm $name\"",
+  "  show = \"docker network create\"",
   "",
-  "kind container(",
-  "  name: string,",
-  "  image: string,",
-  "  networks: [ref network] = [],",
-  "  present: bool = true,",
-  ")",
-  "  val run = sh\"\"\"",
+  "kind container(name: string, image: string, networks: [ref network] = [])",
+  "  probe = cmd\"docker container inspect $name\"",
+  "  ok = probe.exit == 0",
+  "  exists = probe.exit == 0",
+  "  apply = sh\"\"\"",
   "    docker create --name $name $image &&",
   "    for n in $networks; do docker network connect \"$$n\" $name; done &&",
   "    docker start $name",
   "    \"\"\"",
-  "  probe = cmd\"docker container inspect $name\"",
-  "  ok = (probe.exit == 0) == present",
-  "  apply = if present then run else cmd\"docker rm -f $name\"",
-  "  show = if present then \"run $image\" else \"remove\"",
+  "  remove = cmd\"docker rm -f $name\"",
+  "  show = \"run $image\"",
   "",
   "role apps()",
   "  container \"c2\"",
@@ -163,14 +164,14 @@ refIsTitle()
   )
   assertEq(
     kindErrors(networkKind ++ k, ["role r()", "  k \"a\"", "    net = 1"]),
-    "main.fettle:16:11 E0207 the field `net` of `k` is a `string`, but this is an `int`"
+    "main.fettle:18:11 E0207 the field `net` of `k` is a `string`, but this is an `int`"
   )
 
 @test("`ref` naming no kind the module sees is E0335, with the nearest kind's name as its help")
 refUnknownKind()
   assertEq(
     kindErrors(networkKind ++ refKindLines("n: ref netwrk")),
-    "main.fettle:7:25 E0335 there is no resource kind `netwrk` for `ref` to name"
+    "main.fettle:9:25 E0335 there is no resource kind `netwrk` for `ref` to name"
   )
   assertEq(
     kindAdvice(networkKind ++ refKindLines("n: ref netwrk"), ["role r()", "  package \"x\""]),
@@ -188,7 +189,7 @@ refOutsideKind()
   val message = "E0336 `ref network` is a type only of a kind's parameter, or a list or optional value of one"
   assertEq(
     kindErrors(networkKind, ["role q(n: ref network)", "  package \"x\"", "role r()", "  package \"x\""]),
-    s"main.fettle:7:11 $message"
+    s"main.fettle:9:11 $message"
   )
   assertEq(kindErrors(networkKind ++ ["f(n: ref network) -> string = n", ""]).contains("E0336"), true)
   assertEq(kindErrors(networkKind ++ ["f(n: string) -> ref network = n", ""]).contains("E0336"), true)
