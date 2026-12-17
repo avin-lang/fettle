@@ -4995,11 +4995,27 @@ user.
     tuple, its resource's field shown as written (`addr = ("::", 80)`). A tuple never crosses into
     a command or a string whole: as a command's argument or an interpolation it stays E0203, the
     help saying to take it apart first (`val (h, port) = addr`) and pass its elements. It cannot be
-    a kind's `key` (E0332). (e) **A top-level `val` binds one name**: one whose pattern takes a
-    value apart (`val (host, port) = …` at the top of a file) is E0390, as its names would be seen
-    nowhere; the tuple is bound to one name and taken apart in a block. (f) Both grammars colour
-    `(A, B)` where a type is written, as they do `[T]` and `{K: V}`; a lambda's `(k, v) -> (v, k)`
-    stays an expression.
+    a kind's `key` (E0332). (e) **A top-level `val` takes a tuple apart** as a block's does,
+    `val (host, port): (string, int) = …` included; each name is a top-level value (295). (f) Both
+    grammars colour `(A, B)` where a type is written, as they do `[T]` and `{K: V}`; a lambda's
+    `(k, v) -> (v, k)` stays an expression.
+
+295. **A top-level `val` takes a value apart as a block's `val` does** (user, 2026-12-17).
+    `val (dbHost, dbPort) = ("db.example.com", 5432)` at the top of a file takes any pattern a
+    block's `val` takes: tuples, nested ones, `_`, and a written type
+    (`val (a, (b, _)): (string, (int, bool)) = …`). (a) **Each name it binds is a top-level value**
+    of its module, as `val dbHost = …` is: read from every file of the module, imported by name
+    (`import lib.{dbHost}`), declared once in the module (E0230), and not shadowed by a block's
+    binding (E0246). `_` binds nothing. A built-in value's name (`host`, `staged`, `none`, `true`,
+    `false`) is read as the built-in value before any top-level one, so no top-level `val`, one
+    name or a pattern's, may take it (E0394, ``a top-level `val` cannot be named `host`, which
+    names a built-in value``); a block's binding of it stays allowed, read where it is bound.
+    (b) **`private val (a, b) = …`** makes every name private (E0232 where imported); a public
+    name's type may not be private to its module, each name reported at itself. (c) **Its value is computed once**, on the first read of any of its names,
+    which all take their parts of it; a value that does not fit a pattern of literals or variants
+    stops the host with E0312, as a block's `val` does. (d) As no unread top-level `val` is warned
+    about (other files and modules may read it), no unread name of one taking a value apart is: the
+    unused-value warning W0216 stays with a block's bindings.
 296. **A kind names the service its probe needs, and its resources wait for that service's start**
     (user, 2026-12-17; met by the Docker package: with the daemon down, the role's `service "docker"`
     planned its start while every Docker resource stopped with "the Docker daemon is not answering",

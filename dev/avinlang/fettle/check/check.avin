@@ -180,6 +180,9 @@ class Checker(
   // Top-level vals' types once worked out, and those being worked out, by their qualified names.
   private val valTypes = Table[string, Ty]()
   private val computing = Buffer[string]()
+  // The names of the built-in values (`staged` is one inside a `validate`), which a name read
+  // means before any top-level `val` of it.
+  private val builtinValues = ["host", "staged", "none", "true", "false"]
   // For each block being checked, innermost last, the sources of `on` written in it or in a block
   // inside it that name nothing visible where they stand: each name, its expression and the scope
   // there. A value the block binds later is what such a name means (decision 233).
@@ -337,19 +340,34 @@ class Checker(
         importUses = savedUses
         r
 
+  // Declares the names `d` gives the module `m`: one for most declarations, each name a top-level
+  // `val`'s pattern binds (decision 295), none for `apply` and `connect`.
   private declare(m: Module, d: Decl)
-    val (name, span) = d match
-      DataD(x) -> (x.name, x.span)
-      FnD(x) -> (x.name, x.span)
-      RoleD(x) -> (x.name, x.span)
-      KindD(x) -> (x.name, x.span)
+    val names: List[(string, Span)] = d match
+      DataD(x) -> [(x.name, x.span)]
+      FnD(x) -> [(x.name, x.span)]
+      RoleD(x) -> [(x.name, x.span)]
+      KindD(x) -> [(x.name, x.span)]
       ValD(x) -> x.pattern match
-        BindP(n, _) -> (n, x.span)
-        _ -> ("", x.span)
-      GroupD(x) -> (x.name, x.span)
-      ApplyD(x) -> ("", x.span)
-      ConnectD(x) -> ("", x.span)
-    if name.isEmpty then return
+        BindP(n, _) -> [(n, x.span)]
+        p -> boundNames(p)
+      GroupD(x) -> [(x.name, x.span)]
+      ApplyD(_) -> []
+      ConnectD(_) -> []
+    for (name, span) in names
+      declareName(m, d, name, span)
+
+  // The names the pattern `p` binds, each with where it is written. Each alternative of `a | b`
+  // binds the same names, so the first one's stand for them.
+  private boundNames(p: Pattern) -> List[(string, Span)] = p match
+    BindP(n, s) -> [(n, s)]
+    VariantP(_, fs, _) -> fs.flatMap(f -> boundNames(f))
+    TupleP(items, _) -> items.flatMap(i -> boundNames(i))
+    AltP(alts, _) -> if alts.isEmpty then [] else boundNames(alts.head)
+    _ -> []
+
+  // Declares `name`, written at `span`, which `d` gives the module `m`.
+  private declareName(m: Module, d: Decl, name: string, span: Span)
     // A second declaration is reported once, here. It is still kept where the name is not yet
     // declared as its kind of thing, so each use of the name finds the one it asks for and is not
     // reported in its turn.
@@ -696,23 +714,26 @@ class Checker(
       caller = qualified(current.name, x.name)
       checkKind(x)
       caller = ""
-    ValD(x) -> x.pattern match
-      BindP(n, s) ->
+    // Each name the pattern binds is a top-level value of the module (decision 295); a pattern that
+    // binds none is checked here, as no use of a name checks it.
+    ValD(x) ->
+      val names = boundNames(x.pattern)
+      if names.isEmpty
+        bindPattern(x.pattern, valValue(x.pattern, x.declared, x.value, []), false)
+        ()
+      for (n, s) in names
+        // A built-in value is read before any top-level one, so a top-level `val` of its name
+        // would be read nowhere.
+        if builtinValues.contains(n)
+          error(
+            "E0394",
+            s"a top-level `val` cannot be named `$n`, which names a built-in value",
+            s,
+            "a built-in value's name",
+            "give it another name"
+          )
         val t = valType(n)
         if !x.isPrivate then exposed(t, s"the value `$n`", "its value", s)
-      p ->
-        val bound = bindPattern(p, valValue(p, x.declared, x.value, []), false)
-        // The top of a file declares a value by one name; a pattern's names would be seen nowhere.
-        if !bound.isEmpty
-          error(
-            "E0390",
-            "a top-level `val` binds one name, so it cannot take a value apart",
-            p.extent,
-            "names seen nowhere",
-            "bind it to one name, `val addr = …`, and take it apart where it is read, as `val (host, port) = addr` in a role's block does"
-          )
-        scoped(bound, [])
-        ()
     ApplyD(x) ->
       val vars = targetVars(x.target, x.span)
       val env: List[Local] = if x.alias.isEmpty then [] else scoped([Local(x.alias, HostTy(vars), x.span, false)], [])
@@ -986,19 +1007,30 @@ class Checker(
       r
     None -> expr(value, env, None)
 
-  // The type of a top-level `val`, worked out on first use.
+  // The type of a top-level `val`, worked out on first use. A `val` that takes its value apart gives
+  // each of its names its type at once, so its value and pattern are checked once.
   private valType(name: string) -> Ty
-    find(name, m -> m.vals.get(name).map(v -> (qualified(m.name, name), v))) match
-      Some((q, v)) ->
+    find(name, m -> m.vals.get(name).map(v -> (m.name, v))) match
+      Some((mod, v)) ->
+        val q = qualified(mod, name)
         valTypes.get(q) match
           Some(t) -> return t
           None -> ()
-        if computing.contains(q) then return ErrTy
-        computing += q
-        val t = inScopeOf(v.span.file, () -> valValue(v.pattern, v.declared, v.value, []))
+        // A `val` under way is known by its first name, whichever of its names is asked for.
+        val key = qualified(mod, patternNames(v.pattern).head)
+        if computing.contains(key) then return ErrTy
+        computing += key
+        v.pattern match
+          BindP(_, _) -> valTypes(q) = inScopeOf(v.span.file, () -> valValue(v.pattern, v.declared, v.value, []))
+          p ->
+            val bound = inScopeOf(
+              v.span.file,
+              () -> bindPattern(p, valValue(p, v.declared, v.value, []), false)
+            )
+            for l in bound
+              valTypes(qualified(mod, l.name)) = l.ty
         computing.remove(computing.length - 1)
-        valTypes(q) = t
-        t
+        valTypes.get(q).getOrElse(ErrTy)
       None -> ErrTy
 
   // --- Inventory ----------------------------------------------------------------------------
