@@ -4745,7 +4745,9 @@ user.
     line** (only blanks before it, a line end or the end of the template after it) indents every
     line of its text after the first by those blanks, so a fragment dropped into YAML, nginx or
     Caddyfile nesting lines up; a line of the text that is empty stays empty, and one line end
-    ending the text (`\n` or `\r\n`) is left out, as the template's line has its own. Anywhere
+    ending the text (`\n` or `\r\n`) is left out, as the template's line has its own; on a last
+    line with no line end of its own, the text's stays, so `# head` then `${cfg.toYaml()}` at the
+    end of a template still ends with one. Anywhere
     else an interpolation's text goes in as it is. `@if` and `@for` blocks are not interpolations
     of the text and are not indented; a `${…}` alone on a line inside one is. (d) **`indent(n)`**
     is Jinja's `indent`: `n` spaces before each line after the first, empty lines left empty; a

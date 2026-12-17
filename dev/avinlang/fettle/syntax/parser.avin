@@ -197,8 +197,8 @@ private class TemplateBlocks(val file: string, val items: Vector[TemplateItem], 
             val blank = tail.charIterator().toVector.forall(c -> c == ' ' || c == '\t')
             lead = if !blank then None else if at >= 0 then Some(tail) else lead.map(l -> l + tail)
           ExprP(x) ->
-            out += (lead match
-              Some(l) if endsLine(parts, k + 1) -> LineP(x, l)
+            out += ((lead, lineEndAfter(parts, k + 1)) match
+              (Some(l), Some(ended)) -> LineP(x, l, ended)
               _ -> p)
             lead = None
           _ ->
@@ -206,16 +206,17 @@ private class TemplateBlocks(val file: string, val items: Vector[TemplateItem], 
             lead = None
     out.toList
 
-  // Whether a line end follows the part before `k`, or nothing does: a body's text ends with its last
-  // line's end, so only the end of the template stands right after an interpolation that ends one.
-  private endsLine(parts: Vector[StrPart], k: int) -> bool
+  // What ends the line of the part before `k`: `true` for a line end, `false` for nothing at all,
+  // as a body's text ends with its last line's end, so only the end of the template stands right
+  // after an interpolation that ends one; none where other text follows on the line.
+  private lineEndAfter(parts: Vector[StrPart], k: int) -> Option[bool]
     var j = k
     while j < parts.length
       parts(j) match
         TextP("") -> j += 1
-        TextP(t) -> return t.startsWith("\n") || t.startsWith("\r\n")
-        _ -> return false
-    true
+        TextP(t) -> return if t.startsWith("\n") || t.startsWith("\r\n") then Some(true) else None
+        _ -> return None
+    Some(false)
 
   private forBlock(p: Pattern, over: Expr, s: Span) -> Expr
     val parts = Buffer[StrPart]()
