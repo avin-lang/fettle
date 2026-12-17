@@ -1,0 +1,233 @@
+module tests
+
+import avin.fs
+import avin.time.{millis, seconds}
+import dev.avinlang.fettle.cli.{apply as applyCommand, plan as planCommand}
+
+import dev.avinlang.fettle.engine.{
+  applyLock, holderText, localPath, lockHeldText, lockScript, lockWait, locked, pendingRecord, stateDir, takeLock,
+  waitingLine
+}
+
+import dev.avinlang.fettle.transport.{Holding, LocalTransport, Ran, Transport, TransportError}
+
+// The apply lock on a host (decision 293) and the state directory a test run keeps apart.
+
+@test("the state directory: root's, the login's, and a test run's own directory under either")
+stateDirs()
+  assertEq(stateDir(true, None), "/var/lib/fettle")
+  assertEq(stateDir(false, None), "~/.local/state/fettle")
+  assertEq(stateDir(true, Some("run-r12m345")), "/var/lib/fettle/run-r12m345")
+  assertEq(stateDir(false, Some("run_1.a")), "~/.local/state/fettle/run_1.a")
+
+@test("the override gives a run its own record and lock, beside each other")
+overrideRecord()
+  assertEq(pendingRecord(true, None), "/var/lib/fettle/pending")
+  assertEq(pendingRecord(false, None), "~/.local/state/fettle/pending")
+  assertEq(pendingRecord(true, Some("run-a")), "/var/lib/fettle/run-a/pending")
+  assertEq(pendingRecord(true, Some("run-b")) != pendingRecord(true, Some("run-a")), true)
+  assertEq(applyLock(true, None), "/var/lib/fettle/lock")
+  assertEq(applyLock(false, Some("run-a")), "~/.local/state/fettle/run-a/lock")
+
+@test("an override that is not one plain name is not used")
+overrideNotPlain()
+  for bad in ["", ".", "..", "../etc", "a/b", "/tmp/x", "a b", "a;b", "$x"]
+    assertEq(stateDir(true, Some(bad)), "/var/lib/fettle")
+    assertEq(pendingRecord(false, Some(bad)), "~/.local/state/fettle/pending")
+
+@test("an apply waits ten minutes for the lock, or half the host's timeout where that is shorter")
+applyLockWaits()
+  assertEq(lockWait(None), 600.seconds)
+  assertEq(lockWait(Some(3600.seconds)), 600.seconds)
+  assertEq(lockWait(Some(1200.seconds)), 600.seconds)
+  assertEq(lockWait(Some(240.seconds)), 120.seconds)
+  assertEq(lockWait(Some(3.seconds)), 1500.millis)
+  assertEq(lockWait(Some(1.seconds)), 1.seconds)
+
+@test("the waiting line and the failure name the holder where the lock says who it is")
+lockTexts()
+  val who = holderText("ctl1", 4242, "2026-12-17T10:00:00Z")
+  assertEq(who, "ctl1, pid 4242, since 2026-12-17T10:00:00Z")
+  assertEq(
+    waitingLine("web1", " " + who),
+    "fettle: waiting for another fettle apply on web1 (ctl1, pid 4242, since 2026-12-17T10:00:00Z)…"
+  )
+  assertEq(waitingLine("web1", ""), "fettle: waiting for another fettle apply on web1…")
+  assertEq(
+    lockHeldText(who, 600.seconds),
+    "another fettle apply holds its lock (ctl1, pid 4242, since 2026-12-17T10:00:00Z), and did not let it go in 10m"
+  )
+  assertEq(lockHeldText("  ", 2.seconds), "another fettle apply holds its lock, and did not let it go in 2s")
+
+@test("the lock script takes flock on the file without -w, writes the holder quoted, and holds until its input ends")
+lockScriptText()
+  val s = lockScript("~/.local/state/fettle/lock", "ctl1, pid 7, since now's", 30).ok.get
+  assertEq(s.contains("f=\"$HOME\"/.local/state/fettle/lock"), true)
+  assertEq(s.contains("exec 9>>\"$f\""), true)
+  assertEq(s.contains("flock -n 9"), true)
+  assertEq(s.contains("flock -w"), false)
+  assertEq(s.contains("n=30"), true)
+  assertEq(s.contains("'ctl1, pid 7, since now'\\''s'"), true)
+  assertEq(s.endsWith("echo 'fettle-lock: taken'\ncat >/dev/null"), true)
+
+// A transport whose `hold` answers a script that prints `lines` on standard output and `errs` on
+// standard error, then ends; it counts the holds started and closed.
+private class Holds(val lines: Vector[string], val errs: string = ""): Transport
+  var held = 0
+  var closed = 0
+  val scripts = Buffer[string]()
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError] =
+    Err(TransportError("only hold is answered"))
+
+  override hold(script: string, input: Array[byte]) -> Result[Holding, TransportError]
+    held += 1
+    scripts += script
+    Ok(Printing(self, lines))
+
+  override close() -> Result[unit, TransportError] = Ok(())
+
+private class Printing(val by: Holds, val lines: Vector[string]): Holding
+  private var at = 0
+  private var done = false
+
+  override line() -> Result[Option[string], TransportError]
+    if at >= lines.length then return Ok(None)
+    at += 1
+    Ok(Some(lines(at - 1)))
+
+  override errors -> string = by.errs
+
+  override close() -> unit
+    if done then return
+    done = true
+    by.closed += 1
+
+@test("a held lock: taken at once, no wait said, held until the transport is closed")
+heldTaken()
+  val t = Holds(["fettle-become-x", "fettle-lock: taken"])
+  val waits = Buffer[string]()
+  val l = locked(t, "/var/lib/fettle/lock", "me", 5.seconds, w -> waits += w).ok.get
+  assertEq(waits.length, 0)
+  assertEq(t.held, 1)
+  assertEq(t.closed, 0)
+  assertEq(t.scripts(0).contains("n=5"), true)
+  _ = l.close()
+  assertEq(t.closed, 1)
+  _ = l.close()
+  assertEq(t.closed, 1)
+
+@test("a second apply waits, says so once with the holder, then fails naming it")
+heldWaitsThenFails()
+  val t = Holds(["fettle-lock: busy ctl1, pid 9, since t0", "fettle-lock: held ctl1, pid 9, since t0"])
+  val waits = Buffer[string]()
+  val r = takeLock(t, "/var/lib/fettle/lock", "me", 2.seconds, w -> waits += w)
+  assertEq(waits.toVector, [" ctl1, pid 9, since t0"])
+  assertEq(
+    r.map(_ -> ()),
+    Err("another fettle apply holds its lock (ctl1, pid 9, since t0), and did not let it go in 2s")
+  )
+  assertEq(t.closed, 1)
+
+@test("a wait that ends with the lock goes on, the wait said once")
+heldWaitsThenTakes()
+  val t = Holds(["fettle-lock: busy ctl1, pid 9, since t0", "fettle-lock: taken"])
+  val waits = Buffer[string]()
+  assertEq(takeLock(t, "/var/lib/fettle/lock", "me", 2.seconds, w -> waits += w).isOk, true)
+  assertEq(waits.length, 1)
+  assertEq(t.closed, 0)
+
+@test("a host without flock, and a script that ends without the lock, are failures saying why")
+heldCannot()
+  val none = Holds(["fettle-lock: no flock"])
+  assertEq(
+    takeLock(none, "/l", "me", 1.seconds, _ -> ()).map(_ -> ()),
+    Err("its apply lock cannot be taken: `flock` is not installed on it (util-linux, or busybox's applet)")
+  )
+  val refused = Holds([], "sudo: a password is required\n")
+  assertEq(
+    takeLock(refused, "/l", "me", 1.seconds, _ -> ()).map(_ -> ()),
+    Err("its apply lock cannot be taken: sudo: a password is required")
+  )
+  assertEq(refused.closed, 1)
+  val silent = Holds([])
+  assertEq(
+    takeLock(silent, "/l", "me", 1.seconds, _ -> ()).map(_ -> ()),
+    Err("its apply lock cannot be taken: the script that takes it ended")
+  )
+
+@test("a connection made again after a restart lets the old lock go and takes it again")
+heldRenewed()
+  val t = Holds(["fettle-lock: taken"])
+  val l = locked(t, "/l", "me", 1.seconds, _ -> ()).ok.get
+  // `Holds` cannot be made again, so the renewal fails after the old lock was let go.
+  assertEq(l.renew().isErr, true)
+  assertEq(t.closed, 1)
+  assertEq(t.held, 1)
+
+// A lock file of this test's own on this machine.
+private hostLockIn(dir: string) -> string = s"$dir/state/lock"
+
+@test("on this machine a second taker waits, says so once with the holder, then fails naming it")
+localWaitsThenFails()
+  val dir = scratchDir("hostlock-local")
+  val file = hostLockIn(dir)
+  val first = takeLock(LocalTransport(), file, "ctl1, pid 1, since t0", 5.seconds, _ -> ()).ok.get
+  assertEq(textAt(file), "ctl1, pid 1, since t0\n")
+  val waits = Buffer[string]()
+  val r = takeLock(LocalTransport(), file, "me", 1.seconds, w -> waits += w)
+  assertEq(waits.toVector, ["ctl1, pid 1, since t0"])
+  assertEq(
+    r.map(_ -> ()),
+    Err("another fettle apply holds its lock (ctl1, pid 1, since t0), and did not let it go in 1s")
+  )
+  first.release()
+  val again = Buffer[string]()
+  val second = takeLock(LocalTransport(), file, "me", 1.seconds, w -> again += w)
+  assertEq(second.isOk, true)
+  assertEq(again.length, 0)
+  assertEq(textAt(file), "me\n")
+  second.ok.get.release()
+  _ = fs.removeDirAll(dir)
+
+@test("a lock file a killed run left, its holder written in it, does not block the next")
+localStaleFile()
+  val dir = scratchDir("hostlock-stale")
+  val file = hostLockIn(dir)
+  _ = fs.writeText(file, "ctl1, pid 999999, since t0\n", createParents = true)
+  val waits = Buffer[string]()
+  val l = takeLock(LocalTransport(), file, "me", 1.seconds, w -> waits += w)
+  assertEq(l.isOk, true)
+  assertEq(waits.length, 0)
+  assertEq(textAt(file), "me\n")
+  l.ok.get.release()
+  _ = fs.removeDirAll(dir)
+
+// A project that applies one file in `dir` to this machine.
+private localProject(dir: string)
+  val program = [
+    "role r()",
+    s"  file \"$dir/out\"",
+    "    content = \"x\\n\"",
+    "",
+    "group here",
+    "  host me at \"localhost\"",
+    "",
+    "apply here -> r()"
+  ]
+  _ = fs.writeText(s"$dir/main.fettle", src(program))
+
+@test("plan does not take the lock, and apply waits for it and then fails, leaving the host as it was")
+localPlanAndApply()
+  val dir = scratchDir("hostlock-run")
+  localProject(dir)
+  val file = localPath(applyLock(false))
+  val held = takeLock(LocalTransport(), file, "ctl9, pid 9, since t9", 1.seconds, _ -> ()).ok.get
+  // A plan that waited for the lock would fail after a second, with status 1.
+  assertEq(planCommand(["--local", "--host-timeout", "2s", dir]), 2)
+  assertEq(applyCommand(["--local", "--yes", "--host-timeout", "2s", dir]), 1)
+  assertEq(fs.exists(s"$dir/out"), false)
+  held.release()
+  assertEq(applyCommand(["--local", "--yes", dir]), 0)
+  assertEq(textAt(s"$dir/out"), "x\n")
+  _ = fs.removeDirAll(dir)

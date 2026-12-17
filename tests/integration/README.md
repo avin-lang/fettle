@@ -105,9 +105,11 @@ groups, files, directories and cron jobs, and doas on alpine3. The targets are s
 run on the machine, several at a time, so every name a test makes carries a token of its run
 (process and time, from `named` and `account` in `ssh_integration_tests.avin`; a new test uses them
 for each name it creates) and the test removes what it made. What a run cannot make its own stays
-shared: the packages and services it installs (`nginx`, `cron`, the dnf targets' `fettle-…` packages), the doas rule for `fettle`, fettle's
-own pending-trigger record (`/var/lib/fettle/pending`, `~/.local/state/fettle/pending`), and the
-crontabs and `/etc/cron.d`, in which a test looks only at its own jobs. `reset <name>` gives a fresh
+shared: the packages and services it installs (`nginx`, `cron`, the dnf targets' `fettle-…` packages), the doas rule for `fettle`, and the
+crontabs and `/etc/cron.d`, in which a test looks only at its own jobs. fettle's own state (the
+pending-trigger record and the apply lock) goes in `run.zsh`'s per-run directory under
+`/var/lib/fettle` and `~/.local/state/fettle`, which the test-only `FETTLE_TEST_STATE` names and
+`run.zsh` removes afterwards. `reset <name>` gives a fresh
 target. A test reads a target through `outOf`, which runs its script in the C locale, as a locale
 test may make another locale the target's default while other tests run.
 

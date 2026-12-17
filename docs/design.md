@@ -764,6 +764,8 @@ handler leaves the service on the old config, and the next run sees no change. F
 before applying a change that triggers an action, the engine records the pending action on the host
 (`/var/lib/fettle/pending`, or `~/.local/state/fettle/pending` for a non-root login), and clears it when
 the action has run. The next run starts by running anything still pending, which the plan shows.
+One apply at a time works on a host: an apply holds a lock beside the record for its whole run,
+and a second one waits for it (decision 293).
 
 **Removal** is explicit: `present = false`. There is no state file, so a resource deleted from the
 program is no longer managed, not removed (section 10, decision 4).
@@ -4902,3 +4904,31 @@ user.
     `string or [string]`), and a list literal there types its items as `T`. Where a list is the
     frequent form for some and one value for most, one field serves both, as Ansible's modules
     accept `key: …` or a list, rather than two fields or a list always written.
+293. **One apply at a time per host: an apply holds the host's lock, and a second waits, then fails**
+    (user, 2026-12-17). Two applies on one host at once each rewrite the pending record whole, and
+    one loses the other's pending actions. An apply takes the lock once the program is evaluated
+    for the host, before its plan reads the record, and holds it until its transport is closed,
+    after its last write; the confirmation at the terminal falls inside it. `plan` takes no lock.
+    The lock is `flock` on `lock` beside the record (`/var/lib/fettle/lock`, or
+    `~/.local/state/fettle/lock` for a non-root login), taken as the account the record belongs to
+    by a script fettle keeps running on the host for the whole run, on an SSH channel of its own
+    (`Transport.hold`; through sudo or doas as every script is, on a terminal where sudo wants one).
+    The script holds the lock until its input ends, which happens when fettle closes it and when the
+    connection drops however the run ended, so the kernel lets go of a killed run's lock and no
+    stale file ever blocks. On this machine fettle locks the file itself (`fs.lock`), which also
+    ends with the process. The holder writes `<controller>, pid <pid>, since <UTC time>` in the
+    file. A second apply says once, at once, on standard error, `fettle: waiting for another fettle
+    apply on web1 (ctl1, pid 4242, since 2026-12-17T10:00:00Z)…`, and where the wait runs out the
+    host is not planned: `another fettle apply holds its lock (…), and did not let it go in 10m`.
+    The wait is ten minutes, or half `--host-timeout` where that is shorter, so the failure names
+    the holder before the host's timeout ends and the other half is left for the plan; as with a
+    package manager's lock (decision 231), what holds it is usually work that ends soon, and a
+    whole apply takes longer than one install, hence the longer wait than 231's five minutes and
+    no field of its own. `flock` is util-linux's on Debian, Ubuntu, Fedora and Rocky and busybox's
+    applet on Alpine; busybox's has no `-w`, so the script tries `flock -n` once a second. A host
+    without `flock` is not planned, saying so. After a `reboot`, which ends the holding script, the
+    lock is taken again on the new connection before anything else runs. For tests only, the
+    controller's `FETTLE_TEST_STATE`, a plain name, puts the record and the lock in a directory of
+    that name under the state directory, so integration runs sharing hosts keep their state apart;
+    `tests/integration/run.zsh` sets it per run and removes the directories afterwards. It is not
+    a user feature and has no page.
