@@ -1,14 +1,16 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{CommandV, Node, OwnKinds, SecretV, StrV, Value}
+import dev.avinlang.fettle.graph.{CommandV, Differs, Holds, Missing, Node, OwnKinds, SecretV, StrV, Unwanted, Value}
 import dev.avinlang.fettle.shell.{Command, Fed, Output, Shell, quote}
 
 // The provider of the resource kinds a program declares (`kind`, section 2.6). A resource's probe is
 // its kind's `probe` command; what it printed and its exit status go to the kind's `ok`, and a
-// resource whose `ok` is false is applied by running its `apply`, the plan showing its `show`. The
-// engine probes again after `apply` and fails the resource if `ok` is still false. An action the kind
-// declares runs only when a trigger fires it, its command one step. Every command runs
-// as the login, or as the user `as` names through `su`, which needs a root login, as a `command`'s
+// resource whose `ok` is false is applied by running its `apply`, the plan showing its `show`, marked
+// `+` where the kind's `exists` says it is missing and `~` otherwise. A resource declared `present =
+// false` that `exists` finds is removed by the kind's `remove`, marked `-` (decision 277). The
+// engine probes again after either and fails the resource if it is still not as declared. An action
+// the kind declares runs only when a trigger fires it, its command one step. Every command runs as
+// the login, or as the user `as` names through `su`, which needs a root login, as a `command`'s
 // do. A probe and `apply` each take a string or a secret on standard input: a probe's secret is
 // read from the host's probe script's own input, never its text, and what the resource reports is
 // kept from repeating it; a secret's `apply` step keeps its error output from reports.
@@ -82,8 +84,12 @@ class OwnKindProvider(val kinds: OwnKinds): Provider
       leftToEarlier(node, ctx, programLack(program, o.code), unrunnable(o.code, o.stderr, secret))?
       return Ok(Delta(Modify, notInstalledNote(program), [], None, current))
     val j = kinds.judge(node, o.stdout, o.stderr, o.code).mapErr(e -> withheld(e, secret))?
-    if j.ok then Ok(Delta(InSync, "", [], None, current))
-    else Ok(Delta(Modify, withheld(j.show, secret), [], None, current))
+    Ok(j.verdict match
+      Holds -> Delta(InSync, "", [], None, current)
+      Missing -> Delta(Create, withheld(j.show, secret), [], None, current)
+      Differs -> Delta(Modify, withheld(j.show, secret), [], None, current)
+      // A removal's line is the resource alone, as a built-in kind's is (decision 277).
+      Unwanted -> Delta(Remove, "", [FieldChange("present", "true", "false")], None, current))
 
   override steps(node: Node, delta: Delta, ctx: Context) -> Result[Vector[Step], string]
     val p = delta.current

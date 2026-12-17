@@ -1,0 +1,260 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.eval.{Evaluated}
+
+// Every kind's resource has `present` (decision 277): a kind tells a missing resource from one
+// that differs by its `exists`, and removes one declared `present = false` with its `remove`.
+
+// A setting the stub host keeps as the file `$STUB/set/<name>`, holding its value.
+val settingKind: Vector[string] = [
+  "kind setting(name: string, value: string = \"on\")",
+  "  probe = cmd(\"sh\", \"-c\", \"cat \\\"$$STUB/set/$$1\\\"\", \"sh\", name)",
+  "  ok = probe.exit == 0 && probe.stdout == value",
+  "  exists = probe.exit == 0",
+  "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/set\\\" && printf %s \\\"$$2\\\" >\\\"$$STUB/set/$$1\\\"\", \"sh\", name, value)",
+  "  remove = cmd(\"sh\", \"-c\", \"rm \\\"$$STUB/set/$$1\\\"\", \"sh\", name)",
+  "  show = \"set $value\"",
+  ""
+]
+
+// The same setting's kind without `exists` and `remove`.
+val bareKind: Vector[string] = [
+  "kind setting(name: string, value: string = \"on\")",
+  "  probe = cmd(\"sh\", \"-c\", \"cat \\\"$$STUB/set/$$1\\\"\", \"sh\", name)",
+  "  ok = probe.exit == 0 && probe.stdout == value",
+  "  apply = cmd(\"sh\", \"-c\", \"mkdir -p \\\"$$STUB/set\\\" && printf %s \\\"$$2\\\" >\\\"$$STUB/set/$$1\\\"\", \"sh\", name, value)",
+  "  show = \"set $value\"",
+  ""
+]
+
+// The role `r` declaring the setting `a` with the lines `fields` under it, of the kind `kind`.
+settingProgram(fields: Vector[string], kind: Vector[string] = settingKind) -> Evaluated =
+  kindProgram(kind ++ ["role r()", "  setting \"a\""] ++ fields.map(f -> s"    $f"))
+
+// A stub host whose setting `a` holds `value`, or is missing for `none`.
+settingHost(name: string, value: Option[string]) -> string
+  val dir = kindHost(name)
+  _ = fs.createDirAll(s"$dir/set")
+  value match
+    Some(v) -> _ = fs.writeText(s"$dir/set/a", v)
+    None -> ()
+  dir
+
+// The plan text of `e` on a stub host whose setting `a` holds `value`.
+settingPlan(name: string, value: Option[string], e: Evaluated) -> string
+  val dir = settingHost(name, value)
+  val text = planText(kindPlan(dir, e), dir)
+  _ = fs.removeDirAll(dir)
+  text
+
+// --- The plan -----------------------------------------------------------------------------------
+
+@test("missing and present: `+`, the kind's `show`, counted to create")
+missingPresentCreates()
+  val text = settingPlan("kp-create", None, settingProgram([]))
+  assertEq(text.contains("+ setting a set on\n"), true)
+  assertEq(text.contains("1 to create, 0 to change, 0 to remove"), true)
+
+@test("there and differing: `~`, the kind's `show`, counted to change")
+differsChanges()
+  val text = settingPlan("kp-change", Some("off"), settingProgram([]))
+  assertEq(text.contains("~ setting a set on\n"), true)
+  assertEq(text.contains("0 to create, 1 to change, 0 to remove"), true)
+
+@test("there and as declared: nothing")
+matchesNothing()
+  val text = settingPlan("kp-same", Some("on"), settingProgram([]))
+  assertEq(text.contains("setting a"), false)
+  assertEq(text.contains("0 to create, 0 to change, 0 to remove"), true)
+
+@test("there and `present = false`: `-` and the resource alone, counted to remove, whatever its value")
+existsAbsentRemoves()
+  for value in ["on", "off"]
+    val text = settingPlan("kp-remove", Some(value), settingProgram(["present = false"]))
+    assertEq(text.contains("- setting a\n"), true)
+    assertEq(text.contains("0 to create, 0 to change, 1 to remove"), true)
+
+@test("missing and `present = false`: nothing")
+missingAbsentNothing()
+  val text = settingPlan("kp-gone", None, settingProgram(["present = false"]))
+  assertEq(text.contains("setting a"), false)
+  assertEq(text.contains("0 to create, 0 to change, 0 to remove"), true)
+
+@test("`present = true` written out is the default")
+presentTrueWritten()
+  assertEq(settingPlan("kp-true", None, settingProgram(["present = true"])).contains("+ setting a set on\n"), true)
+
+@test("a kind without `exists` cannot tell missing from differing: both `~`")
+noExistsChanges()
+  for value in [None, Some("off")]
+    val text = settingPlan("kp-bare", value, settingProgram([], bareKind))
+    assertEq(text.contains("~ setting a set on\n"), true)
+    assertEq(text.contains("0 to create, 1 to change, 0 to remove"), true)
+
+@test("`present = false` evaluates neither `ok`, `apply` nor `show`; `present = true` does not evaluate `remove`")
+absentReadsExistsOnly()
+  val stopping = [
+    "kind k(name: string)", "  probe = cmd(\"true\")", "  ok = fail \"ok read\"", "  exists = probe.exit == 0",
+    "  apply = fail \"apply read\"", "  remove = cmd(\"true\")", "  show = fail \"show read\"", ""
+  ]
+  val dir = kindHost("kp-lazy")
+  val gone = kindProgram(stopping ++ ["role r()", "  k \"a\"", "    present = false"])
+  assertEq(planText(kindPlan(dir, gone), dir).contains("- k a\n"), true)
+  val removing = [
+    "kind k(name: string)",
+    "  probe = cmd(\"false\")",
+    "  ok = false",
+    "  exists = probe.exit == 0",
+    "  apply = cmd(\"true\")",
+    "  remove = fail \"remove read\"",
+    "  show = \"make\"",
+    ""
+  ]
+  val made = kindProgram(removing ++ ["role r()", "  k \"a\""])
+  assertEq(planText(kindPlan(dir, made), dir).contains("+ k a make\n"), true)
+  _ = fs.removeDirAll(dir)
+
+@test("a computed `present = false` on a kind without `remove` cannot be planned, in the checker's words")
+computedAbsentWithoutRemove()
+  val e = kindProgram(bareKind ++ ["role r()", "  val keep = 1 > 2", "  setting \"a\"", "    present = keep"])
+  val dir = kindHost("kp-computed")
+  assertEq(
+    planText(kindPlan(dir, e), dir).contains(
+      "cannot be planned: `setting` cannot remove what it makes: it sets no `remove`"
+    ),
+    true
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a resource's `present` is a `bool` field, read by a reference as a built-in's is")
+presentIsAField()
+  assertEq(
+    errorsIn(settingKind ++ ["role r()", "  setting \"a\"", "    present = 1"]).contains(
+      "E0207 the field `present` of `setting` is a `bool`, but this is an `int`"
+    ),
+    true
+  )
+  // `b` reads `a`'s `present`: `true` where it is not set, `false` where it is.
+  for absent in [false, true]
+    val a: Vector[string] = if absent then ["    present = false"] else []
+    val mark = if absent then "" else "+"
+    val e = kindProgram(
+      settingKind ++ ["role r()", "  val s = setting \"a\""] ++ a ++ ["  setting \"b\"", "    present = s.present"]
+    )
+    val dir = settingHost("kp-field", None)
+    val text = planText(kindPlan(dir, e), dir)
+    assertEq(text.contains("+ setting b"), mark == "+")
+    assertEq(text.contains("setting b"), mark == "+")
+    _ = fs.removeDirAll(dir)
+
+// --- Applying -----------------------------------------------------------------------------------
+
+@test("a stub host makes a missing setting with `apply`, changes it, and removes it with `remove`")
+appliesEachCell()
+  val dir = kindHost("kp-apply")
+  assertEq(kindOutcomes(kindApply(dir, settingProgram(["value = \"one\""]))), "changed")
+  assertEq(textAt(s"$dir/set/a"), "one")
+  assertEq(kindOutcomes(kindApply(dir, settingProgram(["value = \"two\""]))), "changed")
+  assertEq(textAt(s"$dir/set/a"), "two")
+  val gone = settingProgram(["present = false"])
+  assertEq(kindOutcomes(kindApply(dir, gone)), "changed")
+  assertEq(fs.exists(s"$dir/set/a"), false)
+  assertEq(kindPlan(dir, gone).hasWork, false)
+  assertEq(kindOutcomes(kindApply(dir, gone)), "ok")
+  _ = fs.removeDirAll(dir)
+
+@test("a `remove` that leaves the resource there fails it as not converged")
+removeNotConverged()
+  val stuck = [
+    "kind k(name: string)", "  probe = cmd(\"true\")", "  ok = true", "  exists = probe.exit == 0",
+    "  apply = cmd(\"true\")", "  remove = cmd(\"true\")", "  show = name", ""
+  ]
+  val dir = kindHost("kp-stuck")
+  val a = kindApply(dir, kindProgram(stuck ++ ["role r()", "  k \"a\"", "    present = false"]))
+  assertEq(failures(a), "it did not converge: present")
+  _ = fs.removeDirAll(dir)
+
+@test("removed custom resources go after the ones kept and the one naming another first, as built-ins do")
+removalOrder()
+  val e = kindProgram(
+    settingKind++ [
+      "kind holder(name: string, of: ref setting)",
+      "  probe = cmd(\"true\")",
+      "  ok = true",
+      "  exists = true",
+      "  apply = cmd(\"true\")",
+      "  remove = cmd(\"true\")",
+      "  show = name",
+      "",
+      "role r()",
+      "  setting \"a\"",
+      "    present = false",
+      "  holder \"h\"",
+      "    of = \"a\"",
+      "    present = false",
+      "  setting \"b\""
+    ]
+  )
+  assertEq(e.graph.nodes.map(n -> n.id.shown).mkString(", "), "setting b, holder h, setting a")
+
+// --- Checking -----------------------------------------------------------------------------------
+
+@test("a kind declaring its own `present` is E0370, its help to remove it")
+ownPresentParam()
+  val k = [
+    "kind k(name: string, present: bool = true)",
+    "  probe = cmd(\"true\")",
+    "  ok = present",
+    "  apply = cmd(\"true\")",
+    "  show = name"
+  ]
+  assertEq(
+    errorsIn(k),
+    "main.fettle:1:22 E0370 the kind `k` cannot declare `present`, which every kind's resource has"
+  )
+  assertEq(kindAdvice(k, ["role r()", "  package \"x\""]).contains("E0370 | remove it:"), true)
+
+@test("`remove` without `exists` is E0371 at `remove`; `exists` alone is fine")
+removeWithoutExists()
+  val parts = ["  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")", "  show = name"]
+  val k = ["kind k(name: string)"] ++ parts ++ ["  remove = cmd(\"true\")"]
+  assertEq(errorsIn(k), "main.fettle:6:3 E0371 the kind `k` sets `remove` but not `exists`")
+  assertEq(kindAdvice(k, ["role r()", "  package \"x\""]).contains("E0371 | add `exists = …`"), true)
+  assertEq(errorsIn(["kind k(name: string)"] ++ parts ++ ["  exists = true"]), "")
+
+@test("`exists` is a `bool` and `remove` a `Command`, each over the probe's result")
+partTypes()
+  val head = [
+    "kind k(name: string)", "  probe = cmd(\"true\")", "  ok = true", "  apply = cmd(\"true\")", "  show = name"
+  ]
+  assertEq(errorsIn(head ++ ["  exists = \"yes\"", "  remove = cmd(\"true\")"]).contains("E0203"), true)
+  assertEq(errorsIn(head ++ ["  exists = true", "  remove = \"rm\""]).contains("E0203"), true)
+  assertEq(errorsIn(head ++ ["  exists = probe.exit == 0", "  remove = cmd(\"rm\", probe.stdout)"]), "")
+  assertEq(errorsIn(head ++ ["  exists = true", "  exists = false"]).contains("E0235"), true)
+
+@test("`present = false` on a kind without `remove` is E0372 at its line, its help naming `remove`")
+absentWithoutRemove()
+  val r = ["role r()", "  setting \"a\"", "    present = false"]
+  assertEq(
+    errorsIn(bareKind ++ r),
+    "main.fettle:9:5 E0372 `setting` cannot remove what it makes: it sets no `remove`"
+  )
+  assertEq(kindAdvice(bareKind, r).contains("E0372 | give `setting` a `remove = cmd(…)`"), true)
+  assertEq(errorsIn(bareKind ++ ["role r()", "  setting \"a\"", "    present = true"]), "")
+
+@test("a `val` in a kind's block may not take the name `exists` or `remove`")
+valNamedAfterPart()
+  for n in ["exists", "remove"]
+    val errs = errorsIn(
+      [
+        "kind k(name: string)",
+        s"  val $n = 1",
+        "  probe = cmd(\"true\")",
+        "  ok = true",
+        "  apply = cmd(\"true\")",
+        "  show = name"
+      ]
+    )
+    assertEq(errs.contains("E0303"), true)
