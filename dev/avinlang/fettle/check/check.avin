@@ -26,12 +26,12 @@ import dev.avinlang.fettle.shell.{Bare, EscapedBare, EscapedDouble, InSingle}
 
 import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
-  DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, FailE,
-  FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP, MapE,
-  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, RefT, ResourceDecl,
-  ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE, TupleP,
-  TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, ProgramKinds, ProgramTypes,
-  Scopes, qualified, shellHoles, shownType
+  DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, LineP,
+  FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP,
+  MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, RefT,
+  ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE,
+  TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, ProgramKinds,
+  ProgramTypes, Scopes, qualified, shellHoles, shownType
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -108,6 +108,10 @@ quotedWithArticle(name: string) -> string = s"${article(name)} `$name`"
 
 // A template as a message names it: its file name.
 templateLabel(path: string) -> string = path.slice(path.lastIndexOf("/") + 1, path.byteLength)
+
+// A template as a node of the checker's graph of calls, apart from every function's and role's
+// qualified name, which never begins with `@`.
+templateNode(path: string) -> string = s"@$path"
 
 // The template `render(name, …)` names from the file `from`: `name` is read relative to the file's
 // directory.
@@ -297,7 +301,9 @@ class Checker(
       imported = Table[string, string]()
       importUses = Table[string, (Span, bool)]()
       checkParams(t.params)
+      caller = templateNode(t.path)
       interpolations(t.parts, bindParams(t.params))
+      caller = ""
     checkCycles()
     for (f, i) in files.zipWithIndex
       enter(f, i)
@@ -1887,6 +1893,7 @@ class Checker(
       StrE(parts, _, _) -> for p in parts
         p match
           ExprP(x) -> splicedOnly(x, ps, spliced)
+          LineP(x, _, _) -> splicedOnly(x, ps, spliced)
           TextP(_) -> ()
       BinaryE("+", l, r, _) ->
         splicedOnly(l, ps, spliced)
@@ -2445,10 +2452,11 @@ class Checker(
       // validity does not hang on it.
       val pattern = parts.map(p -> p match
         TextP(t) -> t
-        ExprP(_) -> quotedPattern("x")).mkString("")
+        ExprP(_) | LineP(_, _, _) -> quotedPattern("x")).mkString("")
       val shown = parts.map(p -> p match
         TextP(t) -> t
-        ExprP(x) -> s"$${${showExpr(x)}}").mkString("")
+        ExprP(x) -> s"$${${showExpr(x)}}"
+        LineP(x, _, _) -> s"$${${showExpr(x)}}").mkString("")
       regexOf(pattern, shown) match
         Ok(r) -> RegexTy(groupCount(r))
         Err(why) ->
@@ -2715,7 +2723,7 @@ class Checker(
         for p in parts
           p match
             ExprP(x) -> expr(x, env, None)
-            TextP(_) -> ()
+            TextP(_) | LineP(_, _, _) -> ()
       Ok(words) ->
         for w in words
           for p in w.pieces
@@ -2731,7 +2739,7 @@ class Checker(
                     "joined to other text",
                     "put white space around it, or build the word with `mkString`"
                   )
-              TextP(_) -> ()
+              TextP(_) | LineP(_, _, _) -> ()
     CommandTy
 
   private isListTy(t: Ty) -> bool = t match
@@ -2749,6 +2757,7 @@ class Checker(
     for p in parts
       p match
         ExprP(x) -> interpolation(expr(x, env, None), x, false)
+        LineP(x, _, _) -> interpolation(expr(x, env, None), x, false)
         TextP(_) -> ()
 
   // Checks `t`, the type of the interpolation `x`: text-like, never a secret. `inCommand` where it is
@@ -3027,7 +3036,10 @@ class Checker(
           error("E0243", "`render` takes a template's file name, written as a string, then its arguments", rs, "render")
           None
       found match
-        Some((t, rest)) -> checkArgs(templateLabel(t.path), t.params, rest, env, s)
+        Some((t, rest)) ->
+          if !caller.isEmpty
+            calls.getOrElseUpdate(caller, Buffer[(string, Span)]()) += (templateNode(t.path), s)
+          checkArgs(templateLabel(t.path), t.params, rest, env, s)
         None ->
           for a in args
             if holdsSecret(expr(a.value, env, None))
@@ -3123,6 +3135,108 @@ class Checker(
       (StrTy, "trim") | (StrTy, "toLower") | (StrTy, "toUpper") ->
         takes(method, args, [], s, env)
         StrTy
+      (StrTy, "indent") ->
+        if takes(method, args, [("width", IntTy)], s, env)
+          args.head.value match
+            UnaryE("-", IntE(n, _), us) if n > 0 -> error("E0346", negativeIndent, us, "below zero")
+            IntE(n, us) if n < 0 -> error("E0346", negativeIndent, us, "below zero")
+            _ -> ()
+        StrTy
+      (StrTy, "sha1") | (StrTy, "sha512") | (StrTy, "md5") | (StrTy, "shellQuote") | (StrTy, "urlEncode") ->
+        takes(method, args, [], s, env)
+        StrTy
+      (StrTy, "splitLines") ->
+        takes(method, args, [], s, env)
+        ListTy(StrTy)
+      (StrTy, "isIpv4") | (StrTy, "isIpv6") ->
+        takes(method, args, [], s, env)
+        BoolTy
+      (StrTy, "toBool") ->
+        takes(method, args, [], s, env)
+        literalRead(target, text -> boolOf(text).map(_ -> ()), "E0349", "not a bool")
+        BoolTy
+      (StrTy, "network") ->
+        takes(method, args, [], s, env)
+        literalRead(target, text -> networkOf(text).map(_ -> ()), "E0348", "not a network")
+        StrTy
+      (StrTy, "inNetwork") ->
+        if takes(method, args, [("network", StrTy)], s, env)
+          literalRead(args.head.value, text -> networkOf(text).map(_ -> ()), "E0348", "not a network")
+          literalRead(
+            target,
+            text -> if isIpAddress(text, 4) || isIpAddress(text, 6) then Ok(()) else Err(
+              s"`inNetwork` reads `$text`, which is not an IP address"
+            ),
+            "E0348",
+            "not an address"
+          )
+        BoolTy
+      (StrTy, "fromJson") ->
+        takes(method, args, [], s, env)
+        literalRead(target, text -> jsonValueOf(text).map(_ -> ()), "E0353", "not JSON")
+        JsonTy
+      (StrTy, "passwordHash") | (SecretTy, "passwordHash") ->
+        if takes(method, args, [("salt", StrTy)], s, env)
+          literalRead(
+            args.head.value,
+            text -> saltProblem(text) match
+              Some(why) -> Err(why)
+              None -> Ok(()),
+            "E0347",
+            "not a salt"
+          )
+        t
+      (MapTy(StrTy, v), "urlEncode") ->
+        takes(method, args, [], s, env)
+        if !written(v) || holdsSecret(v)
+          error(
+            "E0203",
+            s"`urlEncode` writes a map's values as text, and ${quotedWithArticle(v.shown)} has none",
+            s,
+            "no text form"
+          )
+        StrTy
+      (MapTy(k, v), "entries") ->
+        takes(method, args, [], s, env)
+        ListTy(TupleTy([k, v]))
+      (MapTy(_, _), "mergeDeep") ->
+        takes(method, args, [("map to merge", t)], s, env)
+        t
+      (ListTy(e), m) if m == "min" || m == "max" ->
+        takes(method, args, [], s, env)
+        ordered(method, e, "elements", s)
+        OptTy(e)
+      (ListTy(IntTy), "sum") ->
+        takes(method, args, [], s, env)
+        IntTy
+      (ListTy(e), "zip") -> args match
+        [a] ->
+          if !a.name.isEmpty
+            error("E0267", s"`$method` takes its argument by position, not by name", a.span, "named argument")
+          expr(a.value, env, None) match
+            ListTy(f) -> ListTy(TupleTy([e, f]))
+            ErrTy -> ErrTy
+            other ->
+              error(
+                "E0267",
+                s"`zip` takes a list, but this is ${quotedWithArticle(other.shown)}",
+                a.value.extent,
+                s"${article(other.shown)} ${other.shown}"
+              )
+              ErrTy
+        _ ->
+          takes(method, args, [("list", ListTy(e))], s, env)
+          ErrTy
+      (ListTy(TupleTy([k, v])), "toMap") ->
+        takes(method, args, [], s, env)
+        if !(k == StrTy || k == IntTy || k == ErrTy)
+          error(
+            "E0269",
+            s"`toMap`'s keys are a map's keys, a `string` or an `int`, not ${quotedWithArticle(k.shown)}",
+            s,
+            "not a key"
+          )
+        MapTy(k, v)
       (StrTy, "length") | (ListTy(_), "length") | (SetTy(_), "length") | (MapTy(_, _), "length") ->
         takes(method, args, [], s, env)
         IntTy
@@ -3453,6 +3567,14 @@ class Checker(
     ordered("sort", element, "elements", s)
     ListTy(element)
 
+  // Reads the string literal `e`, if it is one, with `read`, reporting its refusal as `code` at the
+  // literal; computed text is read at evaluation.
+  private literalRead(e: Expr, read: (string) -> Result[unit, string], code: string, label: string) = e match
+    StrE(parts, _, ps) -> literalText(parts).map(text -> read(text)) match
+      Some(Err(why)) -> error(code, why, ps, label)
+      _ -> ()
+    _ -> ()
+
   // Refuses an `element` type that `fn` cannot put in order.
   private ordered(fn: string, element: Ty, what: string, s: Span)
     val can = element match
@@ -3688,17 +3810,32 @@ class Checker(
           val key = cycle.map((n, _) -> n).sorted.mkString(",")
           if !reported.contains(key)
             reported += key
-            val own = (q: string) -> q.slice(q.lastIndexOf(".") + 1, q.byteLength)
+            // A template is named by its path, a function or role by its own name.
+            val own = (q: string) ->
+              if q.startsWith("@") then q.drop(1) else q.slice(q.lastIndexOf(".") + 1, q.byteLength)
             val names = (start :: cycle.map((n, _) -> n)).map(q -> own(q)).mkString(" -> ")
-            error(
-              "E0215",
-              s"these calls form a cycle, and fettle programs do not recurse: $names",
-              cycle(0).1,
-              "the cycle begins here",
-              "compute it without recursion, or move it into a command on the host",
-              [],
-              cycle.drop(1).map((n, sp) -> (sp, s"calls `${own(n)}`"))
-            )
+            if (start :: cycle.map((n, _) -> n)).exists(q -> q.startsWith("@"))
+              error(
+                "E0345",
+                s"this template renders itself, and a template's text must come to an end: $names",
+                cycle(0).1,
+                "the cycle begins here",
+                "share the common text as a fragment that renders none of the templates rendering it",
+                [],
+                cycle.drop(1).map(
+                  (n, sp) -> (sp, if n.startsWith("@") then s"renders `${own(n)}`" else s"calls `${own(n)}`")
+                )
+              )
+            else
+              error(
+                "E0215",
+                s"these calls form a cycle, and fettle programs do not recurse: $names",
+                cycle(0).1,
+                "the cycle begins here",
+                "compute it without recursion, or move it into a command on the host",
+                [],
+                cycle.drop(1).map((n, sp) -> (sp, s"calls `${own(n)}`"))
+              )
         None -> ()
 
   private findCycle(

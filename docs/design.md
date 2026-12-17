@@ -4731,6 +4731,55 @@ user.
     and a key already matching its pin is not fetched. (e) `download`, `archive` with a `url` and a
     `waitFor` URL still fetch on the host, by their own decisions (48, 101, 235): they are about
     what the host reaches, and their plan says so when the host has no fetcher.
+278. **Fragments: a template renders another with `render(…)`, Jinja's `include` and `macro`**
+    (user, 2026-12-16; extends 17). (a) **`render("part.tmpl", name = value, …)` is an expression
+    like any other**, so it stands inside a template's `${…}` too; its path is read relative to the
+    file that calls it, a template's own directory for a template, and its arguments are checked
+    against the fragment's `@params` at `fettle check`, a wrong one reported at the calling line.
+    That is Jinja's `include` and, as a fragment's parameters are typed, its `macro`: there is no
+    `@include` or `@macro`. Jinja's inheritance (`extends`, `block`) is not provided: a page made
+    of a common skeleton is the skeleton rendering fragments, or each page rendering the shared
+    head and foot. (b) **A template that renders itself**, directly or through other templates or
+    functions, is `E0345` `this template renders itself, and a template's text must come to an
+    end: a.tmpl -> b.tmpl -> a.tmpl`, at its first `render`, each later step labelled; templates
+    join the call graph of 215's cycle check under their paths. (c) **An interpolation alone on its
+    line** (only blanks before it, a line end or the end of the template after it) indents every
+    line of its text after the first by those blanks, so a fragment dropped into YAML, nginx or
+    Caddyfile nesting lines up; a line of the text that is empty stays empty, and one line end
+    ending the text (`\n` or `\r\n`) is left out, as the template's line has its own; on a last
+    line with no line end of its own, the text's stays, so `# head` then `${cfg.toYaml()}` at the
+    end of a template still ends with one. Anywhere
+    else an interpolation's text goes in as it is. `@if` and `@for` blocks are not interpolations
+    of the text and are not indented; a `${…}` alone on a line inside one is. (d) **`indent(n)`**
+    is Jinja's `indent`: `n` spaces before each line after the first, empty lines left empty; a
+    width below zero is `E0346`, at `check` for a literal and at evaluation otherwise.
+279. **The functions an Ansible user reaches for in Jinja** (user, 2026-12-16; extends 3.6's
+    functions). Each is a method in fettle's camelCase, and each Jinja name the user might write
+    is in E0202's map, whose help says `fettle calls it …`. (a) **New on `string`**: `sha1()`,
+    `sha512()`, `md5()` (hex digests, beside `sha256()`); `passwordHash(salt)`, crypt(3)'s
+    SHA-512 hash `$6$salt$…` with 5000 rounds, as glibc and `openssl passwd -6` write it, the salt
+    1 to 16 characters of `./0-9A-Za-z` (`E0347`), and on a `secret` it is a `secret` whose hash
+    is made from the password's text when a run needs it; `splitLines()` (Python's
+    `splitlines`); `shellQuote()` (Python's `shlex.quote`); `urlEncode()` (percent-encoding, `/`
+    kept); `toBool()` (`true`/`yes`/`on`/`1`, `false`/`no`/`off`/`0`, any case, anything else
+    `E0349`, never a quiet false); `fromJson()` to a `json` (273), a number with a fraction
+    refused as fettle has no fractions (`E0353`); `isIpv4()`, `isIpv6()`, `network()` (`10.1.2.3/24`
+    to `10.1.2.0/24`) and `inNetwork(cidr)`, a malformed address or network `E0348`. Each reading
+    of a literal is checked at `fettle check`, computed text at evaluation, as `toInt` is. (b)
+    **New on maps**: `mergeDeep(other)` (Ansible's `combine(recursive=true)`; `merge` is
+    `combine`), `entries()` (`dict2items`, as `(key, value)` pairs), `urlEncode()` (a query
+    string, a space `+`). **On lists**: `toMap()` of pairs (`items2dict`, a later key winning),
+    `min()`, `max()` (`T?`, `none` for an empty list, as `get` is), `sum()` of ints, `zip(other)`.
+    (c) **Already there under fettle's names**: `toBase64`/`fromBase64`, `sha256` (`hash`),
+    `merge` (`combine`), `orElse` (`default`), `unique`, `sort`, `sortBy` (`sort(attribute=…)`),
+    `flatten`, `get(0)`/`get(-1)` (`first`/`last`), `length` (`length`, `count`), `trim`,
+    `replace`, `split`, `basename`, `dirname`, `toPrettyJson`, `toYaml`, `toInt`, the regex
+    functions (`regex_search` is `find`, `regex_findall` `findAll`, `regex_replace` `replaceAll`);
+    `selectattr`, `rejectattr` and `map(attribute=…)` are `filter` and `map` with a function
+    (`users.filter(u -> u.admin).map(u -> u.name)`). (d) **Deliberately absent**: `random`,
+    `shuffle` and a random salt, as a plan must say the same thing every time it is made: a
+    random value would change a file or a password on every run; `float`, as fettle's one number
+    type is the int; `from_yaml`, as avin has no YAML reader yet.
 276. **A kind's parameter may name another resource: `ref K`** (user, 2026-12-16; a gap met by
     the Docker package, whose containers' networks were removed before the containers on them).
     (a) **Syntax**: a kind's parameter's type may be `ref K`, `K` a resource kind, or a list or an

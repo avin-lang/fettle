@@ -149,24 +149,74 @@ private class TemplateBlocks(val file: string, val items: Vector[TemplateItem], 
   // directive; none at the end of the template.
   private body() -> (List[StrPart], Option[Directive])
     val parts = Buffer[StrPart]()
+    // Whether each part is a block, which ends where a line begins.
+    val blocks = Buffer[bool]()
     while i < items.length
       val item = items(i)
       i += 1
       item match
-        TextT(ps) -> parts ++= strParts(ps)
+        TextT(ps) ->
+          for p in strParts(ps)
+            parts += p
+            blocks += false
         DirectiveT(ts, s) ->
           val form = directive(ts)
           form match
-            ForF(p, over) -> parts += ExprP(forBlock(p, over, s))
-            IfF(c) -> parts += ExprP(ifBlock(c, s))
+            ForF(p, over) ->
+              parts += ExprP(forBlock(p, over, s))
+              blocks += true
+            IfF(c) ->
+              parts += ExprP(ifBlock(c, s))
+              blocks += true
             BadF(w) ->
               // The block of a block directive that does not parse is read, so its `@end` closes it.
               if w == "for" || w == "if"
                 _ = ifBlock(BoolE(false, s), s)
               else
-                return (parts.toList, Some(Directive(form, s)))
-            _ -> return (parts.toList, Some(Directive(form, s)))
-    (parts.toList, None)
+                return (alone(parts.toVector, blocks.toVector), Some(Directive(form, s)))
+            _ -> return (alone(parts.toVector, blocks.toVector), Some(Directive(form, s)))
+    (alone(parts.toVector, blocks.toVector), None)
+
+  // `parts`, a body read from the start of a line, with each interpolation that stands alone on its
+  // line (blanks before it, a line end or the end of the template after it) a `LineP` holding those
+  // blanks. A block (`blocks(i)`) is no interpolation of the text, and ends where a line begins.
+  private alone(parts: Vector[StrPart], blocks: Vector[bool]) -> List[StrPart]
+    val out = Buffer[StrPart]()
+    // The blanks since the line began, while nothing else has stood on it.
+    var lead: Option[string] = Some("")
+    for (p, k) in parts.zipWithIndex
+      if blocks(k)
+        out += p
+        lead = Some("")
+      else
+        p match
+          TextP(t) ->
+            out += p
+            val at = t.lastIndexOf("\n")
+            val tail = if at < 0 then t else t.slice(at + 1, t.byteLength)
+            val blank = tail.charIterator().toVector.forall(c -> c == ' ' || c == '\t')
+            lead = if !blank then None else if at >= 0 then Some(tail) else lead.map(l -> l + tail)
+          ExprP(x) ->
+            out += ((lead, lineEndAfter(parts, k + 1)) match
+              (Some(l), Some(ended)) -> LineP(x, l, ended)
+              _ -> p)
+            lead = None
+          _ ->
+            out += p
+            lead = None
+    out.toList
+
+  // What ends the line of the part before `k`: `true` for a line end, `false` for nothing at all,
+  // as a body's text ends with its last line's end, so only the end of the template stands right
+  // after an interpolation that ends one; none where other text follows on the line.
+  private lineEndAfter(parts: Vector[StrPart], k: int) -> Option[bool]
+    var j = k
+    while j < parts.length
+      parts(j) match
+        TextP("") -> j += 1
+        TextP(t) -> return if t.startsWith("\n") || t.startsWith("\r\n") then Some(true) else None
+        _ -> return None
+    Some(false)
 
   private forBlock(p: Pattern, over: Expr, s: Span) -> Expr
     val parts = Buffer[StrPart]()
