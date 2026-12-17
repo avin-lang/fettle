@@ -28,10 +28,10 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AscribeE, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
   commandWords, DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr,
   ExprP, LineP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE,
-  ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE,
-  RefT, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP,
-  TupleE, TupleOfT, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, lambdaNames, mentions,
-  patternNames, ProgramKinds, ProgramTypes, Scopes, qualified, shellHoles, shownType
+  ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NeedsS, NoneE, OnS, OptionalT, Param,
+  Pattern, ReE, RefT, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs,
+  Template, TextP, TupleE, TupleOfT, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, lambdaNames,
+  mentions, patternNames, ProgramKinds, ProgramTypes, Scopes, qualified, shellHoles, shownType
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -100,8 +100,9 @@ private val spelledInitialisms: List[string] = ["rpm"]
 // The parts a `kind` sets, each once, in the order the design writes them.
 val kindParts: List[string] = ["probe", "ok", "apply", "show"]
 
-// Every part a `kind` may set: its four, and `exists`, `remove` and `makes`, which it may leave out.
-val kindPartsAll: List[string] = ["probe", "ok", "apply", "show", "exists", "remove", "makes"]
+// Every part a `kind` may set: its four, and `exists`, `remove`, `makes` and `needs`, which it may
+// leave out.
+val kindPartsAll: List[string] = ["probe", "ok", "apply", "show", "exists", "remove", "makes", "needs"]
 
 // A name in backquotes after its article: `an `int``, `a `string``.
 quotedWithArticle(name: string) -> string = s"${article(name)} `$name`"
@@ -899,7 +900,7 @@ class Checker(
               "unknown part",
               didYouMean(other, kindPartsAll),
               [
-                "a kind sets `probe`, `ok`, `apply` and `show`, may set `exists`, `remove` and `makes`, and declares an action as `action name = command`"
+                "a kind sets `probe`, `ok`, `apply` and `show`, may set `exists`, `remove`, `makes` and `needs`, and declares an action as `action name = command`"
               ]
             )
         ActionS(name, value, sp) ->
@@ -908,6 +909,25 @@ class Checker(
           actions += name
           mismatch(expr(value, plain, Some(CommandTy)), CommandTy, value, s"the action `$name`")
           withoutProbe(value, s"the action `$name`", "an action runs whatever the probe found", readers)
+        // What the probe needs running, each a service by its name (decision 296).
+        NeedsS(needs, sp) ->
+          if seen.contains("needs") then error("E0235", "`needs` is set twice", sp, "set again here")
+          seen += "needs"
+          for n in needs
+            if n.kind != "service"
+              val near = didYouMean(n.kind, ["service"])
+              error(
+                "E0395",
+                s"a kind's `needs` names a service, and `${n.kind}` is not `service`",
+                n.kindSpan,
+                "not a service",
+                if near.isEmpty then "name a service the probe needs running: `needs = service \"docker\"`" else near,
+                [
+                  "a kind's resources wait for a service its `needs` names that the plan starts before them, as Docker's do for the daemon"
+                ]
+              )
+            mismatch(expr(n.title, plain, Some(StrTy)), StrTy, n.title, "a service's name in `needs`")
+            withoutProbe(n.title, "a kind's `needs`", "a plan reads it before any probe", readers)
         ValS(p, declared, value, _) ->
           val bound = bindPattern(p, valValue(p, declared, value, withProbe), true)
           for l in bound
@@ -1112,6 +1132,7 @@ class Checker(
     AfterS(_, x) -> x
     FieldS(_, _, x) -> x
     ActionS(_, _, x) -> x
+    NeedsS(_, x) -> x
     AssertS(_, _, x) -> x
 
   // Checks a block of statements; the bindings it makes end with it. A source of `on` that names a
@@ -1180,6 +1201,9 @@ class Checker(
       []
     ActionS(name, _, sp) ->
       error("E0234", s"the action `$name` is declared outside any kind", sp, "no kind here")
+      []
+    NeedsS(_, sp) ->
+      error("E0234", "`needs` belongs in a kind's block", sp, "no kind here")
       []
     AssertS(c, message, sp) ->
       if !where.inKind.isEmpty

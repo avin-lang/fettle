@@ -997,13 +997,23 @@ object Grammar: TokenParsers[Token]
   lazy val kindBody: P[List[Stmt]] = indent ~> rep(kindLine) <~ dedent ^^ (ss -> ss.flatMap(s -> s.toList))
 
   lazy val kindLine: P[Option[Stmt]] = not(dedent | eof) ~> recover(
-    (kindAction | kindVal | kindPart) ^^ (s -> Some(s)),
+    (kindAction | kindNeeds | kindVal | kindPart) ^^ (s -> Some(s)),
     skipLine,
     (msg, at) -> None
   )
 
   lazy val kindAction: P[Stmt] = guard(kw("action") ~ nameTok) ~> kw("action") ~ name ~ (sym("=") ~! rhs) ^^ (
     match ((a, (n, _)), (_, v)) -> ActionS(n, v, a.extent.through(v.extent))
+  )
+
+  // `needs = service "docker", …` in a kind's block: each a kind's name and a title, as a resource is
+  // declared. `needs` is a name elsewhere.
+  lazy val kindNeeds: P[Stmt] = guard(kw("needs") ~ sym("=")) ~> kw("needs") ~ (sym("=") ~! (rep1sep(need, sym(",")) <~ lineEnd)) ^^ (
+    match (n, (_, list)) -> NeedsS(list, n.extent.through(list.last.span))
+  )
+
+  lazy val need: P[Need] = token("a service, as `service \"docker\"`", t -> isName(t)) ~ orExpr ^^ (
+    match (k, title) -> Need(textOf(k), k.extent, title, k.extent.through(title.extent))
   )
 
   // `val pattern[: T] = value` in a kind's block: a value its parts and actions after it read.

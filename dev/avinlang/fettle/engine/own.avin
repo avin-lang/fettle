@@ -45,6 +45,12 @@ notInstalledNote(program: Option[string]) -> string = program match
   Some(p) -> s"($p is not installed yet)"
   None -> "(its program is not installed yet)"
 
+// How a plan notes a probe deferred until the services it needs are started: `(waits for service
+// docker to start)`, or `(waits for services docker and containerd to start)` (decision 296).
+waitsNote(services: Vector[string]) -> string =
+  if services.length == 1 then s"(waits for service ${services(0)} to start)"
+  else s"(waits for services ${services.take(services.length - 1).mkString(", ")} and ${services.last} to start)"
+
 // Why a resource whose probe exited `code` (126 or 127) with `stderr` cannot go on; the error output
 // of a probe given a secret is withheld, as an `apply`'s is.
 private unrunnable(code: int, stderr: string, secret: Option[string]) -> string =
@@ -78,6 +84,10 @@ class OwnKindProvider(val kinds: OwnKinds): Provider
     // What the probe printed is kept whole, so `steps` judges the same output again for `apply`.
     val current = Probed([("exit", s"${o.code}"), ("stderr", o.stderr)], Some(o.stdout))
     val secret = probeSecret(node, ctx)
+    // A service the probe needs running that the plan starts before it defers the probe to the
+    // apply, whatever it found meanwhile (decision 296).
+    val waits = startedBefore(node, kinds.needs(node)?, ctx)
+    if waits.nonEmpty then return Ok(Delta(Modify, waitsNote(waits), [], None, current))
     if couldNotRun(o.code)
       // A program an earlier resource may still install defers the probe to the apply (decision 229).
       val program = missingProgram(o.stderr, kinds.probe(node).toOption)

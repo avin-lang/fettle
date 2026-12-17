@@ -32,7 +32,7 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, Arm, AscribeE, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD,
   commandWords, DataD, DataDecl, Decl, Diagnostic, DurationE, Expr, ExprP, FailE, FieldE, FieldInit, FieldS, FnD,
   FnDecl, ForE, ForS, GroupD, GroupDecl, HostDecl, IfE, IfS, IntE, IsE, KindDecl, LambdaE, LineP, ListE, LitP, MapE,
-  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, RefT,
+  MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NeedsS, NoneE, OnS, OptionalT, Param, Pattern, Pos, ReE, RefT,
   ResourceDecl, ResourceS, RoleD, RoleDecl, Scopes, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, Template, TextP,
   TupleE, TupleOfT, TupleP, TypeExpr, UnaryE, ValD, ValDecl, ValS, Variant, VariantP, WildP, WithE, lambdaNames,
   mentions, patternNames, qualified, ProgramKinds, ProgramTypes, shellHoles
@@ -216,6 +216,20 @@ class Evaluator(
       if !p.startsWith("/") then return Err(s"its `makes` names `$p`, which is not an absolute path")
       out += normalAbsolute(p)
     Ok(Some(out.toVector))
+
+  override needs(node: Node) -> Result[Vector[string], string]
+    val k = kindOf(node)?
+    val out = Buffer[string]()
+    for (s, i) in k.body.zipWithIndex
+      s match
+        NeedsS(needs, _) ->
+          val env = scopeAt(k, node, i, None)?
+          for n in needs
+            evaluated(n.title, "`needs`", env)? match
+              StrV(t) -> out += t
+              other -> return Err(s"its `needs` names `${other.shown}`, not a service's name")
+        _ -> ()
+    Ok(out.toVector)
 
   private kindOf(node: Node) -> Result[KindDecl, string]
     declare()
@@ -788,6 +802,12 @@ class Evaluator(
     for (list, sp) in afters
       for t in list
         builder.find(t).foreach(from -> builder.order(from, index, After, sp))
+    // The services the kind's probe needs running order it after them, once every resource is known
+    // (decision 296). A `needs` that stops orders nothing here; the plan says why.
+    val counted = steps
+    for t in needs(builder.nodeAt(index)).getOrElse([])
+      builder.needs(index, t, k.span)
+    steps = counted
     id
 
   // The kind `t` references, `ref K` alone, a list's element or an optional value (decision 276).

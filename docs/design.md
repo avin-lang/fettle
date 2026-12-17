@@ -341,6 +341,18 @@ kind dockerNetwork(name: string)
   show = "create"
 ```
 
+A kind whose probe can tell nothing until a service runs names it with `needs`; where the plan
+starts that service, the kind's resources wait for it and are probed once it runs (decision 296):
+
+```fettle
+kind dockerVolume(name: string)
+  needs = service "docker"
+  probe = cmd"docker volume inspect $name"
+  ok = probe.exit == 0
+  apply = cmd"docker volume create $name"
+  show = "create"
+```
+
 A kind may also declare actions, which run only when a trigger fires them (section 4.6), never on a
 plain apply:
 
@@ -5004,3 +5016,42 @@ user.
     stops the host with E0312, as a block's `val` does. (d) As no unread top-level `val` is warned
     about (other files and modules may read it), no unread name of one taking a value apart is: the
     unused-value warning W0216 stays with a block's bindings.
+296. **A kind names the service its probe needs, and its resources wait for that service's start**
+    (user, 2026-12-17; met by the Docker package: with the daemon down, the role's `service "docker"`
+    planned its start while every Docker resource stopped with "the Docker daemon is not answering",
+    so the host converged only on the next run). (a) **Syntax**: a kind's part `needs = service
+    "docker"`, at most once (E0235), naming one service or several, `needs = service "docker",
+    service "containerd"`. Each is written as the service is declared, its kind then its title, so
+    the line reads as the resource it waits for and leaves room for another kind should one ever be
+    waited for; a part rather than a parameter or an `after` because it is the kind's, true of
+    every resource of it, and no resource is named by it. A kind other than `service` is E0395,
+    its help naming `service`. The title is a `string` over the parameters and the `val`s before it
+    that do not read the probe's result (E0304, as `makes`), evaluated before any probe. `needs` is
+    a name everywhere else; a kind's `val` may not take it (E0303). (b) **Order**: each resource of
+    the kind comes after every `service` of that title the host declares, wherever it is declared,
+    as a `ref K` orders (276), the edge shown by `fettle graph` as "its probe needs that service
+    running". A service declared `running = false` or `masked = true` orders nothing, since it is
+    never started for the probe, and one the program already orders after the resource stays after
+    it, as 259's credentials do. (c) **The wait**: where the plan starts a service the resource's
+    kind needs before it (the service's change sets `running` to true, `start`, `start (not
+    installed yet)` and a user manager's start included), the resource plans as a change whatever
+    its probe found, `~ container web (waits for service docker to start)`, or `(waits for services
+    docker and containerd to start)`; `ok`, `exists` and the rest are not evaluated, so a probe that
+    stops (`fail`, as the Docker package's does) or reads a stopped daemon as "nothing there" never
+    plans a wrong change. A resource declared `present = false` waits the same way: whether there
+    is anything to remove is not known until the service runs. At apply the start changes the host,
+    so the resource is probed again at its turn, as 229's are, and judged as any other; a start that
+    fails skips it (4.4), as it depends on the service. (d) **No wait**: a service already running,
+    one declared without `running = true`, one the plan does not start because a run of part of the
+    program leaves it out (248), and a service no host declares leave the probe's own answer
+    standing, a failure included. `needs` naming a service the host does not declare is not an
+    error: the service may be the distribution's or another program's, and is then never waited
+    for. (e) **A restart** (a trigger's `restart` or `reload`) does not make the kind's resources
+    wait: the service runs at plan time, so their probes answer, and a
+    restart before a resource's turn changes the host, so the resource is probed again at its turn
+    anyway; one after it leaves what the resource made to the service's own restart (Docker's
+    restart policies), and probing such resources again after every restart would rerun probes that
+    could not answer differently. (f) The waits use `engine/supply.avin`'s order, as 229's do: the
+    services counted are those before the resource in the order apply follows. With the host's lock
+    (294) an apply plans and applies under one lock, so the start it plans is the one it applies.
+    No other diagnostic code: the waits are plan outcomes, as 229's are.
