@@ -444,6 +444,9 @@ call in statement position adds its resources; in `val` position it binds the gr
 - **Facts and hosts:** `Host[V]`, `Distro`, `Arch`, `Os`, `Init` (section 5.1), all enums.
 - **Resource references:** `File`, `Service`, `User`, …, each a subtype of `Resource`. Only a
   reference can appear in `on` and `after`.
+- **`ref K`**, a kind's parameter naming a resource of the kind `K` by its title, alone, in a list
+  (`[ref network]`) or optional (`ref network?`): written and read as a `string`, it orders the two
+  resources as a built-in reference does (decision 276).
 - **`secret`**: opaque. It cannot be compared, interpolated into a `string`, or converted; it can be
   a resource field whose kind declares it secret-capable (`file.content`, `user.password`), or joined
   with text by `secret.concat`, which is again a `secret`.
@@ -685,7 +688,8 @@ text files under 256 KiB whose content is not a secret; otherwise sizes and `cha
    or an archive's `owner`/`group` after the `user`/`group` of that name; a user after the groups it lists; a
    `symlink` after its target if managed; a `gitCheckout` after the `directory` of its path or the
    nearest one above it, its `owner`/`group`, a `package "git"` (decision 173), and the SSH and git
-   files of its account (decision 259).
+   files of its account (decision 259). A custom kind's parameter of a type `ref K` orders its
+   resource after every resource of the kind `K` whose title it names (decision 276).
 3. **Declaration order** for everything else, as Puppet does since 3.3: the program runs in the order a
    reader sees it. This removes almost every `after` from real programs and makes output stable.
 4. **`after a, b`** where nothing above says it.
@@ -1344,7 +1348,9 @@ user.
     (`env NAME`, `file PATH`, `command TEXT`, `vault FILE NAME`), or for `literal` and `concat` the
     values it is made of. `secret.command` drops one final line end; `secret.file` expands `~/`
     and reads a relative path relative to the project, as `local(…)` does, wherever fettle is run
-    from.
+    from; `secret.command` runs with the project's directory as its working directory (a package's
+    too, the project's being the one that reads it); an inventory's `key` that is a relative path
+    is the project's file likewise, an absolute path and `~/` standing as written.
     A vault is opened, and its passphrase asked for, only when a secret from it is actually read,
     so a run that reads none of its secrets never opens it. A step that carries a secret never shows its error output, and no secret's hash is put in a
     probe. Review with the user.
@@ -1484,7 +1490,8 @@ user.
     copying that line only when its fingerprint is the one shown, so a key that changed in between is
     never recorded; a changed key is refused, its old line to be removed with `ssh-keygen -R`. Review
     with the user.
-60. **Logging in**: agent, then the inventory's `key`, then the configuration's identity files (or
+60. **Logging in**: agent, then the inventory's `key` (a relative path is the project's file, as
+    for `secret.file`, decision 40), then the configuration's identity files (or
     ssh's defaults), a key under a passphrase retried with `FETTLE_SSH_PASSPHRASE` or one typed at the
     terminal, then `password`. A named key that is missing is the error reported. Through a
     `ProxyJump` the session is made by `SshConfig.connect` over a generated configuration (the
@@ -4770,3 +4777,33 @@ user.
     `shuffle` and a random salt, as a plan must say the same thing every time it is made: a
     random value would change a file or a password on every run; `float`, as fettle's one number
     type is the int; `from_yaml`, as avin has no YAML reader yet.
+276. **A kind's parameter may name another resource: `ref K`** (user, 2026-12-16; a gap met by
+    the Docker package, whose containers' networks were removed before the containers on them).
+    (a) **Syntax**: a kind's parameter's type may be `ref K`, `K` a resource kind, or a list or an
+    optional value of one at any depth (`networks: [ref network] = []`, `main: ref network?`).
+    `ref` is a word only where a type is written and a name follows it, so a parameter, a value or
+    a type may still be called `ref`; `fettle fmt` writes `ref K` with one space. (b) **Values**:
+    a reference is written as the named resource's title, `networks = ["n2"]`, and is a `string`
+    everywhere: a resource's field takes one, and inside the kind's body the parameter is its title
+    (a list of them a `[string]`), so `sh"…"`, `cmd"…"` and interpolation use it as before; a
+    `path` given widens to its text (267b). (c) **Order**: the resource comes after every resource
+    of the kind `K` the host declares with that title, declared before or after it; `fettle
+    graph` gives the edge as ``its `networks` names it``. It is an edge the program wrote, as
+    `after` is, so a directory's copied entries follow it (163), and a removal turns it round by
+    4.4's rule 5 as every edge does (135): both removed, the referring one goes first (the
+    container, then its network); the named one removed and the referring one kept, the referring
+    one first; the referring one removed, after the named one, as every removal comes last. A
+    title of a kind whose title is a `path` is made normal before it is compared. A resource
+    naming itself is no edge; two naming each other are E0402's cycle. (d)
+    **A title the host does not declare names nothing and is no error or warning**: the resource
+    may exist outside the program (Docker's own `bridge` network), as a built-in's `owner` naming
+    an undeclared user, or a path in an undeclared directory, orders after nothing and says nothing.
+    (e) **A kind with `key` parameters** (268) is named by its title alone: where several of its
+    resources on the host share that title, the reference orders after each of them. The order is
+    then never wrong, only stricter than one of them needs, and no syntax is needed for the case;
+    one that must name exactly one keyed resource uses `after` and the `val` bound to it (268 (e)).
+    (f) **Errors**: `K` that is no kind the module sees, built-in, its own or imported, is E0335
+    (`there is no resource kind `netwrk` for `ref` to name`, help the nearest kind's name or what
+    `ref` names); `ref` anywhere but a kind's parameter, a list or an optional of one (a role's,
+    a function's or a type's parameter, a function's result, a map's key or value) is E0336, its
+    help to write `string`, since only a resource's field orders anything.

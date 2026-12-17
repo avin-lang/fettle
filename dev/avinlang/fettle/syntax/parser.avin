@@ -325,6 +325,7 @@ private oldCollectionType(t: TypeExpr, out: Buffer[Diagnostic])
       oldCollectionType(k, out)
       oldCollectionType(v, out)
     OptionalT(inner, _) -> oldCollectionType(inner, out)
+    RefT(_, _) -> ()
 
 // `t` with each `List[T]` in it written `[T]` and each `Map[K, V]` written `{K: V}`.
 private converted(t: TypeExpr) -> TypeExpr = t match
@@ -334,6 +335,7 @@ private converted(t: TypeExpr) -> TypeExpr = t match
   ListOfT(e, s) -> ListOfT(converted(e), s)
   MapOfT(k, v, s) -> MapOfT(converted(k), converted(v), s)
   OptionalT(inner, s) -> OptionalT(converted(inner), s)
+  RefT(_, _) -> t
 
 // The position just past the end of `text`.
 private endOfText(text: string) -> Position
@@ -609,17 +611,23 @@ object Grammar: TokenParsers[Token]
 
   // --- Types and parameters -------------------------------------------------------------------
 
-  // A type: a name (`string`, `Person`, `Set[string]`), a list `[T]` or a map `{K: V}`, each made
-  // optional by a `?` after it. A type is read only where one is written, after a parameter's `:`
-  // and a function's `->`, so a `[` or a `{` there begins a type, never a list or map literal.
+  // A type: a name (`string`, `Person`, `Set[string]`), a list `[T]`, a map `{K: V}` or a reference
+  // `ref K`, each made optional by a `?` after it. A type is read only where one is written, after a
+  // parameter's `:` and a function's `->`, so a `[` or a `{` there begins a type, never a list or
+  // map literal.
   lazy val typeExpr: P[TypeExpr] = baseType ~ opt(sym("?")) ^^ (match (t, q) ->
     q match
       Some(m) -> OptionalT(t, t.extent.through(m.extent))
       None -> t)
 
   lazy val baseType: P[TypeExpr] = guard(token("a type", t -> isSym(t, "[") || isSym(t, "{") || isName(t))) ~> (
-    listType | mapType | namedType
+    listType | mapType | refType | namedType
   )
+
+  // `ref network`: a resource of that kind named by its title (decision 276). `ref` is a word only
+  // where a name follows it, so a type or a parameter may still be named `ref`.
+  lazy val refType: P[TypeExpr] = guard(kw("ref") ~ nameTok) ~> kw("ref") ~ name ^^ (match (r, (n, s)) ->
+    RefT(n, r.extent.through(s)))
 
   lazy val listType: P[TypeExpr] = sym("[") ~ typeExpr ~ sym("]") ^^ (match ((o, e), c) ->
     ListOfT(e, o.extent.through(c.extent)))

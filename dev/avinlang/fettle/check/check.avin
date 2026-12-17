@@ -26,7 +26,8 @@ import dev.avinlang.fettle.syntax.{
   ActionS, AfterS, AltP, ApplyD, Arg, AsS, AssertS, BinaryE, BindP, BoolE, CallE, CallS, CmdE, ConnectD, commandWords,
   DataD, DataDecl, Decl, FnDecl, GroupDecl, HostDecl, RoleDecl, ValDecl, Diagnostic, DurationE, Expr, ExprP, LineP,
   FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE, ListE, LitP,
-  MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, ResourceDecl,
+  MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE, RefT,
+  ResourceDecl,
   ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP, TupleE, TupleP,
   TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, mentions, patternNames, ProgramKinds, ProgramTypes,
   Scopes, qualified, shellHoles, shownType
@@ -557,6 +558,15 @@ class Checker(
   // --- Types as written ---------------------------------------------------------------------
 
   resolveType(t: TypeExpr) -> Ty = t match
+    RefT(n, s) ->
+      error(
+        "E0336",
+        s"`ref $n` is a type only of a kind's parameter, or a list or optional value of one",
+        s,
+        "not a kind's parameter",
+        "a reference orders the resource after the one it names, so only a resource's field holds one; write `string`"
+      )
+      refType(n, s)
     OptionalT(inner, _) -> OptTy(resolveType(inner))
     ListOfT(e, _) -> ListTy(resolveType(e))
     MapOfT(key, value, _) ->
@@ -617,6 +627,35 @@ class Checker(
               )
               ErrTy
 
+  // The type of a kind's parameter: as `resolveType`, and a reference `ref K` too, on its own or as a
+  // list's element or an optional value, at any depth of those (decision 276).
+  private kindParamType(t: TypeExpr) -> Ty = t match
+    RefT(n, s) -> refType(n, s)
+    ListOfT(e, _) -> ListTy(kindParamType(e))
+    OptionalT(inner, _) -> OptTy(kindParamType(inner))
+    _ -> resolveType(t)
+
+  // `ref n`, written at `s`: the title of a resource of the kind `n`, so a `string`. `n` is a kind
+  // the file sees, built-in, its module's own or imported (`E0335`).
+  private refType(n: string, s: Span) -> Ty
+    if kindNamed(n).isEmpty && findKind(n).isEmpty
+      val guess = didYouMean(n, builtinKinds.map(k -> k.name) ++ ownKindNames())
+      error(
+        "E0335",
+        s"there is no resource kind `$n` for `ref` to name",
+        s,
+        "unknown kind",
+        if guess.isEmpty then "`ref` names a kind: a built-in one, or one this module declares or imports" else guess
+      )
+    StrTy
+
+  // The names of the kinds the current file sees declared by a program: its module's and those it
+  // imports.
+  private ownKindNames() -> Vector[string] =
+    current.ownKinds.keysIterator().toVector ++ imported.keysIterator().filter(
+      n -> modules.get(imported(n)).exists(m -> m.ownKinds.contains(n))
+    ).toVector
+
   // --- Declarations -------------------------------------------------------------------------
 
   private checkDecl(d: Decl) = d match
@@ -675,10 +714,10 @@ class Checker(
 
   // Checks each parameter's type and default; where `owner`, a declaration other modules may use, is
   // given, a type private to the module is refused among them (`exposed`), each named as `part` and
-  // its name.
-  private checkParams(params: List[Param], owner: string = "", part: string = "its parameter")
+  // its name. A kind's parameters, `ofKind`, may be references (`ref network`, decision 276).
+  private checkParams(params: List[Param], owner: string = "", part: string = "its parameter", ofKind: bool = false)
     for p in params
-      val t = resolveType(p.declared)
+      val t = if ofKind then kindParamType(p.declared) else resolveType(p.declared)
       exposed(t, owner, s"$part `${p.name}`", p.declared.extent)
       p.default match
         Some(d) -> mismatch(expr(d, [], Some(t)), t, d, s"the default of `${p.name}`")
@@ -734,7 +773,7 @@ class Checker(
   // to `probe`, `makes` and the actions as the result itself is (decision 237). It takes no part's
   // name and, as any binding, shadows nothing.
   private checkKind(k: KindDecl)
-    checkParams(k.params, if k.isPrivate then "" else s"the kind `${k.name}`")
+    checkParams(k.params, if k.isPrivate then "" else s"the kind `${k.name}`", ofKind = true)
     k.params.headOption match
       None -> error(
         "E0279",
@@ -1095,15 +1134,12 @@ class Checker(
         findKind(r.kind) match
           Some(k) -> return ownKindResource(r, k, env, where)
           None -> ()
-        val own = current.ownKinds.keysIterator().toVector ++ imported.keysIterator().filter(
-          n -> modules.get(imported(n)).exists(m -> m.ownKinds.contains(n))
-        ).toVector
         error(
           "E0201",
           s"there is no resource kind `${r.kind}`",
           r.span,
           "unknown kind",
-          didYouMean(r.kind, builtinKinds.map(k -> k.name) ++ own)
+          didYouMean(r.kind, builtinKinds.map(k -> k.name) ++ ownKindNames())
         )
         return ErrTy
     val titleTy = fieldTy(spec.title)
