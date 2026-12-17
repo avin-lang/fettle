@@ -4979,7 +4979,9 @@ user.
     controller's `FETTLE_TEST_STATE`, a plain name, puts the record and the lock in a directory of
     that name under the state directory, so integration runs sharing hosts keep their state apart;
     `tests/integration/run.zsh` sets it per run and removes the directories afterwards. It is not
-    a user feature and has no page.
+    a user feature and has no page. On the machine running fettle the same is a value the test
+    support sets per test (avin has no `setenv`), so no test reads, writes or locks the
+    developer's own `~/.local/state/fettle`.
 293. **A tuple's type is written as its value is: `(string, int)`** (user, 2026-12-17; a gap: the
     tuples of `zip`, `entries()` and `for (k, v) in` had no type to write, so `[(string, int)]` did
     not parse and 291's `val (a, b): T` could never be satisfied). (a) **Where**: wherever a type
