@@ -133,10 +133,17 @@ scratchKnownHosts() -> (string, string)
   _ = fs.writeText(file, "")
   (dir, file)
 
-// `script` run on `t`, which must reach the host, as text.
-outOf(t: Transport, script: string, input: Array[byte] = Array.empty[byte]()) -> string = t.run(script, input) match
-  Ok(r) -> r.out
-  Err(e) -> s"error: ${e.reason}"
+// `script` run on `t`, which must reach the host, as text. It runs in the C locale whatever the
+// host's default is, so what it reads (the order `ls` and `sort` list names in, a command's
+// messages) does not change while another test, of this run or another, makes a locale the
+// target's default.
+outOf(t: Transport, script: string, input: Array[byte] = Array.empty[byte]()) -> string =
+  t.run(inCLocale(script), input) match
+    Ok(r) -> r.out
+    Err(e) -> s"error: ${e.reason}"
+
+// `script` with the C locale set for everything it runs.
+inCLocale(script: string) -> string = s"export LC_ALL=C\n$script"
 
 // The keys of `key=value` lines, in order.
 factKeys(text: string) -> Vector[string] = text.split('\n').filter(l -> l.contains("=")).map(
@@ -3189,6 +3196,20 @@ freshCheckoutDebian() = freshCheckoutOn("fettle-debian12")
   "ssh target: one first run on alpine3 makes an account and checks out as it, at its home and through its git configuration"
 )
 freshCheckoutAlpine() = freshCheckoutOn("fettle-alpine3")
+
+// What a test reads from a target, as the login and as root, is read in the C locale: a listing of
+// `.git` and `f` keeps its byte order even where the session names a locale that collates the dot
+// away, as `fr_CA.UTF-8` does while the locale test has made it the target's default.
+@test("ssh target: a test reads debian12 in the C locale, whatever locale the host's default is")
+readsInCLocale()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  assertEq(outOf(t, "echo \"$LC_ALL\""), "C\n")
+  assertEq(outOf(root, "echo \"$LC_ALL\""), "C\n")
+  assertEq(outOf(t, "export LANG=fr_CA.UTF-8; printf 'f\\n.git\\n' | sort"), ".git\nf\n")
+  _ = t.close()
 
 // `blockInFile`s under `blockDir`: in `sshd.conf` one block before the last `Match` line under a
 // `validate`, one at the start whose lines are `top`, and a line after them; one in an XML file with
