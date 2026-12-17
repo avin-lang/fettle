@@ -30,8 +30,8 @@ import dev.avinlang.fettle.syntax.{
   ExprP, LineP, FailE, FieldE, FieldS, FnD, ForE, ForS, GroupD, IfE, IfS, Import, IntE, IsE, KindD, KindDecl, LambdaE,
   ListE, LitP, MapE, MatchE, MatchS, ModeE, NameE, NamedT, ListOfT, MapOfT, NoneE, OnS, OptionalT, Param, Pattern, ReE,
   RefT, ResourceDecl, ResourceS, RoleD, ShE, SizeE, SourceFile, Span, Stmt, StrE, StrPart, subExprs, Template, TextP,
-  TupleE, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, lambdaNames, mentions, patternNames,
-  ProgramKinds, ProgramTypes, Scopes, qualified, shellHoles, shownType
+  TupleE, TupleOfT, TupleP, TypeExpr, UnaryE, ValD, ValS, Variant, VariantP, WildP, WithE, lambdaNames, mentions,
+  patternNames, ProgramKinds, ProgramTypes, Scopes, qualified, shellHoles, shownType
 }
 
 // The checker: every file of a project checked together, every mistake reported with its span, and
@@ -569,6 +569,7 @@ class Checker(
       )
       refType(n, s)
     OptionalT(inner, _) -> OptTy(resolveType(inner))
+    TupleOfT(items, _) -> TupleTy(items.map(i -> resolveType(i)))
     ListOfT(e, _) -> ListTy(resolveType(e))
     MapOfT(key, value, _) ->
       val k = resolveType(key)
@@ -699,7 +700,17 @@ class Checker(
         val t = valType(n)
         if !x.isPrivate then exposed(t, s"the value `$n`", "its value", s)
       p ->
-        scoped(bindPattern(p, valValue(p, x.declared, x.value, []), false), [])
+        val bound = bindPattern(p, valValue(p, x.declared, x.value, []), false)
+        // The top of a file declares a value by one name; a pattern's names would be seen nowhere.
+        if !bound.isEmpty
+          error(
+            "E0390",
+            "a top-level `val` binds one name, so it cannot take a value apart",
+            p.extent,
+            "names seen nowhere",
+            "bind it to one name, `val addr = …`, and take it apart where it is read, as `val (host, port) = addr` in a role's block does"
+          )
+        scoped(bound, [])
         ()
     ApplyD(x) ->
       val vars = targetVars(x.target, x.span)
@@ -2787,7 +2798,8 @@ class Checker(
         "E0203",
         s"a command's arguments are strings or paths, or lists of them, not `${t.shown}`",
         at,
-        s"a ${t.shown}"
+        s"a ${t.shown}",
+        tupleHelp(word, "pass")
       )
       false
     else
@@ -2877,8 +2889,14 @@ class Checker(
         s"${article(t.shown)} `${t.shown}` cannot be interpolated into a string",
         x.extent,
         s"${article(t.shown)} ${t.shown}",
-        if t == JsonTy then s"`$${${showExpr(x)}.toJson()}` writes it as JSON text" else ""
+        if t == JsonTy then s"`$${${showExpr(x)}.toJson()}` writes it as JSON text" else tupleHelp(t, "interpolate")
       )
+
+  // The help for a tuple of `t` where only its elements may stand, which `verb` names: take it apart
+  // first (decision 293). Empty for any other type.
+  private tupleHelp(t: Ty, verb: string) -> string = t match
+    TupleTy(_) -> s"take it apart first, as `val (a, b) = …` does, and $verb its elements"
+    _ -> ""
 
   private name(n: string, s: Span, env: List[Local]) -> Ty
     lookupLocal(n, env) match

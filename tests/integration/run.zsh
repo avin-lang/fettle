@@ -7,7 +7,7 @@
 #
 # The tests find the targets' ssh_config in the state directory `targets.zsh state-dir` prints (the
 # repository's shared one, or FETTLE_INTEGRATION_STATE), as `targets.zsh up` writes it.
-# FETTLE_TEST_STATE gives the run a state directory of its own on each target (decision 293), under
+# FETTLE_TEST_STATE gives the run a state directory of its own on each target (decision 294), under
 # root's and the login user's, so its pending records and apply locks are apart from other runs';
 # those directories are removed from every target afterwards, however the tests ended.
 # The targets are left running; `targets.zsh down` and `colima stop fettle` tear them down.
