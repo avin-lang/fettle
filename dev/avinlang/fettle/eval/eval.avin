@@ -97,6 +97,8 @@ class Evaluator(
   private val ownKinds = ProgramKinds(files, scopes)
   private val types = ProgramTypes(files, scopes, builtinData)
   private val vals = Table[string, ValDecl]()
+  // The module of each of `vals`, by the same qualified name.
+  private val valModules = Table[string, string]()
   private val valCache = Table[string, Value]()
   // Each pattern a regex function has compiled, by its text.
   private val regexes = Table[string, Regex]()
@@ -319,9 +321,10 @@ class Evaluator(
         d match
           FnD(x) -> fns(qualified(f.moduleName, x.name)) = x
           RoleD(x) -> roles(qualified(f.moduleName, x.name)) = x
-          ValD(x) -> x.pattern match
-            BindP(n, _) -> vals(qualified(f.moduleName, n)) = x
-            _ -> ()
+          ValD(x) ->
+            for n in patternNames(x.pattern)
+              vals(qualified(f.moduleName, n)) = x
+              valModules(qualified(f.moduleName, n)) = f.moduleName
           GroupD(x) -> groups += x
           _ -> ()
 
@@ -928,13 +931,28 @@ class Evaluator(
     value match
       Some(q) -> valCache.get(q) match
         Some(v) -> v
-        None ->
-          val v = declaredAs(expr(vals(q).value, []), vals(q).declared)
-          valCache(q) = v
-          v
+        None -> topLevelVal(q)
       None ->
         error("E0311", s"there is no value `$n`", s)
         NoneV
+
+  // The value of the top-level `val` named `q`, a qualified name. A `val` that takes its value apart
+  // gives each of its names its value at once, so its value is evaluated once.
+  private topLevelVal(q: string) -> Value
+    val d = vals(q)
+    val v = declaredAs(expr(d.value, []), d.declared)
+    d.pattern match
+      BindP(_, _) -> valCache(q) = v
+      p ->
+        val m = valModules(q)
+        matchPattern(p, v) match
+          Some(bound) -> for (k, x) in bound
+            valCache(qualified(m, k)) = x
+          None ->
+            error("E0312", s"this value does not match the pattern: ${v.shown}", d.span)
+            for k in patternNames(p)
+              valCache(qualified(m, k)) = NoneV
+    valCache.get(q).getOrElse(NoneV)
 
   private fieldOf(target: Value, f: string, s: Span) -> Value = target match
     RecordV("Host", fs) -> fs.find((k, _) -> k == f) match
