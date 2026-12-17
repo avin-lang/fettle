@@ -4,6 +4,7 @@ import avin.collections.mutable.{Map as Table}
 
 import dev.avinlang.fettle.kinds.{
   KindSpec, blockMarkerError, builtinKinds, commonFields, cronNameError, cronScheduleError,
+  debconfQuestionError, debconfTypeError, debconfValueError, holdAbsent, holdLatest,
   cronVariableNameError, cronVariableValueError, declaredKey, failTextEmpty, gitRefNameError,
   gitRevisionError, gitTargetFields, hostnameError, iniFieldCode, iniFieldError, keyOptionsError,
   keyPathError, kindNamed, linePatternError, localeBuiltin, localeBuiltinAbsent,
@@ -1507,6 +1508,8 @@ class Checker(
     if r.kind == "archive" || r.kind == "download" then sha256Field(r)
     if r.kind == "directory" then directoryTree(r, set.toVector)
     if r.kind == "upgrade" then upgradeMode(r)
+    if r.kind == "package" then packageHold(r)
+    if r.kind == "debconf" then debconfFields(r)
     if r.kind == "reboot" then reboot(r, triggered)
     if r.kind == "sysctl" || r.kind == "hostname" || r.kind == "timezone" || r.kind == "mount" then baseSetting(r)
     if r.kind == "locale" then localeSetting(r)
@@ -1920,6 +1923,71 @@ class Checker(
           e -> error("E0295", e, sp, "not a mode", "write `upgrade \"safe\"` or `upgrade \"full\"`")
         )
       _ -> ()
+
+  // A `package` written `hold = true` beside `present = false` (`E0400`) or `version = "latest"`
+  // (`E0406`). Computed ones are checked when the host is planned, in the same words (decision 298).
+  private packageHold(r: ResourceDecl)
+    val held = r.body.find(
+      s -> s match
+        FieldS("hold", BoolE(true, _), _) -> true
+        _ -> false
+    )
+    val at = held match
+      Some(FieldS(_, _, sp)) -> sp
+      _ -> return
+    for s in r.body
+      s match
+        FieldS("present", BoolE(false, _), _) -> error(
+          "E0400",
+          holdAbsent,
+          at,
+          "nothing to hold",
+          "leave `hold` out, or declare `hold = false` to release a hold before the removal",
+        )
+        FieldS("version", StrE(parts, _, _), _) if literalText(parts) == Some("latest") -> error(
+          "E0406",
+          holdLatest,
+          at,
+          "held and upgraded",
+          "declare an exact `version`, or leave it out to hold what is installed",
+        )
+        _ -> ()
+
+  // What a `debconf` owes beyond its fields' types (decision 297), where each is written out: a
+  // title that names a question (`E0408`), a `type` debconf has (`E0407`), and a `value` that answers
+  // a question of that type (`E0409`). Computed ones are checked when the host is planned, in the
+  // same words.
+  private debconfFields(r: ResourceDecl)
+    r.title match
+      StrE(parts, _, sp) -> literalText(parts).flatMap(t -> debconfQuestionError(t)).foreach(
+        e -> error("E0408", e, sp, "not a question", "`debconf-show <package>` lists its questions")
+      )
+      _ -> ()
+    var declared: Option[string] = None
+    for s in r.body
+      s match
+        FieldS("type", StrE(parts, _, sp), _) -> literalText(parts).foreach(
+          t ->
+            declared = Some(t)
+            debconfTypeError(t).foreach(
+              e -> error(
+                "E0407",
+                e,
+                sp,
+                "not a type",
+                "`debconf-get-selections` (debconf-utils) prints each question's type",
+              )
+            )
+        )
+        _ -> ()
+    for s in r.body
+      s match
+        FieldS("value", StrE(parts, _, sp), _) -> literalText(parts).foreach(
+          v -> debconfValueError(declared.getOrElse(""), v).foreach(
+            e -> error("E0409", e, sp, "not an answer")
+          )
+        )
+        _ -> ()
 
   // What a `reboot` owes beyond its fields' types (decision 255): a title that says when it is made
   // (`E0540`), where it is written out; no `retries` (`E0541`); and, made only on a change, an `on` in
@@ -3998,6 +4066,9 @@ class Checker(
       (HostTy(_), "mount") ->
         takes(method, args, [("path", PathTy)], s, env)
         DataTy("HostMount")
+      (HostTy(_), "hasPackage") ->
+        takes(method, args, [("name", StrTy)], s, env)
+        BoolTy
       (OptTy(inner), "orElse") -> args match
         // A default that may itself be `none` keeps the result optional, so defaults chain.
         [a] -> argType(method, a, "default", t, env) match

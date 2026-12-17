@@ -488,3 +488,56 @@ wrongTypes()
     read("\"mounts\": [{\"path\": \"/data\"}]"),
     "the mount `/data` of the facts has no `device`",
   )
+
+// --- host.hasPackage (decision 299) ------------------------------------------------------------------
+
+private val hasCurl: string = "if host.hasPackage(\"curl\") then \"yes\" else \"no\""
+
+@test("`host.hasPackage` says whether the facts script found the package installed")
+hasPackageRead()
+  val f = withLines(["packages=curl openssh-server  tzdata "])
+  assertEq(f.packages.mkString(","), "curl,openssh-server,tzdata")
+  assertEq(on(f, hasCurl), "yes")
+  assertEq(on(f, "if host.hasPackage(\"nginx\") then \"yes\" else \"no\""), "no")
+  // A name is matched whole: a prefix of an installed package's name is not it.
+  assertEq(on(f, "if host.hasPackage(\"openssh\") then \"yes\" else \"no\""), "no")
+  assertEq(on(f, "if host.hasPackage(\"\") then \"yes\" else \"no\""), "no")
+
+@test("a host whose script listed no packages has none, and a missing package is `false`")
+hasPackageNone()
+  val f = withLines([])
+  assertEq(f.packages.isEmpty, true)
+  assertEq(f.missing.isEmpty, true)
+  assertEq(on(f, hasCurl), "no")
+
+@test("the installed packages round-trip through the facts' JSON, and are shown as a count")
+hasPackageJson()
+  val f = withLines(["packages=curl tzdata"])
+  val again = readFacts(factsJson(f)).ok.get
+  assertEq(again.packages.mkString(","), "curl,tzdata")
+  assertEq(on(again, hasCurl), "yes")
+  assertEq(showFacts(f).contains("packages         2 installed\n"), true)
+  assertEq(
+    readFacts(factsJson(f).replace("[\"curl\", \"tzdata\"]", "[1]")).err,
+    Some("a package is not a string"),
+  )
+
+@test("facts written before the packages were gathered say to write them again")
+hasPackageOlder()
+  assertEq(
+    on(facts("old/debian12-0.0.5"), hasCurl),
+    "eval E0490 the facts given do not hold `packages`: an earlier fettle wrote them, so write them again with `fettle facts <host> --json`",
+  )
+
+@test("`host.hasPackage` takes one name, a string, and gives a bool")
+hasPackageChecked()
+  val f = withLines(["packages=curl"])
+  assertEq(
+    on(f, "if host.hasPackage() then \"y\" else \"n\""),
+    "E0267 `hasPackage` takes one argument, its name (a `string`), and this call gives none",
+  )
+  assertEq(
+    on(f, "if host.hasPackage(1) then \"y\" else \"n\""),
+    "E0267 `hasPackage`'s name is a `string`, but this is an `int`",
+  )
+  assertEq(on(f, "host.hasPackage(\"curl\")").startsWith("E0"), true)

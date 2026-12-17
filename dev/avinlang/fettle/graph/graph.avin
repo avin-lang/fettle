@@ -1,7 +1,7 @@
 module dev.avinlang.fettle.graph
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.kinds.{blockLines, blockMarkers, knownHostName}
+import dev.avinlang.fettle.kinds.{blockLines, blockMarkers, debconfOwner, knownHostName}
 import dev.avinlang.fettle.localfile.{TreeEntry}
 import dev.avinlang.fettle.syntax.{Diagnostic, Span}
 
@@ -70,6 +70,10 @@ data Why
   // `from` is a service the kind of `to` names in its `needs`, which its probe needs running
   // (decision 296).
   Needs
+  // `from` answers a question the package `to` asks when it is installed (decision 297).
+  Answers
+  // `from` is a package held from upgrades, which the `upgrade` `to` comes after (decision 298).
+  Holds
 
 // `to` comes after `from`, because of `why`, as written at `span`.
 data Edge(from: int, to: int, why: Why, span: Span)
@@ -144,6 +148,8 @@ impl Why
     Mounted -> "it is on the file system mounted there"
     NamedBy(f) -> s"its `$f` names it"
     Needs -> "its probe needs that service running"
+    Answers -> "it answers a question the package asks"
+    Holds -> "an upgrade comes after the packages held from it"
 
 // The graph as `fettle graph` prints it: one line per resource in order, its fields indented under
 // it, then the edges and the triggers, each naming the resource its action runs after when that is
@@ -587,8 +593,9 @@ class GraphBuilder
   // after the directory at or above its path and the package `git` (`credentialsFirst` adds its
   // account's SSH and git files); what pip and npm install after what it is made from
   // (`installOrder`); a path, and a mount, after the
-  // mount whose file system holds it (a directory at its mount point too, decision 236); and a
-  // package or an upgrade after every apt and rpm repository.
+  // mount whose file system holds it (a directory at its mount point too, decision 236); a
+  // package or an upgrade after every apt and rpm repository; an upgrade after every package held
+  // from it (decision 298); and a package after the debconf answers to its questions (decision 297).
   private addKnownRelationships()
     var k = 0
     for node in nodes
@@ -598,7 +605,22 @@ class GraphBuilder
         for other in nodes
           if other.id.kind == "aptRepository" || other.id.kind == "rpmRepository"
             order(r, k, Repository, node.span)
+          if (kind == "upgrade"
+              && other.id.kind == "package"
+              && other.field("hold") == Some(BoolV(true)))
+            order(r, k, Holds, node.span)
           r += 1
+      if kind == "package" && node.field("hold") == Some(BoolV(true))
+        find(ResourceId("package", "python3-dnf-plugin-versionlock")) match
+          Some(i) -> order(i, k, Tool, node.span)
+          None -> ()
+      if kind == "debconf"
+        val owner = node.field("package") match
+          Some(StrV(p)) -> p
+          _ -> debconfOwner(node.id.title)
+        find(ResourceId("package", owner)) match
+          Some(i) -> order(k, i, Answers, node.span)
+          None -> ()
       if kind == "file" || kind == "directory" || kind == "symlink" || kind == "download"
         parentDirectory(node.id.title) match
           Some(i) -> order(i, k, Parent, node.span)

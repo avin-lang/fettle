@@ -1,0 +1,314 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.engine.{
+  Apk, Apt, DebconfProvider, Dnf, InSync, Modify, Create, PackageProvider, debconfProbe, heldOn,
+  readProbed, sha256Hex
+}
+
+import dev.avinlang.fettle.graph.{BoolV, Node, SecretV, StrV, Value}
+import dev.avinlang.fettle.shell.{Command, Shell}
+
+// A held package (decision 298) and the `debconf` kind (decision 297): what the checker refuses,
+// what each manager's probe reads, the plan's words, and the steps.
+
+// --- hold ------------------------------------------------------------------------------------------
+
+private val heldFields: List[(string, Value)] = [("hold", BoolV(true))]
+private val releasedFields: List[(string, Value)] = [("hold", BoolV(false))]
+
+@test("E0400 and E0406: a held package declared absent, or declared `latest`")
+holdChecked()
+  assertEq(
+    baseDiags(["package \"nginx\"", "  present = false", "  hold = true"]),
+    "main.fettle:4:5 E0400 a package declared `present = false` is removed, so it cannot be held (`hold = true`)",
+  )
+  assertEq(
+    baseDiags(["package \"nginx\"", "  version = \"latest\"", "  hold = true"]),
+    "main.fettle:4:5 E0406 a held package is kept at its version, so it cannot also be `version = \"latest\"`",
+  )
+  for body in [
+    ["package \"nginx\"", "  hold = true"],
+    ["package \"nginx\"", "  version = \"1.22.1-9\"", "  hold = true"],
+    ["package \"nginx\"", "  present = false", "  hold = false"],
+    ["package \"nginx\"", "  version = \"latest\"", "  hold = false"],
+  ]
+    assertEq(baseDiags(body), "")
+
+@test("a computed hold that contradicts its package cannot be planned, in the checker's words")
+holdPlanned()
+  val probe = "installed:nginx=installed 1.22.1-9\nwant:nginx=install\n"
+  assertEq(
+    needs(pkg("nginx", 1, [("present", BoolV(false)), ("hold", BoolV(true))]), "debian12", probe),
+    "error: a package declared `present = false` is removed, so it cannot be held (`hold = true`)",
+  )
+  assertEq(
+    needs(pkg("nginx", 1, [("version", StrV("latest")), ("hold", BoolV(true))]), "debian12", probe),
+    "error: a held package is kept at its version, so it cannot also be `version = \"latest\"`",
+  )
+
+@test("each manager's probe says whether a package is held")
+heldRead()
+  assertEq(heldOn(Apt, "nginx", readProbed("want:nginx=hold\n")), true)
+  assertEq(heldOn(Apt, "nginx", readProbed("want:nginx=install\n")), false)
+  assertEq(heldOn(Apt, "nginx", readProbed("")), false)
+  assertEq(heldOn(Dnf, "nginx", readProbed("held:nginx=\n")), true)
+  assertEq(heldOn(Dnf, "nginx", readProbed("held:nginx-mod=\n")), false)
+  assertEq(heldOn(Apk, "nginx", readProbed("world:nginx=nginx=1.26.2-r0\n")), true)
+  assertEq(heldOn(Apk, "nginx", readProbed("world:nginx=nginx@edge=1.27.0-r0\n")), true)
+  assertEq(heldOn(Apk, "nginx", readProbed("world:nginx=nginx\n")), false)
+  assertEq(heldOn(Apk, "nginx", readProbed("world:nginx=nginx>=1.26\n")), false)
+  assertEq(heldOn(Apk, "nginx", readProbed("world:nginx=nginx~1.26\n")), false)
+
+@test("the plan shows a hold to make or release, alone or with the install")
+holdDeltas()
+  val free = "index-age=10\ninstalled:nginx=installed 1.22.1-9\nwant:nginx=install\ncandidate:nginx=1.22.1-9\n"
+  val held = free.replace("want:nginx=install", "want:nginx=hold")
+  assertEq(needs(pkg("nginx", 1, heldFields), "debian12", free), "~ hold")
+  assertEq(needs(pkg("nginx", 1, heldFields), "debian12", held), "=")
+  assertEq(needs(pkg("nginx", 1, releasedFields), "debian12", held), "~ unhold")
+  assertEq(needs(pkg("nginx", 1, releasedFields), "debian12", free), "=")
+  assertEq(needs(pkg("nginx", 1), "debian12", held), "=")
+  val missing = "index-age=10\ncandidate:nginx=1.22.1-9\n"
+  assertEq(needs(pkg("nginx", 1, heldFields), "debian12", missing), "+ install 1.22.1-9, hold")
+
+@test("apt holds after installing, releases before, and lets a held package's version change")
+holdStepsApt()
+  val install = s"DEBIAN_FRONTEND=noninteractive apt-get install -y $lock300 --no-install-recommends -o Dpkg::Options::=--force-confold"
+  val missing = "index-age=10\ncandidate:nginx=1.22.1-9\nversion:nginx=1.22.1-8\n"
+  assertEq(
+    stepsFor([pkg("nginx", 1, heldFields)], "debian12", missing),
+    s"$install nginx\napt-mark hold nginx",
+  )
+  val held = "index-age=10\ninstalled:nginx=installed 1.22.1-9\nwant:nginx=hold\nversion:nginx=1.22.1-8\n"
+  assertEq(stepsFor([pkg("nginx", 1, releasedFields)], "debian12", held), "apt-mark unhold nginx")
+  assertEq(
+    stepsFor(
+      [pkg("nginx", 1, [("version", StrV("1.22.1-8")), ("hold", BoolV(true))])],
+      "debian12",
+      held,
+    ),
+    s"$install --allow-downgrades 'nginx=1.22.1-8' --allow-change-held-packages",
+  )
+  assertEq(
+    stepsFor([pkg("nginx", 1, [("present", BoolV(false))])], "debian12", held),
+    s"DEBIAN_FRONTEND=noninteractive apt-get remove -y $lock300 nginx --allow-change-held-packages",
+  )
+
+@test("dnf holds with versionlock, which its probe reads only when a package sets `hold`")
+holdDnf()
+  val g = graphOf([pkg("nginx", 1, heldFields)])
+  val probe = scriptOf(PackageProvider().probes(g.nodes(0), contextOn("rocky93", g)))
+  assertEq(probe.contains("versionlock list"), true)
+  val plain = graphOf([pkg("nginx", 1)])
+  assertEq(
+    scriptOf(PackageProvider().probes(plain.nodes(0), contextOn("rocky93", plain))).contains(
+      "versionlock"
+    ),
+    false,
+  )
+  val installed = "installed:nginx=installed 1.20.1-14.el9\n"
+  assertEq(needs(pkg("nginx", 1, heldFields), "rocky93", installed), "~ hold")
+  assertEq(
+    needs(pkg("nginx", 1, heldFields), "rocky93", installed + "versionlock=missing\n"),
+    "error: holding a package on dnf takes its `versionlock` command, which this host lacks: declare `package \"python3-dnf-plugin-versionlock\"` (dnf5 has the command itself)",
+  )
+  // Without the plugin, nothing is held, so a release is already as declared.
+  assertEq(
+    needs(pkg("nginx", 1, releasedFields), "rocky93", installed + "versionlock=missing\n"),
+    "=",
+  )
+  assertEq(
+    stepsFor([pkg("nginx", 1, heldFields)], "rocky93", installed),
+    "dnf versionlock add nginx",
+  )
+  assertEq(
+    stepsFor([pkg("nginx", 1, releasedFields)], "rocky93", installed + "held:nginx=\n"),
+    "dnf versionlock delete nginx",
+  )
+
+@test("the versionlock plugin declared in the program lets a hold be planned, and comes first")
+holdDnfPlugin()
+  val plugin = pkg("python3-dnf-plugin-versionlock", 2)
+  val held = pkg("nginx", 1, heldFields)
+  val g = graphOf([held, plugin])
+  assertEq(g.nodes.map(n -> n.id.title).mkString(" "), "python3-dnf-plugin-versionlock nginx")
+  val probe = "installed:nginx=installed 1.20.1-14.el9\nversionlock=missing\n"
+  assertEq(
+    PackageProvider().delta(held, stubbed(probe), contextOn("rocky93", g)).map(d -> d.summary),
+    Ok("hold"),
+  )
+
+@test(
+  "apk holds by pinning its world entry to the installed version, and releases after installing"
+)
+holdApk()
+  val installed = "index-age=10\ninstalled:nginx=installed 1.26.2-r0\nworld:nginx=nginx\n"
+  assertEq(needs(pkg("nginx", 1, heldFields), "alpine320", installed), "~ hold")
+  assertEq(
+    stepsFor([pkg("nginx", 1, heldFields)], "alpine320", installed),
+    "apk add --wait 300 nginx=<installed>",
+  )
+  val pinned = installed.replace("world:nginx=nginx", "world:nginx=nginx=1.26.2-r0")
+  assertEq(needs(pkg("nginx", 1, heldFields), "alpine320", pinned), "=")
+  assertEq(
+    stepsFor([pkg("nginx", 1, releasedFields)], "alpine320", pinned),
+    "apk add --wait 300 nginx",
+  )
+
+// --- debconf ---------------------------------------------------------------------------------------
+
+// A `debconf` resource.
+private debconfOf(
+    question: string,
+    kind: string,
+    value: Value,
+    more: List[(string, Value)] = [],
+) -> Node = node("debconf", question, 1, [("type", StrV(kind)), ("value", value)].toList ++ more)
+
+// The script of the one probe command `r` gives.
+private scriptOf(r: Result[Vector[Command], string]) -> string = r match
+  Ok(cs) -> cs.headOption match
+    Some(Shell(t)) -> t
+    _ -> "(no shell probe)"
+  Err(e) -> s"error: $e"
+
+// What `n` needs on `fixture` when the probe printed `text`, as `<mark> <summary>`.
+private asked(n: Node, fixture: string, text: string) -> string =
+  DebconfProvider().delta(n, stubbed(text), contextOn(fixture, graphOf([n]))) match
+    Ok(d) -> s"${opMark(d.op)} ${d.summary}".trim
+    Err(e) -> s"error: $e"
+
+private val etc: Node = debconfOf("tzdata/Areas", "select", StrV("Etc"))
+
+@test("E0407, E0408 and E0409: an unknown type, a title that is no question, a wrong answer")
+debconfChecked()
+  assertEq(
+    baseDiags(["debconf \"tzdata/Areas\"", "  type = \"choice\"", "  value = \"Etc\""]),
+    "main.fettle:3:12 E0407 `choice` is not a debconf question's type (`boolean`, `error`, `multiselect`, `note`, `password`, `select`, `string`, `text`, `title`)",
+  )
+  assertEq(
+    baseDiags(["debconf \"tzdata\"", "  type = \"select\"", "  value = \"Etc\""]),
+    "main.fettle:2:11 E0408 `tzdata` is not a debconf question: one is named `<owner>/<name>`, as `debconf-show <package>` lists them (`tzdata/Areas`)",
+  )
+  assertEq(
+    baseDiags(["debconf \"x/y\"", "  type = \"boolean\"", "  value = \"yes\""]),
+    "main.fettle:4:13 E0409 a `boolean` question is answered `\"true\"` or `\"false\"`, and this is `\"yes\"`",
+  )
+  assertEq(baseDiags(["debconf \"x/y\"", "  type = \"boolean\"", "  value = \"true\""]), "")
+  assertEq(baseDiags(["debconf \"x/y\"", "  value = \"true\""]).contains("`type`"), true)
+
+@test("an answer is ordered before the package that asks it, named by the question or `package`")
+debconfOrdered()
+  val g = graphOf([pkg("tzdata", 1), etc])
+  assertEq(g.nodes.map(n -> n.id.kind).mkString(" "), "debconf package")
+  val other = debconfOf(
+    "shared/accepted-license",
+    "boolean",
+    StrV("true"),
+    [("package", StrV("tzdata"))],
+  )
+  assertEq(graphOf([pkg("tzdata", 1), other]).nodes(0).id.kind, "debconf")
+
+@test("the plan sets a missing answer, changes another, and leaves the same one")
+debconfDeltas()
+  assertEq(asked(etc, "debian12", "found=no\n"), "+ set select \"Etc\"")
+  assertEq(asked(etc, "ubuntu2404", s"found=yes\nsha=${sha256Hex("Etc")}\nvalue=Etc\n"), "=")
+  assertEq(
+    asked(etc, "debian12", s"found=yes\nsha=${sha256Hex("UTC")}\nvalue=UTC\n"),
+    "~ value: \"UTC\" -> \"Etc\"",
+  )
+  assertEq(
+    asked(etc, "debian12", "found=unreadable\n"),
+    "error: debconf's database cannot be read, so the answer cannot be compared: a `password` question's answer is readable by root only (`become`)",
+  )
+
+@test("a debconf answer cannot be planned off Debian and Ubuntu, saying why")
+debconfElsewhere()
+  val g = graphOf([etc])
+  assertEq(
+    DebconfProvider().probes(etc, contextOn("rocky93", g)).err,
+    Some(
+      "a `debconf` answer is for Debian and Ubuntu, whose packages ask their questions through debconf; this host is Rhel"
+    ),
+  )
+  assertEq(DebconfProvider().probes(etc, contextOn("alpine320", g)).isErr, true)
+
+@test("a secret or a password question's answer is never shown, nor printed by the probe")
+debconfSecret()
+  val secret = debconfOf(
+    "mysql-server/root_password",
+    "password",
+    SecretV("literal", [StrV("s3cret")]),
+  )
+  assertEq(asked(secret, "debian12", "found=no\n"), "+ set password (secret)")
+  assertEq(
+    asked(secret, "debian12", s"found=yes\nsha=${sha256Hex("other")}\n"),
+    "~ value: (secret) -> (secret)",
+  )
+  assertEq(asked(secret, "debian12", s"found=yes\nsha=${sha256Hex("s3cret")}\n"), "=")
+  val ctx = contextOn("debian12", graphOf([secret]))
+  val probe = scriptOf(DebconfProvider().probes(secret, ctx))
+  assertEq(probe.contains("passwords.dat"), true)
+  assertEq(probe.contains("value="), false)
+  val step = DebconfProvider().steps(
+    secret,
+    DebconfProvider().delta(secret, stubbed("found=no\n"), ctx).ok.get,
+    ctx,
+  ).ok.get(0)
+  assertEq(step.withheld, true)
+  assertEq(
+    step.shown,
+    "debconf-set-selections (mysql-server mysql-server/root_password password (secret))",
+  )
+  assertEq(step.shown.contains("s3cret"), false)
+  assertEq(step.script.contains("s3cret"), false)
+  assertEq(bytesText(step.input), "mysql-server mysql-server/root_password password s3cret\n")
+  // A plain string answering a password question is withheld all the same.
+  val plain = debconfOf("mysql-server/root_password", "password", StrV("visible"))
+  assertEq(asked(plain, "debian12", "found=no\n"), "+ set password (secret)")
+
+@test("the answer goes to `debconf-set-selections` on its standard input, owned by `package`")
+debconfSteps()
+  val ctx = contextOn("debian12", graphOf([etc]))
+  val step = DebconfProvider().steps(
+    etc,
+    DebconfProvider().delta(etc, stubbed("found=no\n"), ctx).ok.get,
+    ctx,
+  ).ok.get(0)
+  assertEq(step.shown, "debconf-set-selections (tzdata tzdata/Areas select Etc)")
+  assertEq(step.withheld, false)
+  assertEq(bytesText(step.input), "tzdata tzdata/Areas select Etc\n")
+  val owned = debconfOf(
+    "shared/accepted-license",
+    "boolean",
+    StrV("true"),
+    [("package", StrV("lic"))],
+  )
+  val octx = contextOn("debian12", graphOf([owned]))
+  val d = DebconfProvider().delta(owned, stubbed("found=no\n"), octx).ok.get
+  assertEq(
+    bytesText(DebconfProvider().steps(owned, d, octx).ok.get(0).input),
+    "lic shared/accepted-license boolean true\n",
+  )
+
+// `b` as UTF-8 text.
+private bytesText(b: Array[byte]) -> string = string.fromUtf8(b) match
+  Ok(t) -> t
+  _ -> "(not UTF-8)"
+
+@test("the debconf probe reads the answer from debconf's database")
+debconfProbeRuns()
+  val dir = scratchDir("debconf")
+  val db = s"$dir/var/cache/debconf"
+  _ = local(s"mkdir -p $db")
+  val text = "Name: tzdata/Areas\nTemplate: tzdata/Areas\nValue: Etc\nOwners: tzdata\nFlags: seen\n\n"
+    + "Name: tzdata/Zones/Etc\nTemplate: tzdata/Zones/Etc\nOwners: tzdata\n\n"
+  _ = fs.writeText(s"$db/config.dat", text)
+  val run = (q: string, show: bool) -> local(debconfProbe(sq(q), "config.dat", dir, show)).out
+  assertEq(run("tzdata/Areas", true), s"found=yes\nsha=${sha256Hex("Etc")}\nvalue=Etc\n")
+  assertEq(run("tzdata/Areas", false), s"found=yes\nsha=${sha256Hex("Etc")}\n")
+  assertEq(run("tzdata/Zones/Etc", true), "found=no\n")
+  assertEq(run("tzdata/Other", true), "found=no\n")
+  assertEq(local(debconfProbe(sq("x/y"), "passwords.dat", dir, false)).out, "found=no\n")

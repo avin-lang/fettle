@@ -1,6 +1,10 @@
 module dev.avinlang.fettle.engine
 
-import dev.avinlang.fettle.graph.{BoolV, DurationV, ListV, Node, StrV, durationText, removal}
+import dev.avinlang.fettle.graph.{
+  BoolV, DurationV, ListV, Node, ResourceId, StrV, durationText, removal
+}
+
+import dev.avinlang.fettle.kinds.{holdAbsent, holdLatest}
 import dev.avinlang.fettle.shell.{Command, Output, Shell, quote}
 
 // The providers of `package`, `aptRepository` and `rpmRepository`.
@@ -101,6 +105,43 @@ private wantsPackage(node: Node) -> bool = node.field("present") match
   Some(BoolV(b)) -> b
   _ -> true
 
+// Whether the package `node` is to be held from upgrades (`Some(true)`), released (`Some(false)`), or
+// left as it is (`None`), refused as the checker refuses one written out (decision 298).
+private wantedHold(node: Node) -> Result[Option[bool], string] = node.field("hold") match
+  None -> Ok(None)
+  Some(BoolV(true)) if !wantsPackage(node) -> Err(holdAbsent)
+  Some(BoolV(true)) if node.field("version") == Some(StrV("latest")) -> Err(holdLatest)
+  Some(BoolV(b)) -> Ok(Some(b))
+  Some(other) -> Err(s"a package's `hold` is true or false, not `${other.shown}`")
+
+// Whether any package of the graph `ctx` holds sets `hold`, so that dnf's probe reads its locks.
+private anyHold(ctx: Context) -> bool =
+  ctx.graph.exists(g -> g.nodes.exists(n -> n.id.kind == "package" && n.field("hold").isDefined))
+
+// The package that gives dnf4 its `versionlock` command; dnf5 has the command itself.
+val versionlockPlugin: string = "python3-dnf-plugin-versionlock"
+
+// Whether the graph `ctx` holds installs the versionlock plugin, which a held package comes after.
+private versionlockComing(ctx: Context) -> bool = ctx.graph.exists(
+  g -> g.nodes.exists(n -> n.id == ResourceId("package", versionlockPlugin) && wantsPackage(n))
+)
+
+// Why a package cannot be held on a dnf host without the versionlock plugin.
+val versionlockMissing: string =
+  s"holding a package on dnf takes its `versionlock` command, which this host lacks: declare `package \"$versionlockPlugin\"` (dnf5 has the command itself)"
+
+// Whether the probe `p` found the package `name` held from upgrades: apt's selection `hold`, a lock
+// of dnf's versionlock, or apk's world pinning it to one version (`name=version`).
+heldOn(m: Manager, name: string, p: Probed) -> bool = m match
+  Apt -> p.get(s"want:$name") == Some("hold")
+  Dnf -> p.entries.exists((k, _) -> k == s"held:$name")
+  // A world entry is the name, an optional `@<repository tag>`, then its constraint.
+  Apk -> p.get(s"world:$name").exists(
+    w -> w.slice(name.byteLength, w.byteLength).dropWhile(
+      c -> c != '=' && c != '<' && c != '>' && c != '~'
+    ).startsWith("=")
+  )
+
 // How old the package index may be before a run that installs refreshes it: one hour by default.
 val defaultRefresh: long = 3600000
 
@@ -174,7 +215,7 @@ aptProbe(words: string, root: string) -> string =
   "export LC_ALL=C\n"
     + "command -v dpkg-query >/dev/null 2>&1 || { echo 'dpkg-query is not on this host' >&2; exit 1; }\n"
     + aptIndexAge(root)
-    + s"dpkg-query -W -f 'installed:$${Package}=$${db:Status-Status} $${Version}\\n' $words 2>/dev/null\n"
+    + s"dpkg-query -W -f 'installed:$${Package}=$${db:Status-Status} $${Version}\\nwant:$${Package}=$${db:Status-Want}\\n' $words 2>/dev/null\n"
     + s"apt-cache policy $words 2>/dev/null | awk '/^[^ ]/ { p = $$1; sub(/:$$/, \"\", p) } /^  Candidate:/ { print \"candidate:\" p \"=\" $$2 } "
     + "/^     [^ ]/ { print \"version:\" p \"=\" $1 } $1 == \"***\" { print \"version:\" p \"=\" $2 }'\n"
     + "exit 0"
@@ -221,8 +262,10 @@ private val dnfFunctions: string = "nl='\n'\n" + "need=; pins=\n"
 // for all the names that need it and not at all when none does. `--latest-limit` keeps only a
 // package's newest version, which may no longer provide a name an older one did, so the names left
 // without an answer are asked again by themselves until a call answers none of them. dnf keeps its own
-// metadata fresh, so the probe prints no index age.
-dnfProbe(packages: Vector[(string, string)]) -> string =
+// metadata fresh, so the probe prints no index age. With `locks`, it also prints `held:<name>` for
+// each package `dnf versionlock list` names (dnf4's `<name>-<epoch>:<version>-<release>.*` lines,
+// dnf5's `Package name: <name>`), or `versionlock=missing` where dnf has no `versionlock` command.
+dnfProbe(packages: Vector[(string, string)], locks: bool = false) -> string =
   "export LC_ALL=C\n"
     + "command -v rpm >/dev/null 2>&1 || { echo 'rpm is not on this host' >&2; exit 1; }\n"
     + dnfFunctions
@@ -235,11 +278,20 @@ dnfProbe(packages: Vector[(string, string)]) -> string =
     + "  need=$left\n"
     + "done\n"
     + "[ -z \"$pins\" ] || ask version \"$pins\"\n"
+    + (if locks then dnfLocks else "")
     + "exit 0"
 
+// The lines of dnf's probe that print what `dnf versionlock list` holds.
+private val dnfLocks: string =
+  "if l=$(dnf -q -C versionlock list 2>/dev/null); then\n"
+    + "  printf '%s\\n' \"$l\" | awk '/^Package name: / { print \"held:\" $3; next } "
+    + "/^[#! ]/ || NF == 0 { next } { n = $1; sub(/-[0-9]+:.*$/, \"\", n); if (n != $1) print \"held:\" n }'\n"
+    + "else echo versionlock=missing; fi\n"
+
 // The probe of `words` on an apk host whose files are under `root`: the installed versions from
-// apk's database, `apk version`'s list of the installed packages with a newer version, and
-// `apk policy`'s versions that a repository holds.
+// apk's database, each name's entry in `/etc/apk/world` as `world:<name>=<entry>` (`nginx`, or
+// `nginx=1.26.2-r0` where it is pinned), `apk version`'s list of the installed packages with a newer
+// version, and `apk policy`'s versions that a repository holds.
 apkProbe(words: string, root: string) -> string =
   "export LC_ALL=C\n"
     + s"db=$root/lib/apk/db/installed\n"
@@ -248,6 +300,8 @@ apkProbe(words: string, root: string) -> string =
     + s"awk -v want=' $words ' '/^P:/ { p = substr($$0, 3) } /^V:/ { v = substr($$0, 3) } "
     + "/^$/ { if (p != \"\" && index(want, \" \" p \" \")) print \"installed:\" p \"=installed \" v; p = \"\" } "
     + "END { if (p != \"\" && index(want, \" \" p \" \")) print \"installed:\" p \"=installed \" v }' \"$db\"\n"
+    + s"awk -v want=' $words ' '{ for (i = 1; i <= NF; i++) { n = $$i; sub(/[@=<>~].*/, \"\", n); "
+    + s"if (index(want, \" \" n \" \")) print \"world:\" n \"=\" $$i } }' $root/etc/apk/world 2>/dev/null\n"
     + s"apk version -l '<' $words 2>/dev/null | awk 'NR > 1 { print \"upgrade:\" $$1 \"=\" $$3 }'\n"
     + s"apk policy $words 2>/dev/null | awk '/^[^ ]/ { p = $$1; v = \"\" } /^  [^ ]/ { v = $$1; sub(/:$$/, \"\", v) } "
     + "/^    [^ ]/ && v != \"\" && $1 != \"lib/apk/db/installed\" { print \"version:\" p \"=\" v; v = \"\" }'\n"
@@ -400,15 +454,46 @@ class PackageProvider(val root: string = ""): Provider
   override probes(node: Node, ctx: Context) -> Result[Vector[Command], string]
     if !validPackageName(node.id.title) then return Err(s"`${node.id.title}` is not a package name")
     _ = declaredVersion(node)?
+    _ = wantedHold(node)?
     val m = managerOf(ctx)?
     val words = wordsOf(packageNames(node, ctx))?
     val text = m match
       Apt -> aptProbe(words, root)
-      Dnf -> dnfProbe(declaredStates(node, ctx))
+      Dnf -> dnfProbe(declaredStates(node, ctx), anyHold(ctx))
       Apk -> apkProbe(words, root)
     Ok([Shell(text)])
 
+  // What the package needs, then whether it is held as declared: a hold to make or release is a
+  // change of its own (`~ package nginx hold`), or joins the install or the version change
+  // (decision 298).
   override delta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
+    val d = versionDelta(node, outputs, ctx)?
+    val hold = wantedHold(node)? match
+      Some(h) if wantsPackage(node) -> h
+      _ -> return Ok(d)
+    val m = managerOf(ctx)?
+    val versionlock = d.current.get("versionlock") != Some("missing")
+    if m == Dnf && hold && !versionlock && !versionlockComing(ctx) then return Err(
+      versionlockMissing
+    )
+    val held = heldOn(m, node.id.title, d.current)
+    if held == hold then return Ok(d)
+    val word = if hold then "hold" else "unhold"
+    val change = FieldChange("hold", s"$held", s"$hold")
+    if d.op == InSync then return Ok(Delta(Modify, word, [change], None, d.current))
+    Ok(
+      Delta(
+        d.op,
+        if d.summary.isEmpty then word else s"${d.summary}, $word",
+        d.changes ++ [change],
+        d.textDiff,
+        d.current,
+        d.hunks,
+        d.waits,
+      )
+    )
+
+  private versionDelta(node: Node, outputs: Vector[Output], ctx: Context) -> Result[Delta, string]
     if outputs.length != 1 then return Err("the probe gave no output")
     val o = outputs(0)
     if !o.succeeded then return Err(s"the probe failed with status ${o.code}: ${o.stderr.trim}")
@@ -527,13 +612,20 @@ class PackageProvider(val root: string = ""): Provider
 
   // One refresh of the index when something is installed or upgraded and the index is stale, or a
   // package to install is not in it and the repositories may have changed in this run, then one
-  // removal, one installation and one upgrade, each of every package that needs it.
+  // removal, one installation and one upgrade, each of every package that needs it. Holds are
+  // released before the transactions and made after them (`holdLines`); a package held while its
+  // version changes is let through (apt's `--allow-change-held-packages`, dnf's lock lifted and laid
+  // again).
   override together(items: Vector[(Node, Delta)], ctx: Context) -> Result[Vector[Step], string]
     val m = managerOf(ctx)?
     val installs = Buffer[string]()
     val upgrades = Buffer[string]()
     val removes = Buffer[string]()
+    val holds = Buffer[string]()
+    val releases = Buffer[string]()
+    val relocks = Buffer[string]()
     var downgrade = false
+    var changesHeld = false
     var limit = long.MaxValue
     var timeout: long = 0
     var probe: Option[Probed] = None
@@ -542,13 +634,22 @@ class PackageProvider(val root: string = ""): Provider
       val name = node.id.title
       probe = Some(d.current)
       if resourceTimeout(node) > timeout then timeout = resourceTimeout(node)
+      val held = heldOn(m, name, d.current)
+      d.changes.find(c -> c.field == "hold") match
+        Some(c) -> if c.after == "true" then holds += name else releases += name
+        None -> ()
+      val versionChange = d.op == Create || d.changes.exists(c -> c.field != "hold")
+      if held && (d.op == Remove || versionChange)
+        changesHeld = true
+        if m == Dnf && d.op != Remove && !releases.contains(name)
+          relocks += name
       if d.op == Remove
         // dnf5 removes by a package's own name only, so it is given the one found under this name.
         val own = d.current.get(s"provider:$name").filter(
           r -> m == Dnf && r.nonEmpty
         ).getOrElse(name)
         if !removes.contains(own) then removes += own
-      else if d.op != InSync
+      else if versionChange
         val state = packageState(m, name, d.current)
         val wanted = declaredVersion(node)?
         if unavailable(m, name, wanted, state, d.current).isDefined then unlisted = true
@@ -572,12 +673,49 @@ class PackageProvider(val root: string = ""): Provider
         && (stale && !ctx.marked("index") || unlisted && repositoriesChanged(ctx)))
       out += lineStep(refreshLine(m, wait))
       ctx.mark("index")
-    if !removes.isEmpty then out += lineStep(removeLine(m, wordsOf(removes.toVector)?, wait))
+    // apk's world takes the last word given for a package, so its releases come after an install.
+    if m != Apk && !releases.isEmpty then out += lineStep(
+      holdLine(m, false, wordsOf(releases.toVector)?, wait)
+    )
+    if !relocks.isEmpty then out += lineStep(holdLine(m, false, wordsOf(relocks.toVector)?, wait))
+    val allowHeld = if m == Apt && changesHeld then " --allow-change-held-packages" else ""
+    if !removes.isEmpty then out += lineStep(
+      removeLine(m, wordsOf(removes.toVector)?, wait) + allowHeld
+    )
     if !installs.isEmpty then out += lineStep(
-      installLine(m, wordsOf(installs.toVector)?, downgrade, wait)
+      installLine(m, wordsOf(installs.toVector)?, downgrade, wait) + allowHeld
     )
     if !upgrades.isEmpty then out += lineStep(upgradeLine(m, wordsOf(upgrades.toVector)?, wait))
+    if m == Apk && !releases.isEmpty then out += lineStep(
+      holdLine(m, false, wordsOf(releases.toVector)?, wait)
+    )
+    if !relocks.isEmpty then out += lineStep(holdLine(m, true, wordsOf(relocks.toVector)?, wait))
+    if !holds.isEmpty then out += holdStep(m, holds.toVector, wait)?
     Ok(out.toVector)
+
+  // The line that holds (`on`) or releases the packages `words`: apt's `apt-mark`, dnf's
+  // `versionlock`, and to release on apk, the names added again without a version, which apk's world
+  // then holds unpinned.
+  private holdLine(m: Manager, on: bool, words: string, wait: long) -> string = m match
+    Apt -> s"apt-mark ${if on then "hold" else "unhold"} $words"
+    Dnf -> s"dnf versionlock ${if on then "add" else "delete"} $words"
+    Apk -> s"${managerCommand(m, "add", wait)} $words"
+
+  // The step that holds `names`. On apk each is added again pinned to its installed version, read
+  // from apk's database (`apk add nginx=1.26.2-r0`), so its world entry keeps it there.
+  private holdStep(m: Manager, names: Vector[string], wait: long) -> Result[Step, string]
+    val words = wordsOf(names)?
+    if m != Apk then return Ok(lineStep(holdLine(m, true, words, wait)))
+    val add = managerCommand(m, "add", wait)
+    val script = "set -e\nw=\n"
+      + s"for n in $words; do\n"
+      + s"  v=$$(awk -v p=\"$$n\" '/^P:/ { n = substr($$0, 3) } /^V:/ && n == p { print substr($$0, 3); exit }' $root/lib/apk/db/installed)\n"
+      + "  w=\"$w $n=$v\"\n"
+      + "done\n"
+      + s"$add$$w\n"
+    Ok(
+      Step(script, Array.empty[byte](), s"$add ${names.map(n -> s"$n=<installed>").mkString(" ")}")
+    )
 
 // --- aptRepository ---------------------------------------------------------------------------------
 

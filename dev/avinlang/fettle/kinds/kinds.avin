@@ -251,8 +251,75 @@ val packageKind: KindSpec = KindSpec(
     FieldSpec("present", BoolT, false, "true"),
     FieldSpec("version", StringT),
     FieldSpec("refresh", DurationT),
+    FieldSpec("hold", BoolT),
   ],
 )
+
+// Why a package declared `present = false` cannot set `hold = true` (decision 298): there is
+// nothing installed to hold.
+val holdAbsent: string =
+  "a package declared `present = false` is removed, so it cannot be held (`hold = true`)"
+
+// Why a package declared `version = "latest"` cannot set `hold = true` (decision 298): the one
+// upgrades it on every run, the other keeps every upgrade from it.
+val holdLatest: string =
+  "a held package is kept at its version, so it cannot also be `version = \"latest\"`"
+
+// An answer given to a question a Debian package asks when it is installed (decision 297): titled
+// by the question (`tzdata/Areas`), its `type` and `value` as `debconf-set-selections` takes them,
+// and the `package` that asks it, the question's part before its `/` unless set.
+val debconfKind: KindSpec = KindSpec(
+  "debconf",
+  StringT,
+  "Debconf",
+  [
+    FieldSpec("type", StringT, false, "", true),
+    FieldSpec("value", StringT, true, "", true),
+    FieldSpec("package", StringT),
+  ],
+)
+
+// The types of a debconf question, as `debconf-set-selections` names them.
+val debconfTypes: Vector[string] = [
+  "boolean", "error", "multiselect", "note", "password", "select", "string", "text", "title"
+]
+
+// Why `kind` is not the type of a debconf question, or `None` when it is one.
+debconfTypeError(kind: string) -> Option[string] =
+  if debconfTypes.contains(kind) then None
+  else Some(
+    s"`$kind` is not a debconf question's type (${debconfTypes.map(t -> s"`$t`").mkString(", ")})"
+  )
+
+// Why `question` cannot name a debconf question, or `None` when it can: an owner and a name
+// joined by `/` (`tzdata/Areas`), with no white space.
+debconfQuestionError(question: string) -> Option[string]
+  val slash = question.indexOf("/")
+  if (
+    slash > 0
+      && slash < question.byteLength - 1
+      && !question.exists(c -> int(c) <= 32 || int(c) == 127)
+  ) then None
+  else Some(
+    s"`$question` is not a debconf question: one is named `<owner>/<name>`, as `debconf-show <package>` lists them (`tzdata/Areas`)"
+  )
+
+// Why `value` is not an answer to a question of the type `kind`, or `None` when it is one: a
+// `boolean` is answered `true` or `false`, and no answer holds a line end.
+debconfValueError(kind: string, value: string) -> Option[string] =
+  if value.exists(c -> c == '\n' || c == '\r') then Some(
+    "a debconf answer is one line"
+  )
+  else if kind == "boolean" && value != "true" && value != "false" then Some(
+    s"a `boolean` question is answered `\"true\"` or `\"false\"`, and this is `\"$value\"`"
+  )
+  else None
+
+// The package that asks the debconf question `question` when `package` does not say: the part of
+// the question before its `/`.
+debconfOwner(question: string) -> string
+  val slash = question.indexOf("/")
+  if slash > 0 then question.slice(0, slash) else question
 
 // Every installed package the host's manager has a newer version of, upgraded in one transaction
 // (decision 228). The title is the mode, `safe` or `full` (`upgradeModeError`).
@@ -882,7 +949,8 @@ val builtinKinds: List[KindSpec] = [
   authorizedKeyKind, knownHostKind, fileKind, directoryKind, symlinkKind, lineInFileKind,
   blockInFileKind, replaceInFileKind, iniSettingKind, commandKind, downloadKind, archiveKind,
   aptRepositoryKind, rpmRepositoryKind, cronKind, gitCheckoutKind, waitForKind, sysctlKind,
-  hostnameKind, timezoneKind, mountKind, localeKind, venvKind, nodeModulesKind, npmPackageKind
+  hostnameKind, timezoneKind, mountKind, localeKind, venvKind, nodeModulesKind, npmPackageKind,
+  debconfKind
 ]
 
 // The built-in kind named `name`.
