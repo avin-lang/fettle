@@ -1171,6 +1171,54 @@ kindAfterPackageDebian()
   _ = t.close()
   _ = fs.removeDirAll(dir)
 
+@test(
+  "ssh target: a kind's `ref` parameter makes, then removes, an endpoint and the network it names, declared endpoint first, each in one apply on debian12"
+)
+kindRefDebian()
+  val t = onTarget("fettle-debian12") match
+    Some(x) -> x
+    None -> return
+  val root = BecomeTransport(t, Sudo)
+  val (dir, kh) = scratchKnownHosts()
+  val target = direct("fettle-debian12", kh).get
+  val args = boxArgs(dir, kh)
+  // A network is a directory, which `rmdir` cannot remove while an endpoint's file is in it; an
+  // endpoint is a file of its name in each of its networks.
+  val kind = [
+    "kind net(name: string, present: bool = true)",
+    "  probe = cmd\"test -d $name\"",
+    "  ok = (probe.exit == 0) == present",
+    "  apply = if present then cmd\"mkdir -p $name\" else cmd\"rmdir $name\"",
+    "  show = name",
+    "",
+    "kind endpoint(name: string, nets: [ref net] = [], present: bool = true)",
+    "  probe = sh\"for n in $nets; do test -e \\\"$$n/$name\\\" || exit 1; done\"",
+    "  ok = (probe.exit == 0) == present",
+    "  apply = if present then sh\"for n in $nets; do touch \\\"$$n/$name\\\"; done\" else sh\"for n in $nets; do rm -f \\\"$$n/$name\\\"; done\"",
+    "  show = name",
+    ""
+  ]
+  val net = "/tmp/" + named("fettle-ref")
+  val declared = (present: string) -> [
+    "endpoint \"c2\"",
+    "  nets = [\"" + net + "\"]",
+    "  present = " + present,
+    "net \"" + net + "\"",
+    "  present = " + present
+  ]
+  writeProject(dir, target, "Sudo", declared("true"), kind)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "test -f " + net + "/c2 && echo made").trim, "made")
+  assertEq(planCommand(args), 0)
+  // Removed in the same order: the endpoint goes first, so the network is empty when `rmdir` runs.
+  writeProject(dir, target, "Sudo", declared("false"), kind)
+  assertEq(applyCommand(args ++ ["--yes"]), 0)
+  assertEq(outOf(root, "test -e " + net + " || echo gone").trim, "gone")
+  assertEq(planCommand(args), 0)
+  _ = root.run("rm -rf " + net, Array.empty[byte]())
+  _ = t.close()
+  _ = fs.removeDirAll(dir)
+
 @test("ssh target: a declared kind (kernel) plans, applies, converges and fails on alpine3")
 ownKindAlpine() = ownKindOn("fettle-alpine3")
 
