@@ -1,0 +1,168 @@
+module dev.avinlang.fettle.facts
+
+import avin.collections.mutable.{Map as Table}
+import dev.avinlang.json.{Json, quote as jsonQuote}
+import dev.avinlang.fettle.shell.{quote}
+import dev.avinlang.fettle.transport.{Transport}
+
+// What `host.file(p)` reads from the host (decision 302): one read-only script for every path a round
+// of evaluation asks for, so a program costs one round trip a round, not one a call.
+
+// A file as a read found it. `state` is `file`, `dir` or `other` (a device, a socket, a fifo) for
+// something there, `dangling` for a link to nothing, `missing` for nothing, and `denied` where the
+// login may not look. A link's own target is `linkTarget`; the other fields are of what it leads to.
+// `mode` is four octal digits (`0644`); `sha256` is a readable regular file's, up to `hashLimit`.
+data FileRead(
+    path: string,
+    state: string,
+    linkTarget: Option[string] = None,
+    mode: Option[string] = None,
+    owner: Option[string] = None,
+    group: Option[string] = None,
+    size: Option[long] = None,
+    sha256: Option[string] = None,
+)
+
+// The largest file whose SHA-256 a read gives; a larger one has none, so a read stays quick.
+val hashLimit: long = 16777216
+
+private val states: Vector[string] = ["file", "dir", "other", "dangling", "missing", "denied"]
+
+// The shell function `r <i> <path>` reading one path.
+private val readFunction: string = raw"""
+  r() {
+    if [ -L "$$2" ]; then printf 'link %s %s\n' "$$1" "$$(readlink "$$2")"; fi
+    if [ -e "$$2" ]; then
+      if [ -d "$$2" ]; then k=dir; elif [ -f "$$2" ]; then k=file; else k=other; fi
+      m=$$(stat -L -c '%a %U %G %s' "$$2" 2>/dev/null || stat -L -f '%Lp %Su %Sg %z' "$$2" 2>/dev/null)
+      h=-
+      if [ "$$k" = file ] && [ -r "$$2" ] && [ "$${m##* }" -le $hashLimit ] 2>/dev/null; then
+        h=$$({ sha256sum || shasum -a 256 || openssl dgst -sha256 -r; } <"$$2" 2>/dev/null | cut -d' ' -f1)
+        [ -n "$$h" ] || h=-
+      fi
+      printf 'file %s %s %s %s\n' "$$1" "$$k" "$$h" "$$m"
+    elif [ -L "$$2" ]; then printf 'file %s dangling -\n' "$$1"
+    else
+      case "$$(LC_ALL=C ls -d "$$2" 2>&1 >/dev/null)" in
+        *"ermission denied"*) printf 'file %s denied -\n' "$$1" ;;
+        *) printf 'file %s missing -\n' "$$1" ;;
+      esac
+    fi
+  }
+  """
+
+// The script reading `paths`: for each, by its place in the list, a `file <i> <state> <sha256|-> [mode
+// owner group size]` line, and before it a `link <i> <target>` line where the path is a link. It
+// changes nothing: `test`, `readlink`, `stat`, `ls -d` and a hash of the file.
+filesScript(paths: List[string]) -> Result[string, string]
+  val out = StringWriter()
+  out.write(readFunction)
+  for (p, i) in paths.zipWithIndex
+    out.write(s"r $i ${quote(p)?}\n")
+  Ok(out.text)
+
+// The reads the script's output gives, one for each of `paths`, in their order.
+parseFiles(paths: List[string], text: string) -> Result[List[FileRead], string]
+  val targets = Table[int, string]()
+  val found = Table[int, FileRead]()
+  for line in text.lines
+    val words = line.split(' ').toVector
+    if words.length < 3 then continue
+    val k = words(1).toIntOption() match
+      Some(n) -> n
+      None -> continue
+    if k < 0 || k >= paths.length then return Err(s"a read names no path: `$line`")
+    if words(0) == "link"
+      targets(k) = words.drop(2).mkString(" ")
+    else if words(0) == "file" && words.length >= 4
+      val state = words(2)
+      val hash = words(3)
+      if !states.contains(state) then return Err(s"a read has no state: `$line`")
+      found(k) = if words.length == 8 then FileRead(
+        paths(k),
+        state,
+        None,
+        Some(octal(words(4))),
+        Some(words(5)),
+        Some(words(6)),
+        words(7).toLongOption(),
+        if hash == "-" then None else Some(hash),
+      ) else FileRead(paths(k), state)
+  var out = Vector.empty[FileRead]()
+  for (p, k) in paths.zipWithIndex
+    val r = found.get(k) match
+      Some(x) -> x
+      None -> return Err(s"the read of `$p` gave nothing")
+    out = out :+ (r with {linkTarget = targets.get(k)})
+  Ok(out.toList)
+
+// `stat`'s mode, `644` or `4755`, as four octal digits.
+private octal(m: string) -> string
+  var out = m
+  while out.charCount < 4
+    out = "0" + out
+  out
+
+// Reads `paths` on the host through `t`, in one round trip.
+readFiles(t: Transport, paths: List[string]) -> Result[List[FileRead], string]
+  if paths.isEmpty then return Ok([])
+  val ran = t.run(filesScript(paths)?, Array.empty[byte]()).mapErr(e -> e.message)?
+  if !ran.succeeded then return Err(s"reading files ${ran.endingText}: ${ran.err.trim}")
+  parseFiles(paths, ran.out)
+
+// The most rounds of reads one evaluation may take: a path computed from what another read gave
+// takes a round more, and a program needing more than this is refused, so a plan always ends.
+val readRounds: int = 8
+
+// `evaluate` over `facts`, again with the facts holding every path a round left `unread`, all of a
+// round's paths read in one call, until a round leaves none: the facts holding the reads, and the
+// last round's result.
+withReads[T](
+    t: Transport,
+    facts: Facts,
+    evaluate: (Facts) -> T,
+    unread: (T) -> Vector[string],
+) -> Result[(Facts, T), string]
+  var f = facts
+  var rounds = 0
+  while true
+    val e = evaluate(f)
+    val wanted = unread(e).filter(p -> !f.files.exists(r -> r.path == p))
+    if wanted.isEmpty then return Ok((f, e))
+    if rounds == readRounds then return Err(
+      s"`host.file` still asks for new paths after $readRounds rounds of reads"
+    )
+    rounds += 1
+    f = f with {files = f.files ++ readFiles(t, wanted.toList)?}
+  Err("unreachable")
+
+// A read as JSON, as the facts' `files` hold it.
+fileJson(r: FileRead) -> string
+  val text = (t: Option[string]) -> t.map(x -> jsonQuote(x)).getOrElse("null")
+  val size = r.size.map(n -> s"$n").getOrElse("null")
+  val head = s"{\"path\": ${jsonQuote(r.path)}, \"state\": ${jsonQuote(r.state)}"
+  val mid = s"\"linkTarget\": ${text(r.linkTarget)}, \"mode\": ${text(r.mode)}"
+  val tail = s"\"owner\": ${text(r.owner)}, \"group\": ${text(r.group)}, \"size\": $size"
+  s"$head, $mid, $tail, \"sha256\": ${text(r.sha256)}}"
+
+// A read from the facts' JSON.
+fileIn(j: Json) -> Result[FileRead, string]
+  val path = j.get("path").flatMap(v -> v.asString).getOrElse("")
+  if !path.startsWith("/") then return Err(s"the file `$path` of the facts is not an absolute path")
+  val state = j.get("state").flatMap(v -> v.asString).getOrElse("")
+  if !states.contains(state) then return Err(
+    s"the file `$path` of the facts has no state (${states.mkString(", ")})"
+  )
+  val text = (k: string) -> j.get(k).flatMap(v -> v.asString)
+  Ok(
+    FileRead(
+      path,
+      state,
+      text("linkTarget"),
+      text("mode"),
+      text("owner"),
+      text("group"),
+      j.get("size").flatMap(v -> v.asLong),
+      text("sha256"),
+    )
+  )

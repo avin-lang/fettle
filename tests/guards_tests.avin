@@ -1,0 +1,147 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.graph.{CommandV, StrV, Value}
+import dev.avinlang.fettle.project.{checkProject}
+
+// `unless` and `onlyIf` on a resource of any kind (decision 303): commands of the host's batch probe
+// whose success, or failure, leaves the resource alone, its actions included.
+
+// The shell text `text` as a command.
+private guardSh(text: string) -> Value = CommandV(text, [], None, true)
+
+// The checker's error codes for a role whose one resource has the body `body`.
+private codesOf(body: string) -> string
+  val text = s"role r()\n$body\n"
+  checkProject(projectOf([("main.fettle", text)])).filter(d -> !d.warning).map(d -> d.code).mkString(
+    ","
+  )
+
+@test("every kind takes `unless` and `onlyIf`, each a command")
+guardsTyped()
+  assertEq(codesOf("  package \"curl\"\n    unless = sh\"test -e /opt/curl\""), "")
+  assertEq(
+    codesOf("  file \"/a\"\n    content = \"x\"\n    onlyIf = cmd(\"test\", \"-d\", \"/srv\")"),
+    "",
+  )
+  assertEq(
+    codesOf("  service \"nginx\"\n    onlyIf = sh\"command -v nginx\"\n    running = true"),
+    "",
+  )
+  assertEq(
+    codesOf("  file \"/a\"\n    content = \"x\"\n    unless = \"test -e /a\"").startsWith("E0"),
+    true,
+  )
+
+@test("a declared kind's resource takes the guards too, and no parameter may take their names")
+guardsOnOwnKinds()
+  val kind = "kind mark(name: string)\n  probe = cmd(\"true\")\n  ok = true\n  apply = cmd(\"true\")\n  show = name\n"
+  val use = "role r()\n  mark \"m\"\n    unless = sh\"true\"\n"
+  assertEq(
+    checkProject(projectOf([("main.fettle", kind + "\n" + use)])).filter(d -> !d.warning).map(
+      d -> s"${d.code} ${d.message}"
+    ).mkString("\n"),
+    "",
+  )
+  val bad = "kind mark(name: string, unless: string)\n  probe = cmd(\"true\")\n  ok = true\n  apply = cmd(\"true\")\n  show = name\n"
+  assertEq(
+    checkProject(
+      projectOf([("main.fettle", bad)])
+    ).filter(d -> !d.warning).map(d -> d.code).mkString(","),
+    "E0280",
+  )
+
+@test("`unless` succeeding leaves a file alone; failing, the file is planned")
+guardUnless()
+  val dir = scratchDir("guard-unless")
+  val skip = graphOf(
+    [resourceOf("file", s"$dir/a", [("content", StrV("x")), ("unless", guardSh("true"))])]
+  )
+  assertEq(bodyOf(planText(planWith(engineIn(dir), skip), dir)), " no changes")
+  assertEq(outcomesOf(applyWith(engineIn(dir), skip)), "ok")
+  assertEq(fs.exists(s"$dir/a"), false)
+  val run = graphOf(
+    [resourceOf("file", s"$dir/a", [("content", StrV("x")), ("unless", guardSh("false"))])]
+  )
+  assertEq(bodyOf(planText(planWith(engineIn(dir), run), dir)).contains("file /T/a"), true)
+  _ = applyWith(engineIn(dir), run)
+  assertEq(textAt(s"$dir/a"), "x")
+  _ = fs.removeDirAll(dir)
+
+@test("`onlyIf` failing leaves a file alone; succeeding, the file is planned; both must agree")
+guardOnlyIf()
+  val dir = scratchDir("guard-onlyif")
+  val content: List[(string, Value)] = [("content", StrV("x"))]
+  val of = (fields: List[(string, Value)]) -> graphOf(
+    [resourceOf("file", s"$dir/a", content ++ fields)]
+  )
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), of([("onlyIf", guardSh("false"))])), dir)),
+    " no changes",
+  )
+  assertEq(
+    bodyOf(
+      planText(planWith(engineIn(dir), of([("onlyIf", guardSh("true"))])), dir)
+    ).contains("file /T/a"),
+    true,
+  )
+  assertEq(
+    bodyOf(
+      planText(
+        planWith(engineIn(dir), of([("onlyIf", guardSh("true")), ("unless", guardSh("true"))])),
+        dir,
+      )
+    ),
+    " no changes",
+  )
+  assertEq(
+    bodyOf(
+      planText(
+        planWith(engineIn(dir), of([("onlyIf", guardSh("true")), ("unless", guardSh("false"))])),
+        dir,
+      )
+    ).contains("file /T/a"),
+    true,
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a guard that cannot be run makes the resource one that cannot be planned")
+guardUnrunnable()
+  val dir = scratchDir("guard-missing")
+  val g = graphOf(
+    [
+      resourceOf(
+        "file",
+        s"$dir/a",
+        [("content", StrV("x")), ("onlyIf", guardSh("no-such-fettle-tool"))],
+      ),
+    ]
+  )
+  assertEq(
+    bodyOf(planText(planWith(engineIn(dir), g), dir)).contains(
+      "cannot be planned: its `onlyIf` command could not be run (status 127)"
+    ),
+    true,
+  )
+  _ = fs.removeDirAll(dir)
+
+@test("a guard reading the host sees it before the apply: the guard runs in the plan's probe")
+guardBeforeApply()
+  val dir = scratchDir("guard-before")
+  // The guard looks for the file the resource makes, so once made it is left alone.
+  val g = graphOf(
+    [
+      resourceOf(
+        "file",
+        s"$dir/a",
+        [("content", StrV("x")), ("unless", guardSh(s"test -e ${sq(dir)}/a"))],
+      ),
+    ]
+  )
+  _ = applyWith(engineIn(dir), g)
+  assertEq(textAt(s"$dir/a"), "x")
+  _ = fs.writeText(s"$dir/a", "changed")
+  assertEq(bodyOf(planText(planWith(engineIn(dir), g), dir)), " no changes")
+  assertEq(textAt(s"$dir/a"), "changed")
+  _ = fs.removeDirAll(dir)

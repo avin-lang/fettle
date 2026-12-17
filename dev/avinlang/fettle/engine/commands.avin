@@ -81,6 +81,34 @@ impl Guards
     onlyIf.foreach(l -> out.write(s"if ! $l </dev/null >/dev/null 2>&1; then exit $skip; fi\n"))
     out.text
 
+// The guard commands of a resource of any kind but `command` (decision 303): its `unless`, then its
+// `onlyIf`, each a line of the host's batch probe. A `command` judges its own guards.
+resourceGuards(node: Node) -> Result[Vector[Command], string]
+  if node.id.kind == "command" then return Ok([])
+  val out = Buffer[Command]()
+  for name in ["unless", "onlyIf"]
+    guardLine(node, name)?.foreach(l -> out += Shell(l))
+  Ok(out.toVector)
+
+// Why a resource's guards leave it alone, from their outputs in `resourceGuards`' order: `unless`
+// succeeding or `onlyIf` failing; `None` where it is wanted. A guard that could not be run at all
+// (status 126 or 127) is an error naming it.
+guardSkip(node: Node, outputs: Vector[Output]) -> Result[Option[string], string]
+  var at = 0
+  for name in ["unless", "onlyIf"]
+    if node.field(name).isDefined
+      if at >= outputs.length then return Err("the guards gave no output")
+      val o = outputs(at)
+      at += 1
+      if couldNotRun(o.code) then return Err(
+        s"its `$name` command could not be run (status ${o.code}): ${o.stderr.trim}"
+      )
+      if name == "unless" && o.succeeded then return Ok(Some("`unless` succeeded"))
+      if name == "onlyIf" && !o.succeeded then return Ok(
+        Some(s"`onlyIf` failed with status ${o.code}")
+      )
+  Ok(None)
+
 // The guards of the command `node`, checked.
 private guardsOf(node: Node, ctx: Context) -> Result[Guards, string]
   if node.user.nonEmpty && !ctx.root then return Err(

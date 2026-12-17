@@ -464,12 +464,25 @@ class Engine(
     val commands = Buffer[Command]()
     commands += Shell(s"f=$f\nif [ -f \"$$f\" ]; then cat \"$$f\"; fi")
     val slots = Buffer[Result[Vector[int], string]]()
+    // Each resource's own `unless` and `onlyIf` commands, after its probe's (decision 303).
+    val guardSlots = Buffer[Vector[int]]()
     for (node, k) in graph.nodes.zipWithIndex
       if !looked(k)
         slots += Ok([])
+        guardSlots += []
         continue
+      val guarded = Buffer[int]()
+      val guardError = resourceGuards(node) match
+        Ok(gs) ->
+          for g in gs
+            guarded += commands.length
+            commands += g
+          None
+        Err(e) -> Some(e)
+      guardSlots += guarded.toVector
       providers(node.id.kind) match
         None -> slots += Err(s"there is no provider for `${node.id.kind}` yet")
+        Some(_) if guardError.isDefined -> slots += Err(guardError.get)
         Some(p) -> p.probes(node, ctx) match
           Ok(cs) ->
             // A command another resource's probe already runs (every package's) runs once.
@@ -514,6 +527,7 @@ class Engine(
     )?
     val resources = declaredIn(graph)
     val entries = Buffer[Entry]()
+    val guardedOff = Buffer[ResourceId]()
     ctx.toApply.clear()
     ctx.starting.clear()
     ctx.blocked.clear()
@@ -529,10 +543,18 @@ class Engine(
         )
         i += 1
         continue
-      val delta = (slots(i), retriesOf(node)) match
-        (_, Err(e)) -> Err(e)
-        (Ok(at), _) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
-        (Err(e), _) -> Err(e)
+      // A resource its guards leave alone is as declared: nothing changes it or runs its actions.
+      val skip = if guardSlots(i).isEmpty then Ok(None) else guardSkip(
+        node,
+        guardSlots(i).map(k -> outputs(k)),
+      )
+      if skip is Ok(Some(_)) then guardedOff += node.id
+      val delta = (slots(i), retriesOf(node), skip) match
+        (_, Err(e), _) -> Err(e)
+        (_, _, Err(e)) -> Err(e)
+        (Ok(_), _, Ok(Some(_))) -> Ok(Delta(InSync, "", [], None, Probed([], None)))
+        (Ok(at), _, _) -> providers(node.id.kind).get.delta(node, at.map(k -> outputs(k)), ctx)
+        (Err(e), _, _) -> Err(e)
       if standings(i) != Selected
         val e = Entry(node, delta, [], standings(i))
         entries += e
@@ -573,7 +595,9 @@ class Engine(
       )
     val declared = ours.filter(offered)
     val dropped = ours.filter(r -> !offered(r) && inPart(r))
-    val all = actionsOf(graph, planned, declared.filter(inPart))
+    val all = actionsOf(graph, planned, declared.filter(inPart)).filter(
+      a -> !guardedOff.contains(graph.nodes(a.target).id)
+    )
     val actions = all.filter(a -> standings(a.target) != SetAside)
     val kept = declared.filter(
       p -> !inPart(p)

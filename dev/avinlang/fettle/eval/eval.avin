@@ -1,7 +1,7 @@
 module dev.avinlang.fettle.eval
 
 import avin.collections.mutable.{Map as Table}
-import dev.avinlang.fettle.facts.{Facts, FileSystem, Interface, IpAddress}
+import dev.avinlang.fettle.facts.{Facts, FileRead, FileSystem, Interface, IpAddress}
 import dev.avinlang.fettle.fmt.{showExpr, showPattern}
 import dev.avinlang.fettle.shell.{quoteIn}
 
@@ -47,7 +47,14 @@ import dev.avinlang.fettle.syntax.{
 
 // What evaluating for one host gave: the graph, every error (evaluation's and the graph's), and the
 // kinds the program declares, which applying the graph asks.
-data Evaluated(graph: Graph, diagnostics: Vector[Diagnostic], kinds: OwnKinds = NoOwnKinds)
+// `unread` lists the paths `host.file(…)` asked for that the facts given do not hold, each once, in
+// the order asked (decision 302): a run reads them from the host and evaluates again.
+data Evaluated(
+    graph: Graph,
+    diagnostics: Vector[Diagnostic],
+    kinds: OwnKinds = NoOwnKinds,
+    unread: Vector[string] = [],
+)
 
 // A trigger, of `action` on the resource at `target` and written at `span`, that names a value bound
 // after it: the resources its sources name so far, and the names not yet bound.
@@ -70,9 +77,10 @@ evaluate(
     listTree: (string) -> Result[Vector[TreeEntry], string] = walkTree,
     login: Option[string] = None,
     packages: List[(string, string)] = [],
+    offline: bool = true,
 ) -> Evaluated
   val e = Evaluator(files, readLocal, templates, vaults, listTree, packages)
-  e.run(hostName, facts, login)
+  e.run(hostName, facts, login, offline)
 
 private val maxLong: long = 9223372036854775807
 
@@ -108,6 +116,11 @@ class Evaluator(
   private val groups = Buffer[GroupDecl]()
   private var stopped = false
   private var steps = 0
+  // What `host.file(…)` reads: the files the facts hold, by path, and those they lack (decision 302).
+  // Offline (`readsHost` false), a path the facts lack is E0420; a run reads it and evaluates again.
+  private val hostFiles = Table[string, FileRead]()
+  private val unread = Buffer[string]()
+  private var readsHost = false
   private var hostValue: Value = NoneV
   // The resources a field's expression read through references, to order after them.
   private val touched = Buffer[ResourceId]()
@@ -119,8 +132,16 @@ class Evaluator(
   // that name a value the block binds after them (decision 233), made once the block has bound it.
   private val laterOns = Buffer[Buffer[LaterOn]]()
 
-  run(hostName: string, facts: Facts, login: Option[string] = None) -> Evaluated
+  run(
+      hostName: string,
+      facts: Facts,
+      login: Option[string] = None,
+      offline: bool = true,
+  ) -> Evaluated
     declare()
+    for r in facts.files
+      hostFiles(r.path) = r
+    readsHost = !offline
     val memberships = groups.filter(g -> g.hosts.exists(h -> h.name == hostName))
     if memberships.isEmpty
       diagnostics += Diagnostic(
@@ -149,7 +170,7 @@ class Evaluator(
     if !stopped then builder.expandTrees(listTree)
     val g = builder.finish()
     diagnostics ++= builder.diagnostics
-    Evaluated(g, diagnostics.toVector, self)
+    Evaluated(g, diagnostics.toVector, self, unread.toVector)
 
   // --- The kinds the program declares, as applying asks them ----------------------------------
 
@@ -487,6 +508,54 @@ class Evaluator(
       ("free", SizeV(m.free)),
     ],
   )
+
+  // `host.file(p)`: the `HostFile` the facts hold for the path, made absolute and normal (decision
+  // 302). A path they lack is noted as unread, and offline is E0420; a path the login may not look
+  // at is E0421; a secret is E0422, since the path would travel on the read's command line.
+  private hostFile(p: Value, s: Span) -> Value
+    if p is SecretV(_, _)
+      error("E0422", "`host.file` takes a path, not a secret", s, "secret path")
+      return NoneV
+    val path = normalAbsolute(text(p))
+    hostFiles.get(path) match
+      Some(r) if r.state == "denied" ->
+        error(
+          "E0421",
+          s"`$path` cannot be read on this host: permission denied",
+          s,
+          "permission denied",
+        )
+        NoneV
+      Some(r) -> fileValue(r)
+      None ->
+        if !unread.contains(path) then unread += path
+        if !readsHost then error(
+          "E0420",
+          s"the facts given hold no read of `$path`: add it to their `files`, or plan against the host",
+          s,
+          "not read",
+        )
+        fileValue(FileRead(path, "missing"))
+
+  private fileValue(r: FileRead) -> Value
+    val known = r.state != "missing"
+    val opt = (x: Option[string]) -> if known then optional(x) else NoneV
+    RecordV(
+      "HostFile",
+      [
+        ("path", PathV(r.path)),
+        ("exists", BoolV(known)),
+        ("isFile", BoolV(r.state == "file")),
+        ("isDir", BoolV(r.state == "dir")),
+        ("isLink", BoolV(r.linkTarget.isDefined)),
+        ("linkTarget", optional(r.linkTarget)),
+        ("mode", opt(r.mode)),
+        ("owner", opt(r.owner)),
+        ("group", opt(r.group)),
+        ("size", r.size.map(n -> SizeV(n)).getOrElse(NoneV)),
+        ("sha256", optional(r.sha256)),
+      ],
+    )
 
   // The entry of the host's map `facts` (`interfaces`, `mounts`) at the key a call gives, or the
   // error `code`, which names those there are.
@@ -874,6 +943,7 @@ class Evaluator(
     // set as a built-in's is.
     val fields = bound ++ given.get("present").map(v -> ("present", v)).toList
       ++ given.get("timeout").map(v -> ("timeout", v)).toList
+      ++ ["unless", "onlyIf"].flatMap(g -> given.get(g).map(v -> (g, v)).toList)
     // The kind's `key` parameters identify it beside its title (decision 268).
     val keys = k.keyParams.map(
       p -> (p.name, bound.find((n, _) -> n == p.name).map((_, v) -> text(v)).getOrElse(""))
@@ -1519,6 +1589,8 @@ class Evaluator(
     (RecordV("Host", _), "hasPackage") -> fieldOf(target, "packages", s) match
       SetV(xs) -> BoolV(xs.contains(StrV(argText(args, 0, env))))
       _ -> NoneV
+    // The file at a path as it was before the apply, read in one batch per round (decision 302).
+    (RecordV("Host", _), "file") -> hostFile(arg(args, 0, env), s)
     (NoneV, "orElse") -> arg(args, 0, env)
     (_, "orElse") -> target
     (_, "toString") -> StrV(text(target))

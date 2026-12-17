@@ -5126,3 +5126,35 @@ user.
     the others: `fettle facts` shows their count (`packages  612 installed`), `--json` writes them,
     and facts an earlier fettle wrote without them make a call E0490, which says to write them
     again. A host with none of those managers has no packages, so every call is `false`.
+302. **`host.file(path)` reads a file on the host at plan time: Ansible's `stat` + `register` +
+    `when`** (user, 2026-12-17). (a) **What it gives**: the built-in record `HostFile(path, exists,
+    isFile, isDir, isLink, linkTarget, mode, owner, group, size, sha256)`, the last six optional:
+    `mode` is four octal digits (`"0644"`), `sha256` a readable regular file's up to 16 MiB. A link
+    has its target in `linkTarget` and the other fields of what it leads to; a link to nothing
+    `exists` and is neither file nor directory. The path is made absolute and normal, as a
+    `file`'s title is. (b) **No plan-time command**: the program cannot run a command of its own
+    at plan time; the read is a script fettle writes (`test`, `readlink`, `stat`, `ls -d` and a
+    hash), so a plan stays read-only by construction, not by the author's promise. (c)
+    **Batching**: evaluation stays pure and total. A path the facts do not hold is noted, and gives
+    a missing file meanwhile; after the round, one script reads every noted path in one round trip
+    and the program is evaluated again with the reads among its facts. A path built from what a read
+    gave takes a round more; a program still asking new paths after 8 rounds is refused. A program
+    reading no file costs no call. (d) **Before the apply**: like `hasPackage` (299), a read
+    reflects the host as it was before the run changed it: a file an earlier resource of the same
+    plan makes still reads as missing. fettle neither refuses nor warns, since a program usually
+    reads exactly what decides whether to declare it; the documentation says so. (e) **Errors**: a
+    path the login may not look at stops the host's plan (E0421) rather than reading as missing,
+    which would be a wrong answer; a secret cannot be the path (the checker's E0267, and E0422 where
+    a function hides it), since the path travels on the read's command line. (f) **Offline**: the
+    reads are facts: `--json` facts hold them under `files`, and `fettle graph --facts` refuses a
+    path its facts lack (E0420), saying to add it or plan against the host. `fettle check` types
+    every call with no host. (g) **Parsing**: `.group` after any value reads its `group` field, the
+    word the inventory also uses, as a field set by `group = …` always could.
+303. **`unless` and `onlyIf` on every resource** (user, 2026-12-17). Every kind, built-in or
+    declared, takes the `command` kind's two guards: a command whose success (`unless`), or whose
+    failure (`onlyIf`), leaves the resource alone. They run in the host's batch probe (204), after
+    the resource's own probe commands, so they cost no round trip; a resource they leave alone is
+    as declared: nothing changes it, and no trigger's action runs on it. A guard that cannot be run
+    (status 126 or 127) leaves the resource unplanned, naming it. Guards are the engine's, judged
+    at plan time against the host before the apply, so the language stays pure: they skip a
+    resource, where `host.file` (302) decides a value. No kind's parameter may take either name.

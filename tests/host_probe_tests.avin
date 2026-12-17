@@ -1,0 +1,292 @@
+module tests
+
+import avin.fs
+
+import dev.avinlang.fettle.eval.{Evaluated, evaluate}
+
+import dev.avinlang.fettle.facts.{
+  Facts, FileRead, factsJson, filesScript, parseFiles, readFacts, readFiles, withReads
+}
+
+import dev.avinlang.fettle.graph.{StrV}
+import dev.avinlang.fettle.project.{checkProject}
+import dev.avinlang.fettle.transport.{LocalTransport, Ran, Transport, TransportError}
+
+// `host.file(p)` (decision 302): its type, what the facts hold of a read, the read script run on
+// this machine, and the batching of a run's reads, a round trip a round.
+
+// The program whose one file's content is the string expression `e`, on web1.
+private programOf(e: string) -> string =
+  s"role r()\n  file \"/a\"\n    content = $e\n\ngroup web\n  host web1 at \"203.0.113.10\"\n\napply web -> r()\n"
+
+// The checker's errors for `e`, one a line.
+private checked(e: string) -> string = checkProject(projectOf([("main.fettle", programOf(e))])).filter(
+  d -> !d.warning
+).map(d -> s"${d.code} ${d.message}").mkString("\n")
+
+// What `e` gives with the facts `f` offline, or the errors of checking and evaluating it.
+private readOn(f: Facts, e: string) -> string
+  val errors = checked(e)
+  if errors.nonEmpty then return errors
+  readContent(evaluate(projectOf([("main.fettle", programOf(e))]).files, "web1", f))
+
+private readContent(r: Evaluated) -> string
+  if !r.diagnostics.isEmpty then return r.diagnostics.map(
+    d -> s"eval ${d.code} ${d.message}"
+  ).mkString("\n")
+  r.graph.nodes.head.field("content") match
+    Some(StrV(t)) -> t
+    _ -> "(no content)"
+
+// Debian's facts holding `reads`.
+private readsIn(reads: List[FileRead]) -> Facts = facts("debian12") with {files = reads}
+
+private val conf: FileRead = FileRead(
+  "/etc/app.conf",
+  "file",
+  None,
+  Some("0640"),
+  Some("root"),
+  Some("app"),
+  Some(12),
+  Some("ab12"),
+)
+
+// A transport running scripts on this machine that counts them.
+class ReadCounting(): Transport
+  private val local = LocalTransport()
+  var runs = 0
+
+  override run(script: string, input: Array[byte]) -> Result[Ran, TransportError]
+    runs += 1
+    local.run(script, input)
+
+  override close() -> Result[unit, TransportError] = local.close()
+
+// --- typing ----------------------------------------------------------------------------------------
+
+@test("`host.file` takes a path and gives a `HostFile` whose fields the checker knows")
+fileTyped()
+  assertEq(checked("if host.file(\"/x\").exists then \"y\" else \"n\""), "")
+  assertEq(checked("host.file(\"/x\").owner.orElse(\"-\")"), "")
+  assertEq(
+    checked("host.file(\"/x\").sha256.orElse(\"\") + host.file(\"/x\").mode.orElse(\"\")"),
+    "",
+  )
+  assertEq(checked("if host.file(\"/x\").size.orElse(0B) > 1MB then \"big\" else \"small\""), "")
+  assertEq(checked("host.file()").startsWith("E0267"), true)
+  assertEq(checked("host.file(1).owner.orElse(\"\")").startsWith("E0267"), true)
+  assertEq(checked("host.file(\"/x\").nope").startsWith("E0"), true)
+  // `exists` is a bool, not a string.
+  assertEq(checked("host.file(\"/x\").exists").startsWith("E0"), true)
+
+@test("a secret cannot be the path of `host.file`, which travels on the read's command line")
+fileSecretPath()
+  val text = "role r(pw: secret)\n  file \"/a\"\n    content = if host.file(pw).exists then \"y\" else \"n\"\n"
+  val errors = checkProject(projectOf([("main.fettle", text)])).filter(d -> !d.warning)
+  assertEq(errors.map(d -> d.code).mkString(","), "E0267")
+
+// --- what the facts hold ---------------------------------------------------------------------------
+
+@test("a read the facts hold gives its fields; `isLink` is whether it has a target")
+fileFields()
+  val f = readsIn([conf])
+  assertEq(
+    readOn(
+      f,
+      "\"${host.file(\"/etc/app.conf\").owner.orElse(\"\")}:${host.file(\"/etc/app.conf\").mode.orElse(\"\")}\"",
+    ),
+    "root:0640",
+  )
+  assertEq(readOn(f, "if host.file(\"/etc/app.conf\").isFile then \"f\" else \"-\""), "f")
+  assertEq(readOn(f, "if host.file(\"/etc/app.conf\").isLink then \"l\" else \"-\""), "-")
+  assertEq(readOn(f, "host.file(\"/etc/app.conf\").sha256.orElse(\"\")"), "ab12")
+  // The path is made absolute and normal, as a `file`'s title is.
+  assertEq(readOn(f, "host.file(\"/etc//./app.conf\").group.orElse(\"\")"), "app")
+
+@test("a missing file does not exist and has no fields; a dangling link exists as a link")
+fileMissingAndDangling()
+  val f = readsIn(
+    [FileRead("/gone", "missing"), FileRead("/l", "dangling", Some("/nowhere"))]
+  )
+  assertEq(readOn(f, "if host.file(\"/gone\").exists then \"y\" else \"n\""), "n")
+  assertEq(readOn(f, "host.file(\"/gone\").owner.orElse(\"none\")"), "none")
+  assertEq(
+    readOn(f, "if host.file(\"/l\").exists && host.file(\"/l\").isLink then \"y\" else \"n\""),
+    "y",
+  )
+  assertEq(readOn(f, "host.file(\"/l\").linkTarget.orElse(\"\")"), "/nowhere")
+  assertEq(
+    readOn(f, "if host.file(\"/l\").isFile || host.file(\"/l\").isDir then \"y\" else \"n\""),
+    "n",
+  )
+
+@test("a directory is `isDir`, and a path the login may not look at stops the host's plan (E0421)")
+fileDirAndDenied()
+  val f = readsIn(
+    [
+      FileRead("/srv", "dir", None, Some("0755"), Some("root"), Some("root"), Some(4096)),
+      FileRead("/root/x", "denied"),
+    ]
+  )
+  assertEq(readOn(f, "if host.file(\"/srv\").isDir then \"d\" else \"-\""), "d")
+  assertEq(
+    readOn(f, "if host.file(\"/root/x\").exists then \"y\" else \"n\""),
+    "eval E0421 `/root/x` cannot be read on this host: permission denied",
+  )
+
+@test("offline, a path the facts hold no read of is E0420, which says how to give one")
+fileUnreadOffline()
+  assertEq(
+    on(facts("debian12"), "if host.file(\"/etc/x\").exists then \"y\" else \"n\""),
+    "eval E0420 the facts given hold no read of `/etc/x`: add it to their `files`, or plan against the host",
+  )
+
+@test("the reads round-trip through the facts' JSON, and facts without any write no `files`")
+fileJson()
+  val f = readsIn([conf, FileRead("/l", "dangling", Some("/a b"))])
+  val again = readFacts(factsJson(f)).ok.get
+  assertEq(again.files.length, 2)
+  assertEq(again.files(0).mode, Some("0640"))
+  assertEq(again.files(0).size, Some(12))
+  assertEq(again.files(1).linkTarget, Some("/a b"))
+  assertEq(factsJson(facts("debian12")).contains("\"files\""), false)
+  assertEq(
+    readFacts(factsJson(f).replace("\"state\": \"file\"", "\"state\": \"odd\"")).err.isDefined,
+    true,
+  )
+
+// --- the read script ------------------------------------------------------------------------------
+
+@test("the read script's lines are read by their place, a link's target kept whole")
+fileParse()
+  val out = "link 1 /target with space\nfile 1 file ab 644 root wheel 3\nfile 0 missing -\nfile 2 denied -\n"
+  val reads = parseFiles(["/a", "/b", "/c"], out).ok.get
+  assertEq(reads.map(r -> r.state).mkString(","), "missing,file,denied")
+  assertEq(reads(1).mode, Some("0644"))
+  assertEq(reads(1).linkTarget, Some("/target with space"))
+  assertEq(reads(1).sha256, Some("ab"))
+  assertEq(
+    parseFiles(["/a", "/b"], "file 0 missing -\n").err,
+    Some("the read of `/b` gave nothing"),
+  )
+  assertEq(parseFiles(["/a"], "file 3 missing -\n").err.isDefined, true)
+
+@test("the read script, run here, finds a file, a directory, a link, a dangling link and nothing")
+fileReadLocal()
+  val dir = scratchDir("hostfile")
+  _ = fs.writeText(s"$dir/f", "hello\n")
+  _ = fs.createDir(s"$dir/d")
+  _ = fs.symlink(s"$dir/f", s"$dir/l")
+  _ = fs.symlink(s"$dir/none", s"$dir/dl")
+  val paths: List[string] = [s"$dir/f", s"$dir/d", s"$dir/l", s"$dir/dl", s"$dir/missing"]
+  val reads = readFiles(LocalTransport(), paths).ok.get
+  assertEq(reads.map(r -> r.state).mkString(","), "file,dir,file,dangling,missing")
+  assertEq(reads(0).size, Some(6))
+  assertEq(
+    reads(0).sha256,
+    Some("5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"),
+  )
+  assertEq(reads(1).sha256, None)
+  assertEq(reads(2).linkTarget, Some(s"$dir/f"))
+  assertEq(reads(2).sha256, reads(0).sha256)
+  assertEq(reads(3).linkTarget, Some(s"$dir/none"))
+  assertEq(reads(4).mode, None)
+  _ = fs.removeDirAll(dir)
+
+@test("a path under a directory the login may not search reads as denied")
+fileReadDenied()
+  val dir = scratchDir("hostfile-denied")
+  _ = fs.createDir(s"$dir/closed")
+  _ = fs.writeText(s"$dir/closed/x", "x")
+  _ = LocalTransport().run(s"chmod 000 ${sq(dir)}/closed", Array.empty[byte]())
+  val reads = readFiles(LocalTransport(), [s"$dir/closed/x"]).ok.get
+  _ = LocalTransport().run(s"chmod 755 ${sq(dir)}/closed", Array.empty[byte]())
+  // Root may look anywhere, so the read finds the file.
+  val root = LocalTransport().run("id -u", Array.empty[byte]()).ok.get.out.trim == "0"
+  assertEq(reads(0).state, if root then "file" else "denied")
+  _ = fs.removeDirAll(dir)
+
+@test("a path with a quote, a blank and a newline reaches the script as one word")
+fileReadOddPath()
+  val dir = scratchDir("hostfile-odd")
+  val odd = s"$dir/it's a\nfile"
+  _ = fs.writeText(odd, "")
+  val reads = readFiles(LocalTransport(), [odd])
+  assertEq(reads.err, None)
+  assertEq(reads.ok.get(0).state, "file")
+  assertEq(filesScript([odd]).isOk, true)
+  _ = fs.removeDirAll(dir)
+
+// --- batching -------------------------------------------------------------------------------------
+
+@test(
+  "a run reads every path of a round in one call, and a path built from a read takes a round more"
+)
+fileBatched()
+  val dir = scratchDir("hostfile-batch")
+  _ = fs.writeText(s"$dir/a", "x")
+  _ = fs.writeText(s"$dir/b", "x")
+  _ = fs.writeText(s"$dir/next", "x")
+  val a = s"host.file(\"$dir/a\")"
+  val b = s"host.file(\"$dir/b\")"
+  val next = s"host.file(\"$dir/next\")"
+  val e = s"\"$${$a.isFile} $${$b.isFile} $${$a.isFile} $${if $a.exists then $next.exists else false}\""
+  assertEq(checked(e), "")
+  val files = projectOf([("main.fettle", programOf(e))]).files
+  val t = ReadCounting()
+  val (f, r) = withReads(
+    t,
+    facts("debian12"),
+    x -> evaluate(files, "web1", x, offline = false),
+    x -> x.unread,
+  ).ok.get
+  // `a` and `b` in one call; `next`, asked only once they are read, in a second.
+  assertEq(t.runs, 2)
+  assertEq(f.files.map(x -> x.path.replace(dir, "")).mkString(","), "/a,/b,/next")
+  assertEq(readContent(r), "true true true true")
+  _ = fs.removeDirAll(dir)
+
+@test("a program reading no file costs no call, and facts holding every read cost none either")
+fileNoCall()
+  val files = projectOf([("main.fettle", programOf("\"x\""))]).files
+  val t = ReadCounting()
+  _ = withReads(
+    t,
+    facts("debian12"),
+    x -> evaluate(files, "web1", x, offline = false),
+    x -> x.unread,
+  )
+  assertEq(t.runs, 0)
+  val read = projectOf(
+    [("main.fettle", programOf("host.file(\"/etc/app.conf\").owner.orElse(\"\")"))]
+  ).files
+  val (_, r) = withReads(
+    t,
+    readsIn([conf]),
+    x -> evaluate(read, "web1", x, offline = false),
+    x -> x.unread,
+  ).ok.get
+  assertEq(t.runs, 0)
+  assertEq(readContent(r), "root")
+
+@test("in a run a path not read yet is no error: it is read, and the program evaluated again")
+fileUnreadOnline()
+  val files = projectOf(
+    [
+      (
+        "main.fettle",
+        programOf("if host.file(\"/nonexistent-fettle\").exists then \"y\" else \"n\""),
+      ),
+    ]
+  ).files
+  val first = evaluate(files, "web1", facts("debian12"), offline = false)
+  assertEq(first.diagnostics.isEmpty, true)
+  assertEq(first.unread.mkString(","), "/nonexistent-fettle")
+  val (_, r) = withReads(
+    ReadCounting(),
+    facts("debian12"),
+    x -> evaluate(files, "web1", x, offline = false),
+    x -> x.unread,
+  ).ok.get
+  assertEq(readContent(r), "n")

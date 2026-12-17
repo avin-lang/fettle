@@ -17,7 +17,7 @@ import dev.avinlang.fettle.transport.{Transport}
 // by, `defaultInterface` that interface, IPv4's before IPv6's. `packages` names every package the
 // system's package manager has installed (dpkg's, rpm's, apk's or pacman's), as the host was before
 // the run changed it (decision 299). `missing` names the facts a fixture does not hold, which the
-// program may not read.
+// program may not read. `files` are the reads of the paths `host.file(…)` asked for (decision 302).
 data Facts(
     os: string,
     distro: string,
@@ -41,6 +41,7 @@ data Facts(
     mounts: List[FileSystem] = [],
     missing: List[string] = omissible,
     packages: List[string] = [],
+    files: List[FileRead] = [],
 )
 
 // The facts a fixture may leave out, as one written by an earlier fettle does.
@@ -120,6 +121,7 @@ readFacts(text: string) -> Result[Facts, string] = parseJson(text) match
           "packages",
           x -> x.asString.map(s -> Ok(s)).getOrElse(Err("a package is not a string")),
         )?,
+        listAt(j, "files", x -> fileIn(x))?,
       )
     )
 
@@ -215,7 +217,11 @@ factsJson(f: Facts) -> string
     ("mounts", jsonList(f.mounts.map(m -> mountJson(m)))),
     ("packages", jsonList(f.packages.map(p -> jsonQuote(p)))),
   ].filter((k, _) -> !f.missing.contains(k)).map((k, v) -> s"\"$k\": $v")
-  s"{${(strings ++ rest ++ later).mkString(", ")}}"
+  // Reads of files are written where a run made some (decision 302).
+  val read = if f.files.isEmpty then [] else [
+    s"\"files\": ${jsonList(f.files.map(r -> fileJson(r)))}",
+  ]
+  s"{${(strings ++ rest ++ later ++ read).mkString(", ")}}"
 
 private jsonText(t: Option[string]) -> string = t.map(x -> jsonQuote(x)).getOrElse("null")
 

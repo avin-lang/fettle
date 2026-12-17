@@ -12,7 +12,7 @@ import dev.avinlang.fettle.engine.{
 }
 
 import dev.avinlang.fettle.eval.{evaluate}
-import dev.avinlang.fettle.facts.{gather}
+import dev.avinlang.fettle.facts.{gather, withReads}
 import dev.avinlang.fettle.localfile.{sourceBytes}
 import dev.avinlang.fettle.project.{Project, checkProject, under}
 import dev.avinlang.fettle.graph.{durationText}
@@ -417,17 +417,25 @@ private planned(
     part: Selection,
     lockFor: Option[(bool) -> Result[Transport, string]] = None,
 ) -> Result[(Engine, Plan), string]
-  val facts = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
-  val e = evaluate(
-    p.files,
-    name,
-    facts,
-    x -> p.read(x),
-    p.templates,
-    x -> vaults.known(x),
-    login = login,
-    packages = p.mounts,
-  )
+  val gathered = gather(t).mapErr(e -> s"its facts could not be gathered: $e")?
+  // The files `host.file(…)` asks for are read in a batch a round, and the program evaluated again
+  // with them (decision 302).
+  val (facts, e) = withReads(
+    t,
+    gathered,
+    f -> evaluate(
+      p.files,
+      name,
+      f,
+      x -> p.read(x),
+      p.templates,
+      x -> vaults.known(x),
+      login = login,
+      packages = p.mounts,
+      offline = false,
+    ),
+    x -> x.unread,
+  ).mapErr(e -> s"its files could not be read: $e")?
   val (text, errors) = rendered(p, e.diagnostics)
   out.err(text)
   if errors > 0 then return Err(
