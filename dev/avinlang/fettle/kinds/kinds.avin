@@ -13,6 +13,8 @@ data FieldType
   DurationT
   SizeT
   ListT(element: FieldType)
+  // One value of `element`, or a list of them (a `knownHost`'s `key`, a `waitFor`'s `status`).
+  OneOrListT(element: FieldType)
   MapT(key: FieldType, value: FieldType)
   // A `Command` (`validate`, `run`, a guard).
   CommandT
@@ -305,6 +307,22 @@ val authorizedKeyKind: KindSpec = KindSpec(
     FieldSpec("key", StringT, required = true),
     FieldSpec("options", StringT),
     FieldSpec("path", StringT),
+    FieldSpec("present", BoolT, false, "true")
+  ]
+)
+
+// The keys of one host in a `known_hosts` file, Ansible's `known_hosts` (decision 285): the title is
+// the host, `key` its public keys (one, a list, or lines as `ssh-keyscan` prints them), `port` its
+// SSH port when not 22, `user` the account whose `~/.ssh/known_hosts` holds them, else the host's
+// `/etc/ssh/ssh_known_hosts`. The file's other lines are not the program's.
+val knownHostKind: KindSpec = KindSpec(
+  "knownHost",
+  StringT,
+  "KnownHost",
+  [
+    FieldSpec("key", OneOrListT(StringT)),
+    FieldSpec("port", IntT, false, "22"),
+    FieldSpec("user", StringT),
     FieldSpec("present", BoolT, false, "true")
   ]
 )
@@ -676,14 +694,20 @@ val gitCheckoutKind: KindSpec = KindSpec(
 
 // A condition on the host that a run waits for (decision 235). The title says what it is: `port
 // 5432` (a TCP port that takes a connection, at `address`), an `http://` or `https://` URL (that
-// answers with a 2xx status, or `status`), or an absolute path (that exists). `contains` asks a URL's
-// body or a path's file to hold a text. `delay` is how long it waits between probes (`1s` here), and
-// `timeout` how long it waits in all (`5m` here).
+// answers with a 2xx status, or one `status` lists), or an absolute path (that exists). `contains`
+// asks a URL's body or a path's file to hold a text; `insecure` lets an `https://` URL answer with a
+// certificate that is not verified (decision 286). `delay` is how long it waits between probes (`1s`
+// here), and `timeout` how long it waits in all (`5m` here).
 val waitForKind: KindSpec = KindSpec(
   "waitFor",
   StringT,
   "WaitFor",
-  [FieldSpec("address", StringT), FieldSpec("status", IntT), FieldSpec("contains", StringT)]
+  [
+    FieldSpec("address", StringT),
+    FieldSpec("status", OneOrListT(IntT)),
+    FieldSpec("contains", StringT),
+    FieldSpec("insecure", BoolT, false, "false")
+  ]
 )
 
 // What a `waitFor` waits for, read from its title.
@@ -722,6 +746,13 @@ waitFieldError(target: WaitTarget, field: string) -> Option[string] = (target, f
   (_, "address") -> Some("`address` is the host a port is tested on, and this `waitFor` waits for no port")
   (UrlWait(_), "status") -> None
   (_, "status") -> Some("`status` is the HTTP status a URL answers with, and this `waitFor` waits for no URL")
+  (UrlWait(u), "insecure") if u.startsWith("https://") -> None
+  (UrlWait(_), "insecure") -> Some(
+    "`insecure` lets an `https://` URL's certificate go unverified, and this URL is `http://`"
+  )
+  (_, "insecure") -> Some(
+    "`insecure` lets an `https://` URL's certificate go unverified, and this `waitFor` waits for no URL"
+  )
   (PortWait(_), "contains") -> Some(
     "`contains` is a text a URL's answer or a file holds, and this `waitFor` waits for a port"
   )
@@ -730,6 +761,9 @@ waitFieldError(target: WaitTarget, field: string) -> Option[string] = (target, f
 // Why a `waitFor`'s `status` is refused: an HTTP status is 100 to 599.
 waitStatusError(n: long) -> Option[string] =
   if 100 <= n <= 599 then None else Some(s"`status` is an HTTP status, 100 to 599, and this is $n")
+
+// Why an empty `status` list is refused (`E0366`): no status would ever do.
+val waitStatusEmpty: string = "`status` lists the HTTP statuses that will do, and this list is empty"
 
 // Why a `waitFor`'s `contains` is refused: it is one line, and not empty.
 waitContainsError(text: string) -> Option[string] =
@@ -788,10 +822,11 @@ val failTextEmpty: string = "`failIfOutputHas` is empty, and every output holds 
 
 // Every built-in kind, in the order the design lists them.
 val builtinKinds: List[KindSpec] = [
-  packageKind, upgradeKind, rebootKind, serviceKind, userKind, groupKind, groupMemberKind, authorizedKeyKind, fileKind,
-  directoryKind, symlinkKind, lineInFileKind, blockInFileKind, replaceInFileKind, iniSettingKind, commandKind,
-  downloadKind, archiveKind, aptRepositoryKind, rpmRepositoryKind, cronKind, gitCheckoutKind, waitForKind, sysctlKind,
-  hostnameKind, timezoneKind, mountKind, localeKind, venvKind, nodeModulesKind, npmPackageKind
+  packageKind, upgradeKind, rebootKind, serviceKind, userKind, groupKind, groupMemberKind, authorizedKeyKind,
+  knownHostKind, fileKind, directoryKind, symlinkKind, lineInFileKind, blockInFileKind, replaceInFileKind,
+  iniSettingKind, commandKind, downloadKind, archiveKind, aptRepositoryKind, rpmRepositoryKind, cronKind,
+  gitCheckoutKind, waitForKind, sysctlKind, hostnameKind, timezoneKind, mountKind, localeKind, venvKind,
+  nodeModulesKind, npmPackageKind
 ]
 
 // The built-in kind named `name`.

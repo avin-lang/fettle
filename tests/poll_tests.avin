@@ -7,7 +7,7 @@ import dev.avinlang.fettle.engine.{
   resourceTimeout, retriesOf
 }
 
-import dev.avinlang.fettle.graph.{BoolV, DurationV, Graph, GraphBuilder, IntV, Node, PathV, StrV, Value}
+import dev.avinlang.fettle.graph.{BoolV, DurationV, Graph, GraphBuilder, IntV, ListV, Node, PathV, StrV, Value}
 import dev.avinlang.fettle.report.{outcomeWord, progressLine, retryLine, showApplied}
 import dev.avinlang.fettle.shell.{Output}
 
@@ -64,10 +64,10 @@ waitFor(title: string, fields: List[(string, Value)] = []) -> Node = resourceOf(
 
 // A stub `curl`: answers with the status in `$STUB/http/status` and the body in `$STUB/http/body`,
 // written where `-o` says; with no status, it cannot connect (status 7, `000`). Each URL asked for is
-// appended to `$STUB/http/asked`.
+// appended to `$STUB/http/asked`, and a line to `$STUB/http/insecure` for each `-k`.
 val curlStub: string = "#!/bin/sh\n"
   + "out=\n"
-  + "while [ $# -gt 1 ]; do case \"$1\" in -o) out=$2; shift 2 ;; -w|--max-time) shift 2 ;; *) shift ;; esac; done\n"
+  + "while [ $# -gt 1 ]; do case \"$1\" in -o) out=$2; shift 2 ;; -w|--max-time) shift 2 ;; -k) echo k >>\"$STUB/http/insecure\"; shift ;; *) shift ;; esac; done\n"
   + "echo \"$1\" >>\"$STUB/http/asked\"\n"
   + "if [ ! -f \"$STUB/http/status\" ]; then echo 'curl: (7) Failed to connect to localhost port 8000: Connection refused' >&2; printf 000; exit 7; fi\n"
   + "if [ -f \"$STUB/http/body\" ]; then cat \"$STUB/http/body\" >\"$out\"; else : >\"$out\"; fi\n"
@@ -472,6 +472,57 @@ waitUrl()
   assertEq(textAt(s"$dir/http/asked").lines.last, url)
   _ = fs.removeDirAll(dir)
 
+@test("a URL's `status` may list several statuses, any of which holds")
+waitStatusList()
+  val dir = pollHost("wait-status-list")
+  val url = "http://127.0.0.1:3000/health"
+  val quick: List[(string, Value)] = [("timeout", DurationV(1000))]
+  val listed = graphOf([waitFor(url, quick ++ [("status", ListV([IntV(200), IntV(401)]))])])
+  val held = (g: Graph) -> !stubPlan(stubEngine(dir, StubTransport(dir)), g, "debian12").hasWork
+  for code in ["200", "401"]
+    put(dir, "http/status", code)
+    assertEq(held(listed), true)
+  put(dir, "http/status", "204")
+  assertEq(
+    reasonAt(pollApply(dir, listed, FakeClock(), Buffer[string]()), 0, dir),
+    "it did not hold within 1s: status 204"
+  )
+  // One status alone, in a list, is that status.
+  assertEq(held(graphOf([waitFor(url, [("status", ListV([IntV(204)]))])])), true)
+  _ = fs.removeDirAll(dir)
+
+@test("`insecure` fetches an https URL without verifying its certificate, with curl -k or wget --no-check-certificate")
+waitInsecure()
+  val dir = pollHost("wait-insecure")
+  put(dir, "http/status", "200")
+  val url = "https://127.0.0.1:8443/health"
+  val plan = (fields: List[(string, Value)]) -> stubPlan(
+    stubEngine(dir, StubTransport(dir)),
+    graphOf([waitFor(url, fields)]),
+    "debian12"
+  )
+  assertEq(plan([]).hasWork, false)
+  assertEq(textAt(s"$dir/http/insecure"), "(missing)")
+  assertEq(plan([("insecure", BoolV(true))]).hasWork, false)
+  assertEq(textAt(s"$dir/http/insecure"), "k\n")
+  _ = fs.removeDirAll(dir)
+  val probe = probeText(WaitForProvider(), waitFor(url, [("insecure", BoolV(true))]))
+  assertEq(probe.contains("curl -sS -L -k -o"), true)
+  assertEq(probe.contains("wget -S --no-check-certificate -O"), true)
+  val plain = probeText(WaitForProvider(), waitFor(url))
+  assertEq(plain.contains(" -k ") || plain.contains("--no-check-certificate"), false)
+
+@test("a URL's tool that a resource before it failed to install fails the wait, naming curl and wget and the cause")
+waitToolFailed()
+  val url = waitFor("http://localhost:8000/")
+  val pkg = resourceOf("package", "curl")
+  val ctx = contextOn("debian12", graphOf([pkg, url]))
+  ctx.blocked(pkg.id) = true
+  assertEq(
+    WaitForProvider().delta(url, [Output(0, "state=none\n", "")], ctx).map(d -> d.summary),
+    Err("the host has neither `curl` nor `wget` to fetch a URL with, and `package curl` failed")
+  )
+
 @test("a waitFor with nothing to test it with cannot be planned, unless something before it may install it")
 waitNoTool()
   val url = waitFor("http://localhost:8000/")
@@ -506,7 +557,11 @@ waitFieldsPlanned()
       waitFor("port 23", [("address", StrV("a b"))]),
       waitFor("port 99999"),
       waitFor("db:5432"),
-      waitFor("/y", [("retries", IntV(1))])
+      waitFor("/y", [("retries", IntV(1))]),
+      waitFor("http://h/a", [("status", ListV([]))]),
+      waitFor("http://h/b", [("status", ListV([IntV(200), IntV(99)]))]),
+      waitFor("http://h/c", [("insecure", BoolV(true))]),
+      waitFor("port 24", [("insecure", BoolV(true))])
     ]
   )
   assertEq(
@@ -518,7 +573,11 @@ waitFieldsPlanned()
       " x waitFor port 23 cannot be planned: `address` is a host name or an IP address, and `a b` is not one",
       " x waitFor port 99999 cannot be planned: a port is 1 to 65535, and `port 99999` names 99999",
       " x waitFor db:5432 cannot be planned: a `waitFor` is titled by what it waits for, `port <number>`, an `http://` or `https://` URL, or an absolute path, and `db:5432` is none of them",
-      " x waitFor /y cannot be planned: a `waitFor` probes again every `delay` until its `timeout`, so it takes no `retries`: give it a longer `timeout`"
+      " x waitFor /y cannot be planned: a `waitFor` probes again every `delay` until its `timeout`, so it takes no `retries`: give it a longer `timeout`",
+      " x waitFor http://h/a cannot be planned: `status` lists the HTTP statuses that will do, and this list is empty",
+      " x waitFor http://h/b cannot be planned: `status` is an HTTP status, 100 to 599, and this is 99",
+      " x waitFor http://h/c cannot be planned: `insecure` lets an `https://` URL's certificate go unverified, and this URL is `http://`",
+      " x waitFor port 24 cannot be planned: `insecure` lets an `https://` URL's certificate go unverified, and this `waitFor` waits for no URL"
     ].mkString("\n")
   )
   _ = fs.removeDirAll(dir)
@@ -576,6 +635,30 @@ waitChecked()
   assertEq(
     errorsIn(lines("\"http://h/\"", ["status = 600"])),
     "main.fettle:3:14 E0298 `status` is an HTTP status, 100 to 599, and this is 600"
+  )
+  // A list of statuses: each one checked, the list not empty (E0366).
+  assertEq(errorsIn(lines("\"http://h/\"", ["status = [200, 204, 401]"])), "")
+  assertEq(
+    errorsIn(lines("\"http://h/\"", ["status = [200, 600]"])),
+    "main.fettle:3:20 E0298 `status` is an HTTP status, 100 to 599, and this is 600"
+  )
+  assertEq(
+    errorsIn(lines("\"http://h/\"", ["status = []"])),
+    "main.fettle:3:14 E0366 `status` lists the HTTP statuses that will do, and this list is empty"
+  )
+  assertEq(
+    errorsIn(lines("\"http://h/\"", ["status = \"200\""])),
+    "main.fettle:3:14 E0207 the field `status` of `waitFor` is an `int or [int]`, but this is a `string`"
+  )
+  // `insecure` is for an https URL alone.
+  assertEq(errorsIn(lines("\"https://127.0.0.1:8443/health\"", ["insecure = true"])), "")
+  assertEq(
+    errorsIn(lines("\"http://h/\"", ["insecure = true"])),
+    "main.fettle:3:5 E0297 `insecure` lets an `https://` URL's certificate go unverified, and this URL is `http://`"
+  )
+  assertEq(
+    errorsIn(lines("\"/x\"", ["insecure = true"])),
+    "main.fettle:3:5 E0297 `insecure` lets an `https://` URL's certificate go unverified, and this `waitFor` waits for no URL"
   )
   assertEq(
     errorsIn(lines("\"/x\"", ["contains = \"\""])),

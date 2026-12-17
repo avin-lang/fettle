@@ -96,8 +96,17 @@ private hexByte(b: int) -> string
 // `iniSetting` its path, its section and its option, so one path holds several; an `authorizedKey`
 // its user and its key, so one user holds several; a `service` of a user's own manager its name and
 // the user, so one unit is declared for the system and for several users; a `groupMember` its group
-// and its user, so one group holds several; every other kind is its title alone.
+// and its user, so one group holds several; a `knownHost` its host, its user and its port; every other
+// kind is its title alone.
 identityOf(kind: string, title: string, fields: List[(string, Value)]) -> ResourceId = identityField(kind) match
+  None if kind == "knownHost" ->
+    val user = fields.find((k, _) -> k == "user") match
+      Some((_, StrV(u))) -> Some(u)
+      _ -> None
+    val port = fields.find((k, _) -> k == "port") match
+      Some((_, IntV(p))) -> p
+      _ -> 22
+    knownHostResource(title, user, port)
   None -> ResourceId(kind, title)
   Some(f) ->
     fields.find((k, _) -> k == f) match
@@ -167,6 +176,16 @@ authorizedKeyResource(title: string, key: string, path: Option[string]) -> Resou
       val words = key.replace("\t", " ").trim.split(' ').filter(w -> w.nonEmpty).toVector
       val id = if words.length > 2 then words.slice(0, 2).mkString(" ") else words.mkString(" ")
       ResourceId("authorizedKey", title, Some(before + id))
+
+// The `knownHost` of the host `title` on the port `port` in the `known_hosts` of `user`, or the host's
+// own file with none (decision 285): the title alone for the host's file and port 22, else named
+// after it by `user=` and `port=` as a program's own kind's `key` parameters are,
+// `knownHost github.com user=deploy`.
+knownHostResource(title: string, user: Option[string], port: long) -> ResourceId
+  val keys = Buffer[(string, string)]()
+  user.foreach(u -> keys += ("user", u))
+  if port != 22 then keys += ("port", s"$port")
+  ownKeyResource("knownHost", title, keys.toList)
 
 // Whether `p` reads unambiguously in a name without quotes: no space, quote, backslash or control
 // character.
